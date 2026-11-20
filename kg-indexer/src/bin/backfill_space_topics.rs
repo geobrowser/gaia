@@ -1269,8 +1269,11 @@ fn resolve_export(
     let tag_ok = head_tag
         .as_deref()
         .is_some_and(|t| ACCEPTED_HEAD_TAGS.contains(&t));
-    let complete =
-        tag_ok && head_hash.is_some() && input.containers.iter().all(|c| c.head_tag.is_some());
+    let complete = tag_ok
+        && input
+            .containers
+            .iter()
+            .all(|c| c.head_tag.is_some() && c.head_hash.is_some());
     if !complete {
         let msg = format!(
             "export head tag {head_tag:?} is not one of {ACCEPTED_HEAD_TAGS:?} on every page with a head_hash; \
@@ -1335,6 +1338,12 @@ fn check_canonical(
             .ok_or_else(|| format!("RPC returned no block {n}"))
     };
     for l in logs {
+        if l.block_hash.is_empty() {
+            return Err(format!(
+                "block {} log {} has no blockHash to check; use the runbook exporter",
+                l.block, l.log_index
+            ));
+        }
         let c = get(l.block)?;
         if *c != l.block_hash {
             return Err(format!(
@@ -1359,8 +1368,9 @@ const RPC_CONCURRENCY: usize = 4;
 /// Attempts per block for a 429, a 5xx or a transport error.
 const RPC_ATTEMPTS: u32 = 6;
 
-/// One block's canonical hash, retried with back-off (1 s doubling) on
-/// rate limits, server errors and transport failures. Read-only.
+/// One block's canonical hash, retried with back-off (1 s doubling) on HTTP
+/// 429 and 5xx, transport failures, JSON-RPC errors and a null result. Only
+/// another HTTP status fails at once. Read-only.
 async fn fetch_block_hash(
     client: &reqwest::Client,
     rpc_url: &str,
@@ -1375,12 +1385,12 @@ async fn fetch_block_hash(
     loop {
         let outcome = match client.post(rpc_url).json(&body).send().await {
             Ok(r) if r.status().is_success() => match r.json::<serde_json::Value>().await {
-                Ok(resp) => {
-                    return resp["result"]["hash"]
-                        .as_str()
-                        .map(str::to_ascii_lowercase)
-                        .ok_or_else(|| format!("block {n}: no hash in RPC response {resp}"))
-                }
+                Ok(resp) => match resp["result"]["hash"].as_str() {
+                    Some(h) => return Ok(h.to_ascii_lowercase()),
+                    // A JSON-RPC error sent with HTTP 200 (rate limits often
+                    // are), or `result: null` from a backend still catching up.
+                    None => format!("block {n}: no hash in RPC response {resp}"),
+                },
                 Err(e) => format!("block {n}: {e}"),
             },
             Ok(r) if r.status().as_u16() == 429 || r.status().is_server_error() => {
@@ -2112,6 +2122,12 @@ mod tests {
         assert!(check_canonical(&logs, 30, Some("0xold"), &chain)
             .unwrap_err()
             .contains("head block 30"));
+        // A log the export carries no hash for.
+        let mut bare = logs.clone();
+        bare[0].block_hash.clear();
+        assert!(check_canonical(&bare, 30, Some("0xhead"), &chain)
+            .unwrap_err()
+            .contains("no blockHash"));
         // A block the RPC did not return.
         let mut missing = chain.clone();
         missing.remove(&10);
@@ -2142,6 +2158,11 @@ mod tests {
                 .warnings
                 .is_empty());
         }
+        // Every page must carry the head hash, not just one.
+        let mut no_hash = ranged(100, 200);
+        no_hash.head_hash = None;
+        let partial = input_with(vec![ranged(0, 99), no_hash], 150);
+        assert!(resolve_export(&partial, None, true, 2_000, 3600).is_err());
         // Pages that disagree on the head are refused outright.
         let mut other = ranged(100, 200);
         other.head_hash = Some("0xother".into());

@@ -22,6 +22,7 @@ import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.request
 
 REGISTRY = "0xcf13491802747e759e1bb8e364bc43045398d1dd"
@@ -38,16 +39,55 @@ HASHES = [
 ]
 
 
-def rpc(url, method, params):
+class RpcError(RuntimeError):
+    """A JSON-RPC error object, or an HTTP error status, from the node."""
+
+
+RETRY_ATTEMPTS = 6
+
+
+def rpc_once(url, method, params):
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
     req = urllib.request.Request(
         url, body, {"Content-Type": "application/json", "User-Agent": "topic-log-export/1"}
     )
-    with urllib.request.urlopen(req, timeout=60) as r:
-        resp = json.load(r)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            resp = json.load(r)
+    except urllib.error.HTTPError as e:
+        raise RpcError(f"HTTP {e.code}: {e.reason}") from e
     if "error" in resp:
-        raise RuntimeError(resp["error"])
+        raise RpcError(resp["error"])
     return resp["result"]
+
+
+def transient(err):
+    text = str(err).lower()
+    # Rate limits, server errors and transport failures only: a range-limit
+    # error must surface at once so the caller can halve the page.
+    return isinstance(err, (urllib.error.URLError, TimeoutError, ConnectionError)) or any(
+        k in text for k in ("http 429", "http 5", "'code': -32005")
+    )
+
+
+def rpc(url, method, params, allow_null=True):
+    """One call, retried with back-off on rate limits, 5xx, transport errors
+    and (when allow_null is False) a null result from a lagging backend."""
+    delay = 1
+    for attempt in range(1, RETRY_ATTEMPTS + 1):
+        try:
+            result = rpc_once(url, method, params)
+            if result is not None or allow_null:
+                return result
+            err = RpcError(f"{method} {params} returned null")
+        except (RpcError, urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            if not transient(e):
+                raise RpcError(str(e)) from e
+            err = e
+        if attempt == RETRY_ATTEMPTS:
+            raise RpcError(f"{err} (after {attempt} attempts)")
+        time.sleep(delay)
+        delay *= 2
 
 
 def head_block(url):
@@ -55,7 +95,8 @@ def head_block(url):
     for tag in ("finalized", "safe"):
         try:
             b = rpc(url, "eth_getBlockByNumber", [tag, False])
-        except RuntimeError as err:
+        except RpcError as err:
+            # Covers JSON-RPC errors and HTTP 4xx (some nodes 400 an unknown tag).
             print(f"RPC rejected block tag {tag!r}: {err}", file=sys.stderr)
             continue
         if b:
@@ -68,7 +109,7 @@ def stamp(url, logs, cache):
     for log in logs:
         n = int(log["blockNumber"], 16)
         if n not in cache:
-            b = rpc(url, "eth_getBlockByNumber", [hex(n), False])
+            b = rpc(url, "eth_getBlockByNumber", [hex(n), False], allow_null=False)
             cache[n] = (b["hash"].lower(), b["timestamp"])
         h, ts = cache[n]
         if log.get("blockHash", "").lower() != h:
@@ -84,6 +125,16 @@ def main():
     tmp = out + ".partial"
     if os.path.exists(out) or os.path.exists(tmp):
         sys.exit(f"{out} or {tmp} exists; refusing to overwrite")
+    try:
+        export(url, out, tmp, step)
+    except BaseException:
+        # Never leave a partial file behind to block (or mislead) the next run.
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
+def export(url, out, tmp, step):
     exported_at = int(time.time())
     head_tag, head, head_hash = head_block(url)
     print(f"exporting 0..{head} ({head_tag} {head_hash})", file=sys.stderr)
@@ -98,7 +149,7 @@ def main():
                     "fromBlock": hex(b), "toBlock": hex(e),
                     "address": REGISTRY, "topics": [None, None, HASHES],
                 }])
-            except RuntimeError as err:
+            except RpcError as err:
                 # Providers word range limits differently, so any JSON-RPC
                 # error halves the page; a persistent error (auth, bad URL)
                 # still fails once the page reaches 100 blocks.
