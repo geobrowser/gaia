@@ -47,5 +47,6 @@ COPY --from=builder /app/kg-indexer/target/release/replay_edit /usr/local/bin/re
 COPY --from=builder /app/kg-indexer/target/release/cleanup_value_orphans /usr/local/bin/cleanup_value_orphans
 COPY --from=builder /app/kg-indexer/target/release/fix_misattribution /usr/local/bin/fix_misattribution
 COPY --from=builder /app/kg-indexer/target/release/repair_version_chains /usr/local/bin/repair_version_chains
+COPY --from=builder /app/kg-indexer/target/release/backfill_space_topics /usr/local/bin/backfill_space_topics
 
 CMD ["kg-indexer"]

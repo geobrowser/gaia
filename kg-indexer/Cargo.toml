@@ -49,6 +49,8 @@ tracing-subscriber = { version = "0.3.19", features = ["env-filter", "json"] }
 [dev-dependencies]
 tokio = { version = "1.42.0", features = ["macros", "rt-multi-thread", "test-util"] }
 metrics-exporter-prometheus = { version = "0.17", default-features = false }
+# keccak pins for backfill_space_topics' action-hash table
+sha3 = "0.10.8"
 
 [[test]]
 name = "e2e"

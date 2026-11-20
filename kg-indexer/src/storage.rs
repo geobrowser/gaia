@@ -221,6 +221,33 @@ impl Storage {
         Ok(())
     }
 
+    /// Insert one entity row unless it already exists. Returns `true` when this
+    /// call inserted it.
+    ///
+    /// Unlike `insert_entities` (`ON CONFLICT DO UPDATE` of `updated_at`), an
+    /// existing row is left exactly as it is. Operator backfills use this so a
+    /// historical block never rewinds a newer `updated_at`.
+    #[allow(dead_code)] // used by `src/bin/backfill_space_topics.rs`; `main.rs` compiles this file as its own module
+    pub async fn insert_entity_if_absent(
+        &self,
+        entity: &EntityItem,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+    ) -> Result<bool, IndexerError> {
+        let result = sqlx::query(
+            "INSERT INTO entities (id, created_at, created_at_block, updated_at, updated_at_block) \
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(entity.id)
+        .bind(&entity.created_at)
+        .bind(&entity.created_at_block)
+        .bind(&entity.updated_at)
+        .bind(&entity.updated_at_block)
+        .execute(&mut **tx)
+        .await?;
+
+        Ok(result.rows_affected() == 1)
+    }
+
     pub async fn insert_values(
         &self,
         values: &[ValueOp],
