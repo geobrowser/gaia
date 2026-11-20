@@ -31,14 +31,14 @@
 //! `--force` pass rewrites documents created between the first pass and the restart, which a plain
 //! re-run would miss (the index map reports the majority value per space).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use search_indexer_repository::opensearch::IndexConfig;
 use search_indexer_repository::{
-    ClearSpaceTopicEntityIdRequest, EntityOperation, OpenSearchProvider, SearchIndexProvider,
-    UpdateEntityRequest, UpdateSpaceTopicEntityIdRequest,
+    BatchOperationResult, ClearSpaceTopicEntityIdRequest, EntityOperation, OpenSearchProvider,
+    SearchIndexProvider, UpdateEntityRequest, UpdateSpaceTopicEntityIdRequest,
 };
 use sqlx::postgres::PgPoolOptions;
 use tracing::{info, warn};
@@ -264,28 +264,81 @@ impl ReconcileSpaceTopicsCommand {
             return Ok(());
         }
 
+        // Two passes: the topic writes, then the stubs of the spaces whose set succeeded.
+        let (writes, _): (Vec<EntityOperation>, Vec<EntityOperation>) = ops
+            .into_iter()
+            .partition(|op| !matches!(op, EntityOperation::Update(_)));
         let (mut ok, mut failed) = (0usize, 0usize);
-        for chunk in ops.chunks(BATCH) {
+        let mut results = Vec::new();
+        for chunk in writes.chunks(BATCH) {
             let summary = provider
                 .bulk_operations(chunk)
                 .await
                 .context("bulk operations")?;
             ok += summary.succeeded;
             failed += summary.failed;
-            for r in summary.results.iter().filter(|r| !r.success) {
-                warn!(space_id = %r.space_id, op = %r.operation_type, error = ?r.error, "operation failed");
-            }
+            results.extend(summary.results);
+        }
+        let (stubs, skipped) = stubs_after(&actions, &results);
+        for chunk in stubs.chunks(BATCH) {
+            let summary = provider
+                .bulk_operations(chunk)
+                .await
+                .context("bulk operations")?;
+            ok += summary.succeeded;
+            failed += summary.failed;
+            results.extend(summary.results);
+        }
+        for r in results.iter().filter(|r| !r.success) {
+            warn!(space_id = %r.space_id, op = %r.operation_type, error = ?r.error, "operation failed");
+        }
+        for space in &skipped {
+            println!(
+                "skipped the stub of {}: its topic set failed",
+                space.simple()
+            );
         }
         println!(
             "sent {} operations: {ok} succeeded, {failed} failed. Now restart search-indexer so its cache re-warms, \
              then re-run with --force for the same spaces.",
-            ops.len()
+            writes.len() + stubs.len()
         );
         if failed > 0 {
             bail!("{failed} operations failed; re-run to retry (it is idempotent)");
         }
         Ok(())
     }
+}
+
+/// The stub documents to send after the topic writes: one per `Set` space whose
+/// `UpdateSpaceTopicEntityId` succeeded, plus the spaces skipped. A stub after a failed set would
+/// make the index map report the new topic for that space (the stub carries it), so a plain re-run
+/// would see it as in sync and never retry the set.
+fn stubs_after(
+    actions: &BTreeMap<Uuid, Action>,
+    results: &[BatchOperationResult],
+) -> (Vec<EntityOperation>, Vec<Uuid>) {
+    let failed: HashSet<&str> = results
+        .iter()
+        .filter(|r| !r.success && r.operation_type == "UpdateSpaceTopicEntityId")
+        .map(|r| r.space_id.as_str())
+        .collect();
+    let (mut stubs, mut skipped) = (Vec::new(), Vec::new());
+    for (space, action) in actions {
+        if !matches!(action, Action::Set { .. }) {
+            continue;
+        }
+        if failed.contains(space.to_string().as_str()) {
+            skipped.push(*space);
+            continue;
+        }
+        stubs.extend(
+            operations(*space, action, false)
+                .into_iter()
+                .filter(|op| matches!(op, EntityOperation::Update(_))),
+        );
+    }
+    (stubs, skipped)
 }
 
 #[cfg(test)]
@@ -389,5 +442,48 @@ mod tests {
             [EntityOperation::ClearSpaceTopicEntityId(_)]
         ));
         assert!(operations(u(5), &Action::InSync, true).is_empty());
+    }
+
+    #[test]
+    fn a_failed_set_holds_back_its_stub() {
+        let set = |t| Action::Set {
+            topic: u(t),
+            index: None,
+        };
+        let actions = BTreeMap::from([
+            (u(1), set(9)),
+            (u(2), set(8)),
+            (u(3), Action::Clear { index: u(7) }),
+            (u(4), Action::InSync),
+        ]);
+        let result = |space: Uuid, op: &str, success: bool| BatchOperationResult {
+            entity_id: String::new(),
+            space_id: space.to_string(),
+            operation_type: op.to_string(),
+            success,
+            error: None,
+        };
+        let results = [
+            result(u(1), "UpdateSpaceTopicEntityId", false),
+            result(u(2), "UpdateSpaceTopicEntityId", true),
+            result(u(3), "ClearSpaceTopicEntityId", false),
+        ];
+        let (stubs, skipped) = stubs_after(&actions, &results);
+        assert_eq!(skipped, vec![u(1)]);
+        match &stubs[..] {
+            [EntityOperation::Update(r)] => {
+                assert_eq!(
+                    (r.space_id.clone(), r.entity_id.clone()),
+                    (u(2).to_string(), u(8).to_string())
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+        // Space 1 stays out of sync, so a plain re-run plans its set again.
+        let pg = BTreeMap::from([(u(1), Some(u(9)))]);
+        assert!(matches!(
+            plan(&pg, &HashMap::new(), false)[&u(1)],
+            Action::Set { .. }
+        ));
     }
 }
