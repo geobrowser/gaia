@@ -21,19 +21,26 @@
 //!
 //! Classes (one per space that has at least one top-level topic log):
 //!
-//! - `apply`: DB is NULL, the chain ends with topic T, and the V2 logs alone
-//!   leave no topic (so the ignored V1 logs explain the NULL). Written by
+//! "What live wrote" is the fold of the V2 logs plus, with
+//! `--live-v1-from-block N` (the #1639 deploy block), the V1 logs from N on.
+//! Without the flag live is modelled as V2-only, which can only push a space
+//! towards `unexplained_null` or `conflict`, never towards a write.
+//!
+//! - `apply`: DB is NULL, the chain ends with topic T, and what live saw
+//!   leaves no topic (so the ignored V1 logs explain the NULL). Written by
 //!   `--apply`.
-//! - `unexplained_null`: DB is NULL but the V2 logs alone already give a
-//!   topic, so live should have written one and something else lost it.
-//!   Written only with `--include-unexplained`.
+//! - `unexplained_null`: DB is NULL but what live saw already gives a topic,
+//!   so live should have written one and something else lost it. Written only
+//!   with `--include-unexplained`.
 //! - `already_set`: DB already holds T. Nothing to do.
-//! - `stale`: DB holds what live produced from the V2 logs alone, and a later
-//!   V1 declaration changes it. Written only with `--overwrite-stale`.
+//! - `stale`: DB holds what live saw produce, and a V1 declaration live missed
+//!   changes it. Written only with `--overwrite-stale`.
 //! - `conflict`: DB holds something neither replay explains. Never written.
 //! - `space_missing`: the space row does not exist. Never written.
-//! - `final_unset`: the chain ends with no topic (or the all-zero id). Never
-//!   written: the tool never clears a topic.
+//! - `final_unset`: the chain ends with no topic (or the all-zero id) and the
+//!   DB is NULL. Nothing to do.
+//! - `final_unset_db_set`: the chain ends with no topic but the DB holds one.
+//!   Reported, never written: the tool never clears a topic.
 //!
 //! Safety:
 //!
@@ -58,6 +65,13 @@
 //!   space-topics backfill after an apply and after a rollback. search-indexer
 //!   is not covered at all.
 //!
+//! Running it in-cluster: the binary ships in the kg-indexer image. Start a
+//! one-off pod from the deployed image with the indexer's `DATABASE_URL`,
+//! `kubectl cp` the export in, and `kubectl cp` the rollback file out
+//! **before the pod exits** (it is on ephemeral disk). After an apply,
+//! re-export and dry-run again: expect `apply 0` and every other class
+//! unchanged.
+//!
 //! Usage:
 //!   # dry run against the DB (read-only)
 //!   DATABASE_URL=... backfill_space_topics --logs topic_logs.json [--plan-out plan.tsv]
@@ -68,7 +82,7 @@
 //!   # apply
 //!   DATABASE_URL=... backfill_space_topics --logs topic_logs.json \
 //!     --apply --rollback-out rollback.sql [--overwrite-stale] [--include-unexplained] \
-//!     [--max-age-blocks 300] [--max-age-secs 3600]
+//!     [--live-v1-from-block N] [--max-age-blocks 300] [--max-age-secs 3600]
 
 use std::collections::{BTreeMap, HashMap};
 use std::env;
@@ -554,15 +568,27 @@ struct SpacePlan {
     space: Uuid,
     /// The set log in effect after replaying every top-level log (V1 + V2).
     target: Option<TopicLog>,
-    /// The topic live wrote from the V2 logs alone.
-    live_v2: Option<Uuid>,
+    /// The topic live wrote: the fold of the V2 logs, plus the V1 logs from
+    /// `--live-v1-from-block` on (live indexes V1 since #1639).
+    live: Option<Uuid>,
+    /// A V1 log lies within `CUTOVER_WINDOW_BLOCKS` of `--live-v1-from-block`,
+    /// where whether live saw it is uncertain.
+    near_cutover: bool,
     has_v1: bool,
     /// Some log for this space had `from != to`.
     from_ne_to: bool,
     log_count: usize,
 }
 
-fn plan_spaces(logs: &[TopicLog]) -> BTreeMap<Uuid, SpacePlan> {
+/// Blocks either side of `--live-v1-from-block` treated as uncertain.
+const CUTOVER_WINDOW_BLOCKS: u64 = 1000;
+
+/// `live_v1_from`: the first block live indexed V1 topic actions at (the #1639
+/// deploy). `None` models live as V2-only, which is exact for the pre-#1639
+/// history and errs towards `unexplained_null` / `conflict` (never towards a
+/// write) for spaces with V1 activity since the deploy.
+fn plan_spaces(logs: &[TopicLog], live_v1_from: Option<u64>) -> BTreeMap<Uuid, SpacePlan> {
+    let live_saw = |l: &TopicLog| l.era == Era::V2 || live_v1_from.is_some_and(|n| l.block >= n);
     let mut per_space: BTreeMap<Uuid, Vec<&TopicLog>> = BTreeMap::new();
     for log in logs {
         if matches!(log.kind, ActionKind::TopicSet | ActionKind::TopicUnset) {
@@ -573,11 +599,16 @@ fn plan_spaces(logs: &[TopicLog]) -> BTreeMap<Uuid, SpacePlan> {
         .into_iter()
         .map(|(space, logs)| {
             let target = fold(logs.iter().copied()).cloned();
-            let live_v2 = fold(logs.iter().copied().filter(|l| l.era == Era::V2)).map(|l| l.topic);
+            let live = fold(logs.iter().copied().filter(|l| live_saw(l))).map(|l| l.topic);
+            let near_cutover = live_v1_from.is_some_and(|n| {
+                logs.iter()
+                    .any(|l| l.era == Era::V1 && l.block.abs_diff(n) <= CUTOVER_WINDOW_BLOCKS)
+            });
             let plan = SpacePlan {
                 space,
                 target,
-                live_v2,
+                live,
+                near_cutover,
                 has_v1: logs.iter().any(|l| l.era == Era::V1),
                 from_ne_to: logs.iter().any(|l| l.from != l.to),
                 log_count: logs.len(),
@@ -603,10 +634,11 @@ enum Class {
     Conflict,
     SpaceMissing,
     FinalUnset,
+    FinalUnsetDbSet,
 }
 
 impl Class {
-    const ALL: [Class; 7] = [
+    const ALL: [Class; 8] = [
         Class::Apply,
         Class::UnexplainedNull,
         Class::AlreadySet,
@@ -614,6 +646,7 @@ impl Class {
         Class::Conflict,
         Class::SpaceMissing,
         Class::FinalUnset,
+        Class::FinalUnsetDbSet,
     ];
 
     fn as_str(self) -> &'static str {
@@ -625,6 +658,7 @@ impl Class {
             Class::Conflict => "conflict",
             Class::SpaceMissing => "space_missing",
             Class::FinalUnset => "final_unset",
+            Class::FinalUnsetDbSet => "final_unset_db_set",
         }
     }
 }
@@ -638,17 +672,20 @@ fn classify(plan: &SpacePlan, db: Option<&DbSpace>) -> Class {
     let Some(target) = plan.target.as_ref().filter(|t| !t.topic.is_nil()) else {
         return match (db.topic, &plan.target) {
             (Some(d), Some(t)) if d == t.topic => Class::AlreadySet,
-            _ => Class::FinalUnset,
+            // The chain ends with no real topic but the DB holds one: a real
+            // divergence, reported, never cleared by this tool.
+            (Some(_), _) => Class::FinalUnsetDbSet,
+            (None, _) => Class::FinalUnset,
         };
     };
     match db.topic {
         // A NULL is explained only when the V2 logs alone leave no topic (so
         // the ignored V1 logs are why live has none). If live should have
         // written something from V2, something else lost it: opt-in.
-        None if plan.live_v2.is_some() => Class::UnexplainedNull,
+        None if plan.live.is_some() => Class::UnexplainedNull,
         None => Class::Apply,
         Some(t) if t == target.topic => Class::AlreadySet,
-        Some(t) if plan.live_v2 == Some(t) => Class::Stale,
+        Some(t) if plan.live == Some(t) => Class::Stale,
         Some(_) => Class::Conflict,
     }
 }
@@ -842,6 +879,7 @@ fn report(
     rows: &[Classified<'_>],
     to_block: u64,
     db_head: Option<u64>,
+    live_v1_from: Option<u64>,
 ) -> String {
     let mut s = String::new();
     let st = &input.stats;
@@ -904,6 +942,22 @@ fn report(
         );
     }
 
+    match live_v1_from {
+        Some(n) => {
+            let near = rows.iter().filter(|r| r.plan.near_cutover).count();
+            let _ = writeln!(
+                s,
+                "live modelled as V2 + V1 from block {n}; spaces with a V1 log within {CUTOVER_WINDOW_BLOCKS} blocks of it (check by hand): {near}"
+            );
+        }
+        None => {
+            let _ = writeln!(
+                s,
+                "live modelled as V2-only (pass --live-v1-from-block <#1639 deploy block> once V1 has been indexed live)"
+            );
+        }
+    }
+
     let ne: Vec<&Classified> = rows.iter().filter(|r| r.plan.from_ne_to).collect();
     let _ = writeln!(
         s,
@@ -914,7 +968,7 @@ fn report(
     let _ = writeln!(s, "\n== classes ({} spaces) ==", rows.len());
     let _ = writeln!(
         s,
-        "{:<16} {:>6} {:>9} {:>6} {:>8}",
+        "{:<19} {:>6} {:>9} {:>6} {:>8}",
         "class", "total", "PERSONAL", "DAO", "unknown"
     );
     for class in Class::ALL {
@@ -932,7 +986,7 @@ fn report(
             .count();
         let _ = writeln!(
             s,
-            "{:<16} {:>6} {:>9} {:>6} {:>8}",
+            "{:<19} {:>6} {:>9} {:>6} {:>8}",
             class.as_str(),
             of.len(),
             by("PERSONAL"),
@@ -947,6 +1001,7 @@ fn report(
         Class::Conflict,
         Class::SpaceMissing,
         Class::FinalUnset,
+        Class::FinalUnsetDbSet,
     ] {
         let of: Vec<&Classified> = rows.iter().filter(|r| r.class == class).collect();
         if of.is_empty() {
@@ -956,11 +1011,11 @@ fn report(
         for r in of {
             let _ = writeln!(
                 s,
-                "{} db={} target={} live_v2={} logs={}",
+                "{} db={} target={} live={} logs={}",
                 r.plan.space.simple(),
                 fmt_uuid(r.db.and_then(|d| d.topic)),
                 fmt_uuid(r.plan.target.as_ref().map(|t| t.topic)),
-                fmt_uuid(r.plan.live_v2),
+                fmt_uuid(r.plan.live),
                 r.plan.log_count
             );
         }
@@ -970,12 +1025,12 @@ fn report(
 
 fn plan_tsv(rows: &[Classified<'_>]) -> String {
     let mut s = String::from(
-        "class\tspace\ttype\tdb_topic\ttarget_topic\ttarget_block\ttarget_action\tlive_v2_topic\thas_v1\tfrom_ne_to\tlogs\n",
+        "class\tspace\ttype\tdb_topic\ttarget_topic\ttarget_block\ttarget_action\tlive_topic\thas_v1\tnear_cutover\tfrom_ne_to\tlogs\n",
     );
     for r in rows {
         let _ = writeln!(
             s,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             r.class.as_str(),
             r.plan.space.simple(),
             r.db.map_or("-", |d| d.space_type.as_str()),
@@ -986,8 +1041,9 @@ fn plan_tsv(rows: &[Classified<'_>]) -> String {
                 .as_ref()
                 .map_or("-".into(), |t| t.block.to_string()),
             r.plan.target.as_ref().map_or("-", |t| t.name),
-            fmt_uuid(r.plan.live_v2),
+            fmt_uuid(r.plan.live),
             r.plan.has_v1,
+            r.plan.near_cutover,
             r.plan.from_ne_to,
             r.plan.log_count
         );
@@ -1007,6 +1063,7 @@ struct Args {
     export_to_block: Option<u64>,
     max_age_blocks: u64,
     max_age_secs: u64,
+    live_v1_from_block: Option<u64>,
     apply: bool,
     overwrite_stale: bool,
     include_unexplained: bool,
@@ -1046,6 +1103,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--export-to-block" => a.export_to_block = Some(num(value()?)?),
             "--max-age-blocks" => a.max_age_blocks = num(value()?)?,
             "--max-age-secs" => a.max_age_secs = num(value()?)?,
+            "--live-v1-from-block" => a.live_v1_from_block = Some(num(value()?)?),
             "--rollback-out" => a.rollback_out = Some(value()?),
             "--plan-out" => a.plan_out = Some(value()?),
             "--apply" => a.apply = true,
@@ -1178,7 +1236,7 @@ async fn main() -> Result<(), IndexerError> {
     )
     .map_err(config_err)?;
 
-    let plans = plan_spaces(&input.logs);
+    let plans = plan_spaces(&input.logs, args.live_v1_from_block);
     let ids: Vec<Uuid> = plans.keys().copied().collect();
 
     let storage = match &args.db_state {
@@ -1220,7 +1278,10 @@ async fn main() -> Result<(), IndexerError> {
         })
         .collect();
 
-    print!("{}", report(&input, &rows, to_block, db_head));
+    print!(
+        "{}",
+        report(&input, &rows, to_block, db_head, args.live_v1_from_block)
+    );
     for w in &export_warnings {
         println!("\nWARNING: {w}");
     }
@@ -1412,7 +1473,7 @@ mod tests {
 
     fn plan_one(logs: Vec<serde_json::Value>) -> SpacePlan {
         let input = parse(serde_json::Value::Array(logs));
-        let plans = plan_spaces(&input.logs);
+        let plans = plan_spaces(&input.logs, None);
         assert_eq!(plans.len(), 1, "{plans:?}");
         plans.into_values().next().unwrap()
     }
@@ -1706,6 +1767,12 @@ mod tests {
         assert!(parse_args(&argv("--logs a --apply --rollback-out r --db-state s")).is_err());
         assert!(parse_args(&argv("--logs a --max-age-blocks x")).is_err());
         assert!(parse_args(&argv("--logs a --db-head-block 5")).is_err());
+        assert_eq!(
+            parse_args(&argv("--logs a --live-v1-from-block 128000"))
+                .unwrap()
+                .live_v1_from_block,
+            Some(128000)
+        );
         assert!(parse_args(&argv("--logs a --db-state s --db-head-block 5")).is_ok());
     }
 
@@ -1808,7 +1875,10 @@ mod tests {
             Class::AlreadySet
         );
         assert_eq!(classify(&p, Some(&db(None))), Class::FinalUnset);
-        assert_eq!(classify(&p, Some(&db(Some(uuid_n(9))))), Class::FinalUnset);
+        assert_eq!(
+            classify(&p, Some(&db(Some(uuid_n(9))))),
+            Class::FinalUnsetDbSet
+        );
         // Same for V1 zeros that live never saw.
         let p = plan_one(vec![
             raw_log(10, 0, "TOPIC_DECLARED", uuid_n(1), uuid_n(1), uuid_n(9)),
@@ -1824,6 +1894,27 @@ mod tests {
     }
 
     #[test]
+    fn live_model_includes_v1_after_the_cutover() {
+        // Pre-deploy V2 set A, a missed pre-deploy V1 declare B, then a
+        // post-deploy V1 remove of A that live did process.
+        let logs = vec![
+            raw_log(10, 0, "TOPIC_SET", uuid_n(1), uuid_n(1), uuid_n(5)),
+            raw_log(20, 0, "TOPIC_DECLARED", uuid_n(1), uuid_n(1), uuid_n(9)),
+            raw_log(5000, 0, "TOPIC_REMOVED", uuid_n(1), uuid_n(1), uuid_n(5)),
+        ];
+        let input = parse(serde_json::Value::Array(logs));
+        let v2_only = &plan_spaces(&input.logs, None)[&uuid_n(1)];
+        assert_eq!(v2_only.live, Some(uuid_n(5)));
+        assert_eq!(classify(v2_only, Some(&db(None))), Class::UnexplainedNull);
+        let with_cutover = &plan_spaces(&input.logs, Some(3000))[&uuid_n(1)];
+        assert_eq!(with_cutover.live, None);
+        assert_eq!(with_cutover.target.as_ref().unwrap().topic, uuid_n(9));
+        assert_eq!(classify(with_cutover, Some(&db(None))), Class::Apply);
+        assert!(!with_cutover.near_cutover);
+        assert!(plan_spaces(&input.logs, Some(4500))[&uuid_n(1)].near_cutover);
+    }
+
+    #[test]
     fn keyed_by_from_and_from_ne_to_is_flagged() {
         let input = parse(serde_json::json!([raw_log(
             10,
@@ -1833,7 +1924,7 @@ mod tests {
             uuid_n(2),
             uuid_n(9)
         )]));
-        let plans = plan_spaces(&input.logs);
+        let plans = plan_spaces(&input.logs, None);
         assert!(plans.contains_key(&uuid_n(1)));
         assert!(!plans.contains_key(&uuid_n(2)));
         assert!(plans[&uuid_n(1)].from_ne_to);
@@ -1852,8 +1943,8 @@ mod tests {
                 uuid_n(9)
             ),
         ]));
-        assert!(plan_spaces(&input.logs).is_empty());
-        let r = report(&input, &[], 10, None);
+        assert!(plan_spaces(&input.logs, None).is_empty());
+        let r = report(&input, &[], 10, None, None);
         assert!(r.contains("V1 1, V2 1"), "{r}");
         assert!(r.contains("WARNING: 1 V1 SUBSPACE_TOPIC_*"), "{r}");
     }
@@ -1935,7 +2026,7 @@ mod tests {
         assert_eq!(classify(&unset, Some(&db(None))), Class::FinalUnset);
         assert_eq!(
             classify(&unset, Some(&db(Some(uuid_n(5))))),
-            Class::FinalUnset
+            Class::FinalUnsetDbSet
         );
     }
 
@@ -2084,7 +2175,7 @@ mod tests {
             logs.push(raw_log(20, 10 + i as u64, "TOPIC_DECLARED", s, s, t_new));
         }
         let input = parse(serde_json::Value::Array(logs));
-        let plans = plan_spaces(&input.logs);
+        let plans = plan_spaces(&input.logs, None);
         let ids: Vec<Uuid> = plans.keys().copied().collect();
         let state = load_db_state(&storage, &ids).await.unwrap();
         let class = |s: Uuid| classify(&plans[&s], state.get(&s));

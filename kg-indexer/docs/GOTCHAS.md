@@ -37,3 +37,7 @@ If `SENTRY_DSN` is set, spans are exported to Sentry. Otherwise, logs go to stdo
 ## Sequence numbers
 
 Sequence numbers are per-block, not global. They represent the action's index in the substream `Actions.actions` array. Two events in different blocks can have the same sequence number.
+
+## Topic actions: the web app sends the V1 names
+
+The SpaceRegistry accepts any action hash. Governance V2 (#759) renamed `TOPIC_DECLARED` / `TOPIC_REMOVED` (and the `SUBSPACE_TOPIC_*` pair) to `*_SET` / `*_UNSET`, but the web app still sends the V1 names. Until #1639 aliased them (`hermes_relay::actions::canonical`), every V1 declaration was dropped without a log, leaving `spaces.topic_id` NULL. `src/bin/backfill_space_topics.rs` repairs the history from chain logs; any new consumer of raw actions must decode through `decode_normalized` or it repeats the bug.

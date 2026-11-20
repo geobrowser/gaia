@@ -48,12 +48,12 @@ def main():
         sys.exit(__doc__)
     url, out = sys.argv[1], sys.argv[2]
     step = int(sys.argv[3]) if len(sys.argv) > 3 else 20000
+    tmp = out + ".partial"
+    if os.path.exists(out) or os.path.exists(tmp):
+        sys.exit(f"{out} or {tmp} exists; refusing to overwrite")
     exported_at = int(time.time())
     head = int(rpc(url, "eth_blockNumber", []), 16)
     total = 0
-    if os.path.exists(out):
-        sys.exit(f"{out} exists; refusing to overwrite")
-    tmp = out + ".partial"
     with open(tmp, "x") as f:
         b = 0
         while b <= head:
@@ -64,6 +64,9 @@ def main():
                     "address": REGISTRY, "topics": [None, None, HASHES],
                 }])
             except RuntimeError as err:
+                # Providers word range limits differently, so any JSON-RPC
+                # error halves the page; a persistent error (auth, bad URL)
+                # still fails once the page reaches 100 blocks.
                 if step > 100:
                     step //= 2
                     print(f"range too large, step now {step}: {err}", file=sys.stderr)
