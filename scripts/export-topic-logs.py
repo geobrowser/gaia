@@ -5,11 +5,14 @@ backfill_space_topics (GEO-3803). Read-only: eth_blockNumber + eth_getLogs.
 Writes JSONL, one container per page:
   {"from_block": A, "to_block": B, "exported_at": T, "logs": [...]}
 The pages cover 0..=head with no gap, which `backfill_space_topics --apply`
-checks before writing anything.
+checks before writing anything. The file appears only when the whole range was
+fetched (written to OUT.partial, renamed at the end), so a crashed run can never
+leave a short export that passes the coverage check.
 
 Usage: export-topic-logs.py RPC_URL OUT.jsonl [STEP]
 """
 import json
+import os
 import sys
 import time
 import urllib.request
@@ -48,7 +51,10 @@ def main():
     exported_at = int(time.time())
     head = int(rpc(url, "eth_blockNumber", []), 16)
     total = 0
-    with open(out, "x") as f:
+    if os.path.exists(out):
+        sys.exit(f"{out} exists; refusing to overwrite")
+    tmp = out + ".partial"
+    with open(tmp, "x") as f:
         b = 0
         while b <= head:
             e = min(b + step - 1, head)
@@ -67,6 +73,7 @@ def main():
             total += len(logs)
             print(f"{b}..{e} of {head}: {total} logs", file=sys.stderr)
             b = e + 1
+    os.rename(tmp, out)
     print(f"wrote {total} logs for blocks 0..{head} to {out}")
 
 

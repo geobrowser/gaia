@@ -94,6 +94,8 @@ const REGISTRY_ADDRESS: &str = "0xcf13491802747e759e1bb8e364bc43045398d1dd";
 const DEFAULT_MAX_AGE_BLOCKS: u64 = 300;
 /// The export must be at most this old in wall-clock time.
 const DEFAULT_MAX_AGE_SECS: u64 = 3600;
+/// Tolerance for an `exported_at` slightly ahead of this machine's clock.
+const MAX_CLOCK_SKEW_SECS: u64 = 300;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum ActionKind {
@@ -215,13 +217,12 @@ struct TopicLog {
 #[derive(Debug, Default)]
 struct ParseStats {
     raw: usize,
-    removed: usize,
     foreign_address: usize,
     malformed: usize,
     other_action: usize,
     duplicates: usize,
-    /// Logs dropped because a `removed: true` entry named them.
-    cancelled_by_removed: usize,
+    /// Kept logs with no `blockHash` (apply refuses any).
+    missing_block_hash: usize,
     by_name: BTreeMap<&'static str, usize>,
 }
 
@@ -377,21 +378,15 @@ fn parse_input(text: &str) -> Result<ParsedInput, String> {
         ..Default::default()
     };
     let mut by_key: BTreeMap<(u64, u64), TopicLog> = BTreeMap::new();
-    // A `removed: true` entry (a reorged-out log, as filter streams report it)
-    // cancels its `removed: false` twin wherever that appears in the file.
-    let mut cancelled: Vec<(String, u64)> = Vec::new();
-
     for r in raw {
+        // `eth_getLogs` never returns `removed: true`; only filter streams do,
+        // and resolving those needs the stream's order. Refuse rather than guess.
         if r.removed {
-            stats.removed += 1;
-            cancelled.push((
-                r.block_hash
-                    .clone()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase(),
-                parse_hex_u64(&r.log_index)?,
+            return Err(format!(
+                "export contains a removed (reorged-out) log at block {} log {}: \
+                 it is a filter stream, not an eth_getLogs export; re-export",
+                r.block_number, r.log_index
             ));
-            continue;
         }
         if !r.address.eq_ignore_ascii_case(REGISTRY_ADDRESS) {
             stats.foreign_address += 1;
@@ -468,6 +463,12 @@ fn parse_input(text: &str) -> Result<ParsedInput, String> {
                 if existing.timestamp.is_none() {
                     existing.timestamp = log.timestamp;
                 }
+                if existing.block_hash.is_empty() {
+                    existing.block_hash = log.block_hash;
+                }
+                if existing.tx.is_empty() {
+                    existing.tx = log.tx;
+                }
             }
             Some(existing) => {
                 return Err(format!(
@@ -481,14 +482,7 @@ fn parse_input(text: &str) -> Result<ParsedInput, String> {
         }
     }
 
-    // Drop every log a removed entry names, whichever came first in the file.
-    let before = by_key.len();
-    by_key.retain(|_, l| {
-        !cancelled
-            .iter()
-            .any(|(h, i)| *h == l.block_hash && *i == l.log_index)
-    });
-    stats.cancelled_by_removed = before - by_key.len();
+    stats.missing_block_hash = by_key.values().filter(|l| l.block_hash.is_empty()).count();
     for l in by_key.values() {
         *stats.by_name.entry(l.name).or_default() += 1;
     }
@@ -854,14 +848,14 @@ fn report(
     let _ = writeln!(s, "== input ==");
     let _ = writeln!(
         s,
-        "raw logs {}; kept {}; duplicates {}; removed {}; foreign address {}; malformed {}; other action {}",
+        "raw logs {}; kept {}; duplicates {}; foreign address {}; malformed {}; other action {}; without blockHash {}",
         st.raw,
         input.logs.len(),
         st.duplicates,
-        st.removed,
         st.foreign_address,
         st.malformed,
-        st.other_action
+        st.other_action,
+        st.missing_block_hash
     );
     for (name, n) in &st.by_name {
         let _ = writeln!(s, "  {name:<24} {n}");
@@ -1068,6 +1062,10 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         if a.rollback_out.is_none() {
             return Err("--apply requires --rollback-out PATH".into());
         }
+    } else if a.db_state.is_none() && a.db_head_block.is_some() {
+        return Err(
+            "--db-head-block only applies with --db-state (the DB supplies its own head)".into(),
+        );
     } else if a.overwrite_stale || a.include_unexplained || a.rollback_out.is_some() {
         return Err(
             "--overwrite-stale, --include-unexplained and --rollback-out need --apply".into(),
@@ -1123,7 +1121,16 @@ fn resolve_export(
             "export has a log at block {max_log_block}, past its to_block {to_block}"
         ));
     }
+    if apply && input.stats.missing_block_hash > 0 {
+        return Err(format!(
+            "{} logs have no blockHash, so a reorg inside the export cannot be detected; use the runbook exporter",
+            input.stats.missing_block_hash
+        ));
+    }
     let exported_at = input.containers.iter().filter_map(|c| c.exported_at).min();
+    if let Some(t) = exported_at.filter(|t| *t > now_secs + MAX_CLOCK_SKEW_SECS) {
+        return Err(format!("exported_at {t} is in the future (now {now_secs})"));
+    }
     match exported_at {
         Some(t) if now_secs.saturating_sub(t) > max_age_secs => {
             let msg = format!(
@@ -1293,6 +1300,13 @@ async fn main() -> Result<(), IndexerError> {
                     new_entities.push((w.topic, w.meta.block_number));
                 }
                 if let Err(e) = append(rollback_space_sql(w)) {
+                    // Committed, but its undo line is not on disk: say so loudly.
+                    println!(
+                        "NO ROLLBACK LINE for committed space {} (topic {}); undo by hand: {}",
+                        w.space.simple(),
+                        w.topic.simple(),
+                        rollback_space_sql(w).trim_end()
+                    );
                     failure = Some(e);
                     break;
                 }
@@ -1313,10 +1327,20 @@ async fn main() -> Result<(), IndexerError> {
     // Entity deletes go last, after every space restore, and are written even
     // when the run stopped early.
     for (topic, block) in &new_entities {
-        append(rollback_entity_sql(*topic, *block))?;
+        if let Err(e) = append(rollback_entity_sql(*topic, *block)) {
+            // Keep the first error; an unwritten entity DELETE only leaves a bare row.
+            println!(
+                "could not write entity rollback for {}: {e}",
+                topic.simple()
+            );
+            failure.get_or_insert(e);
+            break;
+        }
     }
     if let Some(e) = failure {
-        println!("\nSTOPPED after {written} spaces; rollback SQL for them is in {rollback_path}");
+        println!(
+            "\nSTOPPED after committing {written} spaces; see {rollback_path} and any NO ROLLBACK LINE above"
+        );
         return Err(e);
     }
     let entities = new_entities.len();
@@ -1489,13 +1513,16 @@ mod tests {
     }
 
     fn input_with(containers: Vec<Container>, last_block: u64) -> ParsedInput {
-        let mut p = parse(serde_json::json!([raw_log(
-            last_block,
-            0,
-            "TOPIC_DECLARED",
-            uuid_n(1),
-            uuid_n(1),
-            uuid_n(9)
+        let mut p = parse(serde_json::json!([with_hash(
+            raw_log(
+                last_block,
+                0,
+                "TOPIC_DECLARED",
+                uuid_n(1),
+                uuid_n(1),
+                uuid_n(9)
+            ),
+            "0xaa"
         )]));
         p.containers = containers;
         p
@@ -1560,27 +1587,39 @@ mod tests {
     }
 
     #[test]
-    fn removed_entry_cancels_its_twin_in_either_order() {
-        let live = with_hash(
+    fn removed_logs_are_refused() {
+        let mut gone = with_hash(
             raw_log(10, 1, "TOPIC_SET", uuid_n(1), uuid_n(1), uuid_n(9)),
             "0xaa",
         );
-        let mut gone = live.clone();
         gone["removed"] = true.into();
-        let keep = with_hash(
-            raw_log(10, 2, "TOPIC_SET", uuid_n(2), uuid_n(2), uuid_n(8)),
-            "0xaa",
-        );
-        for arr in [
-            serde_json::json!([live, gone, keep]),
-            serde_json::json!([gone, live, keep]),
-        ] {
-            let p = parse(arr);
-            assert_eq!(p.logs.len(), 1);
-            assert_eq!(p.logs[0].from, uuid_n(2));
-            assert_eq!(p.stats.cancelled_by_removed, 1);
-            assert_eq!(p.stats.by_name.get("TOPIC_SET"), Some(&1));
-        }
+        assert!(parse_input(&serde_json::json!([gone]).to_string())
+            .unwrap_err()
+            .contains("removed"));
+    }
+
+    #[test]
+    fn apply_needs_block_hashes_and_a_sane_clock() {
+        let mut hashless = parse(serde_json::json!([raw_log(
+            150,
+            0,
+            "TOPIC_DECLARED",
+            uuid_n(1),
+            uuid_n(1),
+            uuid_n(9)
+        )]));
+        hashless.containers = vec![ranged(0, 200)];
+        assert_eq!(hashless.stats.missing_block_hash, 1);
+        assert!(resolve_export(&hashless, None, true, 2_000, 3600)
+            .unwrap_err()
+            .contains("blockHash"));
+        assert!(resolve_export(&hashless, None, false, 2_000, 3600).is_ok());
+        let hashed = input_with(vec![ranged(0, 200)], 150);
+        assert!(resolve_export(&hashed, None, true, 2_000, 3600).is_ok());
+        // exported_at (1_000) far ahead of "now" (500) is refused.
+        assert!(resolve_export(&hashed, None, false, 500, 3600)
+            .unwrap_err()
+            .contains("future"));
     }
 
     #[test]
@@ -1609,6 +1648,7 @@ mod tests {
             .replace("0X", "0x")
             .into();
         b.as_object_mut().unwrap().remove("blockTimestamp");
+        let a = with_hash(a, "0xaa");
         let p = parse(serde_json::json!([b, a]));
         assert_eq!(p.logs.len(), 1);
         assert_eq!(p.stats.duplicates, 1);
@@ -1616,6 +1656,10 @@ mod tests {
             p.logs[0].timestamp,
             Some(0x6a6a4667),
             "timestamp filled from the twin"
+        );
+        assert_eq!(
+            p.logs[0].block_hash, "0xaa",
+            "block hash filled from the twin"
         );
     }
 
@@ -1661,6 +1705,8 @@ mod tests {
             .contains("rollback"));
         assert!(parse_args(&argv("--logs a --apply --rollback-out r --db-state s")).is_err());
         assert!(parse_args(&argv("--logs a --max-age-blocks x")).is_err());
+        assert!(parse_args(&argv("--logs a --db-head-block 5")).is_err());
+        assert!(parse_args(&argv("--logs a --db-state s --db-head-block 5")).is_ok());
     }
 
     #[test]
@@ -1696,29 +1742,24 @@ mod tests {
     #[test]
     fn skips_removed_foreign_malformed_and_other_logs_and_dedupes() {
         let good = raw_log(10, 1, "TOPIC_SET", uuid_n(1), uuid_n(1), uuid_n(9));
-        let mut removed = raw_log(10, 2, "TOPIC_SET", uuid_n(1), uuid_n(1), uuid_n(9));
-        removed["removed"] = true.into();
         let mut foreign = raw_log(10, 3, "TOPIC_SET", uuid_n(1), uuid_n(1), uuid_n(9));
         foreign["address"] = "0x0000000000000000000000000000000000000001".into();
         let mut short = raw_log(10, 4, "TOPIC_SET", uuid_n(1), uuid_n(1), uuid_n(9));
         short["topics"].as_array_mut().unwrap().pop();
         let mut other = raw_log(10, 5, "TOPIC_SET", uuid_n(1), uuid_n(1), uuid_n(9));
         other["topics"][2] = format!("0x{}", "11".repeat(32)).into();
-        let p = parse(serde_json::json!([
-            good, good, removed, foreign, short, other
-        ]));
+        let p = parse(serde_json::json!([good, good, foreign, short, other]));
         assert_eq!(p.logs.len(), 1);
         let s = &p.stats;
         assert_eq!(
             (
                 s.raw,
                 s.duplicates,
-                s.removed,
                 s.foreign_address,
                 s.malformed,
                 s.other_action
             ),
-            (6, 1, 1, 1, 1, 1)
+            (5, 1, 1, 1, 1)
         );
     }
 
