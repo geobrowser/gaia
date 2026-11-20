@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 """Export SpaceRegistry topic set/unset Action logs for kg-indexer's
-backfill_space_topics (GEO-3803). Read-only: eth_blockNumber + eth_getLogs.
+backfill_space_topics (GEO-3803). Read-only: eth_getBlockByNumber + eth_getLogs.
 
 Writes JSONL, one container per page:
-  {"from_block": A, "to_block": B, "exported_at": T, "logs": [...]}
-The pages cover 0..=head with no gap, which `backfill_space_topics --apply`
-checks before writing anything. The file appears only when the whole range was
+  {"from_block": A, "to_block": B, "exported_at": T,
+   "head_tag": "finalized", "head_hash": "0x...", "logs": [...]}
+The head is the "finalized" block (or "safe" if the RPC rejects that tag), never
+"latest", so no exported log can be reorged out. The pages cover 0..=head with
+no gap, which `backfill_space_topics --apply` checks before writing anything; it
+also re-checks every log's block hash against the RPC.
+
+Each log gets `blockTimestamp` from eth_getBlockByNumber (cached per block),
+and its `blockHash` must match that block's: eth_getLogs need not carry a
+timestamp, and the topic entity's created_at is the block timestamp. The file appears only when the whole range was
 fetched (written to OUT.partial, renamed at the end), so a crashed run can never
 leave a short export that passes the coverage check.
 
@@ -43,6 +50,32 @@ def rpc(url, method, params):
     return resp["result"]
 
 
+def head_block(url):
+    """The newest block that cannot be reorged: "finalized", else "safe"."""
+    for tag in ("finalized", "safe"):
+        try:
+            b = rpc(url, "eth_getBlockByNumber", [tag, False])
+        except RuntimeError as err:
+            print(f"RPC rejected block tag {tag!r}: {err}", file=sys.stderr)
+            continue
+        if b:
+            return tag, int(b["number"], 16), b["hash"].lower()
+    sys.exit("the RPC supports neither 'finalized' nor 'safe'; refusing to export up to 'latest'")
+
+
+def stamp(url, logs, cache):
+    """Fill blockTimestamp from the block itself and check blockHash agrees."""
+    for log in logs:
+        n = int(log["blockNumber"], 16)
+        if n not in cache:
+            b = rpc(url, "eth_getBlockByNumber", [hex(n), False])
+            cache[n] = (b["hash"].lower(), b["timestamp"])
+        h, ts = cache[n]
+        if log.get("blockHash", "").lower() != h:
+            sys.exit(f"block {n}: log blockHash {log.get('blockHash')} != canonical {h}; re-export")
+        log["blockTimestamp"] = ts
+
+
 def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
@@ -52,7 +85,9 @@ def main():
     if os.path.exists(out) or os.path.exists(tmp):
         sys.exit(f"{out} or {tmp} exists; refusing to overwrite")
     exported_at = int(time.time())
-    head = int(rpc(url, "eth_blockNumber", []), 16)
+    head_tag, head, head_hash = head_block(url)
+    print(f"exporting 0..{head} ({head_tag} {head_hash})", file=sys.stderr)
+    blocks = {}
     total = 0
     with open(tmp, "x") as f:
         b = 0
@@ -72,12 +107,16 @@ def main():
                     print(f"range too large, step now {step}: {err}", file=sys.stderr)
                     continue
                 raise
-            f.write(json.dumps({"from_block": b, "to_block": e, "exported_at": exported_at, "logs": logs}) + "\n")
+            stamp(url, logs, blocks)
+            f.write(json.dumps({
+                "from_block": b, "to_block": e, "exported_at": exported_at,
+                "head_tag": head_tag, "head_hash": head_hash, "logs": logs,
+            }) + "\n")
             total += len(logs)
             print(f"{b}..{e} of {head}: {total} logs", file=sys.stderr)
             b = e + 1
     os.rename(tmp, out)
-    print(f"wrote {total} logs for blocks 0..{head} to {out}")
+    print(f"wrote {total} logs for blocks 0..{head} ({head_tag}) to {out}")
 
 
 if __name__ == "__main__":

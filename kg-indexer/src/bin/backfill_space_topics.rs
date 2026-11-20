@@ -48,6 +48,14 @@
 //! - Apply needs a ranged export: containers whose `from_block..=to_block`
 //!   cover the chain from 0 without a gap, plus `exported_at`. A missing page
 //!   would otherwise hide a later unset or set.
+//! - The export must run to a `finalized` (or `safe`) head, and apply
+//!   re-checks every log's block hash and the head's against `--rpc-url`
+//!   (read-only `eth_getBlockByNumber`); any mismatch is a reorg and refused.
+//! - Every written topic needs its block timestamp (`blockTimestamp`, which
+//!   the exporter fills per block): the entity's `created_at` is the block
+//!   time in unix seconds, as live writes it, never "0".
+//! - Apply requires `--live-v1-from-block`, so V1 sets live has indexed since
+//!   #1639 cannot slip into `apply` past the `unexplained_null` gate.
 //! - Each space is its own transaction: insert the topic entity
 //!   `ON CONFLICT DO NOTHING`, then `UPDATE … WHERE topic_id IS NULL` (or
 //!   `AND topic_id = $old` for `stale`). If live wrote a topic since the plan
@@ -80,9 +88,9 @@
 //!   backfill_space_topics --logs topic_logs.json --db-state spaces.csv [--db-head-block N]
 //!
 //!   # apply
-//!   DATABASE_URL=... backfill_space_topics --logs topic_logs.json \
-//!     --apply --rollback-out rollback.sql [--overwrite-stale] [--include-unexplained] \
-//!     [--live-v1-from-block N] [--max-age-blocks 300] [--max-age-secs 3600]
+//!   DATABASE_URL=... backfill_space_topics --logs topic_logs.jsonl \
+//!     --apply --rollback-out rollback.sql --rpc-url URL --live-v1-from-block N \
+//!     [--overwrite-stale] [--include-unexplained] [--max-age-blocks 300] [--max-age-secs 3600]
 
 use std::collections::{BTreeMap, HashMap};
 use std::env;
@@ -241,13 +249,20 @@ struct ParseStats {
 }
 
 /// Metadata an export container carries (the runbook exporter writes all of it).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Container {
     from_block: Option<u64>,
     to_block: Option<u64>,
     /// Unix seconds when the export was taken.
     exported_at: Option<u64>,
+    /// The block tag the export ran to (`finalized` or `safe`, never `latest`).
+    head_tag: Option<String>,
+    /// That head block's hash, lower-cased.
+    head_hash: Option<String>,
 }
+
+/// Head tags an apply accepts: blocks that cannot be reorged out.
+const ACCEPTED_HEAD_TAGS: [&str; 2] = ["finalized", "safe"];
 
 #[derive(Debug)]
 struct ParsedInput {
@@ -350,6 +365,16 @@ fn collect_raw(
             ] {
                 if let Some(v) = map.remove(field) {
                     *slot = Some(parse_container_u64(field, v)?);
+                }
+            }
+            for (field, slot) in [
+                ("head_tag", &mut c.head_tag),
+                ("head_hash", &mut c.head_hash),
+            ] {
+                match map.remove(field) {
+                    Some(serde_json::Value::String(v)) => *slot = Some(v.to_ascii_lowercase()),
+                    Some(other) => return Err(format!("bad {field}: {other}")),
+                    None => {}
                 }
             }
             if c != Container::default() {
@@ -1064,6 +1089,7 @@ struct Args {
     max_age_blocks: u64,
     max_age_secs: u64,
     live_v1_from_block: Option<u64>,
+    rpc_url: Option<String>,
     apply: bool,
     overwrite_stale: bool,
     include_unexplained: bool,
@@ -1104,6 +1130,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--max-age-blocks" => a.max_age_blocks = num(value()?)?,
             "--max-age-secs" => a.max_age_secs = num(value()?)?,
             "--live-v1-from-block" => a.live_v1_from_block = Some(num(value()?)?),
+            "--rpc-url" => a.rpc_url = Some(value()?),
             "--rollback-out" => a.rollback_out = Some(value()?),
             "--plan-out" => a.plan_out = Some(value()?),
             "--apply" => a.apply = true,
@@ -1119,6 +1146,18 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         }
         if a.rollback_out.is_none() {
             return Err("--apply requires --rollback-out PATH".into());
+        }
+        if a.rpc_url.is_none() {
+            return Err(
+                "--apply requires --rpc-url (block hashes are re-checked against the chain)".into(),
+            );
+        }
+        if a.live_v1_from_block.is_none() {
+            return Err(
+                "--apply requires --live-v1-from-block N (the #1639 deploy block); without it \
+                 post-deploy V1 sets would skip the unexplained_null gate"
+                    .into(),
+            );
         }
     } else if a.db_state.is_none() && a.db_head_block.is_some() {
         return Err(
@@ -1143,7 +1182,7 @@ fn resolve_export(
     apply: bool,
     now_secs: u64,
     max_age_secs: u64,
-) -> Result<(u64, Vec<String>), String> {
+) -> Result<ResolvedExport, String> {
     let mut warnings = Vec::new();
     let max_log_block = input.logs.iter().map(|l| l.block).max().unwrap_or(0);
     let covered = match coverage(&input.containers) {
@@ -1203,7 +1242,177 @@ fn resolve_export(
         None if apply => return Err("--apply needs the export's exported_at timestamp".into()),
         _ => {}
     }
-    Ok((to_block, warnings))
+
+    // The head: one tag and one hash across every page, and a tag that cannot
+    // be reorged. An export run to `latest` can hold logs a reorg removed.
+    let mut tags: Vec<&str> = input
+        .containers
+        .iter()
+        .filter_map(|c| c.head_tag.as_deref())
+        .collect();
+    tags.sort_unstable();
+    tags.dedup();
+    let mut hashes: Vec<&str> = input
+        .containers
+        .iter()
+        .filter_map(|c| c.head_hash.as_deref())
+        .collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    if tags.len() > 1 || hashes.len() > 1 {
+        return Err(format!(
+            "export pages disagree on the head: tags {tags:?}, hashes {hashes:?}"
+        ));
+    }
+    let head_tag = tags.first().map(|t| t.to_string());
+    let head_hash = hashes.first().map(|h| h.to_string());
+    let tag_ok = head_tag
+        .as_deref()
+        .is_some_and(|t| ACCEPTED_HEAD_TAGS.contains(&t));
+    let complete =
+        tag_ok && head_hash.is_some() && input.containers.iter().all(|c| c.head_tag.is_some());
+    if !complete {
+        let msg = format!(
+            "export head tag {head_tag:?} is not one of {ACCEPTED_HEAD_TAGS:?} on every page with a head_hash; \
+             a non-final head can include reorged-out logs"
+        );
+        if apply {
+            return Err(msg);
+        }
+        warnings.push(msg);
+    }
+    Ok(ResolvedExport {
+        to_block,
+        head_hash,
+        warnings,
+    })
+}
+
+/// Spaces about to be written whose target log carries no block timestamp.
+/// Their topic entity would get `created_at = "0"`; live writes the block time.
+fn untimed_writes(rows: &[Classified<'_>], writes: &[Write]) -> Vec<Uuid> {
+    rows.iter()
+        .filter(|r| writes.iter().any(|w| w.space == r.plan.space))
+        .filter(|r| {
+            r.plan
+                .target
+                .as_ref()
+                .is_some_and(|t| t.timestamp.is_none())
+        })
+        .map(|r| r.plan.space)
+        .collect()
+}
+
+#[derive(Debug)]
+struct ResolvedExport {
+    to_block: u64,
+    head_hash: Option<String>,
+    warnings: Vec<String>,
+}
+
+/// Every block whose canonical hash apply re-checks: each log's block, and the
+/// export's last block.
+fn blocks_to_verify(logs: &[TopicLog], to_block: u64) -> Vec<u64> {
+    let mut b: Vec<u64> = logs.iter().map(|l| l.block).collect();
+    b.push(to_block);
+    b.sort_unstable();
+    b.dedup();
+    b
+}
+
+/// Compare the export with the chain as the RPC sees it now. Any log whose
+/// block hash is no longer canonical, or a head that moved, means a reorg the
+/// export predates: refuse.
+fn check_canonical(
+    logs: &[TopicLog],
+    to_block: u64,
+    head_hash: Option<&str>,
+    canonical: &HashMap<u64, String>,
+) -> Result<(), String> {
+    let get = |n: u64| {
+        canonical
+            .get(&n)
+            .ok_or_else(|| format!("RPC returned no block {n}"))
+    };
+    for l in logs {
+        let c = get(l.block)?;
+        if *c != l.block_hash {
+            return Err(format!(
+                "block {}: export has hash {} but the canonical block is {c} (reorg since the export); re-export",
+                l.block, l.block_hash
+            ));
+        }
+    }
+    if let Some(h) = head_hash {
+        let c = get(to_block)?;
+        if c != h {
+            return Err(format!(
+                "export head block {to_block} was {h} but is now {c} (reorg since the export); re-export"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// In-flight `eth_getBlockByNumber` calls; public RPCs rate-limit harder.
+const RPC_CONCURRENCY: usize = 4;
+/// Attempts per block for a 429, a 5xx or a transport error.
+const RPC_ATTEMPTS: u32 = 6;
+
+/// One block's canonical hash, retried with back-off (1 s doubling) on
+/// rate limits, server errors and transport failures. Read-only.
+async fn fetch_block_hash(
+    client: &reqwest::Client,
+    rpc_url: &str,
+    n: u64,
+) -> Result<String, String> {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "eth_getBlockByNumber",
+        "params": [format!("0x{n:x}"), false],
+    });
+    let mut delay = std::time::Duration::from_secs(1);
+    let mut attempt = 1;
+    loop {
+        let outcome = match client.post(rpc_url).json(&body).send().await {
+            Ok(r) if r.status().is_success() => match r.json::<serde_json::Value>().await {
+                Ok(resp) => {
+                    return resp["result"]["hash"]
+                        .as_str()
+                        .map(str::to_ascii_lowercase)
+                        .ok_or_else(|| format!("block {n}: no hash in RPC response {resp}"))
+                }
+                Err(e) => format!("block {n}: {e}"),
+            },
+            Ok(r) if r.status().as_u16() == 429 || r.status().is_server_error() => {
+                format!("block {n}: HTTP {}", r.status())
+            }
+            Ok(r) => return Err(format!("block {n}: HTTP {}", r.status())),
+            Err(e) => format!("block {n}: {e}"),
+        };
+        if attempt >= RPC_ATTEMPTS {
+            return Err(format!("{outcome} (after {attempt} attempts)"));
+        }
+        tokio::time::sleep(delay).await;
+        delay *= 2;
+        attempt += 1;
+    }
+}
+
+/// Fetch canonical block hashes with `eth_getBlockByNumber`. Read-only.
+async fn fetch_block_hashes(rpc_url: &str, blocks: &[u64]) -> Result<HashMap<u64, String>, String> {
+    use futures::{StreamExt, TryStreamExt};
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+    futures::stream::iter(blocks.iter().copied())
+        .map(|n| {
+            let client = client.clone();
+            async move { Ok::<_, String>((n, fetch_block_hash(&client, rpc_url, n).await?)) }
+        })
+        .buffer_unordered(RPC_CONCURRENCY)
+        .try_collect()
+        .await
 }
 
 fn config_err(msg: impl Into<String>) -> IndexerError {
@@ -1227,7 +1436,11 @@ async fn main() -> Result<(), IndexerError> {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock after 1970")
         .as_secs();
-    let (to_block, export_warnings) = resolve_export(
+    let ResolvedExport {
+        to_block,
+        head_hash,
+        warnings: mut export_warnings,
+    } = resolve_export(
         &input,
         args.export_to_block,
         args.apply,
@@ -1235,6 +1448,27 @@ async fn main() -> Result<(), IndexerError> {
         args.max_age_secs,
     )
     .map_err(config_err)?;
+
+    // Re-check the export against the canonical chain before touching the DB.
+    if let Some(rpc_url) = &args.rpc_url {
+        let blocks = blocks_to_verify(&input.logs, to_block);
+        let canonical = fetch_block_hashes(rpc_url, &blocks)
+            .await
+            .map_err(config_err)?;
+        check_canonical(&input.logs, to_block, head_hash.as_deref(), &canonical)
+            .map_err(config_err)?;
+        println!("canonical check: {} blocks match the RPC", blocks.len());
+    } else {
+        export_warnings
+            .push("no --rpc-url: block hashes were not re-checked against the chain".into());
+    }
+    if args.live_v1_from_block.is_none() {
+        export_warnings.push(
+            "no --live-v1-from-block: once #1639 is deployed, post-deploy V1 sets classify as apply; \
+             --apply requires it"
+                .into(),
+        );
+    }
 
     let plans = plan_spaces(&input.logs, args.live_v1_from_block);
     let ids: Vec<Uuid> = plans.keys().copied().collect();
@@ -1298,21 +1532,9 @@ async fn main() -> Result<(), IndexerError> {
     }
 
     if !args.apply {
-        println!("\nDry run: nothing written. Re-run with --apply --rollback-out PATH to write `apply` rows.");
+        println!("\nDry run: nothing written. Re-run with --apply --rollback-out PATH --rpc-url URL --live-v1-from-block N to write `apply` rows.");
         return Ok(());
     }
-
-    let storage = storage.expect("apply has a DB");
-    let rollback_path = args.rollback_out.as_deref().expect("checked above");
-    let mut rollback = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(rollback_path)
-        .map_err(|e| config_err(format!("create {rollback_path} (must not exist): {e}")))?;
-    rollback
-        .write_all(ROLLBACK_HEADER.as_bytes())
-        .and_then(|_| rollback.flush())
-        .map_err(|e| config_err(format!("write {rollback_path}: {e}")))?;
 
     let writes: Vec<Write> = rows
         .iter()
@@ -1336,6 +1558,7 @@ async fn main() -> Result<(), IndexerError> {
                     None
                 },
                 meta: BlockchainMetadata {
+                    // Checked below: never "0".
                     created_at: t.timestamp.unwrap_or(0),
                     block_number: t.block,
                     ..Default::default()
@@ -1343,6 +1566,29 @@ async fn main() -> Result<(), IndexerError> {
             }
         })
         .collect();
+
+    // The entity's created_at is the block timestamp, as live writes it. A
+    // log without one would stamp "0", so refuse before writing anything.
+    let untimed = untimed_writes(&rows, &writes);
+    if !untimed.is_empty() {
+        return Err(config_err(format!(
+            "{} writes have no blockTimestamp on their target log (e.g. {}); use the runbook exporter",
+            untimed.len(),
+            untimed[0].simple()
+        )));
+    }
+
+    let storage = storage.expect("apply has a DB");
+    let rollback_path = args.rollback_out.as_deref().expect("checked above");
+    let mut rollback = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(rollback_path)
+        .map_err(|e| config_err(format!("create {rollback_path} (must not exist): {e}")))?;
+    rollback
+        .write_all(ROLLBACK_HEADER.as_bytes())
+        .and_then(|_| rollback.flush())
+        .map_err(|e| config_err(format!("write {rollback_path}: {e}")))?;
 
     let mut append = |sql: String| {
         rollback
@@ -1533,8 +1779,9 @@ mod tests {
             assert_eq!(p.logs.len(), 2, "{text}");
         }
         let c = parse_input(
-            &serde_json::json!({"from_block": "0x0", "to_block": "0x32", "exported_at": 7, "logs": []})
-                .to_string(),
+            &serde_json::json!({"from_block": "0x0", "to_block": "0x32", "exported_at": 7,
+                "head_tag": "finalized", "head_hash": "0xABC", "logs": []})
+            .to_string(),
         )
         .unwrap()
         .containers;
@@ -1543,7 +1790,9 @@ mod tests {
             vec![Container {
                 from_block: Some(0),
                 to_block: Some(50),
-                exported_at: Some(7)
+                exported_at: Some(7),
+                head_tag: Some("finalized".into()),
+                head_hash: Some("0xabc".into()),
             }]
         );
     }
@@ -1553,6 +1802,8 @@ mod tests {
             from_block: Some(from),
             to_block: Some(to),
             exported_at: Some(1_000),
+            head_tag: Some("finalized".into()),
+            head_hash: Some("0xhead".into()),
         }
     }
 
@@ -1594,7 +1845,10 @@ mod tests {
         let now = 2_000;
         // Apply: ranged, fresh export.
         let ok = input_with(vec![ranged(0, 99), ranged(100, 200)], 150);
-        assert_eq!(resolve_export(&ok, None, true, now, 3600).unwrap().0, 200);
+        assert_eq!(
+            resolve_export(&ok, None, true, now, 3600).unwrap().to_block,
+            200
+        );
         // The flag may confirm the range but not contradict it.
         assert!(resolve_export(&ok, Some(200), true, now, 3600).is_ok());
         assert!(resolve_export(&ok, Some(500), true, now, 3600)
@@ -1603,9 +1857,13 @@ mod tests {
         // A gap is fatal for apply, a warning for a dry run.
         let gap = input_with(vec![ranged(0, 99), ranged(150, 200)], 150);
         assert!(resolve_export(&gap, None, true, now, 3600).is_err());
-        let (tb, w) = resolve_export(&gap, None, false, now, 3600).unwrap();
-        assert_eq!(tb, 150);
-        assert!(w.iter().any(|w| w.contains("gap")), "{w:?}");
+        let r = resolve_export(&gap, None, false, now, 3600).unwrap();
+        assert_eq!(r.to_block, 150);
+        assert!(
+            r.warnings.iter().any(|w| w.contains("gap")),
+            "{:?}",
+            r.warnings
+        );
         // A bare array cannot be applied.
         let bare = input_with(vec![], 150);
         assert!(resolve_export(&bare, Some(200), true, now, 3600)
@@ -1614,7 +1872,7 @@ mod tests {
         assert_eq!(
             resolve_export(&bare, Some(200), false, now, 3600)
                 .unwrap()
-                .0,
+                .to_block,
             200
         );
         // A log past the range is refused.
@@ -1736,11 +1994,22 @@ mod tests {
             (a.max_age_blocks, a.max_age_secs),
             (DEFAULT_MAX_AGE_BLOCKS, DEFAULT_MAX_AGE_SECS)
         );
-        let a = parse_args(&argv(
-            "--logs l.json --apply --rollback-out r.sql --overwrite-stale",
-        ))
-        .unwrap();
+        const APPLY: &str =
+            "--apply --rollback-out r.sql --rpc-url http://rpc --live-v1-from-block 128000";
+        let a = parse_args(&argv(&format!("--logs l.json {APPLY} --overwrite-stale"))).unwrap();
         assert!(a.apply && a.overwrite_stale && !a.include_unexplained);
+        assert_eq!(a.rpc_url.as_deref(), Some("http://rpc"));
+        // Apply needs the RPC re-check and the live cutover.
+        assert!(parse_args(&argv(
+            "--logs l --apply --rollback-out r --live-v1-from-block 1"
+        ))
+        .unwrap_err()
+        .contains("--rpc-url"));
+        assert!(
+            parse_args(&argv("--logs l --apply --rollback-out r --rpc-url u"))
+                .unwrap_err()
+                .contains("--live-v1-from-block")
+        );
         // A missing value never swallows, or is read as, a flag.
         assert!(parse_args(&argv(
             "--logs l.json --plan-out --apply --rollback-out r.sql"
@@ -1774,6 +2043,112 @@ mod tests {
             Some(128000)
         );
         assert!(parse_args(&argv("--logs a --db-state s --db-head-block 5")).is_ok());
+    }
+
+    fn hashed_log(block: u64, idx: u64, hash: &str) -> TopicLog {
+        let mut p = parse(serde_json::json!([with_hash(
+            raw_log(
+                block,
+                idx,
+                "TOPIC_DECLARED",
+                uuid_n(1),
+                uuid_n(1),
+                uuid_n(9)
+            ),
+            hash
+        )]));
+        p.logs.remove(0)
+    }
+
+    #[test]
+    fn writes_without_a_block_timestamp_are_found() {
+        let mut no_ts = raw_log(10, 0, "TOPIC_DECLARED", uuid_n(1), uuid_n(1), uuid_n(9));
+        no_ts.as_object_mut().unwrap().remove("blockTimestamp");
+        let timed = raw_log(10, 1, "TOPIC_DECLARED", uuid_n(2), uuid_n(2), uuid_n(8));
+        let input = parse(serde_json::json!([no_ts, timed]));
+        let plans = plan_spaces(&input.logs, None);
+        let state = db(None);
+        let rows: Vec<Classified> = plans
+            .values()
+            .map(|plan| Classified {
+                plan,
+                db: Some(&state),
+                class: Class::Apply,
+            })
+            .collect();
+        let w = |space| Write {
+            space,
+            topic: uuid_n(9),
+            old: None,
+            meta: Default::default(),
+        };
+        assert_eq!(
+            untimed_writes(&rows, &[w(uuid_n(1)), w(uuid_n(2))]),
+            vec![uuid_n(1)]
+        );
+        // Only spaces actually being written count.
+        assert!(untimed_writes(&rows, &[w(uuid_n(2))]).is_empty());
+    }
+
+    #[test]
+    fn canonical_check_refuses_any_reorg() {
+        let logs = vec![
+            hashed_log(10, 0, "0xaa"),
+            hashed_log(10, 1, "0xaa"),
+            hashed_log(20, 0, "0xbb"),
+        ];
+        assert_eq!(blocks_to_verify(&logs, 30), vec![10, 20, 30]);
+        let chain: HashMap<u64, String> = [(10, "0xaa"), (20, "0xbb"), (30, "0xhead")]
+            .map(|(n, h)| (n, h.to_string()))
+            .into();
+        assert!(check_canonical(&logs, 30, Some("0xhead"), &chain).is_ok());
+        // A log block whose hash changed.
+        let mut moved = chain.clone();
+        moved.insert(20, "0xcc".into());
+        assert!(check_canonical(&logs, 30, Some("0xhead"), &moved)
+            .unwrap_err()
+            .contains("block 20"));
+        // The head moved.
+        assert!(check_canonical(&logs, 30, Some("0xold"), &chain)
+            .unwrap_err()
+            .contains("head block 30"));
+        // A block the RPC did not return.
+        let mut missing = chain.clone();
+        missing.remove(&10);
+        assert!(check_canonical(&logs, 30, Some("0xhead"), &missing).is_err());
+    }
+
+    #[test]
+    fn apply_needs_a_final_head() {
+        let ok = input_with(vec![ranged(0, 99), ranged(100, 200)], 150);
+        let r = resolve_export(&ok, None, true, 2_000, 3600).unwrap();
+        assert_eq!(r.head_hash.as_deref(), Some("0xhead"));
+        for (tag, hash) in [
+            (Some("latest"), Some("0xhead")),
+            (None, Some("0xhead")),
+            (Some("finalized"), None),
+        ] {
+            let mut c = ranged(0, 200);
+            c.head_tag = tag.map(String::from);
+            c.head_hash = hash.map(String::from);
+            let bad = input_with(vec![c], 150);
+            assert!(
+                resolve_export(&bad, None, true, 2_000, 3600).is_err(),
+                "{tag:?} {hash:?}"
+            );
+            // A dry run only warns.
+            assert!(!resolve_export(&bad, None, false, 2_000, 3600)
+                .unwrap()
+                .warnings
+                .is_empty());
+        }
+        // Pages that disagree on the head are refused outright.
+        let mut other = ranged(100, 200);
+        other.head_hash = Some("0xother".into());
+        let split = input_with(vec![ranged(0, 99), other], 150);
+        assert!(resolve_export(&split, None, false, 2_000, 3600)
+            .unwrap_err()
+            .contains("disagree"));
     }
 
     #[test]

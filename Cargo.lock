@@ -3365,6 +3365,7 @@ dependencies = [
  "metrics-exporter-prometheus",
  "prost 0.13.5",
  "rdkafka 0.38.0",
+ "reqwest",
  "sdk",
  "serde",
  "serde_json",

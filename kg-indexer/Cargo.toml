@@ -39,6 +39,9 @@ uuid = { version = "1.17.0", features = ["v4", "v5"] }
 dotenv = "0.15.0"
 hex = "0.4"
 
+# backfill_space_topics: read-only canonical block-hash check (eth_getBlockByNumber)
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
 # Metrics (recorder and /metrics listener installed via hermes-instrumentation)
 metrics = "0.24"
 
