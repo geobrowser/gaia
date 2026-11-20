@@ -18,9 +18,18 @@
 //! matches; `--force` re-sends the update for every space with a topic, for documents a previous
 //! `update_by_query` may have missed.
 //!
-//! Afterwards, restart search-indexer (`kubectl rollout restart`). Its in-memory space-topic cache
-//! is warmed only at start-up: until then it stamps new documents in these spaces with the old
-//! value, and skips a live `TOPIC_REMOVED` whose topic does not match what it remembers.
+//! Postgres and the index are read moments apart, and kg-indexer and search-indexer consume Kafka
+//! independently: if search-indexer has just applied a newer declaration that kg-indexer has not,
+//! this command sees an older Postgres value and sets it back. Keep the scope to the spaces you
+//! changed (`--spaces-file`) and run it right after the change; `--all` cannot be combined with
+//! `--clear`.
+//!
+//! The sequence is: `--apply`, restart search-indexer (`kubectl rollout restart`), then `--apply
+//! --force` for the same spaces. The restart is needed because search-indexer's in-memory topic
+//! cache is warmed only at start-up: until then it stamps new documents in these spaces with the
+//! old value, and skips a live `TOPIC_REMOVED` whose topic does not match what it remembers. The
+//! `--force` pass rewrites documents created between the first pass and the restart, which a plain
+//! re-run would miss (the index map reports the majority value per space).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -164,6 +173,12 @@ impl ReconcileSpaceTopicsCommand {
             (None, None, true) => None,
             (None, None, false) => bail!("choose the spaces: --spaces, --spaces-file or --all"),
         };
+        if scope.is_none() && self.clear {
+            bail!(
+                "--all with --clear could clear topics search has from a newer declaration than Postgres; \
+                 scope the clear with --spaces or --spaces-file"
+            );
+        }
 
         let pool = PgPoolOptions::new()
             .max_connections(1)
@@ -262,7 +277,8 @@ impl ReconcileSpaceTopicsCommand {
             }
         }
         println!(
-            "sent {} operations: {ok} succeeded, {failed} failed. Now restart search-indexer so its cache re-warms.",
+            "sent {} operations: {ok} succeeded, {failed} failed. Now restart search-indexer so its cache re-warms, \
+             then re-run with --force for the same spaces.",
             ops.len()
         );
         if failed > 0 {

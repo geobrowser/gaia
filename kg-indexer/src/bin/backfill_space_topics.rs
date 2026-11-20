@@ -66,18 +66,28 @@
 //!    ROLLBACK and a refusal with the diff: re-run the dry run. Otherwise
 //!    insert the topic entities (`ON CONFLICT DO NOTHING`), fill the NULLs
 //!    (and, with `--overwrite-stale`, the stale rows guarded on their old
-//!    value), assert the exact row counts, write and fsync the rollback file,
-//!    and COMMIT.
+//!    value), assert the exact row counts, scan the chain **once more** past
+//!    the first scan (a log on a target space refuses), write and fsync the
+//!    rollback file, and COMMIT.
+//! 3. After the commit, wait a few seconds and scan past the late scan; any
+//!    topic log on a written space is printed with its rollback line and the
+//!    run exits non-zero.
 //!
-//! A live write that arrives while the locks are held waits, and lands after
-//! our commit, in chain order. Every RPC call made under the locks shares one
-//! hard time budget, so the transaction cannot hang; Postgres'
-//! `idle_in_transaction_session_timeout` backs that up. The time spent holding
-//! the locks is printed.
+//! What the lock does and does not hold back. Live's SET
+//! (`update_space_topic`) is an unguarded UPDATE: on a locked row it waits and
+//! lands after our commit, in chain order. Live's UNSET (`clear_space_topic`)
+//! is guarded on the topic: under READ COMMITTED it sees the row's committed
+//! value (NULL for an `apply` row), matches nothing and **does not wait**. So a
+//! removal live processes between the late scan and COMMIT would be lost; the
+//! late scan shrinks that window to milliseconds and the post-commit scan makes
+//! it loud. The other exposure is the RPC lagging behind hermes' substreams (a
+//! topic action live has applied that the RPC does not serve yet). Both need a
+//! topic action on a target space in those seconds; pausing kg-indexer during
+//! the apply removes both.
 //!
-//! The remaining exposure is the RPC lagging behind hermes' substreams: a
-//! topic action on a target space that live has already applied but the RPC
-//! does not yet serve. It needs that action to land in those seconds.
+//! Every RPC call made under the locks shares one deadline, so the
+//! transaction cannot hang; Postgres' `idle_in_transaction_session_timeout`
+//! backs that up. The time spent holding the locks is printed.
 //!
 //! The entity's `created_at` is the block timestamp in unix seconds, as live
 //! writes it, never "0": a write without one is refused.
@@ -1171,21 +1181,33 @@ fn diff_plan(
             ));
         }
     }
-    for l in gap_logs {
-        if matches!(l.kind, ActionKind::TopicSet | ActionKind::TopicUnset)
-            && targets.contains(&l.from)
-        {
-            diff.push(format!(
-                "space {}: {} {} at block {} log {}, after the plan's to_block",
-                l.from.simple(),
-                l.name,
-                l.topic.simple(),
-                l.block,
-                l.log_index
-            ));
-        }
-    }
+    diff.extend(topic_logs_on(gap_logs.iter().copied(), &targets));
     diff
+}
+
+fn describe_log(l: &TopicLog) -> String {
+    format!(
+        "space {}: {} {} at block {} log {}, after the plan's to_block",
+        l.from.simple(),
+        l.name,
+        l.topic.simple(),
+        l.block,
+        l.log_index
+    )
+}
+
+/// Every top-level topic log on one of `spaces`, described.
+fn topic_logs_on<'a>(
+    logs: impl IntoIterator<Item = &'a TopicLog>,
+    spaces: &HashSet<Uuid>,
+) -> Vec<String> {
+    logs.into_iter()
+        .filter(|l| {
+            matches!(l.kind, ActionKind::TopicSet | ActionKind::TopicUnset)
+                && spaces.contains(&l.from)
+        })
+        .map(describe_log)
+        .collect()
 }
 
 /// The writes for rows that are all `selected`, from their target logs.
@@ -1487,9 +1509,16 @@ struct Applied {
     filled: u64,
     overwritten: u64,
     entities_created: usize,
+    /// How far the late scan, just before COMMIT, read.
     scanned_to: u64,
     gap_logs: usize,
+    /// Topic logs on written spaces that the post-commit scan found. A live
+    /// removal among them may have been skipped (see the module docs).
+    after_commit: Vec<String>,
 }
+
+/// How long to let the RPC catch up with hermes before the post-commit scan.
+const POST_COMMIT_SETTLE: Duration = Duration::from_secs(5);
 
 /// The rows the UPDATEs must touch, exactly.
 fn check_row_counts(
@@ -1513,9 +1542,18 @@ fn persist(path: &str, sql: &str) -> Result<(), String> {
         .create_new(true)
         .open(path)
         .map_err(|e| format!("create {path} (must not exist): {e}"))?;
-    f.write_all(sql.as_bytes())
-        .and_then(|_| f.sync_all())
-        .map_err(|e| format!("write {path}: {e}"))
+    if let Err(e) = f.write_all(sql.as_bytes()).and_then(|_| f.sync_all()) {
+        let _ = fs::remove_file(path);
+        return Err(format!("write {path}: {e}"));
+    }
+    // The new directory entry too, so a crash cannot lose the file.
+    let dir = std::path::Path::new(path)
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("fsync {}: {e}", dir.display()))
 }
 
 /// The apply: one transaction holding the target rows' locks while it
@@ -1523,6 +1561,7 @@ fn persist(path: &str, sql: &str) -> Result<(), String> {
 ///
 /// `expected` are the plan's selected rows; `base` the logs `0..=to_block`,
 /// re-fetched for this apply; `timestamps` covers every expected target block.
+#[allow(clippy::too_many_arguments)] // one caller (and the tests); a struct would only rename them
 async fn apply_locked(
     storage: &Storage,
     rpc: &dyn Rpc,
@@ -1531,6 +1570,7 @@ async fn apply_locked(
     base: &[serde_json::Value],
     timestamps: &HashMap<u64, u64>,
     rollback_path: &str,
+    settle: Duration,
 ) -> Result<Applied, ApplyError> {
     let failed = |e: String| ApplyError::Failed(e);
     let db_err = |e: sqlx::Error| ApplyError::Failed(e.to_string());
@@ -1550,16 +1590,20 @@ async fn apply_locked(
         .await
         .map_err(db_err)?;
     let locked_at = Instant::now();
+    let deadline = tokio::time::Instant::now() + GAP_SCAN_BUDGET;
+    let budgeted = |what: &'static str| {
+        move |_| {
+            failed(format!(
+                "the {what} overran the {GAP_SCAN_BUDGET:?} lock budget"
+            ))
+        }
+    };
     println!("locked {} space rows", locked.len());
 
     // From here every early return drops `tx`, which rolls it back.
-    let (scanned_to, gap) = tokio::time::timeout(GAP_SCAN_BUDGET, gap_scan(rpc, meta.to_block))
+    let (gap_to, gap) = tokio::time::timeout_at(deadline, gap_scan(rpc, meta.to_block))
         .await
-        .map_err(|_| {
-            failed(format!(
-                "the gap scan overran its {GAP_SCAN_BUDGET:?} budget"
-            ))
-        })?
+        .map_err(budgeted("gap scan"))?
         .map_err(failed)?;
     let mut all = base.to_vec();
     all.extend(gap);
@@ -1665,25 +1709,72 @@ async fn apply_locked(
         .rows_affected();
     check_row_counts(fills.len(), filled, stale.len(), overwritten).map_err(failed)?;
 
+    // The late scan. A live removal does not wait for our lock (it is guarded
+    // on the topic, and the committed row is still NULL), so look again as
+    // close to COMMIT as possible.
+    let targets: HashSet<Uuid> = ids.iter().copied().collect();
+    let (scanned_to, late) = tokio::time::timeout_at(deadline, gap_scan(rpc, gap_to))
+        .await
+        .map_err(budgeted("late scan"))?
+        .map_err(failed)?;
+    let late = topic_logs_on(&parse_values(late).map_err(failed)?.logs, &targets);
+    if !late.is_empty() {
+        tx.rollback().await.map_err(db_err)?;
+        return Err(ApplyError::Refused(late));
+    }
+
     // The undo is on disk before the writes are.
     persist(rollback_path, &rollback_sql(&writes, &created)).map_err(failed)?;
     if let Err(e) = tx.commit().await {
-        let _ = fs::remove_file(rollback_path);
+        // The server may have committed before the connection failed.
+        let kept = format!("{rollback_path}.uncertain");
+        let _ = fs::rename(rollback_path, &kept);
         return Err(failed(format!(
-            "COMMIT failed, nothing was written (rollback file removed): {e}"
+            "COMMIT outcome unknown ({e}). The rollback SQL is kept at {kept}; \
+             dry-run now: written spaces show as already_set"
         )));
     }
     println!(
-        "held the row locks for {} ms (gap scan to block {scanned_to}, {} logs after the plan)",
+        "held the row locks for {} ms (scanned to block {scanned_to}, {} logs after the plan)",
         locked_at.elapsed().as_millis(),
         gap_logs.len()
     );
+
+    // After the commit, unlocked: did anything land on a written space
+    // between the late scan and COMMIT?
+    tokio::time::sleep(settle).await;
+    let by_space: HashMap<Uuid, &Write> = writes.iter().map(|w| (w.space, w)).collect();
+    let written: HashSet<Uuid> = by_space.keys().copied().collect();
+    let after_commit = match tokio::time::timeout(GAP_SCAN_BUDGET, gap_scan(rpc, scanned_to)).await
+    {
+        Ok(Ok((_, raw))) => match parse_values(raw) {
+            Ok(p) => p
+                .logs
+                .iter()
+                .filter(|l| {
+                    matches!(l.kind, ActionKind::TopicSet | ActionKind::TopicUnset)
+                        && written.contains(&l.from)
+                })
+                .map(|l| {
+                    format!(
+                        "{}\n    undo if needed: {}",
+                        describe_log(l),
+                        rollback_space_sql(by_space[&l.from]).trim_end()
+                    )
+                })
+                .collect(),
+            Err(e) => vec![format!("the post-commit scan failed to decode: {e}")],
+        },
+        Ok(Err(e)) => vec![format!("the post-commit scan failed: {e}")],
+        Err(_) => vec!["the post-commit scan timed out".to_string()],
+    };
     Ok(Applied {
         filled,
         overwritten,
         entities_created: created.len(),
         scanned_to,
         gap_logs: gap_logs.len(),
+        after_commit,
     })
 }
 
@@ -1923,6 +2014,7 @@ async fn run_apply(args: &Args, rpc: &dyn Rpc) -> Result<(), IndexerError> {
         &base,
         &timestamps,
         rollback_path,
+        POST_COMMIT_SETTLE,
     )
     .await
     {
@@ -1932,6 +2024,20 @@ async fn run_apply(args: &Args, rpc: &dyn Rpc) -> Result<(), IndexerError> {
                  scanned to block {} ({} logs after the plan); rollback SQL in {rollback_path}",
                 a.filled, a.overwritten, a.entities_created, a.scanned_to, a.gap_logs
             );
+            if !a.after_commit.is_empty() {
+                println!(
+                    "\nCHECK THESE: topic logs landed on written spaces around the commit. Live may have \
+                     skipped a removal (its clear does not wait for our lock). Dry-run now: a lost removal \
+                     shows as final_unset_db_set; undo it with the line given."
+                );
+                for l in &a.after_commit {
+                    println!("  {l}");
+                }
+                return Err(config_err(format!(
+                    "applied, but {} post-commit findings need a look",
+                    a.after_commit.len()
+                )));
+            }
             println!(
                 "next: search-admin reconcile-space-topics for these spaces, then the geodb space-topics backfill Job"
             );
@@ -2672,14 +2778,18 @@ mod tests {
 
     // -- A fake chain ---------------------------------------------------------
 
+    /// Gets the 1-based number of this `eth_blockNumber` call.
     type Hook = Arc<
-        dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+        dyn Fn(u32) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            + Send
+            + Sync,
     >;
 
     struct FakeRpc {
         chain: u64,
-        latest: u64,
-        logs: Vec<serde_json::Value>,
+        /// Shared, so a hook can make the chain move mid-apply.
+        latest: Arc<std::sync::atomic::AtomicU64>,
+        logs: Arc<Mutex<Vec<serde_json::Value>>>,
         /// `eth_getLogs` over a wider range fails with a (fatal) range error.
         max_range: u64,
         /// The next N calls fail with a retryable error.
@@ -2693,8 +2803,8 @@ mod tests {
         fn new(latest: u64, logs: Vec<serde_json::Value>) -> Self {
             FakeRpc {
                 chain: EXPECTED_CHAIN_ID,
-                latest,
-                logs,
+                latest: Arc::new(latest.into()),
+                logs: Arc::new(Mutex::new(logs)),
                 max_range: u64::MAX,
                 flaky: AtomicU32::new(0),
                 on_block_number: None,
@@ -2732,9 +2842,9 @@ mod tests {
                 "eth_chainId" => Ok(hex(self.chain)),
                 "eth_blockNumber" => {
                     if let Some(h) = &self.on_block_number {
-                        h().await;
+                        h(self.calls("eth_blockNumber") as u32).await;
                     }
-                    Ok(hex(self.latest))
+                    Ok(hex(self.latest.load(Ordering::SeqCst)))
                 }
                 "eth_getLogs" => {
                     let (from, to) = (q(&params[0]["fromBlock"]), q(&params[0]["toBlock"]));
@@ -2743,6 +2853,8 @@ mod tests {
                     }
                     let page: Vec<serde_json::Value> = self
                         .logs
+                        .lock()
+                        .unwrap()
                         .iter()
                         .filter(|l| (from..=to).contains(&q(&l["blockNumber"])))
                         .cloned()
@@ -2979,9 +3091,18 @@ mod tests {
         let ts = log_timestamps(&parse_values(base.clone()).unwrap().logs);
         let rb = rollback_path();
 
-        let applied = apply_locked(&storage, &rpc, &m, &expected, &base, &ts, &rb)
-            .await
-            .unwrap();
+        let applied = apply_locked(
+            &storage,
+            &rpc,
+            &m,
+            &expected,
+            &base,
+            &ts,
+            &rb,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             applied,
             Applied {
@@ -2989,7 +3110,8 @@ mod tests {
                 overwritten: 1,
                 entities_created: 1,
                 scanned_to: 35,
-                gap_logs: 1
+                gap_logs: 1,
+                after_commit: vec![],
             }
         );
         assert_eq!(topic_of(&pool, s_apply).await, Some(t_new));
@@ -3035,7 +3157,18 @@ mod tests {
             raw_log(32, 0, "TOPIC_UNSET", s, s, t_live),
         ];
         let rpc = FakeRpc::new(40, gap);
-        match apply_locked(&storage, &rpc, &meta(30), &expected, &base, &ts, &rb).await {
+        match apply_locked(
+            &storage,
+            &rpc,
+            &meta(30),
+            &expected,
+            &base,
+            &ts,
+            &rb,
+            Duration::ZERO,
+        )
+        .await
+        {
             Err(ApplyError::Refused(d)) => assert_eq!(d.len(), 3, "{d:?}"),
             other => panic!("expected a refusal, got {other:?}"),
         }
@@ -3051,7 +3184,18 @@ mod tests {
             .await
             .unwrap();
         let rpc = FakeRpc::new(30, vec![declared]);
-        match apply_locked(&storage, &rpc, &meta(30), &expected, &base, &ts, &rb).await {
+        match apply_locked(
+            &storage,
+            &rpc,
+            &meta(30),
+            &expected,
+            &base,
+            &ts,
+            &rb,
+            Duration::ZERO,
+        )
+        .await
+        {
             Err(ApplyError::Refused(d)) => {
                 assert!(d[0].contains("now conflict"), "{d:?}")
             }
@@ -3077,9 +3221,12 @@ mod tests {
         let live: Arc<Mutex<Option<LiveWrite>>> = Arc::default();
         let (live_slot, live_pool) = (live.clone(), pool.clone());
         let mut rpc = FakeRpc::new(30, logs);
-        rpc.on_block_number = Some(Arc::new(move || {
+        rpc.on_block_number = Some(Arc::new(move |n| {
             let (slot, pool) = (live_slot.clone(), live_pool.clone());
             Box::pin(async move {
+                if n != 1 {
+                    return; // only during the first scan under the lock
+                }
                 let started = Instant::now();
                 let h = tokio::spawn(async move {
                     let n = sqlx::query("UPDATE spaces SET topic_id = $2 WHERE id = $1")
@@ -3101,9 +3248,18 @@ mod tests {
         }));
 
         let rb = rollback_path();
-        apply_locked(&storage, &rpc, &meta(30), &expected, &base, &ts, &rb)
-            .await
-            .unwrap();
+        apply_locked(
+            &storage,
+            &rpc,
+            &meta(30),
+            &expected,
+            &base,
+            &ts,
+            &rb,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
         let h = live.lock().unwrap().take().expect("the hook ran");
         let (rows, waited) = h.await.unwrap();
         assert_eq!(rows, 1);
@@ -3114,5 +3270,183 @@ mod tests {
         run_sql_file(&pool, &rb).await;
         assert_eq!(topic_of(&pool, s).await, Some(t_live));
         fs::remove_file(&rb).unwrap();
+    }
+
+    /// Live's `clear_space_topic`, run while our lock is held. It is guarded
+    /// on the topic, sees the committed NULL, and returns at once.
+    async fn live_clear(pool: sqlx::PgPool, s: Uuid, t: Uuid) {
+        let started = Instant::now();
+        let n = sqlx::query("UPDATE spaces SET topic_id = NULL WHERE id = $1 AND topic_id = $2")
+            .bind(s)
+            .bind(t)
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected();
+        assert_eq!(n, 0);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "it did not wait for our lock"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn scratch_a_live_removal_does_not_wait_and_is_caught_late_or_after_commit() {
+        let (pool, storage) = scratch().await;
+        let (s, t_new) = (uuid_n(1), uuid_n(9));
+        seed(&pool, &[], &[(s, None)]).await;
+        let declared = raw_log(20, 0, "TOPIC_DECLARED", s, s, t_new);
+        let removed = raw_log(31, 0, "TOPIC_REMOVED", s, s, t_new);
+        let (base, expected) = dry_run(&storage, &meta(30), std::slice::from_ref(&declared)).await;
+        let ts = log_timestamps(&parse_values(base.clone()).unwrap().logs);
+
+        // A: the removal is on chain by the late scan, so the apply refuses.
+        let mut rpc = FakeRpc::new(30, vec![declared.clone()]);
+        let (logs, latest, p) = (rpc.logs.clone(), rpc.latest.clone(), pool.clone());
+        let removed_a = removed.clone();
+        rpc.on_block_number = Some(Arc::new(move |n| {
+            let (logs, latest, p, removed) =
+                (logs.clone(), latest.clone(), p.clone(), removed_a.clone());
+            Box::pin(async move {
+                if n == 2 {
+                    live_clear(p, s, t_new).await;
+                    logs.lock().unwrap().push(removed);
+                    latest.store(31, Ordering::SeqCst);
+                }
+            })
+        }));
+        let rb = rollback_path();
+        match apply_locked(
+            &storage,
+            &rpc,
+            &meta(30),
+            &expected,
+            &base,
+            &ts,
+            &rb,
+            Duration::ZERO,
+        )
+        .await
+        {
+            Err(ApplyError::Refused(d)) => {
+                assert_eq!(d.len(), 1, "{d:?}");
+                assert!(d[0].contains("TOPIC_REMOVED"), "{d:?}");
+            }
+            other => panic!("expected the late scan to refuse, got {other:?}"),
+        }
+        assert_eq!(topic_of(&pool, s).await, None);
+        assert_eq!(entity(&pool, t_new).await, None);
+        assert!(fs::metadata(&rb).is_err());
+
+        // B: the RPC serves the removal only after our commit. The removal is
+        // lost (the residual), and the post-commit scan says so with the undo.
+        let mut rpc = FakeRpc::new(30, vec![declared.clone()]);
+        let (logs, latest, p) = (rpc.logs.clone(), rpc.latest.clone(), pool.clone());
+        rpc.on_block_number = Some(Arc::new(move |n| {
+            let (logs, latest, p, removed) =
+                (logs.clone(), latest.clone(), p.clone(), removed.clone());
+            Box::pin(async move {
+                if n == 2 {
+                    live_clear(p, s, t_new).await;
+                    logs.lock().unwrap().push(removed);
+                }
+                if n == 3 {
+                    latest.store(31, Ordering::SeqCst);
+                }
+            })
+        }));
+        let a = apply_locked(
+            &storage,
+            &rpc,
+            &meta(30),
+            &expected,
+            &base,
+            &ts,
+            &rb,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert_eq!(a.filled, 1);
+        assert_eq!(a.after_commit.len(), 1, "{:?}", a.after_commit);
+        assert!(a.after_commit[0].contains("TOPIC_REMOVED"));
+        assert!(a.after_commit[0].contains("undo if needed: UPDATE spaces SET topic_id = NULL"));
+        assert_eq!(topic_of(&pool, s).await, Some(t_new), "the lost removal");
+        // The next dry run shows it, as the message says.
+        let input =
+            parse_values(vec![declared, raw_log(31, 0, "TOPIC_REMOVED", s, s, t_new)]).unwrap();
+        let state = load_db_state(&storage, &[s]).await.unwrap();
+        let plan = &plan_spaces(&input.logs, None)[&s];
+        assert_eq!(classify(plan, state.get(&s)), Class::FinalUnsetDbSet);
+        fs::remove_file(&rb).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn scratch_entity_rollback_spares_entities_in_use() {
+        let (pool, _storage) = scratch().await;
+        let run = |sql: String| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        };
+        let used = [
+            (
+                uuid_n(20),
+                format!(
+                    "INSERT INTO \"values\" VALUES ('{}', '{}')",
+                    uuid_n(30),
+                    uuid_n(20)
+                ),
+            ),
+            // Used only as a relation's from-entity.
+            (
+                uuid_n(21),
+                format!(
+                    "INSERT INTO relations VALUES ('{}', '{o}', '{}', '{o}')",
+                    uuid_n(31),
+                    uuid_n(21),
+                    o = uuid_n(99)
+                ),
+            ),
+            (
+                uuid_n(22),
+                format!(
+                    "INSERT INTO subspace_topics VALUES ('{}', '{}')",
+                    uuid_n(32),
+                    uuid_n(22)
+                ),
+            ),
+            // Live upserted it since (a new updated_at_block).
+            (
+                uuid_n(23),
+                format!(
+                    "UPDATE entities SET updated_at_block = '21' WHERE id = '{}'",
+                    uuid_n(23)
+                ),
+            ),
+        ];
+        for e in [uuid_n(20), uuid_n(21), uuid_n(22), uuid_n(23), uuid_n(24)] {
+            run(format!(
+                "INSERT INTO entities VALUES ('{e}', '7', '20', '7', '20')"
+            ))
+            .await;
+        }
+        for (e, sql) in used {
+            run(sql).await;
+            run(rollback_entity_sql(e, 20)).await;
+            assert!(
+                entity(&pool, e).await.is_some(),
+                "rollback deleted in-use entity {e}"
+            );
+        }
+        // Unused and untouched: deleted.
+        run(rollback_entity_sql(uuid_n(24), 20)).await;
+        assert!(entity(&pool, uuid_n(24)).await.is_none());
     }
 }
