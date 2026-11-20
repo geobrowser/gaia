@@ -70,7 +70,7 @@
 //!    the first scan (a log on a target space refuses), write and fsync the
 //!    rollback file, and COMMIT.
 //! 3. After the commit, wait a few seconds and scan past the late scan; any
-//!    topic log on a written space is printed with its rollback line and the
+//!    topic log on a written space is printed (a removal with the guarded clear that replays it) and the
 //!    run exits non-zero.
 //!
 //! What the lock does and does not hold back. Live's SET
@@ -1750,8 +1750,7 @@ async fn apply_locked(
     // After the commit, unlocked: did anything land on a written space
     // between the late scan and COMMIT?
     tokio::time::sleep(settle).await;
-    let by_space: HashMap<Uuid, &Write> = writes.iter().map(|w| (w.space, w)).collect();
-    let written: HashSet<Uuid> = by_space.keys().copied().collect();
+    let written: HashSet<Uuid> = writes.iter().map(|w| w.space).collect();
     let after_commit = match tokio::time::timeout(GAP_SCAN_BUDGET, gap_scan(rpc, scanned_to)).await
     {
         Ok(Ok((_, raw))) => match parse_values(raw) {
@@ -1762,12 +1761,21 @@ async fn apply_locked(
                     matches!(l.kind, ActionKind::TopicSet | ActionKind::TopicUnset)
                         && written.contains(&l.from)
                 })
-                .map(|l| {
-                    format!(
-                        "{}\n    undo if needed: {}",
+                .map(|l| match l.kind {
+                    // The fix for a lost removal is live's own clear, guarded
+                    // the same way (not our rollback, which for a stale row
+                    // would restore the old topic).
+                    ActionKind::TopicUnset => format!(
+                        "{}\n    if the dry run shows final_unset_db_set, replay live's clear: \
+                         UPDATE spaces SET topic_id = NULL WHERE id = '{}' AND topic_id = '{}';",
                         describe_log(l),
-                        rollback_space_sql(by_space[&l.from]).trim_end()
-                    )
+                        l.from,
+                        l.topic
+                    ),
+                    _ => format!(
+                        "{}\n    a SET waits for our lock and lands after us; act only if the dry run disagrees",
+                        describe_log(l)
+                    ),
                 })
                 .collect(),
             Err(e) => vec![format!("the post-commit scan failed to decode: {e}")],
@@ -1958,7 +1966,9 @@ async fn main() -> Result<(), IndexerError> {
         // A preview lists every candidate entity; the apply's file lists only
         // the ones it actually created.
         let all: BTreeSet<Uuid> = writes.iter().map(|w| w.topic).collect();
-        persist(path, &rollback_sql(&writes, &all)).map_err(config_err)?;
+        // A preview, so overwritten like the plan; only the apply's file is create-new.
+        fs::write(path, rollback_sql(&writes, &all))
+            .map_err(|e| config_err(format!("write {path}: {e}")))?;
         println!(
             "rollback preview ({} spaces) written to {path}",
             writes.len()
@@ -2039,8 +2049,8 @@ async fn run_apply(args: &Args, rpc: &dyn Rpc) -> Result<(), IndexerError> {
                 println!(
                     "\nCHECK THESE (the apply is committed): the post-commit scan found the following. A topic \
                      log on a written space may mean live skipped a removal (its clear does not wait for our \
-                     lock). Dry-run now: a lost removal shows as final_unset_db_set; undo it with the line \
-                     given. A scan failure has no undo line: dry-run to check instead."
+                     lock). Dry-run now: a lost removal shows as final_unset_db_set; run the line given for \
+                     it. A scan failure has no line: dry-run to check instead."
                 );
                 for l in &a.after_commit {
                     println!("  {l}");
@@ -3381,7 +3391,9 @@ mod tests {
         assert_eq!(a.filled, 1);
         assert_eq!(a.after_commit.len(), 1, "{:?}", a.after_commit);
         assert!(a.after_commit[0].contains("TOPIC_REMOVED"));
-        assert!(a.after_commit[0].contains("undo if needed: UPDATE spaces SET topic_id = NULL"));
+        assert!(a.after_commit[0].contains(&format!(
+            "replay live's clear: UPDATE spaces SET topic_id = NULL WHERE id = '{s}' AND topic_id = '{t_new}';"
+        )));
         assert_eq!(topic_of(&pool, s).await, Some(t_new), "the lost removal");
         // The next dry run shows it, as the message says.
         let input =
