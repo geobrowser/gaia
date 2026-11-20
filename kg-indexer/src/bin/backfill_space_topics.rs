@@ -114,7 +114,7 @@
 //!   # apply: the same flags as the dry run that wrote the plan
 //!   DATABASE_URL=... backfill_space_topics --rpc-url URL --apply \
 //!     --expect-plan plan.tsv --rollback-out rollback.sql \
-//!     [--live-v1-from-block N] [--overwrite-stale] [--include-unexplained]
+//!     --live-v1-from-block N [--overwrite-stale] [--include-unexplained]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
@@ -1429,7 +1429,9 @@ fn report(
         None => {
             let _ = writeln!(
                 s,
-                "live modelled as V2-only (pass --live-v1-from-block <#1639 deploy block> once V1 has been indexed live)"
+                "WARNING: live modelled as V2-only. #1639 indexes V1 live, so a V1 declaration live applied and then \
+                 lost reads as missed: its NULL row is classed apply, not unexplained_null. Pass --live-v1-from-block \
+                 <#1639 deploy block>; --apply requires it."
             );
         }
     }
@@ -1903,6 +1905,14 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         }
         if a.db_state.is_some() || a.plan_out.is_some() {
             return Err("--apply reads the DB and the plan; drop --db-state and --plan-out".into());
+        }
+        // Without it a V1 declaration live did index looks missed, and a NULL
+        // row it explains is classed `apply` rather than `unexplained_null`.
+        if a.live_v1_from_block.is_none() {
+            return Err(
+                "--apply requires --live-v1-from-block N (the #1639 deploy block; the dry run must use the same N)"
+                    .into(),
+            );
         }
     } else if a.expect_plan.is_some() {
         return Err("--expect-plan only applies with --apply".into());
@@ -2870,25 +2880,65 @@ mod tests {
         ))
         .is_err());
         assert!(parse_args(&argv("--rpc-url u --expect-plan p")).is_err());
+        // Apply needs the cutover block; a dry run only warns without it.
+        assert!(parse_args(&argv(
+            "--rpc-url u --apply --expect-plan p --rollback-out r"
+        ))
+        .unwrap_err()
+        .contains("--live-v1-from-block"));
+    }
+
+    #[test]
+    fn without_the_cutover_a_live_v1_declaration_reads_as_missed() {
+        // A post-#1639 V1-only declaration, and the DB row NULL: live applied
+        // it and something cleared it.
+        let input = parse(serde_json::Value::Array(vec![raw_log(
+            5000,
+            0,
+            "TOPIC_DECLARED",
+            uuid_n(1),
+            uuid_n(1),
+            uuid_n(9),
+        )]));
+        let db = DbSpace {
+            space_type: "PERSONAL".into(),
+            topic: None,
+        };
+        let v2_only = &plan_spaces(&input.logs, None)[&uuid_n(1)];
+        assert_eq!(
+            classify(v2_only, Some(&db)),
+            Class::Apply,
+            "the wrong class"
+        );
+        let with_cutover = &plan_spaces(&input.logs, Some(3000))[&uuid_n(1)];
+        assert_eq!(classify(with_cutover, Some(&db)), Class::UnexplainedNull);
+        let r = report(&input, &[], 5000, None);
+        assert!(r.contains("WARNING: live modelled as V2-only"), "{r}");
     }
 
     #[test]
     fn apply_must_match_the_plans_flags_and_chain() {
         let a = parse_args(&argv(
-            "--rpc-url u --apply --expect-plan p --rollback-out r",
+            "--rpc-url u --apply --expect-plan p --rollback-out r --live-v1-from-block 3000",
         ))
         .unwrap();
-        assert!(check_plan_matches_args(&meta(5), &a).is_ok());
+        let planned = PlanMeta {
+            live_v1_from_block: Some(3000),
+            ..meta(5)
+        };
+        assert!(check_plan_matches_args(&planned, &a).is_ok());
+        // A plan made without the cutover (or with another) is refused.
+        assert!(check_plan_matches_args(&meta(5), &a).is_err());
         let stale = PlanMeta {
             overwrite_stale: true,
-            ..meta(5)
+            ..planned
         };
         assert!(check_plan_matches_args(&stale, &a)
             .unwrap_err()
             .contains("same flags"));
         let other_chain = PlanMeta {
             chain_id: 1,
-            ..meta(5)
+            ..planned
         };
         assert!(check_plan_matches_args(&other_chain, &a).is_err());
         assert!(check_chain_id(EXPECTED_CHAIN_ID).is_ok());
