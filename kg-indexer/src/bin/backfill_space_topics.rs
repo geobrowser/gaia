@@ -652,10 +652,10 @@ struct Write {
     topic: Uuid,
     /// `Some` for a `stale` overwrite: the value the UPDATE requires.
     old: Option<Uuid>,
-    /// The target log: the entity's `created_at_block`.
+    /// The target log.
     block: u64,
     log_index: u64,
-    /// Unix seconds of `block`: the entity's `created_at`.
+    /// Unix seconds of `block`.
     timestamp: Option<u64>,
 }
 
@@ -676,10 +676,11 @@ fn rollback_space_sql(w: &Write) -> String {
 /// DELETE: it must not match once any space, subspace topic, value or relation
 /// uses the entity, or once live has upserted it (which moves
 /// `updated_at_block`).
-fn rollback_entity_sql(topic: Uuid, block: u64) -> String {
+fn rollback_entity_sql(topic: Uuid, span: EntitySpan) -> String {
+    let EntitySpan { first, last } = span;
     format!(
         "DELETE FROM entities e WHERE e.id = '{topic}' \
-AND e.created_at_block = '{block}' AND e.updated_at_block = '{block}' \
+AND e.created_at_block = '{first}' AND e.updated_at_block = '{last}' \
 AND NOT EXISTS (SELECT 1 FROM spaces WHERE topic_id = e.id) \
 AND NOT EXISTS (SELECT 1 FROM subspace_topics WHERE topic_id = e.id) \
 AND NOT EXISTS (SELECT 1 FROM \"values\" WHERE entity_id = e.id) \
@@ -702,28 +703,58 @@ const ROLLBACK_HEADER: &str = "\
 -- backfilled topic until the chain changes it.
 ";
 
+/// The blocks of a topic entity's first and last declaration. Live's
+/// `insert_entities` keeps the first's `created_at` on conflict and moves
+/// `updated_at` to each later one, so a declare, remove, redeclare history
+/// still dates the entity from the first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EntitySpan {
+    first: u64,
+    last: u64,
+}
+
 /// One topic entity per distinct topic, from its earliest target log.
-fn entities_for(writes: &[Write]) -> BTreeMap<Uuid, &Write> {
-    let mut by_topic: BTreeMap<Uuid, &Write> = BTreeMap::new();
-    for w in writes {
-        let e = by_topic.entry(w.topic).or_insert(w);
-        if (w.block, w.log_index) < (e.block, e.log_index) {
-            *e = w;
+fn entities_for(writes: &[Write], logs: &[TopicLog]) -> BTreeMap<Uuid, EntitySpan> {
+    /// (block, log index)
+    type At = (u64, u64);
+    let mut spans: BTreeMap<Uuid, (At, At)> = BTreeMap::new();
+    let declarations = logs
+        .iter()
+        .filter(|l| matches!(l.kind, ActionKind::TopicSet | ActionKind::SubspaceTopicSet))
+        .map(|l| (l.topic, (l.block, l.log_index)));
+    let targets = writes.iter().map(|w| (w.topic, (w.block, w.log_index)));
+    for (topic, at) in targets.chain(declarations) {
+        if let Some(e) = spans.get_mut(&topic) {
+            e.0 = e.0.min(at);
+            e.1 = e.1.max(at);
+        } else if writes.iter().any(|w| w.topic == topic) {
+            spans.insert(topic, (at, at));
         }
     }
-    by_topic
+    spans
+        .into_iter()
+        .map(|(t, (first, last))| {
+            (
+                t,
+                EntitySpan {
+                    first: first.0,
+                    last: last.0,
+                },
+            )
+        })
+        .collect()
 }
 
 /// The rollback file: space restores, then deletes of the entities this run
 /// created (all candidate entities, for a dry-run preview).
-fn rollback_sql(writes: &[Write], created: &BTreeSet<Uuid>) -> String {
+fn rollback_sql(writes: &[Write], logs: &[TopicLog], created: &BTreeSet<Uuid>) -> String {
     let mut s = String::from(ROLLBACK_HEADER);
     for w in writes {
         s.push_str(&rollback_space_sql(w));
     }
-    for (topic, w) in entities_for(writes) {
+    for (topic, span) in entities_for(writes, logs) {
         if created.contains(&topic) {
-            s.push_str(&rollback_entity_sql(topic, w.block));
+            s.push_str(&rollback_entity_sql(topic, span));
         }
     }
     s
@@ -1657,25 +1688,42 @@ async fn apply_locked(
         )));
     }
 
-    // Entities first, in id order; the FK needs them before the UPDATE.
-    let entities = entities_for(&writes);
+    // Entities first, in id order; the FK needs them before the UPDATE. Dated
+    // from the history up to the plan's block: a later declaration elsewhere
+    // is live's to apply (it bumps updated_at), or already applied.
+    let history: Vec<TopicLog> = input
+        .logs
+        .iter()
+        .filter(|l| l.block <= meta.to_block)
+        .cloned()
+        .collect();
+    let entities = entities_for(&writes, &history);
     let mut cols: [Vec<String>; 4] = Default::default();
     let mut entity_ids = Vec::new();
-    for (topic, w) in &entities {
-        let e = make_topic_entity(
-            *topic,
-            Some(&BlockchainMetadata {
-                created_at: w.timestamp.expect("checked above"),
-                block_number: w.block,
+    for (topic, span) in &entities {
+        let meta_at = |block: u64| {
+            timestamps.get(&block).map(|&ts| BlockchainMetadata {
+                created_at: ts,
+                block_number: block,
                 ..Default::default()
-            }),
-        );
-        entity_ids.push(e.id);
+            })
+        };
+        let (Some(first), Some(last)) = (meta_at(span.first), meta_at(span.last)) else {
+            return Err(failed(format!(
+                "topic {}: no block timestamp for its declarations at {} and {}",
+                topic.simple(),
+                span.first,
+                span.last
+            )));
+        };
+        let created = make_topic_entity(*topic, Some(&first));
+        let updated = make_topic_entity(*topic, Some(&last));
+        entity_ids.push(created.id);
         for (col, v) in cols.iter_mut().zip([
-            e.created_at,
-            e.created_at_block,
-            e.updated_at,
-            e.updated_at_block,
+            created.created_at,
+            created.created_at_block,
+            updated.updated_at,
+            updated.updated_at_block,
         ]) {
             col.push(v);
         }
@@ -1727,7 +1775,7 @@ async fn apply_locked(
     }
 
     // The undo is on disk before the writes are.
-    persist(rollback_path, &rollback_sql(&writes, &created)).map_err(failed)?;
+    persist(rollback_path, &rollback_sql(&writes, &history, &created)).map_err(failed)?;
     if let Err(e) = tx.commit().await {
         // The server may have committed before the connection failed.
         let renamed = format!("{rollback_path}.uncertain");
@@ -1967,7 +2015,7 @@ async fn main() -> Result<(), IndexerError> {
         // the ones it actually created.
         let all: BTreeSet<Uuid> = writes.iter().map(|w| w.topic).collect();
         // A preview, so overwritten like the plan; only the apply's file is create-new.
-        fs::write(path, rollback_sql(&writes, &all))
+        fs::write(path, rollback_sql(&writes, &input.logs, &all))
             .map_err(|e| config_err(format!("write {path}: {e}")))?;
         println!(
             "rollback preview ({} spaces) written to {path}",
@@ -2012,10 +2060,16 @@ async fn run_apply(args: &Args, rpc: &dyn Rpc) -> Result<(), IndexerError> {
     let base = scan_logs(rpc, 0, meta.to_block, RETRY_UNLOCKED)
         .await
         .map_err(config_err)?;
-    let mut timestamps = log_timestamps(&parse_values(base.clone()).map_err(config_err)?.logs);
+    let base_logs = parse_values(base.clone()).map_err(config_err)?.logs;
+    let mut timestamps = log_timestamps(&base_logs);
+    let spans = entities_for(
+        &writes_for(&expected, &HashMap::new()).map_err(config_err)?,
+        &base_logs,
+    );
     let missing: Vec<u64> = expected
         .iter()
         .filter_map(|r| r.target_block)
+        .chain(spans.values().flat_map(|s| [s.first, s.last]))
         .filter(|b| !timestamps.contains_key(b))
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -2523,6 +2577,39 @@ mod tests {
     }
 
     #[test]
+    fn an_entity_is_dated_from_its_first_declaration_through_its_last() {
+        let (a, b, t, other) = (uuid_n(1), uuid_n(2), uuid_n(9), uuid_n(8));
+        let input = parse_values(vec![
+            raw_log(10, 0, "TOPIC_DECLARED", a, a, t),
+            raw_log(20, 0, "TOPIC_REMOVED", a, a, t),
+            raw_log(25, 1, "TOPIC_DECLARED", b, b, other),
+            raw_log(30, 2, "TOPIC_DECLARED", a, a, t),
+        ])
+        .unwrap();
+        // The fold targets the redeclaration at 30.
+        let plan = &plan_spaces(&input.logs, None)[&a];
+        assert_eq!(plan.target.as_ref().map(|l| l.block), Some(30));
+        let writes = [write(a, t, 30, 2)];
+        // Live's insert_entities keeps created_at from 10 on conflict.
+        let spans = entities_for(&writes, &input.logs);
+        assert_eq!(
+            spans,
+            BTreeMap::from([(
+                t,
+                EntitySpan {
+                    first: 10,
+                    last: 30
+                }
+            )])
+        );
+        let sql = rollback_sql(&writes, &input.logs, &BTreeSet::from([t]));
+        assert!(
+            sql.contains("created_at_block = '10' AND e.updated_at_block = '30'"),
+            "{sql}"
+        );
+    }
+
+    #[test]
     fn rollback_sql_is_guarded_and_lists_only_created_entities() {
         let w = write(uuid_n(1), uuid_n(9), 42, 0);
         assert_eq!(
@@ -2540,7 +2627,13 @@ mod tests {
         assert!(
             rollback_space_sql(&stale).contains(&format!("SET topic_id = '{}' WHERE", uuid_n(5)))
         );
-        let del = rollback_entity_sql(uuid_n(9), 42);
+        let del = rollback_entity_sql(
+            uuid_n(9),
+            EntitySpan {
+                first: 42,
+                last: 42,
+            },
+        );
         assert!(del.starts_with(&format!(
             "DELETE FROM entities e WHERE e.id = '{}'",
             uuid_n(9)
@@ -2561,11 +2654,17 @@ mod tests {
             write(uuid_n(2), uuid_n(9), 40, 3),
             write(uuid_n(3), uuid_n(8), 41, 0),
         ];
-        assert_eq!(entities_for(&writes)[&uuid_n(9)].block, 40);
-        let sql = rollback_sql(&writes, &BTreeSet::from([uuid_n(9)]));
+        assert_eq!(
+            entities_for(&writes, &[])[&uuid_n(9)],
+            EntitySpan {
+                first: 40,
+                last: 42
+            }
+        );
+        let sql = rollback_sql(&writes, &[], &BTreeSet::from([uuid_n(9)]));
         assert_eq!(sql.matches("UPDATE spaces").count(), 3);
         assert_eq!(sql.matches("DELETE FROM entities").count(), 1);
-        assert!(sql.contains("created_at_block = '40'"));
+        assert!(sql.contains("created_at_block = '40' AND e.updated_at_block = '42'"));
         // Restores come before deletes.
         assert!(sql.rfind("UPDATE spaces").unwrap() < sql.find("DELETE FROM").unwrap());
     }
@@ -3461,14 +3560,28 @@ mod tests {
         }
         for (e, sql) in used {
             run(sql).await;
-            run(rollback_entity_sql(e, 20)).await;
+            run(rollback_entity_sql(
+                e,
+                EntitySpan {
+                    first: 20,
+                    last: 20,
+                },
+            ))
+            .await;
             assert!(
                 entity(&pool, e).await.is_some(),
                 "rollback deleted in-use entity {e}"
             );
         }
         // Unused and untouched: deleted.
-        run(rollback_entity_sql(uuid_n(24), 20)).await;
+        run(rollback_entity_sql(
+            uuid_n(24),
+            EntitySpan {
+                first: 20,
+                last: 20,
+            },
+        ))
+        .await;
         assert!(entity(&pool, uuid_n(24)).await.is_none());
     }
 }
