@@ -14,36 +14,49 @@
 //!
 //! - keyed by `from_id`, exactly as `hermes-pipeline/src/pipelines/topics.rs`;
 //! - V1 hashes are canonicalised to V2; logs sorted by `(block, log_index)`;
-//! - all-zero topic ids are skipped (they are decode-failure placeholders);
+//! - all-zero topic ids are folded like live folds them, but never written;
 //! - an unset clears only a matching topic (`Storage::clear_space_topic`);
 //! - subspace topic actions are counted but not folded: they write
 //!   `subspace_topics` through the trust pipeline, never `spaces.topic_id`.
 //!
 //! Classes (one per space that has at least one top-level topic log):
 //!
-//! - `apply`: DB is NULL and the chain says topic T. Written by `--apply`.
+//! - `apply`: DB is NULL, the chain ends with topic T, and the V2 logs alone
+//!   leave no topic (so the ignored V1 logs explain the NULL). Written by
+//!   `--apply`.
+//! - `unexplained_null`: DB is NULL but the V2 logs alone already give a
+//!   topic, so live should have written one and something else lost it.
+//!   Written only with `--include-unexplained`.
 //! - `already_set`: DB already holds T. Nothing to do.
 //! - `stale`: DB holds what live produced from the V2 logs alone, and a later
 //!   V1 declaration changes it. Written only with `--overwrite-stale`.
 //! - `conflict`: DB holds something neither replay explains. Never written.
 //! - `space_missing`: the space row does not exist. Never written.
-//! - `final_unset`: the chain ends with no topic. Never written (the tool
-//!   never clears a topic).
+//! - `final_unset`: the chain ends with no topic (or the all-zero id). Never
+//!   written: the tool never clears a topic.
 //!
 //! Safety:
 //!
 //! - **Dry run is the default.** `--apply` is required to write.
+//! - Apply needs a ranged export: containers whose `from_block..=to_block`
+//!   cover the chain from 0 without a gap, plus `exported_at`. A missing page
+//!   would otherwise hide a later unset or set.
 //! - Each space is its own transaction: insert the topic entity
 //!   `ON CONFLICT DO NOTHING`, then `UPDATE … WHERE topic_id IS NULL` (or
 //!   `AND topic_id = $old` for `stale`). If live wrote a topic since the plan
 //!   was made, the UPDATE matches no row and the transaction is rolled back,
 //!   entity insert included.
-//! - Rollback SQL is appended (and flushed) after each committed space.
+//! - Rollback SQL is appended (and flushed) after each committed space; entity
+//!   deletes follow at the end, also when the run stops on an error.
 //! - Re-running is a no-op: applied spaces classify as `already_set`.
-//! - An export more than `--max-age-blocks` behind the DB head is refused,
-//!   because a topic unset after the export would otherwise be undone. The DB
-//!   head is `max(edit_versions.block_number)`; if the indexer lags the chain,
-//!   the check is looser than it looks.
+//! - A topic unset after the export would be undone, so the export must be
+//!   fresh: at most `--max-age-blocks` behind the DB head and `--max-age-secs`
+//!   old. The DB head is `max(edit_versions.block_number)`; if the indexer
+//!   lags the chain, the block check is looser than it looks.
+//! - **geo-db does not see these writes.** It learns space topics only from
+//!   Kafka `space.topics` (`GEODB_SPACE_TOPICS`). Re-run the geodb
+//!   space-topics backfill after an apply and after a rollback. search-indexer
+//!   is not covered at all.
 //!
 //! Usage:
 //!   # dry run against the DB (read-only)
@@ -54,8 +67,8 @@
 //!
 //!   # apply
 //!   DATABASE_URL=... backfill_space_topics --logs topic_logs.json \
-//!     --export-to-block N --apply --rollback-out rollback.sql [--overwrite-stale] \
-//!     [--max-age-blocks 1000]
+//!     --apply --rollback-out rollback.sql [--overwrite-stale] [--include-unexplained] \
+//!     [--max-age-blocks 300] [--max-age-secs 3600]
 
 use std::collections::{BTreeMap, HashMap};
 use std::env;
@@ -76,7 +89,11 @@ use uuid::Uuid;
 /// SpaceRegistry on Geo testnet (chain 55516); `hermes-substream` `SPACE_REGISTRY_ADDRESS`.
 const REGISTRY_ADDRESS: &str = "0xcf13491802747e759e1bb8e364bc43045398d1dd";
 
-const DEFAULT_MAX_AGE_BLOCKS: u64 = 1000;
+/// About 4 hours at the current testnet rate. Measured against
+/// `max(edit_versions.block_number)`, so a lagging indexer makes it looser.
+const DEFAULT_MAX_AGE_BLOCKS: u64 = 300;
+/// The export must be at most this old in wall-clock time.
+const DEFAULT_MAX_AGE_SECS: u64 = 3600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum ActionKind {
@@ -166,6 +183,8 @@ struct RawLog {
     block_number: String,
     log_index: String,
     #[serde(default)]
+    block_hash: Option<String>,
+    #[serde(default)]
     transaction_hash: Option<String>,
     #[serde(default)]
     block_timestamp: Option<String>,
@@ -178,6 +197,9 @@ struct RawLog {
 struct TopicLog {
     block: u64,
     log_index: u64,
+    /// Lower-cased; empty when the export omits it.
+    block_hash: String,
+    /// Lower-cased; empty when the export omits it.
     tx: String,
     timestamp: Option<u64>,
     /// `topics[0]`: the acting space. Live keys on this.
@@ -198,20 +220,80 @@ struct ParseStats {
     malformed: usize,
     other_action: usize,
     duplicates: usize,
+    /// Logs dropped because a `removed: true` entry named them.
+    cancelled_by_removed: usize,
     by_name: BTreeMap<&'static str, usize>,
+}
+
+/// Metadata an export container carries (the runbook exporter writes all of it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Container {
+    from_block: Option<u64>,
+    to_block: Option<u64>,
+    /// Unix seconds when the export was taken.
+    exported_at: Option<u64>,
 }
 
 #[derive(Debug)]
 struct ParsedInput {
     logs: Vec<TopicLog>,
-    /// `to_block` recorded in the export container, if any.
-    to_block: Option<u64>,
+    /// One entry per container that recorded any range metadata.
+    containers: Vec<Container>,
     stats: ParseStats,
 }
 
+/// Quantities in `eth_getLogs` results are always `0x`-prefixed hex. A bare
+/// string is refused rather than guessed at (a decimal "126690" read as hex
+/// would silently shift every block).
 fn parse_hex_u64(s: &str) -> Result<u64, String> {
-    let t = s.trim_start_matches("0x");
+    let t = s
+        .strip_prefix("0x")
+        .ok_or_else(|| format!("expected a 0x-prefixed hex quantity, got {s:?}"))?;
     u64::from_str_radix(t, 16).map_err(|e| format!("bad hex number {s:?}: {e}"))
+}
+
+/// A container field: a JSON number, a `0x` hex string or a decimal string.
+fn parse_container_u64(field: &str, v: serde_json::Value) -> Result<u64, String> {
+    match v {
+        serde_json::Value::Number(n) => n.as_u64().ok_or(format!("{field} must be a u64")),
+        serde_json::Value::String(s) if s.starts_with("0x") => parse_hex_u64(&s),
+        serde_json::Value::String(s) => s.parse().map_err(|e| format!("bad {field}: {e}")),
+        other => Err(format!("bad {field}: {other}")),
+    }
+}
+
+/// The block range the export provably covers: every container's
+/// `[from_block, to_block]`, which must start at 0 and leave no gap. A missing
+/// page would otherwise drop a later unset or set and make the tool write an
+/// older topic.
+fn coverage(containers: &[Container]) -> Result<Option<u64>, String> {
+    if containers.is_empty() {
+        return Ok(None);
+    }
+    let mut ranges = Vec::with_capacity(containers.len());
+    for c in containers {
+        match (c.from_block, c.to_block) {
+            (Some(f), Some(t)) if f <= t => ranges.push((f, t)),
+            (Some(f), Some(t)) => return Err(format!("container range {f}..{t} is inverted")),
+            _ => return Err("an export container is missing from_block or to_block".into()),
+        }
+    }
+    ranges.sort_unstable();
+    if ranges[0].0 != 0 {
+        return Err(format!("export starts at block {}, not 0", ranges[0].0));
+    }
+    let mut end = ranges[0].1;
+    for &(f, t) in &ranges[1..] {
+        if f > end + 1 {
+            return Err(format!(
+                "export has a gap: blocks {}..{} are not covered",
+                end + 1,
+                f - 1
+            ));
+        }
+        end = end.max(t);
+    }
+    Ok(Some(end))
 }
 
 fn parse_hex_bytes32(s: &str) -> Result<Vec<u8>, String> {
@@ -223,17 +305,18 @@ fn parse_hex_bytes32(s: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Walk any of the accepted shapes and push every log object into `out`:
-/// a log array; `{"result": [...]}` (a JSON-RPC response); `{"logs": [...],
-/// "to_block": N}` (the runbook exporter); or an array of any of these.
+/// a log array; `{"result": [...]}` (a JSON-RPC response); `{"from_block": A,
+/// "to_block": B, "exported_at": T, "logs": [...]}` (the runbook exporter); or
+/// an array or JSONL stream of any of these.
 fn collect_raw(
     value: serde_json::Value,
     out: &mut Vec<RawLog>,
-    to_block: &mut Option<u64>,
+    containers: &mut Vec<Container>,
 ) -> Result<(), String> {
     match value {
         serde_json::Value::Array(items) => {
             for item in items {
-                collect_raw(item, out, to_block)?;
+                collect_raw(item, out, containers)?;
             }
             Ok(())
         }
@@ -244,23 +327,24 @@ fn collect_raw(
                 out.push(log);
                 return Ok(());
             }
-            if let Some(tb) = map.remove("to_block") {
-                let tb = match tb {
-                    serde_json::Value::Number(n) => n.as_u64().ok_or("to_block must be a u64")?,
-                    serde_json::Value::String(s) if s.starts_with("0x") => parse_hex_u64(&s)?,
-                    serde_json::Value::String(s) => {
-                        s.parse().map_err(|e| format!("bad to_block: {e}"))?
-                    }
-                    other => return Err(format!("bad to_block: {other}")),
-                };
-                // Several containers: the export covers up to the lowest of them.
-                *to_block = Some(to_block.map_or(tb, |cur| cur.min(tb)));
+            let mut c = Container::default();
+            for (field, slot) in [
+                ("from_block", &mut c.from_block),
+                ("to_block", &mut c.to_block),
+                ("exported_at", &mut c.exported_at),
+            ] {
+                if let Some(v) = map.remove(field) {
+                    *slot = Some(parse_container_u64(field, v)?);
+                }
+            }
+            if c != Container::default() {
+                containers.push(c);
             }
             if let Some(err) = map.get("error") {
                 return Err(format!("export contains a JSON-RPC error: {err}"));
             }
             match (map.remove("logs"), map.remove("result")) {
-                (Some(v), _) | (None, Some(v)) => collect_raw(v, out, to_block),
+                (Some(v), _) | (None, Some(v)) => collect_raw(v, out, containers),
                 (None, None) => {
                     Err("object is neither a log nor a {logs}/{result} container".into())
                 }
@@ -272,9 +356,9 @@ fn collect_raw(
 
 fn parse_input(text: &str) -> Result<ParsedInput, String> {
     let mut raw = Vec::new();
-    let mut to_block = None;
+    let mut containers = Vec::new();
     match serde_json::from_str::<serde_json::Value>(text) {
-        Ok(v) => collect_raw(v, &mut raw, &mut to_block)?,
+        Ok(v) => collect_raw(v, &mut raw, &mut containers)?,
         Err(_) => {
             // JSONL: one container or log per line.
             for (i, line) in text.lines().enumerate() {
@@ -283,7 +367,7 @@ fn parse_input(text: &str) -> Result<ParsedInput, String> {
                 }
                 let v: serde_json::Value =
                     serde_json::from_str(line).map_err(|e| format!("line {}: {e}", i + 1))?;
-                collect_raw(v, &mut raw, &mut to_block)?;
+                collect_raw(v, &mut raw, &mut containers)?;
             }
         }
     }
@@ -293,10 +377,20 @@ fn parse_input(text: &str) -> Result<ParsedInput, String> {
         ..Default::default()
     };
     let mut by_key: BTreeMap<(u64, u64), TopicLog> = BTreeMap::new();
+    // A `removed: true` entry (a reorged-out log, as filter streams report it)
+    // cancels its `removed: false` twin wherever that appears in the file.
+    let mut cancelled: Vec<(String, u64)> = Vec::new();
 
     for r in raw {
         if r.removed {
             stats.removed += 1;
+            cancelled.push((
+                r.block_hash
+                    .clone()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase(),
+                parse_hex_u64(&r.log_index)?,
+            ));
             continue;
         }
         if !r.address.eq_ignore_ascii_case(REGISTRY_ADDRESS) {
@@ -352,10 +446,12 @@ fn parse_input(text: &str) -> Result<ParsedInput, String> {
         };
         let to = Uuid::from_slice(&topics[1][..16]).map_err(|e| e.to_string())?;
 
+        let block_hash = r.block_hash.unwrap_or_default().to_ascii_lowercase();
         let log = TopicLog {
             block,
             log_index,
-            tx: r.transaction_hash.unwrap_or_default(),
+            block_hash,
+            tx: r.transaction_hash.unwrap_or_default().to_ascii_lowercase(),
             timestamp,
             from,
             to,
@@ -364,8 +460,15 @@ fn parse_input(text: &str) -> Result<ParsedInput, String> {
             era,
             topic,
         };
-        match by_key.get(&(block, log_index)) {
-            Some(existing) if *existing == log => stats.duplicates += 1,
+        match by_key.get_mut(&(block, log_index)) {
+            // Same log from two overlapping pages. Providers differ on whether
+            // they include `blockTimestamp`, so that field does not count.
+            Some(existing) if same_log(existing, &log) => {
+                stats.duplicates += 1;
+                if existing.timestamp.is_none() {
+                    existing.timestamp = log.timestamp;
+                }
+            }
             Some(existing) => {
                 return Err(format!(
                     "two different logs at block {block} log {log_index}: {} vs {} (export spans a reorg?)",
@@ -373,8 +476,32 @@ fn parse_input(text: &str) -> Result<ParsedInput, String> {
                 ))
             }
             None => {
-                *stats.by_name.entry(name).or_default() += 1;
                 by_key.insert((block, log_index), log);
+            }
+        }
+    }
+
+    // Drop every log a removed entry names, whichever came first in the file.
+    let before = by_key.len();
+    by_key.retain(|_, l| {
+        !cancelled
+            .iter()
+            .any(|(h, i)| *h == l.block_hash && *i == l.log_index)
+    });
+    stats.cancelled_by_removed = before - by_key.len();
+    for l in by_key.values() {
+        *stats.by_name.entry(l.name).or_default() += 1;
+    }
+
+    // One canonical block per height: two hashes means the export mixes forks.
+    let mut hashes: BTreeMap<u64, &str> = BTreeMap::new();
+    for l in by_key.values().filter(|l| !l.block_hash.is_empty()) {
+        if let Some(h) = hashes.insert(l.block, &l.block_hash) {
+            if h != l.block_hash {
+                return Err(format!(
+                    "block {} appears with two block hashes ({h} and {}): the export spans a reorg; re-export",
+                    l.block, l.block_hash
+                ));
             }
         }
     }
@@ -382,27 +509,38 @@ fn parse_input(text: &str) -> Result<ParsedInput, String> {
     Ok(ParsedInput {
         // BTreeMap order is (block, log_index): chain order.
         logs: by_key.into_values().collect(),
-        to_block,
+        containers,
         stats,
     })
+}
+
+/// Two copies of one log, ignoring fields providers disagree on.
+fn same_log(a: &TopicLog, b: &TopicLog) -> bool {
+    let opt_eq = |x: &str, y: &str| x.is_empty() || y.is_empty() || x == y;
+    a.block == b.block
+        && a.log_index == b.log_index
+        && a.from == b.from
+        && a.to == b.to
+        && a.kind == b.kind
+        && a.era == b.era
+        && a.topic == b.topic
+        && opt_eq(&a.block_hash, &b.block_hash)
+        && opt_eq(&a.tx, &b.tx)
 }
 
 // ---------------------------------------------------------------------------
 // Planning (pure)
 // ---------------------------------------------------------------------------
 
-/// Replay set/unset logs (already in chain order) for one space, the way the
-/// live consumer applies them. Returns the set log in effect at the end.
+/// Replay set/unset logs (already in chain order) for one space exactly the
+/// way the live consumer applies them. Returns the set log in effect at the end.
 ///
-/// `skip_zero`: ignore all-zero topic ids. The target replay skips them (they
-/// are `decode_topic_declared` failure placeholders, never a real topic); the
-/// "what did live write" replay keeps them, because live wrote them.
-fn fold<'a>(logs: impl IntoIterator<Item = &'a TopicLog>, skip_zero: bool) -> Option<&'a TopicLog> {
+/// All-zero topic ids are folded like any other value: `parse_action` always
+/// yields a 32-byte topic, so `decode_topic_declared` never substitutes a
+/// placeholder on this path, and live writes a zero set as `topic_id = nil`.
+fn fold<'a>(logs: impl IntoIterator<Item = &'a TopicLog>) -> Option<&'a TopicLog> {
     let mut current: Option<&TopicLog> = None;
     for log in logs {
-        if skip_zero && log.topic.is_nil() {
-            continue;
-        }
         match log.kind {
             ActionKind::TopicSet => current = Some(log),
             // `clear_space_topic`: only a matching unset clears.
@@ -422,7 +560,7 @@ struct SpacePlan {
     space: Uuid,
     /// The set log in effect after replaying every top-level log (V1 + V2).
     target: Option<TopicLog>,
-    /// The topic live wrote from the V2 logs alone (all-zero ids included).
+    /// The topic live wrote from the V2 logs alone.
     live_v2: Option<Uuid>,
     has_v1: bool,
     /// Some log for this space had `from != to`.
@@ -440,9 +578,8 @@ fn plan_spaces(logs: &[TopicLog]) -> BTreeMap<Uuid, SpacePlan> {
     per_space
         .into_iter()
         .map(|(space, logs)| {
-            let target = fold(logs.iter().copied(), true).cloned();
-            let live_v2 =
-                fold(logs.iter().copied().filter(|l| l.era == Era::V2), false).map(|l| l.topic);
+            let target = fold(logs.iter().copied()).cloned();
+            let live_v2 = fold(logs.iter().copied().filter(|l| l.era == Era::V2)).map(|l| l.topic);
             let plan = SpacePlan {
                 space,
                 target,
@@ -466,6 +603,7 @@ struct DbSpace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Class {
     Apply,
+    UnexplainedNull,
     AlreadySet,
     Stale,
     Conflict,
@@ -474,8 +612,9 @@ enum Class {
 }
 
 impl Class {
-    const ALL: [Class; 6] = [
+    const ALL: [Class; 7] = [
         Class::Apply,
+        Class::UnexplainedNull,
         Class::AlreadySet,
         Class::Stale,
         Class::Conflict,
@@ -486,6 +625,7 @@ impl Class {
     fn as_str(self) -> &'static str {
         match self {
             Class::Apply => "apply",
+            Class::UnexplainedNull => "unexplained_null",
             Class::AlreadySet => "already_set",
             Class::Stale => "stale",
             Class::Conflict => "conflict",
@@ -499,10 +639,19 @@ fn classify(plan: &SpacePlan, db: Option<&DbSpace>) -> Class {
     let Some(db) = db else {
         return Class::SpaceMissing;
     };
-    let Some(target) = &plan.target else {
-        return Class::FinalUnset;
+    // A chain that ends unset, or set to the all-zero id, is never written:
+    // the tool only fills real topics.
+    let Some(target) = plan.target.as_ref().filter(|t| !t.topic.is_nil()) else {
+        return match (db.topic, &plan.target) {
+            (Some(d), Some(t)) if d == t.topic => Class::AlreadySet,
+            _ => Class::FinalUnset,
+        };
     };
     match db.topic {
+        // A NULL is explained only when the V2 logs alone leave no topic (so
+        // the ignored V1 logs are why live has none). If live should have
+        // written something from V2, something else lost it: opt-in.
+        None if plan.live_v2.is_some() => Class::UnexplainedNull,
         None => Class::Apply,
         Some(t) if t == target.topic => Class::AlreadySet,
         Some(t) if plan.live_v2 == Some(t) => Class::Stale,
@@ -581,22 +730,37 @@ fn rollback_space_sql(w: &Write) -> String {
     )
 }
 
-/// SQL that drops a topic entity this tool inserted. Written after every space
-/// restore (two spaces can share a topic), and guarded on no space using it; a
-/// foreign-key failure means something else now uses the entity, so leave it.
-fn rollback_entity_sql(topic: Uuid) -> String {
-    format!("DELETE FROM entities WHERE id = '{topic}' AND NOT EXISTS (SELECT 1 FROM spaces WHERE topic_id = '{topic}');\n")
+/// SQL that drops a topic entity this tool inserted, only while it is still
+/// exactly the bare row this tool wrote. Most entity foreign keys were dropped
+/// (`api/drizzle/0014_true_manta.sql`), so nothing but these guards stops the
+/// DELETE: it must not match once any space, subspace topic, value or relation
+/// uses the entity, or once live has upserted it (which moves
+/// `updated_at_block`).
+fn rollback_entity_sql(topic: Uuid, block: u64) -> String {
+    format!(
+        "DELETE FROM entities e WHERE e.id = '{topic}' \
+AND e.created_at_block = '{block}' AND e.updated_at_block = '{block}' \
+AND NOT EXISTS (SELECT 1 FROM spaces WHERE topic_id = e.id) \
+AND NOT EXISTS (SELECT 1 FROM subspace_topics WHERE topic_id = e.id) \
+AND NOT EXISTS (SELECT 1 FROM \"values\" WHERE entity_id = e.id) \
+AND NOT EXISTS (SELECT 1 FROM relations WHERE entity_id = e.id OR from_entity_id = e.id OR to_entity_id = e.id);\n"
+    )
 }
 
 const ROLLBACK_HEADER: &str = "\
 -- backfill_space_topics rollback (GEO-3803).
--- Run with autocommit and without ON_ERROR_STOP, e.g.
+-- Run it promptly, with autocommit and without ON_ERROR_STOP, e.g.
 --   psql \"$DATABASE_URL\" -v ON_ERROR_STOP=0 -f <this file>
 -- Each statement stands alone and is guarded, so it only undoes this tool's
--- own write. A DELETE that fails on a foreign key means something else now
--- uses that entity: leave it. The entity DELETEs are written at the end of
--- the run; if the run died early they are missing, which only leaves empty
--- entity rows behind.
+-- own write while the row still holds it. A space restore cannot tell this
+-- tool's write from a later identical on-chain declaration, so the later you
+-- run it, the more you should check the chain first.
+-- Space restores come first; the entity DELETEs follow once every space is
+-- restored (two spaces can share a topic). A DELETE matches nothing if the
+-- entity is now in use. If the run died before writing them, only bare entity
+-- rows are left behind.
+-- After running this, re-run the geodb space-topics backfill: geo-db does not
+-- see these direct Postgres writes.
 ";
 
 // ---------------------------------------------------------------------------
@@ -709,7 +873,10 @@ fn report(
     );
 
     let zero = input.logs.iter().filter(|l| l.topic.is_nil()).count();
-    let _ = writeln!(s, "all-zero topic ids (skipped): {zero}");
+    let _ = writeln!(
+        s,
+        "all-zero topic ids (folded as live does; never written): {zero}"
+    );
 
     let sub_v1 = input
         .logs
@@ -753,8 +920,8 @@ fn report(
     let _ = writeln!(s, "\n== classes ({} spaces) ==", rows.len());
     let _ = writeln!(
         s,
-        "{:<14} {:>6} {:>9} {:>6} {:>8} {:>7}",
-        "class", "total", "PERSONAL", "DAO", "unknown", "no_v1"
+        "{:<16} {:>6} {:>9} {:>6} {:>8}",
+        "class", "total", "PERSONAL", "DAO", "unknown"
     );
     for class in Class::ALL {
         let of: Vec<&Classified> = rows.iter().filter(|r| r.class == class).collect();
@@ -769,20 +936,19 @@ fn report(
                 r.db.is_none_or(|d| d.space_type != "PERSONAL" && d.space_type != "DAO")
             })
             .count();
-        let no_v1 = of.iter().filter(|r| !r.plan.has_v1).count();
         let _ = writeln!(
             s,
-            "{:<14} {:>6} {:>9} {:>6} {:>8} {:>7}",
+            "{:<16} {:>6} {:>9} {:>6} {:>8}",
             class.as_str(),
             of.len(),
             by("PERSONAL"),
             by("DAO"),
-            unknown,
-            no_v1
+            unknown
         );
     }
 
     for class in [
+        Class::UnexplainedNull,
         Class::Stale,
         Class::Conflict,
         Class::SpaceMissing,
@@ -839,66 +1005,140 @@ fn plan_tsv(rows: &[Classified<'_>]) -> String {
 // main
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Default, PartialEq, Eq)]
 struct Args {
     logs: String,
     db_state: Option<String>,
     db_head_block: Option<u64>,
     export_to_block: Option<u64>,
     max_age_blocks: u64,
+    max_age_secs: u64,
     apply: bool,
     overwrite_stale: bool,
+    include_unexplained: bool,
     rollback_out: Option<String>,
     plan_out: Option<String>,
 }
 
-fn parse_args() -> Result<Args, String> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    const VALUED: [&str; 7] = [
-        "--logs",
-        "--db-state",
-        "--db-head-block",
-        "--export-to-block",
-        "--max-age-blocks",
-        "--rollback-out",
-        "--plan-out",
-    ];
-    const FLAGS: [&str; 2] = ["--apply", "--overwrite-stale"];
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if VALUED.contains(&a) {
-            if args.get(i + 1).is_none() {
-                return Err(format!("{a} needs a value"));
+/// One strict pass: every flag at most once, and a value may not look like a
+/// flag (so a forgotten value can never turn `--apply` into a path, or the
+/// other way round).
+fn parse_args(argv: &[String]) -> Result<Args, String> {
+    let mut a = Args {
+        max_age_blocks: DEFAULT_MAX_AGE_BLOCKS,
+        max_age_secs: DEFAULT_MAX_AGE_SECS,
+        ..Default::default()
+    };
+    let mut logs = None;
+    let mut seen: Vec<&str> = Vec::new();
+    let mut it = argv.iter();
+    while let Some(flag) = it.next() {
+        let flag = flag.as_str();
+        if seen.contains(&flag) {
+            return Err(format!("{flag} given twice"));
+        }
+        seen.push(flag);
+        let mut value = || -> Result<String, String> {
+            match it.next() {
+                Some(v) if !v.starts_with("--") => Ok(v.clone()),
+                _ => Err(format!("{flag} needs a value")),
             }
-            i += 2;
-        } else if FLAGS.contains(&a) {
-            i += 1;
-        } else {
-            return Err(format!("unknown argument {a:?}"));
+        };
+        let num = |v: String| v.parse::<u64>().map_err(|e| format!("{flag}: {e}"));
+        match flag {
+            "--logs" => logs = Some(value()?),
+            "--db-state" => a.db_state = Some(value()?),
+            "--db-head-block" => a.db_head_block = Some(num(value()?)?),
+            "--export-to-block" => a.export_to_block = Some(num(value()?)?),
+            "--max-age-blocks" => a.max_age_blocks = num(value()?)?,
+            "--max-age-secs" => a.max_age_secs = num(value()?)?,
+            "--rollback-out" => a.rollback_out = Some(value()?),
+            "--plan-out" => a.plan_out = Some(value()?),
+            "--apply" => a.apply = true,
+            "--overwrite-stale" => a.overwrite_stale = true,
+            "--include-unexplained" => a.include_unexplained = true,
+            other => return Err(format!("unknown argument {other:?}")),
         }
     }
-    let get = |flag: &str| -> Option<String> {
-        args.iter()
-            .position(|a| a == flag)
-            .and_then(|i| args.get(i + 1))
-            .cloned()
+    a.logs = logs.ok_or("--logs is required")?;
+    if a.apply {
+        if a.db_state.is_some() {
+            return Err("--apply reads the DB; it cannot be combined with --db-state".into());
+        }
+        if a.rollback_out.is_none() {
+            return Err("--apply requires --rollback-out PATH".into());
+        }
+    } else if a.overwrite_stale || a.include_unexplained || a.rollback_out.is_some() {
+        return Err(
+            "--overwrite-stale, --include-unexplained and --rollback-out need --apply".into(),
+        );
+    }
+    Ok(a)
+}
+
+/// The block the export provably runs to, and whether it may be applied.
+///
+/// Apply needs a ranged export (the runbook exporter's containers) whose ranges
+/// cover 0..=to_block with no gap, plus its `exported_at`. A dry run accepts a
+/// bare log array and falls back to `--export-to-block` or the last log.
+fn resolve_export(
+    input: &ParsedInput,
+    flag: Option<u64>,
+    apply: bool,
+    now_secs: u64,
+    max_age_secs: u64,
+) -> Result<(u64, Vec<String>), String> {
+    let mut warnings = Vec::new();
+    let max_log_block = input.logs.iter().map(|l| l.block).max().unwrap_or(0);
+    let covered = match coverage(&input.containers) {
+        Ok(c) => c,
+        Err(e) if apply => return Err(e),
+        Err(e) => {
+            warnings.push(format!("export coverage cannot be verified: {e}"));
+            None
+        }
     };
-    let num = |flag: &str| -> Result<Option<u64>, String> {
-        get(flag)
-            .map(|v| v.parse().map_err(|e| format!("{flag}: {e}")))
-            .transpose()
+    let to_block = match (covered, flag) {
+        (Some(c), Some(f)) if c != f => {
+            return Err(format!(
+                "--export-to-block {f} disagrees with the export's covered range, which ends at {c}"
+            ))
+        }
+        (Some(c), _) => c,
+        (None, _) if apply => return Err(
+            "--apply needs a ranged export (containers with from_block/to_block covering 0..=N); \
+                 use the runbook exporter"
+                .into(),
+        ),
+        (None, Some(f)) => f,
+        (None, None) => {
+            warnings.push(format!(
+                "no export range recorded; assuming it ends at the last log, block {max_log_block}"
+            ));
+            max_log_block
+        }
     };
-    Ok(Args {
-        logs: get("--logs").ok_or("--logs is required")?,
-        db_state: get("--db-state"),
-        db_head_block: num("--db-head-block")?,
-        export_to_block: num("--export-to-block")?,
-        max_age_blocks: num("--max-age-blocks")?.unwrap_or(DEFAULT_MAX_AGE_BLOCKS),
-        apply: args.iter().any(|a| a == "--apply"),
-        overwrite_stale: args.iter().any(|a| a == "--overwrite-stale"),
-        rollback_out: get("--rollback-out"),
-        plan_out: get("--plan-out"),
-    })
+    if max_log_block > to_block {
+        return Err(format!(
+            "export has a log at block {max_log_block}, past its to_block {to_block}"
+        ));
+    }
+    let exported_at = input.containers.iter().filter_map(|c| c.exported_at).min();
+    match exported_at {
+        Some(t) if now_secs.saturating_sub(t) > max_age_secs => {
+            let msg = format!(
+                "export was taken {}s ago, over --max-age-secs {max_age_secs}; re-export the logs",
+                now_secs - t
+            );
+            if apply {
+                return Err(msg);
+            }
+            warnings.push(msg);
+        }
+        None if apply => return Err("--apply needs the export's exported_at timestamp".into()),
+        _ => {}
+    }
+    Ok((to_block, warnings))
 }
 
 fn config_err(msg: impl Into<String>) -> IndexerError {
@@ -912,44 +1152,24 @@ async fn main() -> Result<(), IndexerError> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let args = parse_args().map_err(config_err)?;
-
-    if args.apply {
-        if args.db_state.is_some() {
-            return Err(config_err(
-                "--apply reads the DB; it cannot be combined with --db-state",
-            ));
-        }
-        if args.rollback_out.is_none() {
-            return Err(config_err("--apply requires --rollback-out PATH"));
-        }
-    }
-    if args.overwrite_stale && !args.apply {
-        return Err(config_err(
-            "--overwrite-stale only makes sense with --apply",
-        ));
-    }
+    let argv: Vec<String> = env::args().skip(1).collect();
+    let args = parse_args(&argv).map_err(config_err)?;
 
     let text = fs::read_to_string(&args.logs)
         .map_err(|e| config_err(format!("read {}: {e}", args.logs)))?;
     let input = parse_input(&text).map_err(config_err)?;
-
-    let max_log_block = input.logs.iter().map(|l| l.block).max().unwrap_or(0);
-    let to_block = match (args.export_to_block, input.to_block) {
-        (Some(flag), _) => flag,
-        (None, Some(file)) => file,
-        (None, None) if args.apply => {
-            return Err(config_err(
-                "--apply needs the block the export ran to: pass --export-to-block N (or use an export with to_block)",
-            ))
-        }
-        (None, None) => max_log_block,
-    };
-    if max_log_block > to_block {
-        return Err(config_err(format!(
-            "export has a log at block {max_log_block}, past its to_block {to_block}"
-        )));
-    }
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after 1970")
+        .as_secs();
+    let (to_block, export_warnings) = resolve_export(
+        &input,
+        args.export_to_block,
+        args.apply,
+        now_secs,
+        args.max_age_secs,
+    )
+    .map_err(config_err)?;
 
     let plans = plan_spaces(&input.logs);
     let ids: Vec<Uuid> = plans.keys().copied().collect();
@@ -994,6 +1214,9 @@ async fn main() -> Result<(), IndexerError> {
         .collect();
 
     print!("{}", report(&input, &rows, to_block, db_head));
+    for w in &export_warnings {
+        println!("\nWARNING: {w}");
+    }
     if let Some(path) = &args.plan_out {
         fs::write(path, plan_tsv(&rows)).map_err(|e| config_err(format!("write {path}: {e}")))?;
         println!("\nplan written to {path}");
@@ -1025,9 +1248,17 @@ async fn main() -> Result<(), IndexerError> {
 
     let writes: Vec<Write> = rows
         .iter()
-        .filter(|r| r.class == Class::Apply || (args.overwrite_stale && r.class == Class::Stale))
+        .filter(|r| {
+            r.class == Class::Apply
+                || (args.overwrite_stale && r.class == Class::Stale)
+                || (args.include_unexplained && r.class == Class::UnexplainedNull)
+        })
         .map(|r| {
-            let t = r.plan.target.as_ref().expect("apply/stale have a target");
+            let t = r
+                .plan
+                .target
+                .as_ref()
+                .expect("written classes have a target");
             Write {
                 space: r.plan.space,
                 topic: t.topic,
@@ -1052,27 +1283,41 @@ async fn main() -> Result<(), IndexerError> {
             .map_err(|e| config_err(format!("write {rollback_path}: {e}")))
     };
     let (mut written, mut raced) = (0usize, 0usize);
-    let mut new_entities: Vec<Uuid> = Vec::new();
+    let mut new_entities: Vec<(Uuid, u64)> = Vec::new();
+    let mut failure = None;
     for w in &writes {
-        match apply_write(&storage, w).await? {
-            WriteOutcome::Written { entity_inserted } => {
+        match apply_write(&storage, w).await {
+            Ok(WriteOutcome::Written { entity_inserted }) => {
                 written += 1;
                 if entity_inserted {
-                    new_entities.push(w.topic);
+                    new_entities.push((w.topic, w.meta.block_number));
                 }
-                append(rollback_space_sql(w))?;
+                if let Err(e) = append(rollback_space_sql(w)) {
+                    failure = Some(e);
+                    break;
+                }
             }
-            WriteOutcome::Raced => {
+            Ok(WriteOutcome::Raced) => {
                 raced += 1;
                 println!(
                     "raced (topic changed since plan, left alone): {}",
                     w.space.simple()
                 );
             }
+            Err(e) => {
+                failure = Some(e);
+                break;
+            }
         }
     }
-    for topic in &new_entities {
-        append(rollback_entity_sql(*topic))?;
+    // Entity deletes go last, after every space restore, and are written even
+    // when the run stopped early.
+    for (topic, block) in &new_entities {
+        append(rollback_entity_sql(*topic, *block))?;
+    }
+    if let Some(e) = failure {
+        println!("\nSTOPPED after {written} spaces; rollback SQL for them is in {rollback_path}");
+        return Err(e);
     }
     let entities = new_entities.len();
     println!(
@@ -1191,7 +1436,7 @@ mod tests {
             serde_json::json!([l1, l2]).to_string(),
             serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": [l1, l2]}).to_string(),
             serde_json::json!([{"result": [l1]}, {"result": [l2]}]).to_string(),
-            serde_json::json!({"to_block": 50, "logs": [l1, l2]}).to_string(),
+            serde_json::json!({"from_block": 0, "to_block": 50, "logs": [l1, l2]}).to_string(),
             format!(
                 "{}\n{}\n",
                 serde_json::json!({"result": [l1]}),
@@ -1202,11 +1447,220 @@ mod tests {
             let p = parse_input(&text).unwrap();
             assert_eq!(p.logs.len(), 2, "{text}");
         }
-        assert_eq!(parse_input(&shapes_to_block()).unwrap().to_block, Some(50));
+        let c = parse_input(
+            &serde_json::json!({"from_block": "0x0", "to_block": "0x32", "exported_at": 7, "logs": []})
+                .to_string(),
+        )
+        .unwrap()
+        .containers;
+        assert_eq!(
+            c,
+            vec![Container {
+                from_block: Some(0),
+                to_block: Some(50),
+                exported_at: Some(7)
+            }]
+        );
     }
 
-    fn shapes_to_block() -> String {
-        serde_json::json!({"to_block": "0x32", "logs": []}).to_string()
+    fn ranged(from: u64, to: u64) -> Container {
+        Container {
+            from_block: Some(from),
+            to_block: Some(to),
+            exported_at: Some(1_000),
+        }
+    }
+
+    #[test]
+    fn coverage_requires_contiguous_ranges_from_zero() {
+        assert_eq!(coverage(&[]), Ok(None));
+        assert_eq!(coverage(&[ranged(0, 99), ranged(100, 199)]), Ok(Some(199)));
+        // Order and overlap do not matter; the max end wins.
+        assert_eq!(coverage(&[ranged(150, 300), ranged(0, 199)]), Ok(Some(300)));
+        assert!(coverage(&[ranged(0, 99), ranged(101, 199)])
+            .unwrap_err()
+            .contains("gap"));
+        assert!(coverage(&[ranged(1, 99)]).unwrap_err().contains("not 0"));
+        let no_from = Container {
+            from_block: None,
+            ..ranged(0, 9)
+        };
+        assert!(coverage(&[no_from]).is_err());
+    }
+
+    fn input_with(containers: Vec<Container>, last_block: u64) -> ParsedInput {
+        let mut p = parse(serde_json::json!([raw_log(
+            last_block,
+            0,
+            "TOPIC_DECLARED",
+            uuid_n(1),
+            uuid_n(1),
+            uuid_n(9)
+        )]));
+        p.containers = containers;
+        p
+    }
+
+    #[test]
+    fn resolve_export_rules() {
+        let now = 2_000;
+        // Apply: ranged, fresh export.
+        let ok = input_with(vec![ranged(0, 99), ranged(100, 200)], 150);
+        assert_eq!(resolve_export(&ok, None, true, now, 3600).unwrap().0, 200);
+        // The flag may confirm the range but not contradict it.
+        assert!(resolve_export(&ok, Some(200), true, now, 3600).is_ok());
+        assert!(resolve_export(&ok, Some(500), true, now, 3600)
+            .unwrap_err()
+            .contains("disagrees"));
+        // A gap is fatal for apply, a warning for a dry run.
+        let gap = input_with(vec![ranged(0, 99), ranged(150, 200)], 150);
+        assert!(resolve_export(&gap, None, true, now, 3600).is_err());
+        let (tb, w) = resolve_export(&gap, None, false, now, 3600).unwrap();
+        assert_eq!(tb, 150);
+        assert!(w.iter().any(|w| w.contains("gap")), "{w:?}");
+        // A bare array cannot be applied.
+        let bare = input_with(vec![], 150);
+        assert!(resolve_export(&bare, Some(200), true, now, 3600)
+            .unwrap_err()
+            .contains("ranged export"));
+        assert_eq!(
+            resolve_export(&bare, Some(200), false, now, 3600)
+                .unwrap()
+                .0,
+            200
+        );
+        // A log past the range is refused.
+        let past = input_with(vec![ranged(0, 100)], 150);
+        assert!(resolve_export(&past, None, false, now, 3600)
+            .unwrap_err()
+            .contains("past its to_block"));
+        // Wall-clock age.
+        assert!(resolve_export(&ok, None, true, 1_000 + 3601, 3600)
+            .unwrap_err()
+            .contains("--max-age-secs"));
+        let mut no_time = input_with(vec![ranged(0, 200)], 150);
+        no_time.containers[0].exported_at = None;
+        assert!(resolve_export(&no_time, None, true, now, 3600)
+            .unwrap_err()
+            .contains("exported_at"));
+    }
+
+    #[test]
+    fn block_numbers_must_be_hex() {
+        assert_eq!(parse_hex_u64("0x10"), Ok(16));
+        assert!(parse_hex_u64("126690").is_err());
+        let mut l = raw_log(10, 1, "TOPIC_SET", uuid_n(1), uuid_n(1), uuid_n(9));
+        l["blockNumber"] = "126690".into();
+        assert!(parse_input(&serde_json::json!([l]).to_string()).is_err());
+    }
+
+    fn with_hash(mut l: serde_json::Value, h: &str) -> serde_json::Value {
+        l["blockHash"] = h.into();
+        l
+    }
+
+    #[test]
+    fn removed_entry_cancels_its_twin_in_either_order() {
+        let live = with_hash(
+            raw_log(10, 1, "TOPIC_SET", uuid_n(1), uuid_n(1), uuid_n(9)),
+            "0xaa",
+        );
+        let mut gone = live.clone();
+        gone["removed"] = true.into();
+        let keep = with_hash(
+            raw_log(10, 2, "TOPIC_SET", uuid_n(2), uuid_n(2), uuid_n(8)),
+            "0xaa",
+        );
+        for arr in [
+            serde_json::json!([live, gone, keep]),
+            serde_json::json!([gone, live, keep]),
+        ] {
+            let p = parse(arr);
+            assert_eq!(p.logs.len(), 1);
+            assert_eq!(p.logs[0].from, uuid_n(2));
+            assert_eq!(p.stats.cancelled_by_removed, 1);
+            assert_eq!(p.stats.by_name.get("TOPIC_SET"), Some(&1));
+        }
+    }
+
+    #[test]
+    fn two_block_hashes_at_one_height_are_refused() {
+        let a = with_hash(
+            raw_log(10, 1, "TOPIC_SET", uuid_n(1), uuid_n(1), uuid_n(9)),
+            "0xaa",
+        );
+        let b = with_hash(
+            raw_log(10, 2, "TOPIC_SET", uuid_n(2), uuid_n(2), uuid_n(8)),
+            "0xbb",
+        );
+        assert!(parse_input(&serde_json::json!([a, b]).to_string())
+            .unwrap_err()
+            .contains("two block hashes"));
+    }
+
+    #[test]
+    fn duplicates_tolerate_provider_differences() {
+        let a = raw_log(10, 1, "TOPIC_SET", uuid_n(1), uuid_n(1), uuid_n(9));
+        let mut b = a.clone();
+        b["transactionHash"] = a["transactionHash"]
+            .as_str()
+            .unwrap()
+            .to_uppercase()
+            .replace("0X", "0x")
+            .into();
+        b.as_object_mut().unwrap().remove("blockTimestamp");
+        let p = parse(serde_json::json!([b, a]));
+        assert_eq!(p.logs.len(), 1);
+        assert_eq!(p.stats.duplicates, 1);
+        assert_eq!(
+            p.logs[0].timestamp,
+            Some(0x6a6a4667),
+            "timestamp filled from the twin"
+        );
+    }
+
+    fn argv(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn args_are_strict() {
+        let a = parse_args(&argv("--logs l.json")).unwrap();
+        assert!(!a.apply);
+        assert_eq!(
+            (a.max_age_blocks, a.max_age_secs),
+            (DEFAULT_MAX_AGE_BLOCKS, DEFAULT_MAX_AGE_SECS)
+        );
+        let a = parse_args(&argv(
+            "--logs l.json --apply --rollback-out r.sql --overwrite-stale",
+        ))
+        .unwrap();
+        assert!(a.apply && a.overwrite_stale && !a.include_unexplained);
+        // A missing value never swallows, or is read as, a flag.
+        assert!(parse_args(&argv(
+            "--logs l.json --plan-out --apply --rollback-out r.sql"
+        ))
+        .is_err());
+        assert!(parse_args(&argv(
+            "--logs l.json --plan-out --overwrite-stale --apply --rollback-out r.sql"
+        ))
+        .is_err());
+        assert!(parse_args(&argv("--logs")).is_err());
+        assert!(parse_args(&argv("--logs a --logs b"))
+            .unwrap_err()
+            .contains("twice"));
+        assert!(parse_args(&argv("--logs a --frobnicate")).is_err());
+        assert!(parse_args(&argv("--plan-out p"))
+            .unwrap_err()
+            .contains("--logs"));
+        // Apply-only flags without --apply, and apply without a rollback path.
+        assert!(parse_args(&argv("--logs a --overwrite-stale")).is_err());
+        assert!(parse_args(&argv("--logs a --include-unexplained")).is_err());
+        assert!(parse_args(&argv("--logs a --apply"))
+            .unwrap_err()
+            .contains("rollback"));
+        assert!(parse_args(&argv("--logs a --apply --rollback-out r --db-state s")).is_err());
+        assert!(parse_args(&argv("--logs a --max-age-blocks x")).is_err());
     }
 
     #[test]
@@ -1301,15 +1755,31 @@ mod tests {
     }
 
     #[test]
-    fn zero_topic_is_skipped_for_target_but_kept_for_live() {
+    fn zero_topic_folds_like_live_and_is_never_written() {
+        // A later zero set replaces T on chain, as it does live: never re-write T.
         let p = plan_one(vec![
             raw_log(10, 0, "TOPIC_DECLARED", uuid_n(1), uuid_n(1), uuid_n(9)),
             raw_log(11, 0, "TOPIC_SET", uuid_n(1), uuid_n(1), Uuid::nil()),
         ]);
-        assert_eq!(p.target.as_ref().unwrap().topic, uuid_n(9));
-        assert_eq!(p.live_v2, Some(Uuid::nil()));
-        // Live wrote the nil id; the later V1 set is the real topic: stale.
-        assert_eq!(classify(&p, Some(&db(Some(Uuid::nil())))), Class::Stale);
+        assert_eq!(p.target.as_ref().unwrap().topic, Uuid::nil());
+        assert_eq!(
+            classify(&p, Some(&db(Some(Uuid::nil())))),
+            Class::AlreadySet
+        );
+        assert_eq!(classify(&p, Some(&db(None))), Class::FinalUnset);
+        assert_eq!(classify(&p, Some(&db(Some(uuid_n(9))))), Class::FinalUnset);
+        // Same for V1 zeros that live never saw.
+        let p = plan_one(vec![
+            raw_log(10, 0, "TOPIC_DECLARED", uuid_n(1), uuid_n(1), uuid_n(9)),
+            raw_log(11, 0, "TOPIC_DECLARED", uuid_n(1), uuid_n(1), Uuid::nil()),
+        ]);
+        assert_eq!(classify(&p, Some(&db(None))), Class::FinalUnset);
+        // A zero unset (the migration-era pattern on testnet) clears nothing.
+        let p = plan_one(vec![
+            raw_log(10, 0, "TOPIC_DECLARED", uuid_n(1), uuid_n(1), uuid_n(9)),
+            raw_log(11, 0, "TOPIC_UNSET", uuid_n(1), uuid_n(1), Uuid::nil()),
+        ]);
+        assert_eq!(classify(&p, Some(&db(None))), Class::Apply);
     }
 
     #[test]
@@ -1381,7 +1851,31 @@ mod tests {
             classify(&v2_then_v1, Some(&db(Some(uuid_n(9))))),
             Class::AlreadySet
         );
-        assert_eq!(classify(&v2_then_v1, Some(&db(None))), Class::Apply);
+        // NULL although V2 alone gives a topic: not V1's fault, so opt-in.
+        assert_eq!(
+            classify(&v2_then_v1, Some(&db(None))),
+            Class::UnexplainedNull
+        );
+        let v2_only = plan_one(vec![raw_log(
+            10,
+            0,
+            "TOPIC_SET",
+            uuid_n(1),
+            uuid_n(1),
+            uuid_n(5),
+        )]);
+        assert_eq!(classify(&v2_only, Some(&db(None))), Class::UnexplainedNull);
+        assert_eq!(
+            classify(&v2_only, Some(&db(Some(uuid_n(5))))),
+            Class::AlreadySet
+        );
+        // V2 set then V2 unset, then V1 set: V2 alone leaves nothing, so V1 explains the NULL.
+        let v2_cleared = plan_one(vec![
+            raw_log(10, 0, "TOPIC_SET", uuid_n(1), uuid_n(1), uuid_n(5)),
+            raw_log(11, 0, "TOPIC_UNSET", uuid_n(1), uuid_n(1), uuid_n(5)),
+            raw_log(20, 0, "TOPIC_DECLARED", uuid_n(1), uuid_n(1), uuid_n(9)),
+        ]);
+        assert_eq!(classify(&v2_cleared, Some(&db(None))), Class::Apply);
 
         // V1 set, later V2 set: live already matches the chain.
         let v1_then_v2 = plan_one(vec![
@@ -1441,9 +1935,20 @@ mod tests {
         assert!(
             rollback_space_sql(&stale).contains(&format!("SET topic_id = '{}' WHERE", uuid_n(5)))
         );
-        let del = rollback_entity_sql(uuid_n(9));
-        assert!(del.starts_with(&format!("DELETE FROM entities WHERE id = '{}'", uuid_n(9))));
-        assert!(del.contains("NOT EXISTS (SELECT 1 FROM spaces"));
+        let del = rollback_entity_sql(uuid_n(9), 42);
+        assert!(del.starts_with(&format!(
+            "DELETE FROM entities e WHERE e.id = '{}'",
+            uuid_n(9)
+        )));
+        for guard in [
+            "e.created_at_block = '42' AND e.updated_at_block = '42'",
+            "FROM spaces WHERE topic_id = e.id",
+            "FROM subspace_topics WHERE topic_id = e.id",
+            "FROM \"values\" WHERE entity_id = e.id",
+            "FROM relations WHERE entity_id = e.id OR from_entity_id = e.id OR to_entity_id = e.id",
+        ] {
+            assert!(del.contains(guard), "missing {guard}: {del}");
+        }
     }
 
     #[test]
@@ -1496,6 +2001,10 @@ mod tests {
             "CREATE TABLE entities (id uuid PRIMARY KEY, created_at text NOT NULL, created_at_block text NOT NULL, updated_at text NOT NULL, updated_at_block text NOT NULL)".into(),
             "CREATE TABLE spaces (id uuid PRIMARY KEY, type \"spaceTypes\" NOT NULL, address text NOT NULL, topic_id uuid REFERENCES entities(id))".into(),
             "CREATE TABLE edit_versions (edit_id uuid PRIMARY KEY, block_number bigint NOT NULL)".into(),
+            // The tables the rollback's entity guard reads (no FKs, as in prod since 0014).
+            "CREATE TABLE subspace_topics (space_id uuid NOT NULL, topic_id uuid NOT NULL)".into(),
+            "CREATE TABLE \"values\" (id uuid PRIMARY KEY, entity_id uuid NOT NULL)".into(),
+            "CREATE TABLE relations (id uuid PRIMARY KEY, entity_id uuid NOT NULL, from_entity_id uuid NOT NULL, to_entity_id uuid NOT NULL)".into(),
         ] {
             sqlx::query(sqlx::AssertSqlSafe(stmt)).execute(&pool).await.unwrap();
         }
@@ -1664,7 +2173,7 @@ mod tests {
             "{}{}{}",
             rollback_space_sql(&w(s_apply, None)),
             rollback_space_sql(&w(s_stale, Some(t_old))),
-            rollback_entity_sql(t_new)
+            rollback_entity_sql(t_new, 20)
         );
         for stmt in rb.lines() {
             sqlx::query(sqlx::AssertSqlSafe(stmt.to_string()))
@@ -1680,6 +2189,64 @@ mod tests {
             Some(t_live),
             "rollback touched a live write"
         );
+
+        // The entity DELETE leaves an entity alone once anything uses it, or
+        // once live has upserted it.
+        let run = |sql: String| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        };
+        let used = [
+            (
+                uuid_n(20),
+                format!(
+                    "INSERT INTO \"values\" VALUES ('{}', '{}')",
+                    uuid_n(30),
+                    uuid_n(20)
+                ),
+            ),
+            // Used only as a relation's from-entity.
+            (
+                uuid_n(21),
+                format!(
+                    "INSERT INTO relations VALUES ('{}', '{o}', '{}', '{o}')",
+                    uuid_n(31),
+                    uuid_n(21),
+                    o = uuid_n(99)
+                ),
+            ),
+            (
+                uuid_n(22),
+                format!(
+                    "INSERT INTO subspace_topics VALUES ('{}', '{}')",
+                    uuid_n(32),
+                    uuid_n(22)
+                ),
+            ),
+            (
+                uuid_n(23),
+                format!(
+                    "UPDATE entities SET updated_at_block = '21' WHERE id = '{}'",
+                    uuid_n(23)
+                ),
+            ),
+        ];
+        for (e, _) in &used {
+            run(format!(
+                "INSERT INTO entities VALUES ('{e}', '7', '20', '7', '20')"
+            ))
+            .await;
+        }
+        for (e, sql) in used {
+            run(sql).await;
+            run(rollback_entity_sql(e, 20)).await;
+            assert!(entity_exists(e).await, "rollback deleted in-use entity {e}");
+        }
 
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&pool)
