@@ -80,7 +80,7 @@
 //! value (NULL for an `apply` row), matches nothing and **does not wait**. So a
 //! removal live processes between the late scan and COMMIT would be lost; the
 //! late scan shrinks that window to milliseconds and the post-commit scan makes
-//! it loud. The other exposure is the RPC lagging behind hermes' substreams (a
+//! it loud, provided the RPC has caught up within its few seconds' wait. The other exposure is the RPC lagging behind hermes' substreams (a
 //! topic action live has applied that the RPC does not serve yet). Both need a
 //! topic action on a target space in those seconds; pausing kg-indexer during
 //! the apply removes both.
@@ -697,8 +697,8 @@ const ROLLBACK_HEADER: &str = "\
 -- it, the more you should check the chain first.
 -- Space restores come first; the entity DELETEs follow (two spaces can share a
 -- topic). A DELETE matches nothing once the entity is in use.
--- Afterwards: run `search-admin reconcile-space-topics --apply --clear` for
--- these spaces. geo-db has no delete path for space topics, so it keeps the
+-- Afterwards, for these spaces: `search-admin reconcile-space-topics --apply
+-- --clear`, restart search-indexer, then `reconcile-space-topics --apply --force`. geo-db has no delete path for space topics, so it keeps the
 -- backfilled topic until the chain changes it.
 ";
 
@@ -1502,6 +1502,8 @@ enum ApplyError {
     Refused(Vec<String>),
     /// Anything else; also nothing written (the transaction rolled back).
     Failed(String),
+    /// COMMIT returned an error: it may or may not have landed.
+    Uncertain(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1551,9 +1553,10 @@ fn persist(path: &str, sql: &str) -> Result<(), String> {
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
-    fs::File::open(dir)
-        .and_then(|d| d.sync_all())
-        .map_err(|e| format!("fsync {}: {e}", dir.display()))
+    fs::File::open(dir).and_then(|d| d.sync_all()).map_err(|e| {
+        let _ = fs::remove_file(path);
+        format!("fsync {}: {e}", dir.display())
+    })
 }
 
 /// The apply: one transaction holding the target rows' locks while it
@@ -1727,11 +1730,15 @@ async fn apply_locked(
     persist(rollback_path, &rollback_sql(&writes, &created)).map_err(failed)?;
     if let Err(e) = tx.commit().await {
         // The server may have committed before the connection failed.
-        let kept = format!("{rollback_path}.uncertain");
-        let _ = fs::rename(rollback_path, &kept);
-        return Err(failed(format!(
-            "COMMIT outcome unknown ({e}). The rollback SQL is kept at {kept}; \
-             dry-run now: written spaces show as already_set"
+        let renamed = format!("{rollback_path}.uncertain");
+        let kept = match fs::rename(rollback_path, &renamed) {
+            Ok(()) => renamed,
+            Err(_) => rollback_path.to_string(),
+        };
+        return Err(ApplyError::Uncertain(format!(
+            "COMMIT returned an error ({e}); the writes may or may not have landed. The rollback SQL \
+             is kept at {kept}. No post-commit scan ran: dry-run now (written spaces show as \
+             already_set, a lost removal as final_unset_db_set)"
         )));
     }
     println!(
@@ -2024,11 +2031,16 @@ async fn run_apply(args: &Args, rpc: &dyn Rpc) -> Result<(), IndexerError> {
                  scanned to block {} ({} logs after the plan); rollback SQL in {rollback_path}",
                 a.filled, a.overwritten, a.entities_created, a.scanned_to, a.gap_logs
             );
+            println!(
+                "next: search-admin reconcile-space-topics for these spaces (apply, restart search-indexer, \
+                 apply --force), then the geodb space-topics backfill Job"
+            );
             if !a.after_commit.is_empty() {
                 println!(
-                    "\nCHECK THESE: topic logs landed on written spaces around the commit. Live may have \
-                     skipped a removal (its clear does not wait for our lock). Dry-run now: a lost removal \
-                     shows as final_unset_db_set; undo it with the line given."
+                    "\nCHECK THESE (the apply is committed): the post-commit scan found the following. A topic \
+                     log on a written space may mean live skipped a removal (its clear does not wait for our \
+                     lock). Dry-run now: a lost removal shows as final_unset_db_set; undo it with the line \
+                     given. A scan failure has no undo line: dry-run to check instead."
                 );
                 for l in &a.after_commit {
                     println!("  {l}");
@@ -2038,9 +2050,6 @@ async fn run_apply(args: &Args, rpc: &dyn Rpc) -> Result<(), IndexerError> {
                     a.after_commit.len()
                 )));
             }
-            println!(
-                "next: search-admin reconcile-space-topics for these spaces, then the geodb space-topics backfill Job"
-            );
             Ok(())
         }
         Err(ApplyError::Refused(diff)) => {
@@ -2054,6 +2063,7 @@ async fn run_apply(args: &Args, rpc: &dyn Rpc) -> Result<(), IndexerError> {
         Err(ApplyError::Failed(e)) => {
             Err(config_err(format!("apply failed, nothing written: {e}")))
         }
+        Err(ApplyError::Uncertain(e)) => Err(config_err(e)),
     }
 }
 
