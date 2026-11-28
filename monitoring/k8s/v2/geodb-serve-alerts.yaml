@@ -55,6 +55,10 @@
 #   GeoDbLexicalTypeaheadShareRefusalsHigh
 #                             geodb_requests_refused_by_code_total{op="lexical_search", code="ResourceExhausted"}
 #                             above 60 in 15m (4/min) for 15m (every_typeahead_share or pool-busy overload)
+#   GeoDbResourceExhaustedByReason
+#                             geodb_requests_refused_by_reason_total rose in the last 15m for an otherwise
+#                             unalerted ResourceExhausted reason (owner_room, frame_or_outbox_bound,
+#                             claim_queue_expiry, no_figures; geo-db ca1173027e)
 #
 #   Pod health (kube-state-metrics; no serve metric needed, so these work while serve is down):
 #   GeoDbServeNotReady        sts/geodb wants replicas > 0 but fewer are Ready, for 20m. Silent by
@@ -630,6 +634,31 @@ spec:
               typeahead share caps (half the worker pool already running every-Space typeahead) from general
               worker-pool or claim-region saturation (geodb_workers_busy_max, geodb_worker_queue_depth_max,
               geodb_claims_refused_total).
+
+        - alert: GeoDbResourceExhaustedByReason
+          # Covers the four ResourceExhausted causes in geodb_requests_refused_by_reason_total (geo-db
+          # ca1173027e) that do not already have a dedicated alert: owner_room, frame_or_outbox_bound,
+          # claim_queue_expiry, and no_figures. claim_short (GeoDbClaimsShort), claim_ceiling
+          # (GeoDbAdmissionCeiling), and claim_over_clamp (GeoDbAdmissionClaimOverClamp) are already
+          # alerted separately; every_typeahead_share has a non-zero normal baseline on testnet; and
+          # scan_limit_exceeded is wire error 113 (client scan bound), not ResourceExhausted. Every row
+          # prints from 0 on first scrape, so increase() has an earlier sample and stays silent on pins
+          # without this series.
+          expr: |
+            sum by (reason) (increase(geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason=~"owner_room|frame_or_outbox_bound|claim_queue_expiry|no_figures"}[15m])) > 0
+          labels:
+            severity: warning
+            service: geodb
+            namespace: gaia
+          annotations:
+            summary: geo-db refused a request with ResourceExhausted ({{ $labels.reason }}) in the last 15m
+            description: >-
+              geodb_requests_refused_by_reason_total{reason="{{ $labels.reason }}"} rose in the last 15m.
+              owner_room is a commit refused for its owner's room; frame_or_outbox_bound is a frame,
+              outbox, or authors-list bound; claim_queue_expiry is a read whose turn in the query
+              region's FIFO timed out at claim_timeout_ns; no_figures is any other ResourceExhausted
+              without figures (e.g. no thread for the deadline). Inspect serve logs and capacity metrics
+              for the named reason.
 
     # Pod health from kube-state-metrics. serve's own series vanish when the pod is down, so every other rule here goes
     # quiet exactly when this matters. sts/geodb is scaled to 0 on purpose for a migrate window; a spec of 0 replicas

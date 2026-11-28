@@ -1,7 +1,8 @@
 # Grafana dashboard for the geo-db serve's Plan 10.35 U5 counters: geodb_store_fold_refused_total,
 # geodb_aura_sync_wait_ns_total and geodb_store_aura_warm_jobs_total, plus a post-roll watch row (geodb_store_fenced,
-# sts/geodb ready replicas and serve restarts from kube-state-metrics, geodb_wire_refused_total by reason; geodb/RUNBOOK.md 8e).
-# Alerts: ./geodb-serve-alerts.yaml (GeoDbStoreFoldRefused, GeoDbStoreFenced, GeoDbWireRevisionRefused).
+# sts/geodb ready replicas and serve restarts from kube-state-metrics, geodb_wire_refused_total by reason; geodb/RUNBOOK.md 8e),
+# and a serve-open br_* span breakdown plus ResourceExhausted refusals by reason row.
+# Alerts: ./geodb-serve-alerts.yaml (GeoDbStoreFoldRefused, GeoDbStoreFenced, GeoDbWireRevisionRefused, GeoDbResourceExhaustedByReason).
 # Loaded by the Grafana sidecar via the grafana_dashboard label. Checked by tests/dashboard-check.sh (run.sh).
 #   kubectl apply -f monitoring/k8s/v2/geodb-serve-dashboard.yaml
 apiVersion: v1
@@ -718,6 +719,127 @@ data:
             "legend": {
               "displayMode": "list",
               "placement": "bottom"
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "row",
+          "title": "Serve open spans and refusals by reason",
+          "id": 15,
+          "gridPos": {
+            "h": 1,
+            "w": 24,
+            "x": 0,
+            "y": 39
+          },
+          "collapsed": false,
+          "panels": []
+        },
+        {
+          "type": "timeseries",
+          "title": "Serve open before_recovery spans (br_*)",
+          "description": "geodb_start_phase_seconds for the twelve br_* step spans that partition before_recovery (br_watch, br_node_prep, br_runtime_pre, br_store_pre, br_store_post, br_store_other, br_runtime_post, br_authority, br_derived, br_work, br_roles, br_other). Set once at serve open; stacked sum equals before_recovery.",
+          "id": 16,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 40
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "max by (phase) (geodb_start_phase_seconds{namespace=\"gaia\", job=\"geodb\", phase=~\"br_watch|br_node_prep|br_runtime_pre|br_store_pre|br_store_post|br_store_other|br_runtime_post|br_authority|br_derived|br_work|br_roles|br_other\"})",
+              "refId": "A",
+              "legendFormat": "{{phase}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 30,
+                "showPoints": "never",
+                "stacking": {
+                  "mode": "normal",
+                  "group": "A"
+                }
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "lastNotNull",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Request refusals by reason",
+          "description": "Increase of geodb_requests_refused_by_reason_total per interval, by reason (scan_limit_exceeded, every_typeahead_share, claim_short, claim_over_clamp, claim_ceiling, owner_room, frame_or_outbox_bound, claim_queue_expiry, no_figures). Alert: GeoDbResourceExhaustedByReason.",
+          "id": 17,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 40
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum by (reason) (increase(geodb_requests_refused_by_reason_total{namespace=\"gaia\", job=\"geodb\"}[$__rate_interval]))",
+              "refId": "A",
+              "legendFormat": "{{reason}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "drawStyle": "bars",
+                "lineWidth": 1,
+                "fillOpacity": 40,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "sum",
+                "max"
+              ]
             },
             "tooltip": {
               "mode": "multi"
