@@ -290,11 +290,6 @@ spec:
             # below is read. Turn on in two steps (geodb/RUNBOOK.md): "shadow", then "on".
             - name: GEODB_ENTITY_CARDS
               value: "shadow"
-            # Long-lived geodb-client pipe workers per pod (code default 4, max 64). Shadow reads were
-            # timing out on the api side while queued for one of the 4 workers (geo-db answers in ~1 ms at
-            # p50); each worker is ~2 MB RSS and one serve connection.
-            - name: GEODB_POOL_SIZE
-              value: "16"
             # GraphQL gateway. "on" sends /graphql through the field classifier; every field
             # below stays in shadow, so responses still come from Postgres and a sample
             # (GRAPHQL_GATEWAY_SHADOW_SAMPLE, default 1%) is compared against geo-db.
