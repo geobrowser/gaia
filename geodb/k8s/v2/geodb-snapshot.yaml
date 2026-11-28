@@ -76,7 +76,7 @@ spec:
         app: geodb-snapshot
     spec:
       backoffLimit: 0 # a failed run is read from its logs; the next day's run is the retry
-      activeDeadlineSeconds: 1500 # the script's own waits total at most 2 x 600 s
+      activeDeadlineSeconds: 2400 # waits: 2 x READY_TIMEOUT (600 s) plus up to 120 s per prune-first pair
       ttlSecondsAfterFinished: 604800 # a failed Job stays a week so kube_job_failed keeps firing until looked at
       template:
         metadata:
@@ -354,7 +354,7 @@ spec:
         app: geodb-snapshot
     spec:
       backoffLimit: 0 # a failed run is read from its logs; the next run, 4 h later, is the retry
-      activeDeadlineSeconds: 1500 # the script's own waits total at most 2 x 600 s
+      activeDeadlineSeconds: 2400 # waits: 2 x READY_TIMEOUT (600 s) plus up to 120 s per prune-first pair
       ttlSecondsAfterFinished: 604800 # a failed Job stays a week so kube_job_failed keeps firing until looked at
       template:
         metadata:
