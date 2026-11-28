@@ -50,6 +50,7 @@ GEODB_MEMBERSHIP_COMPARE_INTERVAL_MS  tuning knob (interval, sample, cap, timeou
 GEODB_OUTBOX_MIRROR_BACKLOG_EXPIRE_ATTEMPTS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_OUTBOX_MIRROR_BACKLOG_EXPIRE_SECS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_OUTBOX_MIRROR_BACKLOG_MAX  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
+GEODB_POOL_SIZE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_PRIVATE_READERS_SHADOW_INTERVAL_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_PROFILE_SHADOW_MAX_IN_FLIGHT  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_PROFILE_SHADOW_MAX_PER_RESPONSE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
