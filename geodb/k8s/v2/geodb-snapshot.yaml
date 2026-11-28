@@ -9,6 +9,14 @@
 # Retention: the newest KEEP pairs carrying the labels below. Snapshots without them (the hand-made pretimes-*,
 # posttimes-*, premigrate-* ...) are never selected, so never deleted.
 #
+# Prune first, then create. DigitalOcean caps a volume at 25 snapshots (SNAPSHOT_CAP), and that count includes
+# snapshots with no VolumeSnapshot object, which the script cannot see. A refused create never becomes readyToUse, and
+# retention used to run only after a fully good run, so once the volume was full nothing ever freed a slot. Now, before
+# creating, a run deletes the oldest pair(s) of its OWN kind (same labels as retention) while either PVC counts CAP-1 or
+# more k8s snapshots, never leaving fewer than KEEP-1 pairs of the kind. While waiting it also reads
+# .status.error on the VolumeSnapshot and fails at once with the message (logged as "CAP HIT" when it names a limit or
+# quota) instead of burning READY_TIMEOUT.
+#
 # Shipped with deploy-v2 service geodb-feeder (it is listed with geodb-feeder.yaml). Applying this file creates the
 # CronJob; nothing runs until its first schedule, or until:
 #   kubectl -n gaia create job --from=cronjob/geodb-snapshot geodb-snapshot-first
@@ -68,7 +76,7 @@ spec:
         app: geodb-snapshot
     spec:
       backoffLimit: 0 # a failed run is read from its logs; the next day's run is the retry
-      activeDeadlineSeconds: 1500 # the script's own waits total at most 2 x 600 s
+      activeDeadlineSeconds: 2400 # waits: 2 x READY_TIMEOUT (600 s) plus up to 120 s per prune-first pair
       ttlSecondsAfterFinished: 604800 # a failed Job stays a week so kube_job_failed keeps firing until looked at
       template:
         metadata:
@@ -132,8 +140,32 @@ spec:
                       persistentVolumeClaimName: $1
                   YAML
                   }
-                  ready() { # <pvc>: block until readyToUse, or fail
-                    kubectl wait "volumesnapshot/${NAME_PREFIX}-${STAMP}-$1" --for=jsonpath='{.status.readyToUse}'=true --timeout="${READY_TIMEOUT}"
+                  ready() { # <pvc>: poll until readyToUse; fail at once on .status.error, or at READY_TIMEOUT
+                    local name="${NAME_PREFIX}-${STAMP}-$1" limit="${READY_TIMEOUT%s}" poll="${READY_POLL:-5}" waited=0
+                    local out rdy err low
+                    [ "${poll}" -ge 1 ] 2>/dev/null || poll=1
+                    while :; do
+                      out="$(kubectl get volumesnapshot "${name}" -o jsonpath='{.status.readyToUse}{"|"}{.status.error.message}' 2>/dev/null)" || out=""
+                      rdy="${out%%|*}"
+                      err="${out#*|}"
+                      [ "${rdy}" = true ] && return 0
+                      if [ -n "${err}" ] && [ "${err}" != "${out}" ]; then
+                        low="$(printf '%s' "${err}" | tr '[:upper:]' '[:lower:]')"
+                        case "${low}" in
+                          *limit*|*quota*)
+                            echo "ERROR: CAP HIT creating ${name}: ${err} (DigitalOcean refused the snapshot; look for DO-only snapshots on the volume that have no VolumeSnapshot object)" >&2 ;;
+                          *)
+                            echo "ERROR: snapshot ${name} refused: ${err}" >&2 ;;
+                        esac
+                        return 1
+                      fi
+                      if [ "${waited}" -ge "${limit}" ]; then
+                        echo "ERROR: ${name} not readyToUse after ${READY_TIMEOUT}" >&2
+                        return 1
+                      fi
+                      sleep "${poll}"
+                      waited=$((waited + poll))
+                    done
                   }
 
                   STATE_CREATED=0
@@ -164,12 +196,12 @@ spec:
                   done
 
                   # 0. Pre-create per-PVC VolumeSnapshot count diagnostic vs DigitalOcean's per-volume cap.
-                  all_snaps="$(kubectl get volumesnapshot -o jsonpath='{range .items[*]}{.spec.source.persistentVolumeClaimName}{"|"}{.metadata.name}{"|"}{.metadata.labels.app}{"|"}{.metadata.labels.snapshot-kind}{"\n"}{end}')"
+                  all_snaps="$(kubectl get volumesnapshot -o jsonpath='{range .items[*]}{.spec.source.persistentVolumeClaimName}{"|"}{.metadata.name}{"|"}{.metadata.labels.app}{"|"}{.metadata.labels.snapshot-kind}{"|"}{.metadata.labels.snapshot-stamp}{"\n"}{end}')"
 
                   count_pvc_snaps() { # <pvc>: logs per-PVC count + manual snapshot names to stderr, prints total to stdout
                     local pvc="$1" total=0 sched=0 manual=0 manual_list=""
                     local row_pvc row_name row_app row_kind
-                    while IFS='|' read -r row_pvc row_name row_app row_kind; do
+                    while IFS='|' read -r row_pvc row_name row_app row_kind _; do
                       [ -z "${row_pvc}" ] && continue
                       [ "${row_pvc}" = "${pvc}" ] || continue
                       total=$((total + 1))
@@ -193,6 +225,41 @@ spec:
 
                   STATE_COUNT="$(count_pvc_snaps "${STATE_PVC}")"
                   DATA_COUNT="$(count_pvc_snaps "${DATA_PVC}")"
+
+                  # 0b. Prune first. DigitalOcean refuses the CAP+1th snapshot of a volume, and a refused create never
+                  #     becomes ready, so a retention that only runs after a good run can never free a slot. Before
+                  #     creating, while either PVC sits at CAP-1 or more, delete the oldest stamp of THIS kind (same
+                  #     labels as retention, both PVCs of the pair), until both are below CAP-1. Never fewer than
+                  #     KEEP-1 stamps of the kind remain. Unlabelled and manual snapshots are never selected.
+                  prune_first() {
+                    local floor=$((${KEEP:-7} - 1)) target=$((CAP - 1)) s n dec_state dec_data
+                    local kind_rows kind_stamps nstamps
+                    [ "${floor}" -ge 0 ] || floor=0
+                    { [ "${STATE_COUNT}" -ge "${target}" ] || [ "${DATA_COUNT}" -ge "${target}" ]; } || return 0
+                    kind_rows="$(printf '%s\n' "${all_snaps}" | awk -F'|' -v k="${SNAPSHOT_KIND}" '$3 == "geodb-snapshot" && $4 == k && $5 != ""')"
+                    kind_stamps="$(printf '%s\n' "${kind_rows}" | awk -F'|' 'NF {print $5}' | sort -u)"
+                    nstamps="$(printf '%s\n' "${kind_stamps}" | grep -c . || true)"
+                    echo "prune-first: state=${STATE_COUNT} data=${DATA_COUNT} at/over CAP-1 (${target}); ${nstamps} ${SNAPSHOT_KIND} stamps, keeping at least ${floor}" >&2
+                    while IFS= read -r s; do
+                      [ -z "${s}" ] && continue
+                      [ "${nstamps}" -gt "${floor}" ] || break
+                      { [ "${STATE_COUNT}" -ge "${target}" ] || [ "${DATA_COUNT}" -ge "${target}" ]; } || break
+                      dec_state="$(printf '%s\n' "${kind_rows}" | awk -F'|' -v s="${s}" -v p="${STATE_PVC}" '$1 == p && $5 == s' | grep -c . || true)"
+                      dec_data="$(printf '%s\n' "${kind_rows}" | awk -F'|' -v s="${s}" -v p="${DATA_PVC}" '$1 == p && $5 == s' | grep -c . || true)"
+                      echo "prune-first: deleting oldest ${SNAPSHOT_KIND} pair ${s} (${STATE_PVC}: ${dec_state}, ${DATA_PVC}: ${dec_data})" >&2
+                      kubectl delete volumesnapshot -l "${SEL},snapshot-stamp=${s}" --wait=false >&2
+                      kubectl wait --for=delete volumesnapshot -l "${SEL},snapshot-stamp=${s}" --timeout=120s >&2 || echo "prune-first: pair ${s} still terminating after 120s; continuing" >&2
+                      STATE_COUNT=$((STATE_COUNT - dec_state))
+                      DATA_COUNT=$((DATA_COUNT - dec_data))
+                      nstamps=$((nstamps - 1))
+                    done <<< "${kind_stamps}"
+                    n="$(printf '%s\n' "${kind_stamps}" | grep -c . || true)"
+                    echo "prune-first: done; pruned $((n - nstamps)) pair(s); state=${STATE_COUNT} data=${DATA_COUNT} (CAP ${CAP})" >&2
+                    if [ "${STATE_COUNT}" -ge "${target}" ] || [ "${DATA_COUNT}" -ge "${target}" ]; then
+                      echo "WARNING: still at/over CAP-1 after pruning every ${SNAPSHOT_KIND} pair above the KEEP-1 floor; the rest is manual, unlabelled or DO-only snapshots" >&2
+                    fi
+                  }
+                  prune_first
 
                   # 1. feeder state first, and wait for it, so its offsets are older than anything in the data snapshot.
                   #    A cap refusal or timeout on feeder-state must not prevent data-geodb-0 from taking its snapshot.
@@ -287,7 +354,7 @@ spec:
         app: geodb-snapshot
     spec:
       backoffLimit: 0 # a failed run is read from its logs; the next run, 4 h later, is the retry
-      activeDeadlineSeconds: 1500 # the script's own waits total at most 2 x 600 s
+      activeDeadlineSeconds: 2400 # waits: 2 x READY_TIMEOUT (600 s) plus up to 120 s per prune-first pair
       ttlSecondsAfterFinished: 604800 # a failed Job stays a week so kube_job_failed keeps firing until looked at
       template:
         metadata:
@@ -351,8 +418,32 @@ spec:
                       persistentVolumeClaimName: $1
                   YAML
                   }
-                  ready() { # <pvc>: block until readyToUse, or fail
-                    kubectl wait "volumesnapshot/${NAME_PREFIX}-${STAMP}-$1" --for=jsonpath='{.status.readyToUse}'=true --timeout="${READY_TIMEOUT}"
+                  ready() { # <pvc>: poll until readyToUse; fail at once on .status.error, or at READY_TIMEOUT
+                    local name="${NAME_PREFIX}-${STAMP}-$1" limit="${READY_TIMEOUT%s}" poll="${READY_POLL:-5}" waited=0
+                    local out rdy err low
+                    [ "${poll}" -ge 1 ] 2>/dev/null || poll=1
+                    while :; do
+                      out="$(kubectl get volumesnapshot "${name}" -o jsonpath='{.status.readyToUse}{"|"}{.status.error.message}' 2>/dev/null)" || out=""
+                      rdy="${out%%|*}"
+                      err="${out#*|}"
+                      [ "${rdy}" = true ] && return 0
+                      if [ -n "${err}" ] && [ "${err}" != "${out}" ]; then
+                        low="$(printf '%s' "${err}" | tr '[:upper:]' '[:lower:]')"
+                        case "${low}" in
+                          *limit*|*quota*)
+                            echo "ERROR: CAP HIT creating ${name}: ${err} (DigitalOcean refused the snapshot; look for DO-only snapshots on the volume that have no VolumeSnapshot object)" >&2 ;;
+                          *)
+                            echo "ERROR: snapshot ${name} refused: ${err}" >&2 ;;
+                        esac
+                        return 1
+                      fi
+                      if [ "${waited}" -ge "${limit}" ]; then
+                        echo "ERROR: ${name} not readyToUse after ${READY_TIMEOUT}" >&2
+                        return 1
+                      fi
+                      sleep "${poll}"
+                      waited=$((waited + poll))
+                    done
                   }
 
                   STATE_CREATED=0
@@ -383,12 +474,12 @@ spec:
                   done
 
                   # 0. Pre-create per-PVC VolumeSnapshot count diagnostic vs DigitalOcean's per-volume cap.
-                  all_snaps="$(kubectl get volumesnapshot -o jsonpath='{range .items[*]}{.spec.source.persistentVolumeClaimName}{"|"}{.metadata.name}{"|"}{.metadata.labels.app}{"|"}{.metadata.labels.snapshot-kind}{"\n"}{end}')"
+                  all_snaps="$(kubectl get volumesnapshot -o jsonpath='{range .items[*]}{.spec.source.persistentVolumeClaimName}{"|"}{.metadata.name}{"|"}{.metadata.labels.app}{"|"}{.metadata.labels.snapshot-kind}{"|"}{.metadata.labels.snapshot-stamp}{"\n"}{end}')"
 
                   count_pvc_snaps() { # <pvc>: logs per-PVC count + manual snapshot names to stderr, prints total to stdout
                     local pvc="$1" total=0 sched=0 manual=0 manual_list=""
                     local row_pvc row_name row_app row_kind
-                    while IFS='|' read -r row_pvc row_name row_app row_kind; do
+                    while IFS='|' read -r row_pvc row_name row_app row_kind _; do
                       [ -z "${row_pvc}" ] && continue
                       [ "${row_pvc}" = "${pvc}" ] || continue
                       total=$((total + 1))
@@ -412,6 +503,41 @@ spec:
 
                   STATE_COUNT="$(count_pvc_snaps "${STATE_PVC}")"
                   DATA_COUNT="$(count_pvc_snaps "${DATA_PVC}")"
+
+                  # 0b. Prune first. DigitalOcean refuses the CAP+1th snapshot of a volume, and a refused create never
+                  #     becomes ready, so a retention that only runs after a good run can never free a slot. Before
+                  #     creating, while either PVC sits at CAP-1 or more, delete the oldest stamp of THIS kind (same
+                  #     labels as retention, both PVCs of the pair), until both are below CAP-1. Never fewer than
+                  #     KEEP-1 stamps of the kind remain. Unlabelled and manual snapshots are never selected.
+                  prune_first() {
+                    local floor=$((${KEEP:-7} - 1)) target=$((CAP - 1)) s n dec_state dec_data
+                    local kind_rows kind_stamps nstamps
+                    [ "${floor}" -ge 0 ] || floor=0
+                    { [ "${STATE_COUNT}" -ge "${target}" ] || [ "${DATA_COUNT}" -ge "${target}" ]; } || return 0
+                    kind_rows="$(printf '%s\n' "${all_snaps}" | awk -F'|' -v k="${SNAPSHOT_KIND}" '$3 == "geodb-snapshot" && $4 == k && $5 != ""')"
+                    kind_stamps="$(printf '%s\n' "${kind_rows}" | awk -F'|' 'NF {print $5}' | sort -u)"
+                    nstamps="$(printf '%s\n' "${kind_stamps}" | grep -c . || true)"
+                    echo "prune-first: state=${STATE_COUNT} data=${DATA_COUNT} at/over CAP-1 (${target}); ${nstamps} ${SNAPSHOT_KIND} stamps, keeping at least ${floor}" >&2
+                    while IFS= read -r s; do
+                      [ -z "${s}" ] && continue
+                      [ "${nstamps}" -gt "${floor}" ] || break
+                      { [ "${STATE_COUNT}" -ge "${target}" ] || [ "${DATA_COUNT}" -ge "${target}" ]; } || break
+                      dec_state="$(printf '%s\n' "${kind_rows}" | awk -F'|' -v s="${s}" -v p="${STATE_PVC}" '$1 == p && $5 == s' | grep -c . || true)"
+                      dec_data="$(printf '%s\n' "${kind_rows}" | awk -F'|' -v s="${s}" -v p="${DATA_PVC}" '$1 == p && $5 == s' | grep -c . || true)"
+                      echo "prune-first: deleting oldest ${SNAPSHOT_KIND} pair ${s} (${STATE_PVC}: ${dec_state}, ${DATA_PVC}: ${dec_data})" >&2
+                      kubectl delete volumesnapshot -l "${SEL},snapshot-stamp=${s}" --wait=false >&2
+                      kubectl wait --for=delete volumesnapshot -l "${SEL},snapshot-stamp=${s}" --timeout=120s >&2 || echo "prune-first: pair ${s} still terminating after 120s; continuing" >&2
+                      STATE_COUNT=$((STATE_COUNT - dec_state))
+                      DATA_COUNT=$((DATA_COUNT - dec_data))
+                      nstamps=$((nstamps - 1))
+                    done <<< "${kind_stamps}"
+                    n="$(printf '%s\n' "${kind_stamps}" | grep -c . || true)"
+                    echo "prune-first: done; pruned $((n - nstamps)) pair(s); state=${STATE_COUNT} data=${DATA_COUNT} (CAP ${CAP})" >&2
+                    if [ "${STATE_COUNT}" -ge "${target}" ] || [ "${DATA_COUNT}" -ge "${target}" ]; then
+                      echo "WARNING: still at/over CAP-1 after pruning every ${SNAPSHOT_KIND} pair above the KEEP-1 floor; the rest is manual, unlabelled or DO-only snapshots" >&2
+                    fi
+                  }
+                  prune_first
 
                   # 1. feeder state first, and wait for it, so its offsets are older than anything in the data snapshot.
                   #    A cap refusal or timeout on feeder-state must not prevent data-geodb-0 from taking its snapshot.

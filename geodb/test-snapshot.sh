@@ -123,6 +123,25 @@ case "$cmd" in
       volumesnapshot)
         sel=""
         jsonpath=""
+        one=""
+        if [[ "${1:-}" != "" && "${1:-}" != -* ]]; then
+          one="$1"
+          shift
+        fi
+        if [[ -n "$one" ]]; then
+          # Single-object read used by ready(): readyToUse|error message.
+          if grep -Fxq "$one" "${STUB_STATE_DIR}/refused" 2>/dev/null; then
+            printf '|%s' "Failed to create snapshot: snapshot limit exceeded for volume (25)"
+          elif [[ "${STUB_STATE_ERROR:-}" != "" && "$one" == *-geodb-feeder-state ]]; then
+            printf '|%s' "$STUB_STATE_ERROR"
+          elif [[ "${STUB_STATE_WAIT_FAIL:-0}" == "1" && "$one" == *-geodb-feeder-state ]] ||
+            [[ "${STUB_DATA_WAIT_FAIL:-0}" == "1" && "$one" == *-data-geodb-0 ]]; then
+            printf '|'
+          else
+            printf 'true|'
+          fi
+          exit 0
+        fi
         while [[ $# -gt 0 ]]; do
           case "$1" in
             -l) sel="$2"; shift 2 ;;
@@ -159,7 +178,7 @@ case "$cmd" in
           [[ -n "$req_kind" && "$kind" != "$req_kind" ]] && continue
           [[ -n "$req_stamp" && "$stamp" != "$req_stamp" ]] && continue
           if [[ "$jsonpath" == *"persistentVolumeClaimName"* ]]; then
-            printf '%s|%s|%s|%s\n' "$pvc" "$name" "$app" "$kind"
+            printf '%s|%s|%s|%s|%s\n' "$pvc" "$name" "$app" "$kind" "$stamp"
           elif [[ "$jsonpath" == *"snapshot-stamp"* ]]; then
             printf '%s\n' "$stamp"
           else
@@ -181,21 +200,21 @@ case "$cmd" in
     kind="$(awk '/^    snapshot-kind:/ {print $2; exit}' <<<"$yaml" | tr -d '"')"
     stamp="$(awk '/^    snapshot-stamp:/ {print $2; exit}' <<<"$yaml" | tr -d '"')"
     pvc="$(awk '/^    persistentVolumeClaimName:/ {print $2; exit}' <<<"$yaml" | tr -d '"')"
+    # STUB_DO_CAP simulates DigitalOcean: the volume's snapshots are the k8s rows plus STUB_DO_ONLY snapshots with no
+    # object (feeder-state only). A create over the cap is accepted by k8s but never becomes ready; it carries an error.
+    have="$(grep -c "^${pvc}	" "$state_file" || true)"
+    if [[ "${STUB_DO_CAP:-0}" -gt 0 && "$pvc" == geodb-feeder-state ]]; then
+      have=$((have + ${STUB_DO_ONLY:-0}))
+    fi
+    if [[ "${STUB_DO_CAP:-0}" -gt 0 && "$have" -ge "$STUB_DO_CAP" ]]; then
+      printf '%s\n' "$name" >>"${STUB_STATE_DIR}/refused"
+    fi
     printf '%s\t%s\t%s\t%s\t%s\n' "$pvc" "$name" "$app" "$kind" "$stamp" >>"$state_file"
     printf 'volumesnapshot.snapshot.storage.k8s.io/%s created\n' "$name"
     ;;
   wait)
-    target="${1:-}"
-    name="${target#volumesnapshot/}"
-    if [[ "${STUB_STATE_WAIT_FAIL:-0}" == "1" && "$name" == *-geodb-feeder-state ]]; then
-      echo "error: timed out waiting for the condition on volumesnapshots/${name}" >&2
-      exit 1
-    fi
-    if [[ "${STUB_DATA_WAIT_FAIL:-0}" == "1" && "$name" == *-data-geodb-0 ]]; then
-      echo "error: timed out waiting for the condition on volumesnapshots/${name}" >&2
-      exit 1
-    fi
-    printf 'volumesnapshot.snapshot.storage.k8s.io/%s condition met\n' "$name"
+    # Only used by prune-first: --for=delete, and the stub deletes synchronously.
+    echo "volumesnapshot condition met"
     ;;
   delete)
     res="${1:-}"
@@ -273,7 +292,8 @@ run_case() {
     PATH="$tmp/bin:$PATH" \
     STUB_STATE_DIR="$state_dir" \
     NAMESPACE="gaia" \
-    READY_TIMEOUT="600s" \
+    READY_TIMEOUT="${TEST_READY_TIMEOUT:-2s}" \
+    READY_POLL=1 \
     SNAPSHOT_CAP="25" \
     "$@" \
     bash -eu "$script"
@@ -321,31 +341,37 @@ check "case2a exit non-zero" "$([[ $rc -ne 0 ]] && echo nonzero || echo zero)" "
 check_contains "case2a feeder count diag" "$out" "pvc=geodb-feeder-state total=24/25 scheduled=15 manual=9"
 check_contains "case2a feeder manual name" "$out" "pretimes-20261101-geodb-feeder-state"
 check_contains "case2a data count diag" "$out" "pvc=data-geodb-0 total=15/25 scheduled=15 manual=0"
-# Failed feeder snapshot was removed (still 24), clean data-geodb-0 snapshot was preserved (15 -> 16)
-check "case2a feeder count unchanged (failed snap removed)" "$(grep -c '^geodb-feeder-state	' "$c2a/snapshots.tsv")" "24"
-check "case2a data snapshot taken and preserved" "$(grep -c '^data-geodb-0	' "$c2a/snapshots.tsv")" "16"
+# Prune-first removed the oldest 4h pair (24 -> 23 feeder, 15 -> 14 data); the failed feeder snapshot was removed (still
+# 23), clean data-geodb-0 snapshot was preserved (14 -> 15)
+check_contains "case2a prune-first ran" "$out" "prune-first: deleting oldest scheduled-4h pair 20261101t091700z"
+check_contains "case2a feeder timeout logged" "$out" "not readyToUse after 2s"
+check "case2a feeder count (pruned 1, failed snap removed)" "$(grep -c '^geodb-feeder-state	' "$c2a/snapshots.tsv")" "23"
+check "case2a data snapshot taken and preserved" "$(grep -c '^data-geodb-0	' "$c2a/snapshots.tsv")" "15"
 check_not_contains "case2a retention skipped" "$out" "pruning pair"
 
-# --- Case 2b: geodb-feeder-state already at 25/25 cap -> fast-fails feeder, STILL takes data-geodb-0, exits non-zero ---
+# --- Case 2b: geodb-feeder-state at 25/25 and only KEEP-1 4h pairs to give -> nothing pruned, fast-fails feeder, STILL takes data-geodb-0, exits non-zero ---
 c2b="$tmp/case2b"
 mkdir -p "$c2b"
 : >"$c2b/snapshots.tsv"
 seed_sched "$c2b/snapshots.tsv" geodb-feeder-state sched scheduled 10
-seed_sched "$c2b/snapshots.tsv" geodb-feeder-state sched4h scheduled-4h 6
+seed_sched "$c2b/snapshots.tsv" geodb-feeder-state sched4h scheduled-4h 5
 for i in 1 2 3 4 5 6 7 8 9; do
   seed_manual "$c2b/snapshots.tsv" geodb-feeder-state "posttimes-2026110${i}-geodb-feeder-state"
 done
+seed_manual "$c2b/snapshots.tsv" geodb-feeder-state posttimes-20261110-geodb-feeder-state
 seed_sched "$c2b/snapshots.tsv" data-geodb-0 sched scheduled 9
-seed_sched "$c2b/snapshots.tsv" data-geodb-0 sched4h scheduled-4h 6
+seed_sched "$c2b/snapshots.tsv" data-geodb-0 sched4h scheduled-4h 5
 
 rc=0
 out="$(run_case "$fourh_script" "$c2b" KEEP=6 SNAPSHOT_KIND=scheduled-4h NAME_PREFIX=sched4h 2>&1)" || rc=$?
 check "case2b exit non-zero" "$([[ $rc -ne 0 ]] && echo nonzero || echo zero)" "nonzero"
-check_contains "case2b feeder cap diag" "$out" "pvc=geodb-feeder-state total=25/25 scheduled=16 manual=9"
+check_contains "case2b feeder cap diag" "$out" "pvc=geodb-feeder-state total=25/25 scheduled=15 manual=10"
 check_contains "case2b feeder manual name" "$out" "posttimes-20261109-geodb-feeder-state"
 check_contains "case2b feeder cap skip msg" "$out" "at/over cap (25/25)"
+check_contains "case2b floor warning" "$out" "WARNING: still at/over CAP-1"
+check_not_contains "case2b nothing pruned at the floor" "$out" "prune-first: deleting"
 check "case2b feeder count unchanged" "$(grep -c '^geodb-feeder-state	' "$c2b/snapshots.tsv")" "25"
-check "case2b data snapshot taken and preserved" "$(grep -c '^data-geodb-0	' "$c2b/snapshots.tsv")" "16"
+check "case2b data snapshot taken and preserved" "$(grep -c '^data-geodb-0	' "$c2b/snapshots.tsv")" "15"
 check_not_contains "case2b retention skipped" "$out" "pruning pair"
 
 # --- Case 3: data-geodb-0 at 25/25 cap -> prints exact per-PVC cap diagnostic, cleans unpaired feeder snap, exits non-zero ---
@@ -354,16 +380,17 @@ mkdir -p "$c3"
 : >"$c3/snapshots.tsv"
 seed_sched "$c3/snapshots.tsv" geodb-feeder-state sched scheduled 10
 seed_sched "$c3/snapshots.tsv" data-geodb-0 sched scheduled 10
-seed_sched "$c3/snapshots.tsv" data-geodb-0 sched4h scheduled-4h 6
+seed_sched "$c3/snapshots.tsv" data-geodb-0 sched4h scheduled-4h 5
 for i in 1 2 3 4 5 6 7 8 9; do
   seed_manual "$c3/snapshots.tsv" data-geodb-0 "premigrate-2026110${i}-data-geodb-0"
 done
+seed_manual "$c3/snapshots.tsv" data-geodb-0 premigrate-20261110-data-geodb-0
 
 rc=0
 out="$(run_case "$fourh_script" "$c3" KEEP=6 SNAPSHOT_KIND=scheduled-4h NAME_PREFIX=sched4h 2>&1)" || rc=$?
 check "case3 exit non-zero" "$([[ $rc -ne 0 ]] && echo nonzero || echo zero)" "nonzero"
 check_contains "case3 feeder count diag" "$out" "pvc=geodb-feeder-state total=10/25 scheduled=10 manual=0"
-check_contains "case3 data cap diag" "$out" "pvc=data-geodb-0 total=25/25 scheduled=16 manual=9"
+check_contains "case3 data cap diag" "$out" "pvc=data-geodb-0 total=25/25 scheduled=15 manual=10"
 check_contains "case3 data manual name" "$out" "premigrate-20261101-data-geodb-0"
 check_contains "case3 data cap skip msg" "$out" "at/over cap (25/25)"
 check "case3 data count unchanged" "$(grep -c '^data-geodb-0	' "$c3/snapshots.tsv")" "25"
@@ -383,6 +410,70 @@ check "case4 exit non-zero" "$([[ $rc -ne 0 ]] && echo nonzero || echo zero)" "n
 check "case4 feeder unpaired snap cleaned up" "$(grep -c '^geodb-feeder-state	' "$c4/snapshots.tsv")" "10"
 check "case4 failed data snap cleaned up" "$(grep -c '^data-geodb-0	' "$c4/snapshots.tsv")" "15"
 check_not_contains "case4 retention skipped" "$out" "pruning pair"
+
+# --- Case 5: the deadlock. Feeder-state has 24 k8s snapshots plus 1 DO-only (25 on the DO side). Without prune-first the
+#     create is refused; with it the oldest 4h pair goes first, the create fits, and manual/other-kind snapshots stay. ---
+c5="$tmp/case5"
+mkdir -p "$c5"
+: >"$c5/snapshots.tsv"
+seed_sched "$c5/snapshots.tsv" geodb-feeder-state sched4h scheduled-4h 7
+seed_sched "$c5/snapshots.tsv" geodb-feeder-state sched scheduled 8
+for i in 1 2 3 4 5 6 7 8 9; do
+  seed_manual "$c5/snapshots.tsv" geodb-feeder-state "premigrate-2026110${i}-geodb-feeder-state"
+done
+seed_sched "$c5/snapshots.tsv" data-geodb-0 sched4h scheduled-4h 7
+seed_sched "$c5/snapshots.tsv" data-geodb-0 sched scheduled 8
+
+rc=0
+out="$(run_case "$fourh_script" "$c5" KEEP=6 SNAPSHOT_KIND=scheduled-4h NAME_PREFIX=sched4h STUB_DO_CAP=25 STUB_DO_ONLY=1 2>&1)" || rc=$?
+check "case5 exit 0" "$rc" "0"
+check_contains "case5 prune-first deletes oldest 4h pair" "$out" "prune-first: deleting oldest scheduled-4h pair 20261101t091700z (geodb-feeder-state: 1, data-geodb-0: 1)"
+check_not_contains "case5 only one pair pruned first" "$out" "prune-first: deleting oldest scheduled-4h pair 20261102t091700z"
+check_contains "case5 ok pair" "$out" "OK: pair "
+check_not_contains "case5 no cap hit" "$out" "CAP HIT"
+check "case5 daily-kind snapshots untouched" "$(grep -c 'sched-2026' "$c5/snapshots.tsv")" "16"
+check "case5 manual snapshots untouched" "$(grep -c 'premigrate-' "$c5/snapshots.tsv")" "9"
+check "case5 oldest 4h pair gone" "$(grep -c 'sched4h-20261101t091700z' "$c5/snapshots.tsv" || true)" "0"
+check "case5 newest 4h stamps kept (KEEP 6 incl. the new pair)" "$(grep -c '^geodb-feeder-state	sched4h-' "$c5/snapshots.tsv")" "6"
+
+# --- Case 6: the create is refused (DO-only snapshots fill the volume and there is nothing left to prune). The run bails
+#     as soon as .status.error shows, long before READY_TIMEOUT, logs a cap hit, and removes the refused snapshot. ---
+c6="$tmp/case6"
+mkdir -p "$c6"
+: >"$c6/snapshots.tsv"
+seed_sched "$c6/snapshots.tsv" geodb-feeder-state sched4h scheduled-4h 5
+seed_sched "$c6/snapshots.tsv" geodb-feeder-state sched scheduled 9
+for i in 1 2 3 4 5 6 7 8 9; do
+  seed_manual "$c6/snapshots.tsv" geodb-feeder-state "premigrate-2026110${i}-geodb-feeder-state"
+done
+seed_sched "$c6/snapshots.tsv" data-geodb-0 sched4h scheduled-4h 5
+
+rc=0
+start=$SECONDS
+out="$(run_case "$fourh_script" "$c6" KEEP=6 SNAPSHOT_KIND=scheduled-4h NAME_PREFIX=sched4h TEST_READY_TIMEOUT=600s STUB_DO_CAP=25 STUB_DO_ONLY=2 2>&1)" || rc=$?
+elapsed=$((SECONDS - start))
+check "case6 exit non-zero" "$([[ $rc -ne 0 ]] && echo nonzero || echo zero)" "nonzero"
+check "case6 bailed fast, not after READY_TIMEOUT" "$([[ $elapsed -lt 30 ]] && echo fast || echo slow)" "fast"
+check_contains "case6 cap hit logged with the message" "$out" "CAP HIT creating sched4h-"
+check_contains "case6 error message logged" "$out" "snapshot limit exceeded for volume (25)"
+check_not_contains "case6 no timeout message" "$out" "not readyToUse after"
+check_contains "case6 data still attempted and kept" "$out" "preserved sched4h-"
+check "case6 refused feeder snapshot removed" "$(grep -c '^geodb-feeder-state	' "$c6/snapshots.tsv")" "23"
+check "case6 data snapshot preserved" "$(grep -c '^data-geodb-0	' "$c6/snapshots.tsv")" "6"
+
+# --- Case 7: an error that is not about a limit is logged as a refusal, not a cap hit, and still fails fast. ---
+c7="$tmp/case7"
+mkdir -p "$c7"
+: >"$c7/snapshots.tsv"
+seed_sched "$c7/snapshots.tsv" geodb-feeder-state sched scheduled 3
+seed_sched "$c7/snapshots.tsv" data-geodb-0 sched scheduled 3
+
+rc=0
+out="$(run_case "$daily_script" "$c7" KEEP=7 SNAPSHOT_KIND=scheduled NAME_PREFIX=sched TEST_READY_TIMEOUT=600s STUB_STATE_ERROR="volume is detached" 2>&1)" || rc=$?
+check "case7 exit non-zero" "$([[ $rc -ne 0 ]] && echo nonzero || echo zero)" "nonzero"
+check_contains "case7 refusal logged" "$out" "refused: volume is detached"
+check_not_contains "case7 not a cap hit" "$out" "CAP HIT"
+check_not_contains "case7 no prune below the threshold" "$out" "prune-first"
 
 echo "summary: ${passed} passed, fail=${fail}"
 exit "$fail"

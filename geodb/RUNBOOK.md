@@ -3019,9 +3019,20 @@ up in under a minute. Two rules follow:
 
 CronJob `geodb-snapshot`, daily at 09:17 UTC. Each run makes one pair, `sched-<stamp>-geodb-feeder-state` then
 `sched-<stamp>-data-geodb-0`, labelled `app=geodb-snapshot,snapshot-kind=scheduled,snapshot-stamp=<stamp>`. It waits
-for each to be `readyToUse` (10 min timeout each) and exits non-zero otherwise, removing its own partial pair. After a
+for each to be `readyToUse` (10 min timeout each, or until the snapshot reports an error) and exits non-zero otherwise, removing its own partial pair. After a
 good run it deletes all but the newest 7 stamps (7 days of history). Retention selects by those labels only: the
 hand-made `pre*`/`post*` snapshots are never touched.
+
+**The 25-snapshot cap, and prune-first.** DigitalOcean allows 25 snapshots per volume, counting ones with no
+VolumeSnapshot object (a snapshot made by hand in the DO console or API). A create over the cap is accepted by
+Kubernetes but never becomes `readyToUse`; its `.status.error` carries DO's refusal. Retention after a good run cannot
+fix that, because the run never succeeds. So each run prunes first: before creating, while either PVC has `SNAPSHOT_CAP-1`
+(24) or more VolumeSnapshots, it deletes the oldest pair of its own kind (`snapshot-kind=scheduled` or `scheduled-4h`,
+same labels as retention) until both are under, and never leaves fewer than `KEEP-1` pairs of that kind. Look for
+`prune-first:` lines in the Job log. If it logs `WARNING: still at/over CAP-1`, the remainder is manual, unlabelled or
+DO-only snapshots: list the volume's snapshots on the DO side and delete the ones that have done their job. While
+waiting for `readyToUse` the script also reads `.status.error` and fails at once (not after 10 min); a message naming a
+limit or quota is logged as `CAP HIT`. `geodb/test-snapshot.sh` covers both.
 
 Order is the consistency rule. The feeder writes `offsets.json` only after serve has applied the message, so the
 state volume at time T1 is always behind the data at T1. Snapshotting the state first (and waiting for it) and the
@@ -3481,7 +3492,7 @@ times before treating it as real. Metrics through the apiserver proxy to Prometh
 | # | Check | Gate | Source of the gate |
 | -- | -- | -- | -- |
 | 0 | Re-read every flag in §13.2 and §13.3 live (`$K get deploy,sts,cronjob -o json`, env names and values only) and diff against main. | No surprise. A hand-set live value that main lacks is reconciled in a PR first. | `diff-manifest-against-live` rule; ENTITIES_INDEX_VERSION 5 vs 6 crash-looped search-indexer on 2026-09-30 |
-| 1 | Snapshot pair age. `$K get volumesnapshot -l app=geodb-snapshot --sort-by=.metadata.creationTimestamp`, and `kube_cronjob_status_last_successful_time` for `geodb-snapshot-4h`. Then take a manual pair (§9b) immediately before step 1 of §13.2. | Newest scheduled pair under 4 h old (the 4-hourly CronJob is `47 */4 * * *`, `geodb/k8s/v2/geodb-snapshot.yaml:185`); the manual pair under 15 min old. `GeoDbSnapshotNewestOld` (5 h) and `GeoDbSnapshotTooOld` not firing. | §9a; `monitoring/k8s/v2/geodb-snapshot-alerts.yaml`; the 4 h figure is the lead's gate, the alerts are looser |
+| 1 | Snapshot pair age. `$K get volumesnapshot -l app=geodb-snapshot --sort-by=.metadata.creationTimestamp`, and `kube_cronjob_status_last_successful_time` for `geodb-snapshot-4h`. Then take a manual pair (§9b) immediately before step 1 of §13.2. | Newest scheduled pair under 4 h old (the 4-hourly CronJob is `47 */4 * * *`, `geodb/k8s/v2/geodb-snapshot.yaml:345`); the manual pair under 15 min old. `GeoDbSnapshotNewestOld` (5 h) and `GeoDbSnapshotTooOld` not firing. | §9a; `monitoring/k8s/v2/geodb-snapshot-alerts.yaml`; the 4 h figure is the lead's gate, the alerts are looser |
 | 2 | Feeder lag. `geodb_feeder_consumer_lag` and each per-consumer `geodb_feeder_*_consumer_lag`. | Every one 0, and `GeoDbFeederDown`, `GeoDbFeederStalled`, `GeoDbFeederLagHigh`, `GeoDbFeederDeadLetters` quiet for 1 h. | `monitoring/k8s/v2/geodb-feeder-alerts.yaml` |
 | 3 | Outbox mirror clean. `geodb_outbox_mirror_errors_total` and `geodb_outbox_mirror_dropped_total` on `notification-indexer` (port 9464). | No increase over the last 24 h; `GeoDbOutboxMirrorErrors` and `GeoDbOutboxMirrorDropped` quiet. The 11-11 rev5 outage (serve down 18:15 to 21:45Z) dropped 6,943 units: confirm the replay (§11, `outbox-replay`) ran and its dry run finds nothing to add. Until #1491 merges (pending #1491, flag `GEODB_OUTBOX_MIRROR_BACKLOG`, off by default; #1507 stacks on it) any serve roll loses units, so do not roll serve inside the window. | serve alerts file; plan 22 section 23.3 |
 | 4 | Shadow rates against the gates. `gaia_api_*_shadow_total{result}` for every shadow in §13.2, 24 h, plus the lead's shadow-gates report. | Every gate met. Plan 22 section 23.1 had two over their gates at 11-12 early: `type_counts` mismatch 7.55% (gate 0.5%) and `entities_best_order` `local_score` 29.8% (gate 1%). Others (`GEODB_PRIVATE_READERS_SHADOW`: weight-only mismatch, 7 per hour against 192 matches) need a judgement, not a number. No read below goes live while a gate for its own shadow is red. The per-switch gates and the 24 h reads of 2026-11-13 are in the §13.2 serve table (type counts mismatch 7.2%, best order 17.1% of compared, both still red). | plan 22 sections 20.2, 23.1 |
