@@ -5,6 +5,7 @@ import type {DerivedScanReader, DerivedScoresReader, ScoreRow} from "../derived"
 import {
 	__resetBestOrderShadowMetricsForTests,
 	createBestOrderShadow,
+	idCauseOf,
 	mismatchKind,
 	pgNumericScore,
 	readBestOrderShadowConfig,
@@ -36,7 +37,7 @@ const row = (ranking: number): ScoreRow => ({
 	topicHex: null,
 })
 
-type Pages = {best: string[]; global: string[]; local: string[]}
+type Pages = {best: string[]; global: string[]; local: string[]; facts?: Record<string, unknown>[]}
 /** A db answering by what the query touches. `sampleIds` and the local-score space sample read plain id/space rows. */
 function fakeDb(pages: Pages): Database {
 	const card = (id: string) => ({
@@ -66,6 +67,7 @@ function fakeDb(pages: Pages): Database {
 			if (text.includes("entities_in_best_order")) return {rows: pages.best.map((id) => ({id}))}
 			if (text.includes("INNER JOIN global_scores")) return {rows: pages.global.map((id) => ({id}))}
 			if (text.includes("INNER JOIN local_scores")) return {rows: pages.local.map((id) => ({id}))}
+			if (text.includes("has_entity")) return {rows: pages.facts ?? []}
 			if (text.includes("FROM local_scores")) return {rows: [{entity_id: A, space_id: S, score: "1"}]}
 			if (text.includes("entity_ranking_config")) return {rows: [config]}
 			if (text.includes("property_count")) return {rows: [card(A), card(B)]}
@@ -306,5 +308,44 @@ describe("failure labels", () => {
 			.reduce((a, b) => a + b, 0)
 		expect(errors).toBeGreaterThan(0)
 		expect(step("best_order", "other", "timeout")).toBe(0)
+	})
+})
+
+describe("why a local_score page's ids differ", () => {
+	const cause = (c: string) => Number(new RegExp(`cause="${c}"\\} (\\d+)`).exec(renderBestOrderShadowMetrics())?.[1])
+	it("names the cause from what both sides hold", () => {
+		const pg = (score: number, hasEntity = true) => ({score, hasEntity})
+		expect(idCauseOf({extra: [{id: "a", geo: 1, pg: null}], missing: []})).toBe("extra_no_pg_row")
+		expect(idCauseOf({extra: [{id: "a", geo: 1, pg: pg(1, false)}], missing: []})).toBe("extra_no_entity")
+		expect(idCauseOf({extra: [{id: "a", geo: 1, pg: pg(0.5)}], missing: []})).toBe("extra_score_drift")
+		expect(idCauseOf({extra: [{id: "a", geo: 1, pg: pg(1)}], missing: []})).toBe("extra_tie_edge")
+		expect(idCauseOf({extra: [], missing: [{id: "a", pg: 1, geo: null}]})).toBe("missing_no_geo_row")
+		expect(idCauseOf({extra: [], missing: [{id: "a", pg: 1, geo: 0.5}]})).toBe("missing_score_drift")
+		expect(idCauseOf({extra: [], missing: [{id: "a", pg: 1, geo: 1}]})).toBe("missing_tie_edge")
+		expect(idCauseOf({extra: [], missing: []})).toBe("other")
+	})
+	it("counts the cause and logs a bounded diff when geo-db holds a row Postgres has not", async () => {
+		// Postgres' page holds only A; geo-db's holds A and B, and Postgres has no local_scores row for B.
+		const pages = {...agreeing, local: [hex(A)], facts: []}
+		await createBestOrderShadow({config, db: fakeDb(pages), reader: reader(), log}).runOnce()
+		expect(count("local_score", "mismatch")).toBe(1)
+		expect(cause("extra_no_pg_row")).toBe(1)
+		expect(JSON.stringify(log.warn.mock.calls)).toContain(hex(B))
+	})
+	it("reads geo-db for a row Postgres' page holds and geo-db's does not", async () => {
+		const get = vi.fn(async () => null)
+		const pages = {
+			...agreeing,
+			local: [hex(A), hex(B), "cccccccccccc4ccc8ccccccccccccccc"],
+			facts: [{id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", score: "1", has_entity: true}],
+		}
+		await createBestOrderShadow({config, db: fakeDb(pages), reader: reader({get}), log}).runOnce()
+		expect(get).toHaveBeenCalled()
+		expect(cause("missing_no_geo_row")).toBe(1)
+	})
+	it("does not explain an order-only mismatch", async () => {
+		const swapped = {...agreeing, local: [hex(B), hex(A)]}
+		await createBestOrderShadow({config, db: fakeDb(swapped), reader: reader(), log}).runOnce()
+		expect(cause("other")).toBe(0)
 	})
 })

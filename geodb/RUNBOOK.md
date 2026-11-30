@@ -1897,7 +1897,10 @@ space id; score the table's `score`, no value. A geo-db error is logged, never f
   geo-db serves, `DerivedScores`), `global_score` (the function's own query, `LIMIT _SAMPLE`, against a scan of collection 2) and
   `local_score` (one random space, against collection 3). `gaia_api_entities_best_order_shadow_total{read,result}` (absent until
   the flag is on): match, mismatch, failed (geo-db side only), reference_timeout (the Postgres reference query hit its statement
-  timeout, SQLSTATE 57014) and reference_failed (any other Postgres error). The two score reads run the function's inner query rather than the function, because
+  timeout, SQLSTATE 57014) and reference_failed (any other Postgres error). A `local_score` mismatch of kind `ids` is re-read on both
+  sides and counted by primary cause in `gaia_api_entities_best_order_shadow_ids_cause_total{read,cause}` (`extra_no_pg_row`,
+  `extra_no_entity`, `missing_no_geo_row`, `*_score_drift`, `*_tie_edge`, `other`), with a bounded `ids diff` log line (Space, up to five
+  ids a side with both scores, 20 a process). The two score reads run the function's inner query rather than the function, because
   a plpgsql `RETURN QUERY` materialises the whole table (1.8M and 2.1M rows) before any limit. Best-order mismatches are partly
   benign: the SQL reads the stored `entity_ranking_scores` snapshot and geo-db serves the current formula. Not covered: ASC
   (geo-db cannot scan upward), `raw` ordering (no geo-db reader for `votes_count`), unscored entities, duplicates and unknown ids,
