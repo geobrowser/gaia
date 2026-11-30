@@ -253,6 +253,27 @@ describe("governance queries shadow", () => {
 		expect(metric('gaia_api_governance_queries_shadow_unsupported_total{query="detail",reason="busy"}')).toBe(1)
 	})
 
+	it("sends no read while the geo-db pool is saturated, counted busy", async () => {
+		const p = proposal()
+		const w = world(p)
+		const reads: string[] = []
+		const c = client(w.cards, w.links)
+		const spy: GeoDbCardClient = {
+			...c,
+			readCard: async (a) => {
+				reads.push(a.entityId)
+				return c.readCard(a)
+			},
+		}
+		const s = createGovernanceQueriesShadow({config: cfg, geoDb: spy, systemSpaceOf: spaces, log, shed: () => true})
+		s.detail(p)
+		s.list([p as unknown as ProposalListItem], {})
+		await settle()
+		expect(reads).toHaveLength(0)
+		expect(metric('gaia_api_governance_queries_shadow_unsupported_total{query="detail",reason="busy"}')).toBe(1)
+		expect(metric('gaia_api_governance_queries_shadow_unsupported_total{query="list",reason="busy"}')).toBe(1)
+	})
+
 	describe("active checks", () => {
 		const tRef = entityRef(TARGET)
 		const activeWorld = (executed: boolean) => {

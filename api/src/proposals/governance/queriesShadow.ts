@@ -95,6 +95,11 @@ export function createGovernanceQueriesShadow(deps: {
 	geoDb: GeoDbCardClient
 	systemSpaceOf: SystemSpaceLookup
 	log: QueriesLogger
+	/**
+	 * True while the geo-db pool is saturated (`poolSaturated`): a comparison then sends no read and is counted `busy`,
+	 * as the gateway's shadows are. Absent: never shed.
+	 */
+	shed?: () => boolean
 }): QueriesShadow {
 	const {config, geoDb, systemSpaceOf, log} = deps
 	activateQueriesMetrics()
@@ -280,7 +285,7 @@ export function createGovernanceQueriesShadow(deps: {
 
 	function run(query: Query, work: () => Promise<void>) {
 		if (!config.enabled) return
-		if (inFlight >= config.maxInFlight) {
+		if (inFlight >= config.maxInFlight || deps.shed?.()) {
 			recordQueriesShadow(query, "unsupported")
 			recordQueriesUnsupported(query, "busy")
 			return

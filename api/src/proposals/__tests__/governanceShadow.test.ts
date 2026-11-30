@@ -692,6 +692,18 @@ describe("shadow", () => {
 		await settle()
 	})
 
+	it("sends no read while the geo-db pool is saturated, counted busy", async () => {
+		const c = client(new Map())
+		const s = createGovernanceShadow({config: cfg, geoDb: c, systemSpaceOf: spaces, log, shed: () => true})
+		s.list([proposal({id: "1".repeat(32)}), proposal({id: "2".repeat(32)})] as unknown as ProposalListItem[], NOW)
+		s.detail(proposal(), NOW)
+		await settle()
+		expect(c.reads).toHaveLength(0)
+		const text = renderGovernanceMetrics()
+		expect(metric(text, 'gaia_api_governance_shadow_unsupported_total{surface="list",reason="busy"}')).toBe(2)
+		expect(metric(text, 'gaia_api_governance_shadow_unsupported_total{surface="detail",reason="busy"}')).toBe(1)
+	})
+
 	it("does nothing when disabled", async () => {
 		const c = client(new Map())
 		createGovernanceShadow({config: {...cfg, enabled: false}, geoDb: c, systemSpaceOf: spaces, log}).detail(

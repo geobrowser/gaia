@@ -512,6 +512,12 @@ log.info("Profile routes enabled")
 // and counts whether the status they give equals the served one (gaia_api_governance_shadow_total). Never changes a response.
 // GEODB_GOVERNANCE_SERVE (off by default) additionally answers a proposal's status from geo-db when this shadow's last
 // comparison of that proposal on that surface matched; otherwise, or on any geo-db error or timeout, Postgres answers.
+// Both governance shadows read geo-db in bursts (a proposal list is up to five comparisons of several reads each), so they
+// stop sending once the shared pool is saturated, on the gateway's threshold (GRAPHQL_GATEWAY_SHADOW_SHED_QUEUE).
+const governanceShed = poolSaturated(
+	sharedGeoDb?.geoDb as {load?: () => PoolLoad} | undefined,
+	gatewayConfig.shadowShedQueue ?? 0,
+)
 const governanceServeConfig = readServeGateConfig(process.env, "governance")
 const governanceShadowConfig = readGovernanceShadowConfig(process.env)
 const governanceShadow = governanceShadowConfig.enabled
@@ -522,6 +528,7 @@ const governanceShadow = governanceShadowConfig.enabled
 			systemSpaceOf: createSystemSpaceLookup(geoDbCardConfig.spaceMapPath),
 			log,
 			reloadProposal: (id) => Effect.runPromise(getProposalWithVotes(db, id)),
+			shed: governanceShed,
 		})
 	: null
 // GEODB_GOVERNANCE_SHADOW_SAMPLER (off by default) also feeds that shadow proposals sampled from Postgres on a timer, so it
@@ -539,6 +546,7 @@ const queriesShadow = queriesShadowConfig.enabled
 			geoDb: sharedGeoDb?.geoDb ?? createPipeGeoDbClient(geoDbCardConfig),
 			systemSpaceOf: createSystemSpaceLookup(geoDbCardConfig.spaceMapPath),
 			log,
+			shed: governanceShed,
 		})
 	: null
 // PROPOSAL_EXECUTED_AT_FROM_GEODB (off by default) fills a Fast proposal's missing executedAt from geo-db's fast-path
