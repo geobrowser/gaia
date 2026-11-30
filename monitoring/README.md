@@ -110,3 +110,16 @@ Out of the box:
 - Deployment/StatefulSet status
 
 Pre-built Grafana dashboards are included for all of the above.
+
+## Search shadow latency: read vs compare
+
+`gaia_api_gateway_shadow_geodb_seconds{field="search"}` is the whole sampled shadow run: the geo-db read plus the
+api's own comparison. It cannot say which side got slower. `gaia_api_gateway_shadow_stage_seconds{field,stage}`
+(histogram, same buckets, `field` is `search` or `searchConnection`) splits it:
+
+- `stage="read"`: every wait on geo-db in the run (Space lookup, lexical search, card read), a failed or timed-out read included.
+- `stage="compare"`: the api's own work (parsing PostGraphile's answer, extracting and comparing the ranked lists). Observed only for runs that reach the comparison.
+
+Per-stage p50: `histogram_quantile(0.5, sum by (le, stage) (rate(gaia_api_gateway_shadow_stage_seconds_bucket{field="search"}[15m])))`.
+Both stages stretch when the api is CPU saturated (the read includes event-loop wait), so read it next to api CPU and
+geo-db's own server-side latency. The existing `shadow_geodb_seconds` series is unchanged.

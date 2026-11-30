@@ -61,6 +61,8 @@ import {
 import type {FieldShadow} from "./gateway"
 import {
 	activateGatewayMetrics,
+	activateGatewayShadowStages,
+	observeGatewayShadowStage,
 	recordGatewayShadow,
 	recordGatewayShadowSkipped,
 	recordGatewayUnsupported,
@@ -298,9 +300,24 @@ function createSearchShadow(
 ): FieldShadow {
 	activateGatewayMetrics(field)
 	activateSearchMetrics(field)
+	activateGatewayShadowStages(field)
 	const label = `gateway ${field} shadow`
 	const mode = deps.mode ?? "typeahead"
 	return async ({params, document, classification, response}) => {
+		// Split the run's time: `read` is every wait on geo-db, `compare` is the api's own parsing and comparison.
+		let readMs = 0
+		let compareMs = 0
+		let read = false
+		let compared = false
+		const timedRead = async <T>(run: () => Promise<T>): Promise<T> => {
+			read = true
+			const t = performance.now()
+			try {
+				return await run()
+			} finally {
+				readMs += performance.now() - t
+			}
+		}
 		try {
 			const analysis = analyzeSearchOperation(field, document, classification.operationName, params.variables)
 			if (!analysis.ok) {
@@ -310,12 +327,14 @@ function createSearchShadow(
 			}
 			const {plan} = analysis
 			let body: unknown
+			const parseStart = performance.now()
 			try {
 				body = await response.json()
 			} catch {
 				return
 			}
 			const postgres = extractRankedIds(body, plan, analysis.idKey ?? "id", analysis.nodesKey)
+			compareMs += performance.now() - parseStart
 			if (!postgres) {
 				deps.log.info(`${label} skipped: PostGraphile answer not comparable`, {})
 				return
@@ -328,7 +347,7 @@ function createSearchShadow(
 			try {
 				let geoSpaceIds: string[]
 				if (plan.spaceId === null) {
-					geoSpaceIds = await deps.allGeoSpaces()
+					geoSpaceIds = await timedRead(() => deps.allGeoSpaces())
 					spaces = geoSpaceIds.length
 					if (geoSpaceIds.length === 0) {
 						recordGatewayShadow(field, "unsupported_selection")
@@ -341,7 +360,8 @@ function createSearchShadow(
 						return
 					}
 				} else {
-					const geoSpaceId = await deps.geoSpaceOf(plan.spaceId.replaceAll("-", ""))
+					const spaceId = plan.spaceId.replaceAll("-", "")
+					const geoSpaceId = await timedRead(() => deps.geoSpaceOf(spaceId))
 					if (!geoSpaceId)
 						throw new GeoDbError("unmapped_space", `space ${plan.spaceId} is not loaded in geo-db`)
 					geoSpaceIds = [geoSpaceId]
@@ -362,16 +382,18 @@ function createSearchShadow(
 				}
 				if (capped) everySpaceTypeaheadInFlight.count += 1
 				try {
-					geodb = await searchWithWordFallback(
-						deps.search,
-						{
-							geoSpaceIds,
-							text: plan.query,
-							mode,
-							limit: typeFilter ? GEODB_OVERFETCH : GEODB_LIMIT,
-							...(everySpace ? {everySpace: true} : {}),
-						},
-						deps.wordLeg,
+					geodb = await timedRead(() =>
+						searchWithWordFallback(
+							deps.search,
+							{
+								geoSpaceIds,
+								text: plan.query,
+								mode,
+								limit: typeFilter ? GEODB_OVERFETCH : GEODB_LIMIT,
+								...(everySpace ? {everySpace: true} : {}),
+							},
+							deps.wordLeg,
+						),
 					)
 				} finally {
 					if (capped) everySpaceTypeaheadInFlight.count -= 1
@@ -408,14 +430,12 @@ function createSearchShadow(
 				})
 				return
 			}
-			if (typeFilter && deps.readCards) {
+			const readCards = deps.readCards
+			if (typeFilter && readCards) {
 				try {
-					geodb = await withoutExcludedTypes(
-						deps.readCards,
-						searched,
-						geodb,
-						GEODB_LIMIT,
-						deps.everySpaceTimeoutMs,
+					const hits = geodb
+					geodb = await timedRead(() =>
+						withoutExcludedTypes(readCards, searched, hits, GEODB_LIMIT, deps.everySpaceTimeoutMs),
 					)
 					recordTypeFilter(field, "applied")
 				} catch (error) {
@@ -428,7 +448,10 @@ function createSearchShadow(
 					return
 				}
 			} else if (deps.excludeTypes === true) recordTypeFilter(field, "unavailable")
+			const compareStart = performance.now()
 			const verdict = recordSearchComparison(field, postgres, geodb)
+			compareMs += performance.now() - compareStart
+			compared = true
 			deps.log.info(`${label} compared`, {
 				operationName: classification.operationName,
 				spaceId: plan.spaceId,
@@ -449,6 +472,11 @@ function createSearchShadow(
 			try {
 				recordGatewayShadow(field, "failed")
 				deps.log.warn(`${label} errored`, {error: String(error)})
+			} catch {}
+		} finally {
+			try {
+				if (read) observeGatewayShadowStage(field, "read", readMs / 1000)
+				if (compared) observeGatewayShadowStage(field, "compare", compareMs / 1000)
 			} catch {}
 		}
 	}

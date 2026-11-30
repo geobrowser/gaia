@@ -176,6 +176,11 @@ const fieldRequestFields = new Set<string>()
 const fieldRequests = new Map<string, number>()
 const postgresLatency = new Map<string, Histogram>()
 const geodbLatency = new Map<string, Histogram>()
+const stageLatency = new Map<string, Histogram>()
+const stageFields = new Set<string>()
+/** The stages a shadow run's time is split into: the geo-db read, and the in-process comparison. */
+export const SHADOW_STAGES = ["read", "compare"] as const
+export type ShadowStage = (typeof SHADOW_STAGES)[number]
 
 /** Upper bounds in seconds of a shadowed field's PostgreSQL answer and of its geo-db shadow run. */
 export const SHADOW_LATENCY_BUCKETS_SECONDS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5] as const
@@ -272,6 +277,20 @@ export function observeGatewayGeoDb(field: string, seconds: number): void {
 	observe(geodbLatency, field, seconds)
 }
 
+/** Registers the per-stage shadow time series for a field, so it renders at zero before the first observation. */
+export function activateGatewayShadowStages(field: string): void {
+	stageFields.add(field)
+}
+
+/**
+ * One sampled shadow run's time in one stage. `read` is the wait on geo-db (every geo-db call of the run, a failed or
+ * timed-out one included); `compare` is the work the api does itself (parsing PostGraphile's answer, extracting and
+ * comparing the ranked lists). `gaia_api_gateway_shadow_geodb_seconds` stays read plus compare.
+ */
+export function observeGatewayShadowStage(field: string, stage: ShadowStage, seconds: number): void {
+	observe(stageLatency, `${field}\t${stage}`, seconds)
+}
+
 export function recordGatewayUnsupported(field: string, reason: UnsupportedReason): void {
 	bump(unsupported, `${field}\t${reason}`)
 }
@@ -355,6 +374,30 @@ export function renderGatewayMetrics(): string {
 			lines.push(`${name}_count{field="${field}"} ${cumulative}`)
 		}
 	}
+	{
+		const name = "gaia_api_gateway_shadow_stage_seconds"
+		lines.push(
+			`# HELP ${name} Time a sampled shadow run spent in one stage, by root field and stage: read (waiting on geo-db, a failed or timed-out read included) or compare (the api's own parsing and comparison). Under api CPU saturation both stages stretch, but a read that grows while geo-db's own latency does not points at the api, not geo-db. gaia_api_gateway_shadow_geodb_seconds is read plus compare.`,
+			`# TYPE ${name} histogram`,
+		)
+		for (const field of [...stageFields].sort())
+			for (const stage of SHADOW_STAGES) {
+				const histogram = stageLatency.get(`${field}\t${stage}`) ?? {
+					counts: new Array<number>(SHADOW_LATENCY_BUCKETS_SECONDS.length + 1).fill(0),
+					sum: 0,
+				}
+				const labels = `field="${field}",stage="${stage}"`
+				let cumulative = 0
+				SHADOW_LATENCY_BUCKETS_SECONDS.forEach((edge, i) => {
+					cumulative += histogram.counts[i] ?? 0
+					lines.push(`${name}_bucket{${labels},le="${edge}"} ${cumulative}`)
+				})
+				cumulative += histogram.counts[SHADOW_LATENCY_BUCKETS_SECONDS.length] ?? 0
+				lines.push(`${name}_bucket{${labels},le="+Inf"} ${cumulative}`)
+				lines.push(`${name}_sum{${labels}} ${histogram.sum}`)
+				lines.push(`${name}_count{${labels}} ${cumulative}`)
+			}
+	}
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_failed_total Gateway shadow comparisons whose geo-db read failed (the failed result above), by root field and reason: timeout, client_failed, cooling_down or other.",
 		"# TYPE gaia_api_gateway_shadow_failed_total counter",
@@ -410,5 +453,7 @@ export function __resetGatewayMetricsForTests(): void {
 	fieldRequests.clear()
 	postgresLatency.clear()
 	geodbLatency.clear()
+	stageLatency.clear()
+	stageFields.clear()
 	__resetSearchMetricsForTests()
 }

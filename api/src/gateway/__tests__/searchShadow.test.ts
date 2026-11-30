@@ -426,6 +426,62 @@ describe("search shadow", () => {
 	})
 })
 
+describe("shadow stage seconds (read vs compare)", () => {
+	const sum = (field: string, stage: string) => {
+		const line = renderGatewayMetrics()
+			.split("\n")
+			.find((l) => l.startsWith(`gaia_api_gateway_shadow_stage_seconds_sum{field="${field}",stage="${stage}"}`))
+		return line === undefined ? undefined : Number(line.split(" ").pop())
+	}
+	const count = (field: string, stage: string) => {
+		const line = renderGatewayMetrics()
+			.split("\n")
+			.find((l) => l.startsWith(`gaia_api_gateway_shadow_stage_seconds_count{field="${field}",stage="${stage}"}`))
+		return line === undefined ? undefined : Number(line.split(" ").pop())
+	}
+
+	it("registers both stages at zero for both root fields as soon as the shadows are mounted", () => {
+		setup([])
+		for (const field of ["search", "searchConnection"])
+			for (const stage of ["read", "compare"]) expect(count(field, stage)).toBe(0)
+	})
+
+	it("times the geo-db read without the comparison, and the comparison without the read", async () => {
+		const pg = ids(10)
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const shadows = createSearchShadows({
+			search: {
+				searchLexical: async () => {
+					await new Promise((resolve) => setTimeout(resolve, 120))
+					return pg.map(geo)
+				},
+			},
+			allGeoSpaces: async () => [GEO_SPACE],
+			geoSpaceOf: async () => GEO_SPACE,
+			log,
+		})
+		await run(shadows, "search", SEARCH, {data: {search: pg.map((id) => ({id}))}})
+		expect(count("search", "read")).toBe(1)
+		expect(count("search", "compare")).toBe(1)
+		// The 120 ms read is all in the read stage; the in-process comparison of ten ids is far under it.
+		expect(sum("search", "read")).toBeGreaterThanOrEqual(0.1)
+		expect(sum("search", "compare")).toBeLessThan(0.05)
+		expect(count("searchConnection", "read")).toBe(0)
+	})
+
+	it("times a failed read as read and observes no compare", async () => {
+		const {shadows} = setup(new GeoDbError("timeout", "slow"))
+		await run(shadows, "search", SEARCH, {data: {search: ids(3).map((id) => ({id}))}})
+		expect(count("search", "read")).toBe(1)
+		expect(count("search", "compare")).toBe(0)
+	})
+
+	it("keeps the existing geodb_seconds series", () => {
+		setup([])
+		expect(renderGatewayMetrics()).toContain("# TYPE gaia_api_gateway_shadow_geodb_seconds histogram")
+	})
+})
+
 describe("geo-db search client", () => {
 	const config = {
 		mode: "shadow" as const,
