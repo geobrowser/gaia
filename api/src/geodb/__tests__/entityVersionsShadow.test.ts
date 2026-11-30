@@ -193,7 +193,7 @@ describe("createEntityVersionsShadow", () => {
 		shadow.versions(served())
 		await settle()
 		expect(result("match")).toBe(1)
-		expect(read).toHaveBeenCalledWith({entityId: ENTITY, first: 50})
+		expect(read).toHaveBeenCalledWith({entityId: ENTITY, first: 50, timeoutMs: 3000})
 		shadow.versions(served({}, [1, 2]))
 		await settle()
 		expect(result("mismatch")).toBe(1)
@@ -240,7 +240,7 @@ describe("createEntityVersionsShadow", () => {
 		const {shadow} = setup(read)
 		shadow.versions(served({offset: 2, limit: 2}, [3, 4]))
 		await settle()
-		expect(read).toHaveBeenCalledWith({entityId: ENTITY, first: 4})
+		expect(read).toHaveBeenCalledWith({entityId: ENTITY, first: 4, timeoutMs: 3000})
 		expect(result("match")).toBe(1)
 	})
 

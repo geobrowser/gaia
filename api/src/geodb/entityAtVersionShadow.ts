@@ -53,6 +53,7 @@ import {
 	GeoDbError,
 	MAX_CARD_IDS,
 } from "./client"
+import {SHADOW_VERSIONS_TIMEOUT_MS} from "./entityVersionsShadow"
 import {FAIL_REASONS, type FailReason, failReason} from "./failReason"
 import {NAME_PROPERTY} from "./rankedReads/typeCounts"
 
@@ -323,7 +324,11 @@ export function createEntityAtVersionShadow(deps: {
 				geoSpace = await geoSpaceOf(compact(served.spaceId))
 				if (geoSpace === null) return recordUnsupported("snapshot", "unmapped_space")
 			}
-			const log100: GeoVersionRow[] = await geoDb.readEntityVersions({entityId: entity, first: LOG_ROWS})
+			const log100: GeoVersionRow[] = await geoDb.readEntityVersions({
+				entityId: entity,
+				first: LOG_ROWS,
+				timeoutMs: SHADOW_VERSIONS_TIMEOUT_MS,
+			})
 			const rows = geoSpace === null ? log100 : log100.filter((r) => r.space === geoSpace)
 			if (rows.length === 0) {
 				// geo-db lists no version of an entity it holds no live statement of: both empty is agreement, else the version is

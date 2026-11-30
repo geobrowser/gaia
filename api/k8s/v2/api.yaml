@@ -475,9 +475,11 @@ spec:
             # Compares a sampled /versioned/entities/:id/versions response (version count, order, author) with geo-db's
             # entity-versions log in the background (never changes the response). ON: the client init above carries the
             # `entity-versions` pipe line and serve is past wire revision 12; an older client reports unsupported{client}.
-            # 1 in 10 requests, at most 30 a minute, 2 at once. "0" turns it off.
+            # Every request (the route is rare: 36 samples a week at 1 in 10 per pod), at most 30 a minute, 2 at once.
             - name: GEODB_VERSIONS_SHADOW
               value: "on"
+            - name: GEODB_VERSIONS_SHADOW_SAMPLE_EVERY
+              value: "1"
             # Checks the base-side statements of a sampled ACTIVE /versioned/proposals/:id/diff or
             # /versioned/proposal-groups/diff response against geo-db's entity cards in the background, counts only (never
             # changes the response). Executed and closed bases are unsupported{as_of}. OFF until turned on: "on" enables it;
@@ -491,13 +493,13 @@ spec:
             - name: GEODB_PROPOSAL_DIFF_SHADOW_MAX_IN_FLIGHT
               value: "2"
             # Entity-at-version, entity-diff and relation-lookup twins (request-driven, fire-and-forget, counts only). Per pod:
-            # 1 request in 20, at most 10 a minute each (relation lookup 3 a minute: one sample reads up to 64 relation ids,
+            # every entity-at-version and entity-diff request (1 in 20 starved them to 1 and 5 samples a week), else 1 in 20, at most 10 a minute each (relation lookup 3 a minute: one sample reads up to 64 relation ids,
             # 4 at a time), 2 at once. With the versions shadow (30 a minute) and the two feed-config tables below that is
             # under 2 samples a second per pod, inside the 3 a second budget of GATEWAY_SHADOW_READS_PER_SECOND.
             - name: GEODB_ENTITY_AT_VERSION_SHADOW
               value: "on"
             - name: GEODB_ENTITY_AT_VERSION_SHADOW_SAMPLE_EVERY
-              value: "20"
+              value: "1"
             - name: GEODB_ENTITY_AT_VERSION_SHADOW_MAX_PER_MINUTE
               value: "10"
             - name: GEODB_ENTITY_AT_VERSION_SHADOW_MAX_IN_FLIGHT
@@ -505,7 +507,7 @@ spec:
             - name: GEODB_ENTITY_DIFF_SHADOW
               value: "on"
             - name: GEODB_ENTITY_DIFF_SHADOW_SAMPLE_EVERY
-              value: "20"
+              value: "1"
             - name: GEODB_ENTITY_DIFF_SHADOW_MAX_PER_MINUTE
               value: "10"
             - name: GEODB_ENTITY_DIFF_SHADOW_MAX_IN_FLIGHT

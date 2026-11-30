@@ -106,6 +106,13 @@ type TimeResult = (typeof TIME_RESULTS)[number]
 /** Most rows one geo-db read returns; a page ending past it cannot be compared (`deep_page`). */
 const MAX_FIRST = 100
 
+/**
+ * How long a shadow read of the version log may take. The api-wide 500 ms is the serve budget; this read is
+ * fire-and-forget and the engine walks one diff a version, so entities with a few hundred versions timed out
+ * (7 of 36 samples in a week) and each timeout resets the pipe worker. At most `maxInFlight` run at once.
+ */
+export const SHADOW_VERSIONS_TIMEOUT_MS = 3000
+
 /** How long to leave an old client or server alone after it said it cannot answer. */
 export const PROBE_COOLDOWN_MS = 10 * 60_000
 
@@ -315,6 +322,7 @@ export function createEntityVersionsShadow(deps: {
 			const rows = await geoDb.readEntityVersions({
 				entityId: served.entityId,
 				first: Math.min(served.offset + Math.max(served.limit, 1), MAX_FIRST),
+				timeoutMs: SHADOW_VERSIONS_TIMEOUT_MS,
 			})
 			const fields: MismatchField[] = compareVersions(served, rows)
 			if (rows.length === 0 && served.versions.length > 0 && deps.hasLiveStatements) {
@@ -344,6 +352,8 @@ export function createEntityVersionsShadow(deps: {
 					limit: served.limit,
 					served: served.versions.length,
 					total: rows[0]?.total ?? 0,
+					geoRows: rows.length,
+					geoSpaces: new Set(rows.map((r) => r.space)).size,
 				})
 			}
 		} catch (error) {

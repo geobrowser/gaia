@@ -39,6 +39,7 @@
 
 import {conformingId, type GeoCardRow, type GeoVersionRow} from "./card"
 import {entityVersionsTooMany, type GeoDbCardClient, GeoDbError, MAX_CARD_IDS} from "./client"
+import {SHADOW_VERSIONS_TIMEOUT_MS} from "./entityVersionsShadow"
 import {FAIL_REASONS, type FailReason, failReason} from "./failReason"
 import {baseStatements, compareBase} from "./proposalDiffShadow"
 
@@ -292,7 +293,11 @@ export function createEntityDiffShadow(deps: {
 			if (!geoDb.readEntityVersions) return recordUnsupported("entity_diff", "client")
 			const geoSpaceId = await deps.geoSpaceOf(compact(served.spaceId))
 			if (!geoSpaceId) return recordUnsupported("entity_diff", "unmapped_space")
-			const log100: GeoVersionRow[] = await geoDb.readEntityVersions({entityId: after.entityId, first: LOG_ROWS})
+			const log100: GeoVersionRow[] = await geoDb.readEntityVersions({
+				entityId: after.entityId,
+				first: LOG_ROWS,
+				timeoutMs: SHADOW_VERSIONS_TIMEOUT_MS,
+			})
 			const rows = log100.filter((r) => r.space === geoSpaceId)
 			if (compact(rows[0]?.editId ?? "") !== compact(served.toEditId))
 				return recordUnsupported("entity_diff", "not_head")
