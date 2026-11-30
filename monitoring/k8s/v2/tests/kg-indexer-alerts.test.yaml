@@ -1,0 +1,72 @@
+rule_files:
+  - __RULES__
+evaluation_interval: 1m
+tests:
+  # Counter increments from 0 to 1 -> fires immediately, clears after 15m.
+  - name: KgIndexerBlockDropped fires when blocks_dropped counter increases and clears after 15m
+    interval: 1m
+    input_series:
+      - series: 'kg_indexer_blocks_dropped_total{namespace="gaia", transient="false"}'
+        values: '0x20 1x30'
+    alert_rule_test:
+      - {eval_time: 19m, alertname: KgIndexerBlockDropped, exp_alerts: []}
+      - eval_time: 21m
+        alertname: KgIndexerBlockDropped
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: kg-indexer
+              namespace: gaia
+              transient: "false"
+            exp_annotations:
+              summary: kg-indexer dropped a block
+              description: >-
+                kg-indexer gave up on 1 block(s) in the last 15 minutes
+                (transient=false). Every event in each block was rolled back
+                and the consumer has moved past it, so votes, executions and edits from it
+                are missing until the block is replayed. transient="false" is a permanent,
+                data-level error (a payload that could not be handled, SQLSTATE 22/23).
+                transient="true" should be impossible since GEO-2884, because a transient
+                failure halts the consumer instead of dropping; if it fires, that is a
+                regression. Find the block number with:
+                kubectl -n gaia logs deploy/kg-indexer --since=1h | grep -E 'block_dropped|"Batch failed"'
+      - {eval_time: 40m, alertname: KgIndexerBlockDropped, exp_alerts: []}
+
+  # Threshold edge: flat zero counter stays silent.
+  - name: KgIndexerBlockDropped stays silent when counter is flat at zero
+    interval: 1m
+    input_series:
+      - series: 'kg_indexer_blocks_dropped_total{namespace="gaia", transient="false"}'
+        values: '0x40'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: KgIndexerBlockDropped, exp_alerts: []}
+
+  # Missing healthy scrape (up == 0 or absent) fires after 15m `for`, not before.
+  - name: KgIndexerMetricsMissing fires when kg-indexer has no healthy scrape for 15m
+    interval: 1m
+    input_series:
+      - series: 'up{namespace="gaia", service="kg-indexer"}'
+        values: '0x40'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: KgIndexerMetricsMissing, exp_alerts: []}
+      - eval_time: 20m
+        alertname: KgIndexerMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: kg-indexer
+            exp_annotations:
+              summary: kg-indexer is not reporting metrics
+              description: >-
+                Prometheus has not scraped kg-indexer for 15 minutes. Either the pod is not
+                running or the Service / ServiceMonitor wiring is broken, which also blinds
+                HermesBehindChainTip and KgIndexerBlockDropped for kg-indexer.
+
+  # Healthy scrape (up == 1) stays silent.
+  - name: KgIndexerMetricsMissing stays silent when kg-indexer is up
+    interval: 1m
+    input_series:
+      - series: 'up{namespace="gaia", service="kg-indexer"}'
+        values: '1x40'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: KgIndexerMetricsMissing, exp_alerts: []}

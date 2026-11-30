@@ -1,0 +1,165 @@
+rule_files:
+  - __RULES__
+evaluation_interval: 1m
+tests:
+  # Existing series: counter increments from 0 to 1 -> fires immediately, clears after 15m.
+  - name: ApiHiddenSurfaceProbed fires when an existing counter increments and clears after 15m
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_graphql_hidden_surface_probe_total{namespace="gaia", job="api", pod="api-1", target="notifications"}'
+        values: '0x20 1x30'
+    alert_rule_test:
+      - {eval_time: 19m, alertname: ApiHiddenSurfaceProbed, exp_alerts: []}
+      - eval_time: 21m
+        alertname: ApiHiddenSurfaceProbed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              target: notifications
+            exp_annotations:
+              summary: Someone is probing hidden GraphQL schema
+              description: >-
+                1 request(s) in the last 15 minutes asked for notifications,
+                which was removed from the public schema on purpose. No first-party client sends this.
+                Who asked: the Sentry issue "Hidden GraphQL surface probed", or
+                kubectl -n gaia logs -l app=api --tail=-1 --max-log-requests=20 --since=30m --prefix | grep hidden_surface_probe.
+                Runbook: docs/runbooks/graphql-probing.md
+      - {eval_time: 40m, alertname: ApiHiddenSurfaceProbed, exp_alerts: []}
+
+  # Born-nonzero series: first sample is already 1 (probe landed before first scrape).
+  - name: ApiHiddenSurfaceProbed fires for a series born nonzero
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_graphql_hidden_surface_probe_total{namespace="gaia", job="api", pod="api-2", target="notifications"}'
+        values: '_x20 1x30'
+    alert_rule_test:
+      - {eval_time: 19m, alertname: ApiHiddenSurfaceProbed, exp_alerts: []}
+      - eval_time: 21m
+        alertname: ApiHiddenSurfaceProbed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              target: notifications
+            exp_annotations:
+              summary: Someone is probing hidden GraphQL schema
+              description: >-
+                1 request(s) in the last 15 minutes asked for notifications,
+                which was removed from the public schema on purpose. No first-party client sends this.
+                Who asked: the Sentry issue "Hidden GraphQL surface probed", or
+                kubectl -n gaia logs -l app=api --tail=-1 --max-log-requests=20 --since=30m --prefix | grep hidden_surface_probe.
+                Runbook: docs/runbooks/graphql-probing.md
+      - {eval_time: 40m, alertname: ApiHiddenSurfaceProbed, exp_alerts: []}
+
+  # Threshold edge: flat zero counter stays silent.
+  - name: ApiHiddenSurfaceProbed stays silent at zero
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_graphql_hidden_surface_probe_total{namespace="gaia", job="api", pod="api-1", target="notifications"}'
+        values: '0x40'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: ApiHiddenSurfaceProbed, exp_alerts: []}
+
+  # Sustained parse/unknown_field rate > 1/s (66/min = 1.1/s) fires after 10m `for`, not before.
+  - name: ApiGraphqlRejectionSurge fires after 10m when rate exceeds 1/s
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_graphql_rejected_total{namespace="gaia", job="api", pod="api-1", reason="parse"}'
+        values: '0+66x40'
+    alert_rule_test:
+      - {eval_time: 8m, alertname: ApiGraphqlRejectionSurge, exp_alerts: []}
+      - eval_time: 15m
+        alertname: ApiGraphqlRejectionSurge
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+            exp_annotations:
+              summary: Sustained flood of unparseable or unknown-field GraphQL requests
+              description: >-
+                1.1 requests/s for 10 minutes are failing to parse or naming fields
+                the schema does not have. Check the top sources and what they ask for with
+                kubectl -n gaia logs -l app=api --tail=-1 --max-log-requests=20 --since=15m --prefix | grep '"GraphQL security signal"'.
+                A single address is a scanner; many addresses with a browser user agent and our origin
+                is a client of ours broken by a schema change. Runbook: docs/runbooks/graphql-probing.md
+
+  # Threshold edge: rate == 1.0/s (60/min) does NOT exceed `> 1`; non-matching reason is ignored.
+  - name: ApiGraphqlRejectionSurge stays silent at exactly 1/s and ignores validation errors
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_graphql_rejected_total{namespace="gaia", job="api", pod="api-1", reason="unknown_field"}'
+        values: '0+60x40'
+      - series: 'gaia_api_graphql_rejected_total{namespace="gaia", job="api", pod="api-1", reason="validation"}'
+        values: '0+300x40'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: ApiGraphqlRejectionSurge, exp_alerts: []}
+
+  # Existing series and born-nonzero series both fire ApiSecuritySignalsDegraded.
+  - name: ApiSecuritySignalsDegraded fires on counter increment and on born-nonzero series
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_security_signal_internal_errors_total{namespace="gaia", job="api", pod="api-1"}'
+        values: '0x20 1x30'
+    alert_rule_test:
+      - {eval_time: 19m, alertname: ApiSecuritySignalsDegraded, exp_alerts: []}
+      - eval_time: 21m
+        alertname: ApiSecuritySignalsDegraded
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+            exp_annotations:
+              summary: Security signal detection is failing
+              description: >-
+                Security signal detection threw 1 time(s) in the last 15 minutes.
+                Requests are unaffected (every hook is guarded), but ApiHiddenSurfaceProbed and
+                ApiGraphqlRejectionSurge may be blind. The cause is in
+                kubectl -n gaia logs -l app=api --tail=-1 --max-log-requests=20 --since=1h | grep 'Security signal detection failed'.
+                Runbook: docs/runbooks/graphql-probing.md
+      - {eval_time: 40m, alertname: ApiSecuritySignalsDegraded, exp_alerts: []}
+
+  - name: ApiSecuritySignalsDegraded stays silent when internal errors remain zero
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_security_signal_internal_errors_total{namespace="gaia", job="api", pod="api-1"}'
+        values: '0x40'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: ApiSecuritySignalsDegraded, exp_alerts: []}
+
+  # Missing counter fires after 15m `for`, not before.
+  - name: ApiSecuritySignalsMissing fires when rejected counter is absent for 15m
+    interval: 1m
+    input_series:
+      - series: 'up{namespace="gaia", job="api"}'
+        values: '1x40'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: ApiSecuritySignalsMissing, exp_alerts: []}
+      - eval_time: 20m
+        alertname: ApiSecuritySignalsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              job: api
+            exp_annotations:
+              summary: API security signal counters are missing
+              description: >-
+                No api pod has exported gaia_api_graphql_rejected_total for 15 minutes, so probe and
+                rejection alerts cannot fire. Either the api stopped being scraped (check the
+                gaia-api-metrics ServiceMonitor and up{job="api"}) or a deploy removed the security
+                signals plugin. Runbook: docs/runbooks/graphql-probing.md
+
+  # Present counter keeps ApiSecuritySignalsMissing silent.
+  - name: ApiSecuritySignalsMissing stays silent when rejected counter is present
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_graphql_rejected_total{namespace="gaia", job="api", pod="api-1", reason="parse"}'
+        values: '0x40'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: ApiSecuritySignalsMissing, exp_alerts: []}
