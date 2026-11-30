@@ -160,6 +160,11 @@ export function createGovernanceShadow(deps: {
 	log: GovernanceLogger
 	/** Postgres's current row for the re-read of a mismatch. Absent or null: the re-read reuses the proposal as served. */
 	reloadProposal?: (proposalId: string) => Promise<ProposalWithVotes | null>
+	/**
+	 * True while the geo-db pool is saturated (`poolSaturated`): a comparison then sends no read and is counted `busy`,
+	 * as the gateway's shadows are. Absent: never shed.
+	 */
+	shed?: () => boolean
 	sleep?: (ms: number) => Promise<void>
 	/** GEODB_GOVERNANCE_SERVE; absent or disabled: nothing is served and no serve series exist. */
 	serve?: ServeGateConfig
@@ -349,7 +354,7 @@ export function createGovernanceShadow(deps: {
 		if (!config.enabled) return
 		for (const p of proposals) {
 			if (recentlyCompared(surface, p)) continue
-			if (inFlight >= config.maxInFlight) {
+			if (inFlight >= config.maxInFlight || deps.shed?.()) {
 				recordGovernanceShadow(surface, "unsupported")
 				recordGovernanceUnsupported(surface, "busy")
 				continue
