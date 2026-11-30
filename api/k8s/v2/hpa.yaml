@@ -17,7 +17,15 @@ spec:
   #
   # This file is applied by an api deploy, so leaving 8 here would have reverted
   # the live ceiling on the next deploy and recreated the incident.
-  maxReplicas: 24
+  #
+  # 36, not 24. On 2026-11-30 the api sat pinned at 24/24 (cpu 82-90%/70%) through
+  # weekday traffic, and the geo-db search shadow p50 rose 0.87 s -> 1.54 s with
+  # api cpu/request (r = 0.78 over 112 hourly points); geo-db itself stayed flat.
+  # The cluster again had room: most 8-vCPU nodes under 30% CPU. Postgres is not
+  # the bound either: the api reaches it through the DO PgBouncer pool gaia-pool
+  # (transaction mode, 100 server connections whatever the pod count); client
+  # connections peaked at 124 over three days with no waiters.
+  maxReplicas: 36
   behavior:
     scaleUp:
       # 60s, not 0. With no stabilization a single evaluation above target jumped
