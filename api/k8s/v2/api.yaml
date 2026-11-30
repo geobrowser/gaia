@@ -450,6 +450,10 @@ spec:
             # of the geo-db client's 256 queue slots (4 workers x 64), shared with served reads.
             - name: GEODB_GOVERNANCE_SHADOW_MAX_IN_FLIGHT
               value: "16"
+            # A proposal compared inside this window with unchanged inputs is skipped, not counted (0 = off). Cuts the
+            # repeat list comparisons behind `busy` and the geo-db read queue pressure behind `failed`.
+            - name: GEODB_GOVERNANCE_SHADOW_DEDUPE_MS
+              value: "30000"
             # Background samplers that feed the shadows above without waiting for traffic. All off until flipped.
             - name: GEODB_GOVERNANCE_SHADOW_SAMPLER
               value: "0"

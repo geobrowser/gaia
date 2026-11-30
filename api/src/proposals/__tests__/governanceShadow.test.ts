@@ -692,6 +692,67 @@ describe("shadow", () => {
 		await settle()
 	})
 
+	it("skips a proposal it just compared with unchanged inputs, without counting a sample", async () => {
+		let t = 1_000
+		const p = proposal()
+		const c = client(votesOf(p, "1"))
+		const s = createGovernanceShadow({
+			config: {...cfg, dedupeMs: 30_000},
+			geoDb: c,
+			systemSpaceOf: spaces,
+			log,
+			now: () => t,
+		})
+		s.detail(p, NOW)
+		await settle()
+		const reads = c.reads.length
+		s.detail(p, NOW)
+		await settle()
+		expect(c.reads).toHaveLength(reads)
+		expect(
+			metric(renderGovernanceMetrics(), 'gaia_api_governance_shadow_total{surface="detail",result="match"}'),
+		).toBe(1)
+		s.detail(proposal({yesCount: 3n}), NOW)
+		await settle()
+		expect(c.reads.length).toBeGreaterThan(reads)
+		const again = c.reads.length
+		t += 30_001
+		s.detail(p, NOW)
+		await settle()
+		expect(c.reads.length).toBeGreaterThan(again)
+	})
+
+	it("does not dedupe when dedupeMs is unset", async () => {
+		const p = proposal()
+		const c = client(votesOf(p, "1"))
+		const s = createGovernanceShadow({config: cfg, geoDb: c, systemSpaceOf: spaces, log})
+		s.detail(p, NOW)
+		await settle()
+		s.detail(p, NOW)
+		await settle()
+		expect(
+			metric(renderGovernanceMetrics(), 'gaia_api_governance_shadow_total{surface="detail",result="match"}'),
+		).toBe(2)
+	})
+
+	it("names why a comparison failed, by the geo-db error reason", async () => {
+		const geoDb: GeoDbCardClient = {
+			readCard: async () => {
+				throw new GeoDbError("timeout", "geo-db read exceeded 1000 ms")
+			},
+			readBacklinks: async () => {
+				throw new GeoDbError("overloaded", "64 geo-db reads already waiting")
+			},
+		}
+		const s = createGovernanceShadow({config: cfg, geoDb, systemSpaceOf: spaces, log})
+		s.detail(proposal(), NOW)
+		await settle()
+		const text = renderGovernanceMetrics()
+		expect(metric(text, 'gaia_api_governance_shadow_total{surface="detail",result="failed"}')).toBe(1)
+		expect(metric(text, 'gaia_api_governance_shadow_failed_total{surface="detail",reason="overloaded"}')).toBe(1)
+		expect(metric(text, 'gaia_api_governance_shadow_failed_total{surface="detail",reason="timeout"}')).toBe(0)
+	})
+
 	it("does nothing when disabled", async () => {
 		const c = client(new Map())
 		createGovernanceShadow({config: {...cfg, enabled: false}, geoDb: c, systemSpaceOf: spaces, log}).detail(
