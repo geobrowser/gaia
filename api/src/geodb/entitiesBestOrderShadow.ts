@@ -35,7 +35,7 @@
 import {sql} from "drizzle-orm"
 import type {Database} from "../forYou/queries"
 import {GeoDbError} from "./client"
-import type {DerivedScanReader, DerivedScoresReader, ScoreCard} from "./derived"
+import {type DerivedScanReader, type DerivedScoresReader, MAX_SCAN_ROWS, type ScoreCard} from "./derived"
 import {entitiesInBestOrder, entitiesOrderedByScore} from "./rankedReads/bestOrder"
 import {readCards, readScoreConfig, sampleIds} from "./rankingScoresShadow"
 import {failureResult, ReferenceSideError, viaReference} from "./referenceSide"
@@ -138,6 +138,12 @@ export function readBestOrderShadowConfig(env: Record<string, string | undefined
 		sample: wholeNumber(env.GEODB_ENTITIES_BEST_ORDER_SHADOW_SAMPLE, 20, 64),
 	}
 }
+
+/**
+ * Rows a score scan reads for a page of `sample`: the page plus room for the folded tie group at its edge (the scan is cut by
+ * f64 score, Postgres' page by the 15-digit fold), capped at the scan's own limit. A tie group wider than the cap still splits.
+ */
+export const overscanRows = (sample: number): number => Math.min(MAX_SCAN_ROWS, Math.max(sample * 16, 256))
 
 /**
  * The score as Postgres orders it. `local_scores.score` and `global_scores.score` are unconstrained `numeric`, and a float8
@@ -423,13 +429,22 @@ export function createBestOrderShadow(deps: {
 				group = row.groupHex
 				pg = viaReference(pgLocalPage(db, uuidOfHex(row.groupHex), config.sample), "pg_page")
 			}
-			const [expected, page] = await Promise.all([pg, reader.scan(collection, group, config.sample)])
+			// The scan cuts at its row count by full f64 score, but Postgres orders by the 15-digit fold (ties by id), so the
+			// cut must fall after the folded tie group at the page edge: read OVERSCAN_ROWS, fold, sort, then slice.
+			const [expected, page] = await Promise.all([
+				pg,
+				reader.scan(collection, group, overscanRows(config.sample)),
+			])
 			// A collection-3 key is the entity id then the space id; collection 2's key is the entity id.
 			const scored = page.rows.map((r) => ({id: r.keyHex.slice(0, 32), score: pgNumericScore(r.score)}))
-			const twin = entitiesOrderedByScore(scored, null, "DESC")
+			const twin = entitiesOrderedByScore(scored, null, "DESC").slice(0, config.sample)
 			record(read, expected, twin)
 			if (read === "local_score" && mismatchKind(expected, twin) === "ids" && !samePage(expected, twin))
-				await explainLocal(group, expected, scored)
+				await explainLocal(
+					group,
+					expected,
+					scored.filter((r) => twin.includes(r.id)),
+				)
 		} catch (error) {
 			fail(read, error)
 		}
