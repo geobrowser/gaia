@@ -39,9 +39,9 @@
 
 import {conformingId, type GeoCardRow, type GeoVersionRow} from "./card"
 import {entityVersionsTooMany, type GeoDbCardClient, GeoDbError, MAX_CARD_IDS} from "./client"
+import {SHADOW_VERSIONS_TIMEOUT_MS} from "./entityVersionsShadow"
 import {FAIL_REASONS, type FailReason, failReason} from "./failReason"
 import {baseStatements, compareBase} from "./proposalDiffShadow"
-import {SHADOW_VERSIONS_TIMEOUT_MS} from "./entityVersionsShadow"
 
 export type EntityDiffShadowConfig = {
 	enabled: boolean

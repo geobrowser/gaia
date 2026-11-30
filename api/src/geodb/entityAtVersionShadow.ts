@@ -53,8 +53,8 @@ import {
 	GeoDbError,
 	MAX_CARD_IDS,
 } from "./client"
-import {FAIL_REASONS, type FailReason, failReason} from "./failReason"
 import {SHADOW_VERSIONS_TIMEOUT_MS} from "./entityVersionsShadow"
+import {FAIL_REASONS, type FailReason, failReason} from "./failReason"
 import {NAME_PROPERTY} from "./rankedReads/typeCounts"
 
 export type EntityAtVersionShadowConfig = {
