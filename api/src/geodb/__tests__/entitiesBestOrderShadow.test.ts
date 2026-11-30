@@ -7,6 +7,7 @@ import {
 	createBestOrderShadow,
 	idCauseOf,
 	mismatchKind,
+	overscanRows,
 	pgNumericScore,
 	readBestOrderShadowConfig,
 	renderBestOrderShadowMetrics,
@@ -165,6 +166,36 @@ describe("runOnce", () => {
 		expect(count("local_score", "match")).toBe(1)
 		expect(count("local_score", "mismatch")).toBe(0)
 	})
+	it("takes in the whole folded tie group at the page edge, not just the first `sample` f64 rows", async () => {
+		// Postgres holds C, A, B all at numeric 1 (geo-db: C = 1, A = B = 0.9999999999999996), so its page of 2 is [A, B].
+		// The f64 scan order is C, A, B: cutting it at 2 rows before folding yields [A, C] and a false extra_tie_edge.
+		const C = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+		const near = 0.9999999999999996
+		const all = [
+			{keyHex: hex(C) + hex(S), score: 1, valueHex: ""},
+			{keyHex: hex(A) + hex(S), score: near, valueHex: ""},
+			{keyHex: hex(B) + hex(S), score: near, valueHex: ""},
+		]
+		const scan = vi.fn(async (collection: number, _group: string, first: number) => ({
+			rows:
+				collection === 2
+					? [
+							{keyHex: hex(B), score: 2, valueHex: ""},
+							{keyHex: hex(A), score: 1, valueHex: ""},
+						]
+					: all.slice(0, first),
+			more: false,
+		}))
+		const pages: Pages = {...agreeing, local: [hex(A), hex(B)]}
+		await createBestOrderShadow({
+			config: {...config, sample: 2},
+			db: fakeDb(pages),
+			reader: reader({scan}),
+			log,
+		}).runOnce()
+		expect(count("local_score", "match")).toBe(1)
+		expect(count("local_score", "mismatch")).toBe(0)
+	})
 	it("still separates scores that differ in the 15 digits Postgres keeps", async () => {
 		const scan = vi.fn(async (collection: number) => ({
 			rows:
@@ -238,8 +269,8 @@ describe("runOnce", () => {
 	it("scans collection 3 under the sampled space and collection 2 under group 0", async () => {
 		const r = reader()
 		await createBestOrderShadow({config, db: fakeDb(agreeing), reader: r, log}).runOnce()
-		expect(r.scan).toHaveBeenCalledWith(2, "0", 5)
-		expect(r.scan).toHaveBeenCalledWith(3, hex(S), 5)
+		expect(r.scan).toHaveBeenCalledWith(2, "0", overscanRows(5))
+		expect(r.scan).toHaveBeenCalledWith(3, hex(S), overscanRows(5))
 	})
 })
 
