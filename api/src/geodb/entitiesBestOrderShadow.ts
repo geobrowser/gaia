@@ -28,7 +28,8 @@
  *
  * Not covered: ASC (geo-db cannot scan upward), `raw` (votes_count has no geo-db reader), entities with no score row (the SQL
  * puts them last in the caller's order; best_order samples only scored ids), the 1000-id cap (pinned by the golden test), and
- * duplicates and unknown ids in a list (golden only). Logs counts only, never an entity.
+ * duplicates and unknown ids in a list (golden only). A disagreement logs counts only; an `ids` mismatch of local_score also logs a bounded
+ * diff (the Space and up to five extra and missing ids with both sides' scores, at most 20 lines a process) and counts its primary cause.
  */
 
 import {sql} from "drizzle-orm"
@@ -53,8 +54,62 @@ export function mismatchKind(pg: readonly string[], twin: readonly string[]): Mi
 	return pg.length === twin.length && twin.every((id) => ids.has(id)) ? "order" : "ids"
 }
 
+/**
+ * Why a page's id SET differs, one cause per mismatch (the first by this order that applies to any differing id). `extra_*` is an
+ * id geo-db's page holds and Postgres' does not; `missing_*` the reverse. Bounded, so the label is.
+ *  - extra_no_pg_row / extra_no_entity: Postgres has no score row for it in that Space, or the row's entity is gone (the SQL
+ *    joins `entities`), so the page cannot hold it: a stale or orphan row in geo-db.
+ *  - missing_no_geo_row: Postgres holds a row geo-db's collection does not (a mirror gap).
+ *  - extra_score_drift / missing_score_drift: both hold the row but the scores differ enough to cross the page edge.
+ *  - extra_tie_edge / missing_tie_edge: the scores are equal at the page edge (the id tie-break picked another row).
+ *  - other: anything else (a write between the two reads, a short page).
+ */
+export const ID_CAUSES = [
+	"extra_no_pg_row",
+	"extra_no_entity",
+	"missing_no_geo_row",
+	"extra_score_drift",
+	"missing_score_drift",
+	"extra_tie_edge",
+	"missing_tie_edge",
+	"other",
+] as const
+export type IdCause = (typeof ID_CAUSES)[number]
+
+export type IdFacts = {
+	/** Ids on one page and not the other, with what each side holds for them (null: no row). */
+	extra: {id: string; geo: number; pg: {score: number; hasEntity: boolean} | null}[]
+	missing: {id: string; pg: number; geo: number | null}[]
+}
+
+/** The primary cause of an `ids` mismatch from what both sides hold for the differing ids. Pure. */
+export function idCauseOf(facts: IdFacts): IdCause {
+	const found = new Set<IdCause>()
+	for (const e of facts.extra) {
+		if (e.pg === null) found.add("extra_no_pg_row")
+		else if (!e.pg.hasEntity) found.add("extra_no_entity")
+		else if (e.pg.score === pgNumericScore(e.geo)) found.add("extra_tie_edge")
+		else if (e.pg.score < pgNumericScore(e.geo)) found.add("extra_score_drift")
+	}
+	for (const m of facts.missing) {
+		if (m.geo === null) found.add("missing_no_geo_row")
+		else if (pgNumericScore(m.geo) === m.pg) found.add("missing_tie_edge")
+		else if (pgNumericScore(m.geo) < m.pg) found.add("missing_score_drift")
+	}
+	return ID_CAUSES.find((c) => found.has(c)) ?? "other"
+}
+
 /** Which Postgres reference query a reference failure came from: a fixed set, so the label stays bounded. */
-export const STEPS = ["sample_ids", "pg_order", "cards", "config", "pg_page", "sample_space", "other"] as const
+export const STEPS = [
+	"sample_ids",
+	"pg_order",
+	"cards",
+	"config",
+	"pg_page",
+	"sample_space",
+	"pg_cause",
+	"other",
+] as const
 export type Step = (typeof STEPS)[number]
 /** Why a geo-db read failed: the GeoDbError reasons, or `other` for anything that is not one. */
 export const FAIL_REASONS = [
@@ -104,6 +159,7 @@ const bump = (read: Read, r: Result): void => {
 	counts.set(k, (counts.get(k) ?? 0) + 1)
 }
 const mismatchKinds = new Map<string, number>()
+const idCauses = new Map<string, number>()
 const failReasons = new Map<string, number>()
 const referenceSteps = new Map<string, number>()
 const stepOf = (e: ReferenceSideError): Step =>
@@ -135,6 +191,14 @@ export function renderBestOrderShadowMetrics(): string {
 				`gaia_api_entities_best_order_shadow_mismatch_kind_total{read="${read}",kind="${kind}"} ${mismatchKinds.get(`${read}\t${kind}`) ?? 0}`,
 			)
 	lines.push(
+		"# HELP gaia_api_entities_best_order_shadow_ids_cause_total local_score mismatches of kind ids by primary cause, found by re-reading the differing ids on both sides (extra_*: geo-db holds an id Postgres' page does not; missing_*: the reverse; no_pg_row, no_entity, no_geo_row, score_drift, tie_edge, other).",
+		"# TYPE gaia_api_entities_best_order_shadow_ids_cause_total counter",
+	)
+	for (const cause of ID_CAUSES)
+		lines.push(
+			`gaia_api_entities_best_order_shadow_ids_cause_total{read="local_score",cause="${cause}"} ${idCauses.get(cause) ?? 0}`,
+		)
+	lines.push(
 		"# HELP gaia_api_entities_best_order_shadow_failed_total Failed (geo-db side) results by read and reason: a GeoDbError reason or other.",
 		"# TYPE gaia_api_entities_best_order_shadow_failed_total counter",
 	)
@@ -160,6 +224,7 @@ export function __resetBestOrderShadowMetricsForTests(): void {
 	active = false
 	counts.clear()
 	mismatchKinds.clear()
+	idCauses.clear()
 	failReasons.clear()
 	referenceSteps.clear()
 }
@@ -201,6 +266,29 @@ export async function pgLocalPage(db: Database, spaceId: string, first: number):
 	)
 }
 
+/** Postgres' view of `ids` in one Space: score and whether the entity row exists (the page query joins `entities`). */
+export async function pgLocalFacts(
+	db: Database,
+	spaceId: string,
+	ids: string[],
+): Promise<Map<string, {score: number; hasEntity: boolean}>> {
+	if (ids.length === 0) return new Map()
+	const list = sql.join(
+		ids.map((id) => sql`${id}::uuid`),
+		sql`, `,
+	)
+	const result = await db.execute(
+		sql`SELECT l.entity_id::text AS id, l.score::text AS score, (e.id IS NOT NULL) AS has_entity FROM local_scores l LEFT JOIN entities e ON e.id = l.entity_id WHERE l.space_id = ${spaceId}::uuid AND l.entity_id IN (${list})`,
+	)
+	const out = new Map<string, {score: number; hasEntity: boolean}>()
+	for (const r of rowsOf(result)) {
+		const score = Number(r.score)
+		if (Number.isFinite(score))
+			out.set(hex(String(r.id)), {score, hasEntity: r.has_entity === true || r.has_entity === "t"})
+	}
+	return out
+}
+
 export type BestOrderShadow = {
 	/** One sampling pass. Resolves when done; never throws. */
 	runOnce(): Promise<void>
@@ -220,6 +308,7 @@ export function createBestOrderShadow(deps: {
 	active = true
 	let running = false
 	let logged = 0
+	let diffLogged = 0
 
 	const record = (read: Read, pg: readonly string[], twin: readonly string[]) => {
 		const ok = samePage(pg, twin)
@@ -277,6 +366,49 @@ export function createBestOrderShadow(deps: {
 		}
 	}
 
+	/** Why a local_score page's id set differs: re-read the differing ids on both sides. Bounded: at most 20 ids a side. */
+	async function explainLocal(
+		spaceHex: string,
+		pg: readonly string[],
+		twinRows: {id: string; score: number}[],
+	): Promise<void> {
+		try {
+			const pgSet = new Set(pg)
+			const twinScore = new Map(twinRows.map((r) => [r.id, r.score] as const))
+			const extraIds = [...twinScore.keys()].filter((id) => !pgSet.has(id)).slice(0, 20)
+			const missingIds = pg.filter((id) => !twinScore.has(id)).slice(0, 20)
+			const space = uuidOfHex(spaceHex)
+			const facts = await viaReference(
+				pgLocalFacts(db, space, [...extraIds, ...missingIds].map(uuidOfHex)),
+				"pg_cause",
+			)
+			const missing: IdFacts["missing"] = []
+			for (const id of missingIds) {
+				const got = await reader.get(3, id + spaceHex)
+				missing.push({id, pg: facts.get(id)?.score ?? Number.NaN, geo: got === null ? null : got.score})
+			}
+			const extra = extraIds.map((id) => ({id, geo: twinScore.get(id) as number, pg: facts.get(id) ?? null}))
+			const cause = idCauseOf({extra, missing})
+			idCauses.set(cause, (idCauses.get(cause) ?? 0) + 1)
+			if (diffLogged < 20) {
+				diffLogged++
+				log.warn("entities best order shadow ids diff", {
+					read: "local_score",
+					space: spaceHex,
+					cause,
+					pgLen: pg.length,
+					twinLen: twinRows.length,
+					extra: extra.slice(0, 5).map((e) => ({id: e.id, geo: e.geo, pg: e.pg})),
+					missing: missing.slice(0, 5),
+				})
+			}
+		} catch (error) {
+			// The cause is a diagnosis aid: a failure here never changes the comparison's result.
+			idCauses.set("other", (idCauses.get("other") ?? 0) + 1)
+			log.warn("entities best order shadow ids diff failed", {error: String(error)})
+		}
+	}
+
 	async function viaScan(read: "global_score" | "local_score"): Promise<void> {
 		try {
 			let collection = 2
@@ -293,12 +425,11 @@ export function createBestOrderShadow(deps: {
 			}
 			const [expected, page] = await Promise.all([pg, reader.scan(collection, group, config.sample)])
 			// A collection-3 key is the entity id then the space id; collection 2's key is the entity id.
-			const twin = entitiesOrderedByScore(
-				page.rows.map((r) => ({id: r.keyHex.slice(0, 32), score: pgNumericScore(r.score)})),
-				null,
-				"DESC",
-			)
+			const scored = page.rows.map((r) => ({id: r.keyHex.slice(0, 32), score: pgNumericScore(r.score)}))
+			const twin = entitiesOrderedByScore(scored, null, "DESC")
 			record(read, expected, twin)
+			if (read === "local_score" && mismatchKind(expected, twin) === "ids" && !samePage(expected, twin))
+				await explainLocal(group, expected, scored)
 		} catch (error) {
 			fail(read, error)
 		}
