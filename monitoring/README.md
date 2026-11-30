@@ -123,3 +123,31 @@ api's own comparison. It cannot say which side got slower. `gaia_api_gateway_sha
 Per-stage p50: `histogram_quantile(0.5, sum by (le, stage) (rate(gaia_api_gateway_shadow_stage_seconds_bucket{field="search"}[15m])))`.
 Both stages stretch when the api is CPU saturated (the read includes event-loop wait), so read it next to api CPU and
 geo-db's own server-side latency. The existing `shadow_geodb_seconds` series is unchanged.
+
+## Alerts that legitimately return no data
+
+Audited against live Prometheus on 2026-11-30. Every alert expr in `k8s/v2/*.yaml` references a series
+that exists, except the entries below. Re-run the check after changing a Gateway, a scrape or a metric name:
+query `count({__name__="<series>"})` for each series an expr uses (an empty result means an alert that can
+never fire), and read `GET /api/v1/rules` for what is actually loaded.
+
+Sparse by design (nothing to report until the event happens, so an empty series is healthy):
+
+| alert(s) | series | why it is empty |
+|---|---|---|
+| `GeoDbOutboxMirrorErrors`, `GeoDbOutboxMirrorDropped`, `GeoDbOutboxMirrorBacklogDropped` | `geodb_outbox_mirror_errors_total`, `..._dropped_total`, `..._backlog_dropped_total`, `..._backlog_expired_total` | error counters in `geodb-outbox` created on the first error (`metrics::counter!` at the failure site) |
+| `GeoDbSnapshotJobFailed` | `kube_job_failed` | kube-state-metrics emits it only for a Job that carries a Failed condition |
+| `GeoDbDerivedImageNotUsed` | `geodb_derived_image_outcome` | only listed when the derived image is not in use (`outcome!~"loaded\|off\|absent"`) |
+| `GatewayServeFallbackHigh`, `GatewayServeLatencyHigh`, `GatewayReadSourceAutoReverted` | `gaia_api_gateway_served_total`, `..._serve_fallback_total`, `..._serve_seconds_*`, `..._read_source_reverted` | rendered per field only once a field is in mode `on` (`api/src/gateway/serveMetrics.ts`, `readSourceSwitch.ts`); every field is `shadow` today (no read cutover) |
+| `GeoDbApiServeFallbackHigh`, `GeoDbRankedReadsServeFallbackHigh`, `GeoDbSearchIndexerServeFallbackHigh`, `GeoDbDeliveryWorkerLeaseLost` | `gaia_api_geodb_serve_*`, `gaia_api_ranked_read_serve_*`, `search_indexer_geodb_serve_*`, `delivery_worker_geodb_acks_total` | emitted only when the matching `*_SERVE` / `DELIVERY_WORKER_CLAIM_SOURCE` flag is set; all are off |
+
+Rules that are deliberately not loaded:
+
+| rule | why |
+|---|---|
+| `geodb:feeder_behind_seconds`, `GeoDbBehindPostgres`, `GeoDbBehindPostgresCritical` (`k8s/v2/geodb-freshness-alerts.yaml`) | its header says it is not applied to the cluster; applying it is a separate manual step, so there is no `geodb-freshness` PrometheusRule live |
+| everything in `k8s/api-ingress-rules.yaml`, `k8s/gaia-v2-ingress-rules.yaml`, `k8s/api-capacity-alerts.yaml` | the old cluster's nginx-ingress copies; `nginx_ingress_controller_*` does not exist here (see `k8s/v2/README.md`, "Deliberately not ported") |
+
+Fixed 2026-11-30: `ApiHpaMaxedWithHighP99` and `Api5xxRateHigh` read `api:gateway_*`, which were empty because
+the API moved from Cilium's Gateway to Envoy Gateway and nothing scraped the new proxies (see
+`k8s/v2/gateway-metrics.yaml`, `k8s/v2/tests/gateway-metrics.test.yaml`).

@@ -54,7 +54,7 @@ kubectl --context $CTX apply -f monitoring/k8s/v2/
 |---|---|
 | `hermes-metrics-servicemonitor.yaml` | scrapes `gaia` instead of `knowledge` / `knowledge-staging` |
 | `api-capacity-alerts.yaml` | targets `gaia`; drops the `api-staging` duplicate; latency/5xx alerts rebased onto the Gateway; `ApiHpaAtMaxReplicas` (warning, 15m) fires when the api HPA sits at `maxReplicas`, from kube-state-metrics (`kube_horizontalpodautoscaler_status_current_replicas` == `..._spec_max_replicas`, labels `namespace`, `horizontalpodautoscaler`); tested in `tests/api-capacity-alerts.test.yaml` |
-| `gateway-metrics.yaml` | scrapes Cilium's Envoy and provides the `api:gateway_*` recording rules that replace the nginx-derived `api:ingress_*` pair |
+| `gateway-metrics.yaml` | scrapes Cilium's Envoy (geo-analytics Gateway) and Envoy Gateway's proxies in `envoy-gateway-system` (the gaia API, curator, geo-chat) and provides the `api:gateway_*` recording rules, read from the Envoy Gateway cluster `httproute/gaia/api/rule/*`, that replace the nginx-derived `api:ingress_*` pair; tested in `tests/gateway-metrics.test.yaml` |
 | `chain-tip-exporter.yaml` | this cluster had no exporter at all, so `HermesBehindChainTip` could never fire |
 | `kg-indexer-alerts.yaml` | new: `KgIndexerBlockDropped` (GEO-2884's silent loss) and `KgIndexerMetricsMissing` |
 | `indexer-alerts.yaml` | new: `IndexerMetricsMissing`, `IndexerHalted`, `IndexerDroppedData` and `IndexerRestartingRepeatedly` for the indexers below |
