@@ -142,3 +142,38 @@ spec:
           annotations:
             summary: API 5xx rate above 2%
             description: More than 2% of gateway responses for the API have been 5xx for 10 minutes.
+
+        # Guard against silent blindness of ApiHpaMaxedWithHighP99 and Api5xxRateHigh.
+        # When the API moved from Cilium's Gateway to Envoy Gateway, nothing scraped the
+        # Envoy Gateway proxies so api:gateway_p99_latency_seconds:5m and
+        # api:gateway_5xx_ratio:rate5m went empty without error (#1798). Fires if either:
+        #   - no Envoy Gateway proxy scrape target is up (PodMonitor broken or metrics port down), or
+        #   - either api:gateway_* recording rule has no samples while the API is serving traffic
+        #     (gated by gaia_api_graphql_query_cost_count so an idle API stays quiet).
+        - alert: ApiGatewayMetricsMissing
+          expr: |
+            max(
+              absent(up{namespace="envoy-gateway-system", job="monitoring/envoy-gateway-proxy-metrics"} == 1)
+            )
+            or (
+              (
+                absent(api:gateway_p99_latency_seconds:5m)
+                or absent(api:gateway_5xx_ratio:rate5m)
+              )
+              and
+              (sum(rate(gaia_api_graphql_query_cost_count{namespace="gaia", job="api"}[5m])) > 0)
+            )
+          for: 10m
+          labels:
+            severity: warning
+            service: api
+            namespace: gaia
+          annotations:
+            summary: Envoy Gateway API metrics are missing
+            description: >-
+              The Envoy Gateway proxy scrape target (job="monitoring/envoy-gateway-proxy-metrics" in
+              envoy-gateway-system) has been down/absent or api:gateway_p99_latency_seconds:5m /
+              api:gateway_5xx_ratio:rate5m have had no samples for 10 minutes while the API is serving
+              traffic. ApiHpaMaxedWithHighP99 and Api5xxRateHigh are blind until fixed. Check PodMonitor
+              monitoring/envoy-gateway-proxy-metrics and the httproute/gaia/api/rule/* cluster name in
+              monitoring/k8s/v2/gateway-metrics.yaml.

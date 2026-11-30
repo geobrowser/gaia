@@ -59,3 +59,146 @@ tests:
         values: '4x40'
     alert_rule_test:
       - {eval_time: 30m, alertname: ApiHpaAtMaxReplicas, exp_alerts: []}
+
+  # (a) Envoy Gateway scrape target up and both api:gateway_* series present while api has traffic -> quiet.
+  - name: gateway metrics present with api traffic stays silent
+    interval: 1m
+    input_series:
+      - series: 'up{namespace="envoy-gateway-system", job="monitoring/envoy-gateway-proxy-metrics", pod="envoy-0"}'
+        values: '1x30'
+      - series: 'api:gateway_p99_latency_seconds:5m'
+        values: '2x30'
+      - series: 'api:gateway_5xx_ratio:rate5m'
+        values: '0.001x30'
+      - series: 'gaia_api_graphql_query_cost_count{namespace="gaia", job="api", pod="api-0"}'
+        values: '0+10x30'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: ApiGatewayMetricsMissing, exp_alerts: []}
+      - {eval_time: 25m, alertname: ApiGatewayMetricsMissing, exp_alerts: []}
+
+  # (b) api:gateway_* series absent while api has traffic -> silent before 10m, fires after 10m.
+  - name: gateway recording rules absent with api traffic fires after 10m
+    interval: 1m
+    input_series:
+      - series: 'up{namespace="envoy-gateway-system", job="monitoring/envoy-gateway-proxy-metrics", pod="envoy-0"}'
+        values: '1x30'
+      - series: 'gaia_api_graphql_query_cost_count{namespace="gaia", job="api", pod="api-0"}'
+        values: '0+10x30'
+    alert_rule_test:
+      - {eval_time: 5m, alertname: ApiGatewayMetricsMissing, exp_alerts: []}
+      - eval_time: 15m
+        alertname: ApiGatewayMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+            exp_annotations:
+              summary: Envoy Gateway API metrics are missing
+              description: >-
+                The Envoy Gateway proxy scrape target (job="monitoring/envoy-gateway-proxy-metrics" in
+                envoy-gateway-system) has been down/absent or api:gateway_p99_latency_seconds:5m /
+                api:gateway_5xx_ratio:rate5m have had no samples for 10 minutes while the API is serving
+                traffic. ApiHpaMaxedWithHighP99 and Api5xxRateHigh are blind until fixed. Check PodMonitor
+                monitoring/envoy-gateway-proxy-metrics and the httproute/gaia/api/rule/* cluster name in
+                monitoring/k8s/v2/gateway-metrics.yaml.
+
+  # (b2) Only api:gateway_5xx_ratio:rate5m missing while api has traffic -> still fires.
+  - name: single missing gateway recording rule with api traffic fires after 10m
+    interval: 1m
+    input_series:
+      - series: 'up{namespace="envoy-gateway-system", job="monitoring/envoy-gateway-proxy-metrics", pod="envoy-0"}'
+        values: '1x30'
+      - series: 'api:gateway_p99_latency_seconds:5m'
+        values: '2x30'
+      - series: 'gaia_api_graphql_query_cost_count{namespace="gaia", job="api", pod="api-0"}'
+        values: '0+10x30'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ApiGatewayMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+            exp_annotations:
+              summary: Envoy Gateway API metrics are missing
+              description: >-
+                The Envoy Gateway proxy scrape target (job="monitoring/envoy-gateway-proxy-metrics" in
+                envoy-gateway-system) has been down/absent or api:gateway_p99_latency_seconds:5m /
+                api:gateway_5xx_ratio:rate5m have had no samples for 10 minutes while the API is serving
+                traffic. ApiHpaMaxedWithHighP99 and Api5xxRateHigh are blind until fixed. Check PodMonitor
+                monitoring/envoy-gateway-proxy-metrics and the httproute/gaia/api/rule/* cluster name in
+                monitoring/k8s/v2/gateway-metrics.yaml.
+
+  # (b3) Envoy Gateway proxy scrape target down (up == 0) -> fires after 10m.
+  - name: envoy gateway scrape target down fires after 10m
+    interval: 1m
+    input_series:
+      - series: 'up{namespace="envoy-gateway-system", job="monitoring/envoy-gateway-proxy-metrics", pod="envoy-0"}'
+        values: '0x30'
+      - series: 'api:gateway_p99_latency_seconds:5m'
+        values: '2x30'
+      - series: 'api:gateway_5xx_ratio:rate5m'
+        values: '0.001x30'
+    alert_rule_test:
+      - {eval_time: 5m, alertname: ApiGatewayMetricsMissing, exp_alerts: []}
+      - eval_time: 15m
+        alertname: ApiGatewayMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+            exp_annotations:
+              summary: Envoy Gateway API metrics are missing
+              description: >-
+                The Envoy Gateway proxy scrape target (job="monitoring/envoy-gateway-proxy-metrics" in
+                envoy-gateway-system) has been down/absent or api:gateway_p99_latency_seconds:5m /
+                api:gateway_5xx_ratio:rate5m have had no samples for 10 minutes while the API is serving
+                traffic. ApiHpaMaxedWithHighP99 and Api5xxRateHigh are blind until fixed. Check PodMonitor
+                monitoring/envoy-gateway-proxy-metrics and the httproute/gaia/api/rule/* cluster name in
+                monitoring/k8s/v2/gateway-metrics.yaml.
+
+  # (c) API idle (flat query counter, rate == 0) with Envoy scrape target up and api:gateway_* absent -> quiet.
+  - name: gateway recording rules absent while api is idle stays silent
+    interval: 1m
+    input_series:
+      - series: 'up{namespace="envoy-gateway-system", job="monitoring/envoy-gateway-proxy-metrics", pod="envoy-0"}'
+        values: '1x30'
+      - series: 'gaia_api_graphql_query_cost_count{namespace="gaia", job="api", pod="api-0"}'
+        values: '100x30'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: ApiGatewayMetricsMissing, exp_alerts: []}
+      - {eval_time: 25m, alertname: ApiGatewayMetricsMissing, exp_alerts: []}
+
+  # (d) Recovery: series absent for 15m (fires), then both return at 16m -> clears immediately.
+  - name: gateway metrics recovery clears the alert
+    interval: 1m
+    input_series:
+      - series: 'up{namespace="envoy-gateway-system", job="monitoring/envoy-gateway-proxy-metrics", pod="envoy-0"}'
+        values: '1x30'
+      - series: 'api:gateway_p99_latency_seconds:5m'
+        values: '_x16 2x15'
+      - series: 'api:gateway_5xx_ratio:rate5m'
+        values: '_x16 0.001x15'
+      - series: 'gaia_api_graphql_query_cost_count{namespace="gaia", job="api", pod="api-0"}'
+        values: '0+10x30'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ApiGatewayMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+            exp_annotations:
+              summary: Envoy Gateway API metrics are missing
+              description: >-
+                The Envoy Gateway proxy scrape target (job="monitoring/envoy-gateway-proxy-metrics" in
+                envoy-gateway-system) has been down/absent or api:gateway_p99_latency_seconds:5m /
+                api:gateway_5xx_ratio:rate5m have had no samples for 10 minutes while the API is serving
+                traffic. ApiHpaMaxedWithHighP99 and Api5xxRateHigh are blind until fixed. Check PodMonitor
+                monitoring/envoy-gateway-proxy-metrics and the httproute/gaia/api/rule/* cluster name in
+                monitoring/k8s/v2/gateway-metrics.yaml.
+      - {eval_time: 17m, alertname: ApiGatewayMetricsMissing, exp_alerts: []}
