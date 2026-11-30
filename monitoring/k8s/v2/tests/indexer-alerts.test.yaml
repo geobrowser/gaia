@@ -1,0 +1,188 @@
+rule_files:
+  - __RULES__
+evaluation_interval: 1m
+tests:
+  # Deployment with replicas > 0 and no up==1 target fires after 15m `for`, not before.
+  - name: IndexerMetricsMissing fires for a running deployment with no healthy scrape
+    interval: 1m
+    input_series:
+      - series: 'kube_deployment_spec_replicas{namespace="gaia", deployment="vote-indexer"}'
+        values: '1x40'
+      - series: 'up{namespace="gaia", service="vote-indexer"}'
+        values: '0x40'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: IndexerMetricsMissing, exp_alerts: []}
+      - eval_time: 20m
+        alertname: IndexerMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: gaia
+              deployment: vote-indexer
+              service: vote-indexer
+            exp_annotations:
+              summary: "vote-indexer is not reporting metrics"
+              description: >-
+                vote-indexer should be running in gaia, but
+                Prometheus has had no healthy scrape of it for 15 minutes. Either no pod is
+                ready (a Service only publishes ready pods, so a failing readiness probe
+                counts), or the Service / ServiceMonitor wiring is broken. Either way
+                IndexerDroppedData is blind for it until this clears.
+
+  # StatefulSet (search-indexer) with replicas > 0 and no up==1 target fires after 15m.
+  - name: IndexerMetricsMissing fires for search-indexer statefulset with no healthy scrape
+    interval: 1m
+    input_series:
+      - series: 'kube_statefulset_replicas{namespace="gaia", statefulset="search-indexer"}'
+        values: '1x40'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: IndexerMetricsMissing, exp_alerts: []}
+      - eval_time: 20m
+        alertname: IndexerMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: gaia
+              statefulset: search-indexer
+              service: search-indexer
+            exp_annotations:
+              summary: "search-indexer is not reporting metrics"
+              description: >-
+                search-indexer should be running in gaia, but
+                Prometheus has had no healthy scrape of it for 15 minutes. Either no pod is
+                ready (a Service only publishes ready pods, so a failing readiness probe
+                counts), or the Service / ServiceMonitor wiring is broken. Either way
+                IndexerDroppedData is blind for it until this clears.
+
+  # Threshold edge: replicas == 0 (scaled down) or up == 1 (healthy) both stay silent.
+  - name: IndexerMetricsMissing stays silent when healthy or scaled to zero
+    interval: 1m
+    input_series:
+      - series: 'kube_deployment_spec_replicas{namespace="gaia", deployment="vote-indexer"}'
+        values: '1x40'
+      - series: 'up{namespace="gaia", service="vote-indexer"}'
+        values: '1x40'
+      - series: 'kube_deployment_spec_replicas{namespace="gaia", deployment="topology-indexer"}'
+        values: '0x40'
+      - series: 'kube_statefulset_replicas{namespace="gaia", statefulset="search-indexer"}'
+        values: '0x40'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: IndexerMetricsMissing, exp_alerts: []}
+
+  # Halted gauge flips to 1 briefly then vanishes -> max_over_time[15m] keeps alert firing, clears after 15m.
+  - name: IndexerHalted fires when a halted gauge reaches 1 and clears after 15m
+    interval: 1m
+    input_series:
+      - series: 'kg_indexer_halted{namespace="gaia", service="kg-indexer"}'
+        values: '0x10 1 _x30'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: IndexerHalted, exp_alerts: []}
+      - eval_time: 15m
+        alertname: IndexerHalted
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: gaia
+              service: kg-indexer
+            exp_annotations:
+              summary: "kg-indexer halted on a write it could not make"
+              description: >-
+                kg-indexer failed to write a message to Postgres on every retry and
+                exited without committing its offset, so Kubernetes restarts it on the same
+                message (GEO-2884 / GEO-3101). Nothing is lost, but the consumer makes no
+                progress until the cause clears: expect Kafka lag to grow and the pod to
+                crash-loop. The error is in the previous container's log (look for
+                `.halting`):
+                kubectl -n gaia logs deploy/kg-indexer --previous | grep -E 'halting|retrying'
+      - {eval_time: 30m, alertname: IndexerHalted, exp_alerts: []}
+
+  # Threshold edge: halted gauge at 0 stays silent.
+  - name: IndexerHalted stays silent when halted gauge is zero
+    interval: 1m
+    input_series:
+      - series: 'vote_indexer_halted{namespace="gaia", service="vote-indexer"}'
+        values: '0x40'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: IndexerHalted, exp_alerts: []}
+
+  # Dropped-data counter increases from 0 to 1 -> fires immediately, clears after 15m.
+  - name: IndexerDroppedData fires when a permanent-error counter increases
+    interval: 1m
+    input_series:
+      - series: 'vote_indexer_votes_dropped_total{namespace="gaia", service="vote-indexer"}'
+        values: '0x20 1x30'
+    alert_rule_test:
+      - {eval_time: 19m, alertname: IndexerDroppedData, exp_alerts: []}
+      - eval_time: 21m
+        alertname: IndexerDroppedData
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: gaia
+              service: vote-indexer
+            exp_annotations:
+              summary: "vote-indexer dropped data"
+              description: >-
+                vote-indexer lost 1 item(s) in the last 15
+                minutes that it will not retry. For the indexers this is a permanent,
+                data-level error (a value the schema rejects, a constraint violation): the
+                message can never be written, so it was skipped rather than blocking the
+                partition. vote-indexer: votes. topology-indexer: canonical-graph diffs.
+                notification-indexer: events whose notifications hit that kind of database
+                error. delivery-worker: webhook deliveries marked failed for good. They stay
+                missing until the cause is fixed and the topic replayed (or, for
+                delivery-worker, the rows are reset to pending). The cause is in the logs:
+                kubectl -n gaia logs deploy/vote-indexer --since=1h | grep -iE 'dropped|error|failed'
+      - {eval_time: 40m, alertname: IndexerDroppedData, exp_alerts: []}
+
+  # Threshold edge: flat zero counters and non-matching reason/outcome labels stay silent.
+  - name: IndexerDroppedData stays silent when counters are flat or labels do not match
+    interval: 1m
+    input_series:
+      - series: 'vote_indexer_votes_dropped_total{namespace="gaia", service="vote-indexer"}'
+        values: '0x40'
+      - series: 'topology_indexer_diffs_dropped_total{namespace="gaia", service="topology-indexer"}'
+        values: '0x40'
+      - series: 'notification_indexer_events_failed_total{namespace="gaia", service="notification-indexer", reason="transient"}'
+        values: '0+5x40'
+      - series: 'delivery_worker_deliveries_total{namespace="gaia", service="delivery-worker", outcome="delivered"}'
+        values: '0+10x40'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: IndexerDroppedData, exp_alerts: []}
+
+  # Threshold edge: restarts increase by 3 in 1h meets `>= 3` and fires after 5m `for`, not before.
+  - name: IndexerRestartingRepeatedly fires after 5m when restarts increase by 3
+    interval: 1m
+    input_series:
+      - series: 'kube_pod_container_status_restarts_total{namespace="gaia", container="kg-indexer", pod="kg-indexer-1"}'
+        values: '0x10 3x30'
+    alert_rule_test:
+      - {eval_time: 12m, alertname: IndexerRestartingRepeatedly, exp_alerts: []}
+      - eval_time: 16m
+        alertname: IndexerRestartingRepeatedly
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: gaia
+              container: kg-indexer
+            exp_annotations:
+              summary: "kg-indexer is restarting repeatedly"
+              description: >-
+                kg-indexer has restarted 3 times in the last
+                hour. kg-indexer, vote-indexer, topology-indexer and notification-indexer
+                halt (exit without committing) when a database write fails on every retry;
+                search-indexer exits whenever a batch is NACKed (an OpenSearch bulk failure
+                or a processing error) so Kafka redelivers it; ranking-indexer exits when a
+                transient database or Kafka error outlasts its retries. All converge on
+                restart, but a loop means the same message keeps failing. Read the previous
+                container's log:
+                kubectl -n gaia logs <pod> -c kg-indexer --previous
+
+  # Threshold edge: restarts increase by 2 stays below `>= 3`.
+  - name: IndexerRestartingRepeatedly stays silent when restarts increase by 2
+    interval: 1m
+    input_series:
+      - series: 'kube_pod_container_status_restarts_total{namespace="gaia", container="kg-indexer", pod="kg-indexer-1"}'
+        values: '0x10 2x30'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: IndexerRestartingRepeatedly, exp_alerts: []}
