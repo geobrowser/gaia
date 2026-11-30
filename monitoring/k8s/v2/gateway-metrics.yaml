@@ -1,12 +1,16 @@
-# Scrape Cilium's Envoy, which backs the Gateway API on this cluster.
+# Scrape the two Envoys that back the Gateway API on this cluster.
 #
-# Replaces the ingress-nginx metrics the old cluster used. Every cilium agent
-# exposes ~2,600 envoy_* series on the `envoy-metrics` port; the Gateway's
-# request counters and latency histograms live there.
+# Replaces the ingress-nginx metrics the old cluster used. Two Gateways exist:
+#   - Cilium's Envoy (class `cilium`, the geo-analytics collector Gateway). Every
+#     cilium agent exposes ~2,600 envoy_* series on the `envoy-metrics` port.
+#   - Envoy Gateway's proxies (class `envoy`, Gateway geo-chat/geo-api-envoy), in
+#     envoy-gateway-system. The gaia API, curator and geo-chat are served here.
+#     The API moved to this Gateway in October 2026; until the second PodMonitor
+#     below existed nothing scraped it, so api:gateway_* were empty and
+#     ApiHpaMaxedWithHighP99 / Api5xxRateHigh could not fire.
 #
-# Traffic for a given backend appears on whichever nodes' Envoy handled it —
-# currently 3 of 4 — so every rule below must aggregate across pods before
-# computing a ratio or quantile.
+# Traffic for a given backend appears on whichever proxy handled it, so every
+# rule below must aggregate across pods before computing a ratio or quantile.
 apiVersion: monitoring.coreos.com/v1
 kind: PodMonitor
 metadata:
@@ -27,16 +31,45 @@ spec:
       interval: 30s
       scrapeTimeout: 10s
 ---
+# Envoy Gateway proxy pods (one Deployment per Gateway, labelled by the controller).
+# The `metrics` container port is 19001; the path is /stats/prometheus, not /metrics.
+# Cluster names here are `httproute/<route-namespace>/<route>/rule/<n>`.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: envoy-gateway-proxy-metrics
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  namespaceSelector:
+    matchNames:
+      - envoy-gateway-system
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: proxy
+      app.kubernetes.io/name: envoy
+      app.kubernetes.io/managed-by: envoy-gateway
+  podMetricsEndpoints:
+    - port: metrics
+      path: /stats/prometheus
+      interval: 30s
+      scrapeTimeout: 10s
+---
 # Recording rules replacing the nginx-derived api:ingress_* pair.
 #
-# The Envoy cluster name is assigned by Cilium as
-#   <gateway-namespace>/cilium-gateway-<gateway>/<backend-ns>_<svc>_<port>
-# and for the API that is:
-#   geo-chat/cilium-gateway-geo-chat-api/gaia_api_3000
-# Note the `geo-chat` prefix: gaia's HTTPRoute attaches cross-namespace to the
-# shared Gateway that lives in the geo-chat namespace, so nothing here is
-# labelled `gaia`. The match keys on the `gaia_api_3000` suffix instead, which
-# will need updating if the service or its port is ever renamed.
+# The API is served by Envoy Gateway (Gateway geo-chat/geo-api-envoy), which names
+# the Envoy cluster after the HTTPRoute:
+#   httproute/<route-namespace>/<route>/rule/<n>
+# and for the API (HTTPRoute gaia/api, one rule) that is:
+#   httproute/gaia/api/rule/0
+# The match keys on `httproute/gaia/api/rule/` so a second rule on the route is
+# still counted; it needs updating if the HTTPRoute is renamed or moved.
+#
+# History: these rules originally matched Cilium's cluster name for the API
+# (`geo-chat/cilium-gateway-geo-chat-api/gaia_api_3000`). When the API moved to
+# Envoy Gateway that cluster disappeared and both series went empty without any
+# error; tests/gateway-metrics.test.yaml now pins the new naming.
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -69,7 +102,7 @@ spec:
             histogram_quantile(0.99,
               sum by (le) (
                 rate(envoy_cluster_upstream_rq_time_bucket{
-                  envoy_cluster_name=~".*gaia_api_3000"
+                  envoy_cluster_name=~"httproute/gaia/api/rule/.*"
                 }[5m])
               )
             ) / 1000
@@ -82,12 +115,12 @@ spec:
         - record: api:gateway_5xx_ratio:rate5m
           expr: |
             sum(rate(envoy_cluster_upstream_rq_xx{
-              envoy_cluster_name=~".*gaia_api_3000", envoy_response_code_class="5"
+              envoy_cluster_name=~"httproute/gaia/api/rule/.*", envoy_response_code_class="5"
             }[5m]))
             /
             clamp_min(
               sum(rate(envoy_cluster_upstream_rq_xx{
-                envoy_cluster_name=~".*gaia_api_3000"
+                envoy_cluster_name=~"httproute/gaia/api/rule/.*"
               }[5m])),
               0.001
             )

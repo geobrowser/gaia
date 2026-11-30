@@ -1,0 +1,72 @@
+rule_files:
+  - __RULES__
+evaluation_interval: 1m
+tests:
+  # Series as the Envoy Gateway proxies (envoy-gateway-system, port 19001 /stats/prometheus) really expose
+  # them: cluster name `httproute/<ns>/<route>/rule/<n>`, histogram in MILLISECONDS. The recording rules
+  # must read these. They once matched only Cilium's `...gaia_api_3000` cluster, which stopped carrying the
+  # API when the API moved to the geo-api-envoy Gateway, so both series were empty and
+  # ApiHpaMaxedWithHighP99 could never fire.
+  #
+  # Two proxy pods x 100 req/min each. Per pod per minute: 90 under 100 ms, 98 under 1000 ms, all 100 under
+  # 5000 ms; 2 of the 100 are 5xx. Combined: 200 req/min, 196 under 1000 ms, 200 under 5000 ms, so
+  # p99 = 1000 + 4000 * (198 - 196) / (200 - 196) = 3000 ms = 3 s, and the 5xx ratio is 4/200 = 0.02.
+  # A slow, all-5xx route on the same gateway (curator-api) must not leak into either figure.
+  - name: api latency and 5xx ratio are recorded from Envoy Gateway cluster names
+    interval: 1m
+    input_series:
+      - series: 'envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="httproute/gaia/api/rule/0", le="100", pod="envoy-0"}'
+        values: '0+90x15'
+      - series: 'envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="httproute/gaia/api/rule/0", le="1000", pod="envoy-0"}'
+        values: '0+98x15'
+      - series: 'envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="httproute/gaia/api/rule/0", le="5000", pod="envoy-0"}'
+        values: '0+100x15'
+      - series: 'envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="httproute/gaia/api/rule/0", le="+Inf", pod="envoy-0"}'
+        values: '0+100x15'
+      - series: 'envoy_cluster_upstream_rq_xx{envoy_cluster_name="httproute/gaia/api/rule/0", envoy_response_code_class="2", pod="envoy-0"}'
+        values: '0+98x15'
+      - series: 'envoy_cluster_upstream_rq_xx{envoy_cluster_name="httproute/gaia/api/rule/0", envoy_response_code_class="5", pod="envoy-0"}'
+        values: '0+2x15'
+      - series: 'envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="httproute/curator/curator-api/rule/0", le="100", pod="envoy-0"}'
+        values: '0+0x15'
+      - series: 'envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="httproute/curator/curator-api/rule/0", le="1000", pod="envoy-0"}'
+        values: '0+0x15'
+      - series: 'envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="httproute/curator/curator-api/rule/0", le="5000", pod="envoy-0"}'
+        values: '0+0x15'
+      - series: 'envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="httproute/curator/curator-api/rule/0", le="+Inf", pod="envoy-0"}'
+        values: '0+100x15'
+      - series: 'envoy_cluster_upstream_rq_xx{envoy_cluster_name="httproute/curator/curator-api/rule/0", envoy_response_code_class="5", pod="envoy-0"}'
+        values: '0+100x15'
+      - series: 'envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="httproute/gaia/api/rule/0", le="100", pod="envoy-1"}'
+        values: '0+90x15'
+      - series: 'envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="httproute/gaia/api/rule/0", le="1000", pod="envoy-1"}'
+        values: '0+98x15'
+      - series: 'envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="httproute/gaia/api/rule/0", le="5000", pod="envoy-1"}'
+        values: '0+100x15'
+      - series: 'envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="httproute/gaia/api/rule/0", le="+Inf", pod="envoy-1"}'
+        values: '0+100x15'
+      - series: 'envoy_cluster_upstream_rq_xx{envoy_cluster_name="httproute/gaia/api/rule/0", envoy_response_code_class="2", pod="envoy-1"}'
+        values: '0+98x15'
+      - series: 'envoy_cluster_upstream_rq_xx{envoy_cluster_name="httproute/gaia/api/rule/0", envoy_response_code_class="5", pod="envoy-1"}'
+        values: '0+2x15'
+      - series: 'envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="httproute/curator/curator-api/rule/0", le="100", pod="envoy-1"}'
+        values: '0+0x15'
+      - series: 'envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="httproute/curator/curator-api/rule/0", le="1000", pod="envoy-1"}'
+        values: '0+0x15'
+      - series: 'envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="httproute/curator/curator-api/rule/0", le="5000", pod="envoy-1"}'
+        values: '0+0x15'
+      - series: 'envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="httproute/curator/curator-api/rule/0", le="+Inf", pod="envoy-1"}'
+        values: '0+100x15'
+      - series: 'envoy_cluster_upstream_rq_xx{envoy_cluster_name="httproute/curator/curator-api/rule/0", envoy_response_code_class="5", pod="envoy-1"}'
+        values: '0+100x15'
+    promql_expr_test:
+      - expr: round(api:gateway_p99_latency_seconds:5m, 0.001)
+        eval_time: 10m
+        exp_samples:
+          - labels: '{}'
+            value: 3
+      - expr: round(api:gateway_5xx_ratio:rate5m, 0.0001)
+        eval_time: 10m
+        exp_samples:
+          - labels: '{}'
+            value: 0.02
