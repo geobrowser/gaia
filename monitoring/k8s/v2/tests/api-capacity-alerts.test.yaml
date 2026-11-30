@@ -1,0 +1,61 @@
+rule_files:
+  - __RULES__
+evaluation_interval: 1m
+tests:
+  # At the ceiling (36/36) for the whole window: fires once the 15m `for` has elapsed, not before.
+  - name: api HPA pinned at max replicas fires after 15m
+    interval: 1m
+    input_series:
+      - series: 'kube_horizontalpodautoscaler_spec_max_replicas{namespace="gaia", horizontalpodautoscaler="api"}'
+        values: '36x40'
+      - series: 'kube_horizontalpodautoscaler_status_current_replicas{namespace="gaia", horizontalpodautoscaler="api"}'
+        values: '36x40'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: ApiHpaAtMaxReplicas, exp_alerts: []}
+      - eval_time: 20m
+        alertname: ApiHpaAtMaxReplicas
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              horizontalpodautoscaler: api
+            exp_annotations:
+              summary: API HPA has been at max replicas for 15 minutes
+              description: >-
+                The api HPA has sat at its maxReplicas ceiling (36) for 15 minutes. Check
+                `kubectl -n gaia get hpa api`: if CPU is above target, raise maxReplicas in
+                api/k8s/v2/hpa.yaml. 24/24 at cpu 82%/70% went unalerted on 2026-11-30.
+
+  # Below the ceiling (15/36): silent.
+  - name: api HPA below max stays silent
+    interval: 1m
+    input_series:
+      - series: 'kube_horizontalpodautoscaler_spec_max_replicas{namespace="gaia", horizontalpodautoscaler="api"}'
+        values: '36x40'
+      - series: 'kube_horizontalpodautoscaler_status_current_replicas{namespace="gaia", horizontalpodautoscaler="api"}'
+        values: '15x40'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: ApiHpaAtMaxReplicas, exp_alerts: []}
+
+  # A brief touch of the ceiling (10m at max, then back down) must not fire.
+  - name: a short excursion to max stays silent
+    interval: 1m
+    input_series:
+      - series: 'kube_horizontalpodautoscaler_spec_max_replicas{namespace="gaia", horizontalpodautoscaler="api"}'
+        values: '36x40'
+      - series: 'kube_horizontalpodautoscaler_status_current_replicas{namespace="gaia", horizontalpodautoscaler="api"}'
+        values: '36x10 20x30'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: ApiHpaAtMaxReplicas, exp_alerts: []}
+
+  # Another HPA at its ceiling is not the api.
+  - name: other HPAs at max are ignored
+    interval: 1m
+    input_series:
+      - series: 'kube_horizontalpodautoscaler_spec_max_replicas{namespace="gaia", horizontalpodautoscaler="search"}'
+        values: '4x40'
+      - series: 'kube_horizontalpodautoscaler_status_current_replicas{namespace="gaia", horizontalpodautoscaler="search"}'
+        values: '4x40'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: ApiHpaAtMaxReplicas, exp_alerts: []}

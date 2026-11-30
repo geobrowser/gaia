@@ -60,6 +60,33 @@ spec:
               a bare max-replicas condition this means requests are actually
               suffering, not merely that the autoscaler has hit its ceiling.
 
+        # Bare ceiling alert, added 2026-11-30. ApiHpaMaxedWithHighP99 above needs a
+        # p99 tail, and on 2026-11-30 the api HPA sat at 24/24 with cpu 82-90%/70%
+        # for hours without it ever firing. This one is deliberately a warning with
+        # no latency pairing: it says "the autoscaler can add no more pods", so a
+        # human decides whether to raise maxReplicas (api/k8s/v2/hpa.yaml) before
+        # latency suffers. The 15m `for` keeps a brief touch of the ceiling quiet.
+        #
+        # Metric source: kube-state-metrics (part of kube-prometheus-stack, job
+        # `kube-state-metrics`), series kube_horizontalpodautoscaler_spec_max_replicas
+        # and kube_horizontalpodautoscaler_status_current_replicas, both labelled
+        # {namespace, horizontalpodautoscaler}. Checked against live Prometheus.
+        - alert: ApiHpaAtMaxReplicas
+          expr: |
+            kube_horizontalpodautoscaler_status_current_replicas{namespace="gaia", horizontalpodautoscaler="api"}
+            ==
+            kube_horizontalpodautoscaler_spec_max_replicas{namespace="gaia", horizontalpodautoscaler="api"}
+          for: 15m
+          labels:
+            severity: warning
+            service: api
+          annotations:
+            summary: API HPA has been at max replicas for 15 minutes
+            description: >-
+              The api HPA has sat at its maxReplicas ceiling ({{ $value | printf "%.0f" }}) for 15 minutes. Check
+              `kubectl -n gaia get hpa api`: if CPU is above target, raise maxReplicas in
+              api/k8s/v2/hpa.yaml. 24/24 at cpu 82%/70% went unalerted on 2026-11-30.
+
         # Added 2026-08-19 after a 5-pod OOM cascade that NOTHING alerted on.
         # The existing three alerts all missed it: readiness recovered too fast
         # to breach 0.75, the HPA/p99 pair needs a latency tail, and the 5xx
