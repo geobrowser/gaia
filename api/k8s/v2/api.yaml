@@ -518,8 +518,10 @@ spec:
               value: "2"
             - name: GEODB_RELATION_LOOKUP_SHADOW
               value: "on"
+            # Every lookup (1 in 20 gave 24 samples a day and left 19 mismatches in a week unexplained); the 3 a minute cap
+            # still bounds the reads.
             - name: GEODB_RELATION_LOOKUP_SHADOW_SAMPLE_EVERY
-              value: "20"
+              value: "1"
             - name: GEODB_RELATION_LOOKUP_SHADOW_MAX_PER_MINUTE
               value: "3"
             - name: GEODB_RELATION_LOOKUP_SHADOW_MAX_IN_FLIGHT
