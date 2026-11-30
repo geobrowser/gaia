@@ -36,6 +36,7 @@ import type {ProposalListItem, ProposalWithVotes, StatusComputationResult} from 
 import {resolveEscalations} from "./escalation"
 import {
 	activateGovernanceMetrics,
+	recordGovernanceFailed,
 	recordGovernanceShadow,
 	recordGovernanceUncompared,
 	recordGovernanceUnsupported,
@@ -68,9 +69,16 @@ export type GovernanceShadowConfig = {
 	escalations: boolean
 	/** Wait before the one re-read of a mismatch (GEODB_GOVERNANCE_SHADOW_REREAD_MS); 0 counts a mismatch at once. */
 	rereadMs: number
+	/**
+	 * GEODB_GOVERNANCE_SHADOW_DEDUPE_MS: a proposal compared this recently with the same inputs is not compared again (not
+	 * counted either). Each list response compares its first `listMax` proposals, so a busy page re-reads the same few proposals
+	 * many times a minute; 11-30 that filled maxInFlight (`busy`) and fed the geo-db read queue (`failed`). Absent or 0: off.
+	 * Off whenever GEODB_GOVERNANCE_SERVE is on, whose match ledger needs every sample.
+	 */
+	dedupeMs?: number
 }
 
-const DEFAULTS = {listMax: 5, voterMax: 25, maxInFlight: 8, rereadMs: 1500}
+const DEFAULTS = {listMax: 5, voterMax: 25, maxInFlight: 8, rereadMs: 1500, dedupeMs: 30_000}
 /** Most version records one proposal is read with; a proposal has one per settings-bearing event, a handful at most. */
 const VERSION_MAX = 64
 const wholeNumber = (raw: string | undefined, fallback: number, max: number) => {
@@ -89,6 +97,10 @@ export function readGovernanceShadowConfig(env: Record<string, string | undefine
 			env.GEODB_GOVERNANCE_SHADOW_REREAD_MS?.trim() === "0"
 				? 0
 				: wholeNumber(env.GEODB_GOVERNANCE_SHADOW_REREAD_MS, DEFAULTS.rereadMs, 30_000),
+		dedupeMs:
+			env.GEODB_GOVERNANCE_SHADOW_DEDUPE_MS?.trim() === "0"
+				? 0
+				: wholeNumber(env.GEODB_GOVERNANCE_SHADOW_DEDUPE_MS, DEFAULTS.dedupeMs, 3_600_000),
 		escalations: ["1", "on", "true"].includes(env.GEODB_GOVERNANCE_SHADOW_ESCALATIONS?.trim().toLowerCase() ?? ""),
 	}
 }
@@ -168,6 +180,32 @@ export function createGovernanceShadow(deps: {
 	activateGovernanceMetrics()
 	let inFlight = 0
 	let logged = 0
+	const dedupeMs = serve ? 0 : (config.dedupeMs ?? 0)
+	const recent = new Map<string, number>()
+	const nowMs = deps.now ?? Date.now
+	/** True when this exact comparison ran inside the dedupe window; otherwise records it. */
+	function recentlyCompared(surface: Surface, p: ProposalWithVotes | ProposalListItem): boolean {
+		if (dedupeMs <= 0) return false
+		const at = nowMs()
+		const key = [
+			surface,
+			p.id,
+			p.proposalVersion,
+			p.yesCount,
+			p.noCount,
+			p.abstainCount,
+			p.executedAt,
+			p.unexecutableAt,
+			p.totalEditors,
+			"votes" in p ? p.votes.length : "",
+		].join(":")
+		const last = recent.get(key)
+		if (last !== undefined && at - last < dedupeMs) return true
+		if (recent.size >= 4096) for (const [k, t] of recent) if (at - t >= dedupeMs) recent.delete(k)
+		if (recent.size >= 4096) recent.clear()
+		recent.set(key, at)
+		return false
+	}
 
 	const readRecord = async (family: "governance" | "votes", entityId: string) => {
 		const geoSpaceId = await systemSpaceOf(family)
@@ -305,6 +343,7 @@ export function createGovernanceShadow(deps: {
 				remember("unsupported")
 			} else {
 				recordGovernanceShadow(surface, "failed")
+				recordGovernanceFailed(surface, error instanceof GeoDbError ? error.reason : "other")
 				remember("unsupported")
 				if (!(error instanceof GeoDbError)) log.warn("governance shadow failed", {error: String(error)})
 			}
@@ -314,6 +353,7 @@ export function createGovernanceShadow(deps: {
 	function run(surface: Surface, proposals: readonly (ProposalWithVotes | ProposalListItem)[], nowSeconds: bigint) {
 		if (!config.enabled) return
 		for (const p of proposals) {
+			if (recentlyCompared(surface, p)) continue
 			if (inFlight >= config.maxInFlight || deps.shed?.()) {
 				recordGovernanceShadow(surface, "unsupported")
 				recordGovernanceUnsupported(surface, "busy")

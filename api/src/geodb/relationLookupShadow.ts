@@ -7,7 +7,7 @@
  * and an empty page when the relation is closed (geo-db RELATION-BY-ID-READ). When the flag is on, a sampled lookup sends
  * one such read per relation id, at most `concurrency` (8) at a time, and compares each answer with the map Postgres gave.
  * It runs after the Postgres map is built, fire-and-forget, never awaited by the request, and swallows every error: it never
- * changes, delays or fails a response. Metrics are counts only; the first 20 mismatches log counts, never an id.
+ * changes, delays or fails a response. Metrics are counts only; the first 20 mismatches log counts and the ids geo-db lacks (at most 20 a line).
  *
  * A closed relation is absent from Postgres's live table and empty in geo-db, so both agree on "nothing": a match. A
  * relation only one side holds is a mismatch (`missing_in_geodb`, `extra_in_geodb`); one both hold with different
@@ -15,11 +15,12 @@
  *
  * `gaia_api_relation_lookup_shadow_total{result}`: match, mismatch, unsupported or failed, one per sampled lookup.
  * `..._relations_total{outcome}`: match, mismatch or failed, one per relation id compared.
- * `..._mismatch_total{field}`, `..._unsupported_total{reason}` (client, too_many, busy), `..._skipped_total{reason}` (sample, rate).
+ * `..._failed_total{reason}` (timeout, client_failed, cooling_down, other; sums to `result="failed"`), `..._mismatch_total{field}`, `..._unsupported_total{reason}` (client, busy; too_many is no longer produced: a proposal of more than 64 ids compares its first 64), `..._skipped_total{reason}` (sample, rate).
  */
 
 import {conformingId} from "./card"
 import {type GeoDbCardClient, GeoDbError} from "./client"
+import {FAIL_REASONS, type FailReason, failReason} from "./failReason"
 import {
 	activateServeGate,
 	createMatchLedger,
@@ -59,8 +60,11 @@ export function readRelationLookupShadowConfig(env: Record<string, string | unde
 	}
 }
 
-/** Most relation ids compared in one lookup; a bigger proposal is counted `unsupported{too_many}`. */
+/** Most relation ids compared in one lookup; a bigger proposal compares its first 64. */
 export const MAX_RELATION_IDS = 64
+
+/** Most missing relation ids one warn line carries. */
+const MAX_LOGGED_IDS = 20
 
 export const RESULTS = ["match", "mismatch", "unsupported", "failed"] as const
 export const OUTCOMES = ["match", "mismatch", "failed"] as const
@@ -79,6 +83,7 @@ const outcomes = new Map<Outcome, number>()
 const mismatches = new Map<MismatchField, number>()
 const unsupported = new Map<UnsupportedReason, number>()
 const skipped = new Map<SkipReason, number>()
+const failedReasons = new Map<FailReason, number>()
 const bump = <K>(map: Map<K, number>, key: K, by = 1): void => {
 	map.set(key, (map.get(key) ?? 0) + by)
 }
@@ -101,6 +106,13 @@ export function renderRelationLookupShadowMetrics(): string {
 		"result",
 		RESULTS,
 		results,
+	)
+	family(
+		"gaia_api_relation_lookup_shadow_failed_total",
+		"Relation lookup shadow comparisons that failed, by why: timeout, client_failed, cooling_down or other. Sums to result=failed.",
+		"reason",
+		FAIL_REASONS,
+		failedReasons,
 	)
 	family(
 		"gaia_api_relation_lookup_shadow_relations_total",
@@ -140,6 +152,7 @@ export function __resetRelationLookupShadowMetricsForTests(): void {
 	mismatches.clear()
 	unsupported.clear()
 	skipped.clear()
+	failedReasons.clear()
 }
 
 export type RelationLookupShadow = {
@@ -185,12 +198,17 @@ export function createRelationLookupShadow(deps: {
 	let windowStart = now()
 	let windowCount = 0
 
-	async function compare(relationIds: string[], served: ReadonlyMap<string, string>): Promise<void> {
+	async function compare(
+		relationIds: string[],
+		served: ReadonlyMap<string, string>,
+		totalIds: number,
+	): Promise<void> {
 		const read = geoDb.readRelationEntity
 		if (!read) return recordUnsupported("client")
 		const geoOf = new Map<string, string | null>()
 		let next = 0
 		let busy = false
+		let firstFailure: FailReason | undefined
 		const worker = async () => {
 			while (next < relationIds.length && !busy) {
 				const id = relationIds[next++] as string
@@ -199,8 +217,11 @@ export function createRelationLookupShadow(deps: {
 					geoOf.set(id, rows[0]?.entity ?? null)
 				} catch (error) {
 					if (error instanceof GeoDbError && error.reason === "overloaded") busy = true
-					else if (!(error instanceof GeoDbError))
-						log.warn("relation lookup shadow failed", {error: String(error)})
+					else {
+						firstFailure ??= failReason(error)
+						if (!(error instanceof GeoDbError))
+							log.warn("relation lookup shadow failed", {error: String(error)})
+					}
 				}
 			}
 		}
@@ -211,6 +232,7 @@ export function createRelationLookupShadow(deps: {
 		let matched = 0
 		let mismatched = 0
 		let failed = 0
+		const missingInGeodb: string[] = []
 		for (const id of relationIds) {
 			if (!geoOf.has(id)) {
 				failed++
@@ -228,18 +250,28 @@ export function createRelationLookupShadow(deps: {
 			} else {
 				mismatched++
 				if (serveConfig) ledger.record(id, "mismatch")
-				bump(mismatches, pg === undefined ? "extra_in_geodb" : geo == null ? "missing_in_geodb" : "from_entity")
+				const field = pg === undefined ? "extra_in_geodb" : geo == null ? "missing_in_geodb" : "from_entity"
+				if (field === "missing_in_geodb") missingInGeodb.push(id)
+				bump(mismatches, field)
 			}
 		}
 		bump(outcomes, "match", matched)
 		bump(outcomes, "mismatch", mismatched)
 		bump(outcomes, "failed", failed)
-		if (failed > 0) bump(results, "failed")
-		else if (mismatched > 0) {
+		if (failed > 0) {
+			bump(results, "failed")
+			bump(failedReasons, firstFailure ?? "other")
+		} else if (mismatched > 0) {
 			bump(results, "mismatch")
 			if (logged < 20) {
 				logged++
-				log.warn("relation lookup shadow mismatch", {relations: relationIds.length, matched, mismatched})
+				log.warn("relation lookup shadow mismatch", {
+					relations: totalIds,
+					compared: relationIds.length,
+					matched,
+					mismatched,
+					missingInGeodb: missingInGeodb.slice(0, MAX_LOGGED_IDS),
+				})
 			}
 		} else bump(results, "match")
 	}
@@ -292,7 +324,6 @@ export function createRelationLookupShadow(deps: {
 				if (relationIds.length === 0) return
 				if (seen++ % config.sampleEvery !== 0) return bump(skipped, "sample")
 				if (!geoDb.readRelationEntity) return recordUnsupported("client")
-				if (relationIds.length > MAX_RELATION_IDS) return recordUnsupported("too_many")
 				const t = now()
 				if (t - windowStart >= 60_000) {
 					windowStart = t
@@ -302,8 +333,11 @@ export function createRelationLookupShadow(deps: {
 				if (inFlight >= config.maxInFlight) return recordUnsupported("busy")
 				windowCount++
 				inFlight++
-				void compare([...relationIds], new Map(served))
-					.catch(() => bump(results, "failed"))
+				void compare(relationIds.slice(0, MAX_RELATION_IDS), new Map(served), relationIds.length)
+					.catch((error) => {
+						bump(results, "failed")
+						bump(failedReasons, failReason(error))
+					})
 					.finally(() => {
 						inFlight--
 					})

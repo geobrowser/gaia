@@ -96,7 +96,7 @@ describe("createRelationLookupShadow", () => {
 		expect(relations("mismatch")).toBe(0)
 	})
 
-	it("counts a mismatch by kind and logs counts without ids", async () => {
+	it("counts a mismatch by kind and logs the ids geo-db lacks, bounded", async () => {
 		const readRelationEntity = geoAnswers({[compact(REL_A)]: FROM_B, [compact(REL_CLOSED)]: FROM_A})
 		const {shadow, warn} = make({readRelationEntity})
 		// A: different from-entity. B: Postgres has it, geo-db does not. CLOSED: geo-db has it, Postgres does not.
@@ -113,8 +113,49 @@ describe("createRelationLookupShadow", () => {
 		expect(count("gaia_api_relation_lookup_shadow_mismatch_total", "field", "from_entity")).toBe(1)
 		expect(count("gaia_api_relation_lookup_shadow_mismatch_total", "field", "missing_in_geodb")).toBe(1)
 		expect(count("gaia_api_relation_lookup_shadow_mismatch_total", "field", "extra_in_geodb")).toBe(1)
-		expect(warn).toHaveBeenCalledWith("relation lookup shadow mismatch", {relations: 3, matched: 0, mismatched: 3})
-		expect(JSON.stringify(warn.mock.calls)).not.toContain(compact(REL_A))
+		expect(warn).toHaveBeenCalledWith("relation lookup shadow mismatch", {
+			relations: 3,
+			compared: 3,
+			matched: 0,
+			mismatched: 3,
+			missingInGeodb: [REL_B],
+		})
+	})
+
+	it("caps the logged missing ids at 20 and the warn lines at 20 a process", async () => {
+		const ids = Array.from({length: 30}, (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`)
+		const {shadow, warn} = make({readRelationEntity: geoAnswers({})}, {maxInFlight: 100})
+		for (let i = 0; i < 25; i++) shadow.lookup(ids, new Map(ids.map((id) => [id, FROM_A])))
+		await new Promise((r) => setTimeout(r, 20))
+		expect(warn).toHaveBeenCalledTimes(20)
+		expect((warn.mock.calls[0]?.[1] as {missingInGeodb: string[]}).missingInGeodb).toEqual(ids.slice(0, 20))
+	})
+
+	it("compares the first 64 ids of a bigger proposal instead of skipping it", async () => {
+		const ids = Array.from(
+			{length: MAX_RELATION_IDS + 6},
+			(_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+		)
+		const readRelationEntity = geoAnswers({})
+		const {shadow, warn} = make({readRelationEntity})
+		shadow.lookup(ids, new Map(ids.map((id) => [id, FROM_A])))
+		await settle()
+		expect(readRelationEntity).toHaveBeenCalledTimes(MAX_RELATION_IDS)
+		expect(unsupported("too_many")).toBe(0)
+		expect(result("mismatch")).toBe(1)
+		expect(warn.mock.calls[0]?.[1]).toMatchObject({relations: MAX_RELATION_IDS + 6, compared: MAX_RELATION_IDS})
+	})
+
+	it("labels a failed lookup with why", async () => {
+		const {shadow} = make({
+			readRelationEntity: async () => {
+				throw new GeoDbError("timeout", "slow")
+			},
+		})
+		shadow.lookup([REL_A], new Map())
+		await settle()
+		expect(count("gaia_api_relation_lookup_shadow_failed_total", "reason", "timeout")).toBe(1)
+		expect(count("gaia_api_relation_lookup_shadow_failed_total", "reason", "other")).toBe(0)
 	})
 
 	it("counts a failed read, never throws, and never calls back into the served map", async () => {
@@ -150,19 +191,10 @@ describe("createRelationLookupShadow", () => {
 		expect(result("match")).toBe(1)
 	})
 
-	it("is unsupported on a client without the method, and past the id cap", async () => {
+	it("is unsupported on a client without the method", async () => {
 		const {shadow} = make({})
 		shadow.lookup([REL_A], new Map())
 		expect(unsupported("client")).toBe(1)
-		const {shadow: capped} = make({readRelationEntity: geoAnswers({})})
-		capped.lookup(
-			Array.from(
-				{length: MAX_RELATION_IDS + 1},
-				(_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
-			),
-			new Map(),
-		)
-		expect(unsupported("too_many")).toBe(1)
 	})
 
 	it("samples, and does nothing when off", async () => {

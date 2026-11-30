@@ -136,7 +136,7 @@ describe("createEntityDiffShadow: entity diff", () => {
 		const {shadow, warn} = make({readEntityVersions, readCard})
 		shadow.entityDiff(served())
 		await settle()
-		expect(readEntityVersions).toHaveBeenCalledWith({entityId: cid(ENTITY), first: 100})
+		expect(readEntityVersions).toHaveBeenCalledWith({entityId: cid(ENTITY), first: 100, timeoutMs: 3000})
 		expect(readCard).toHaveBeenCalledWith({geoSpaceId: GEO_SPACE, entityId: cid(ENTITY)})
 		expect(result("entity_diff", "match")).toBe(1)
 		expect(outcome("entity_diff", "found")).toBe(2)
