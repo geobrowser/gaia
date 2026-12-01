@@ -3,9 +3,9 @@
  * `/health/metrics` serves. The counterpart of the card route's gaia_api_geodb_card_served_total /
  * _fallback_total, per root field.
  *
- * Empty until a field is served (`activateServeMetrics`), so a deploy with every field off or in shadow
- * exports nothing. Once a field is active, each of its series is registered at zero so `increase()` sees the
- * first event after a deploy.
+ * Empty while the gateway is off. With it on, createGateway activates every field that has a serve resolver
+ * (`activateServeMetrics`), so each field's series exist at zero from startup, whatever its mode, and `increase()`
+ * sees the first event after a deploy.
  */
 
 export const SERVE_SOURCES = ["geodb", "postgres"] as const
@@ -39,6 +39,11 @@ export const SERVE_FALLBACK_REASONS = [
 	"not_enabled",
 	// The reverse id map (geodb/idMap.ts) could not be read.
 	"id_map",
+	// A card page (entities name/description/types) whose answer Postgres picks arbitrarily or by a form the card cannot tell apart: several names in several Spaces, several or repeated Types, a name that reads as a reference.
+	"cross_space",
+	"order",
+	"duplicate",
+	"name_form",
 	// A ranked read (geodb/rankedReadsServe.ts) went to Postgres; its own counters say why (gaia_api_ranked_read_serve_fallback_total).
 	"ranked_read_fallback",
 	// geo-db could not answer in time, or at all.
