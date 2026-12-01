@@ -63,11 +63,20 @@ function setup(
 			fromEntityIds: string[]
 			spaceIds: string[] | null
 		}) => Promise<{spaceId: string; fromEntityId: string; typeId: string}[]>
+		everySpaceTimeoutMs?: number
 	} = {},
 ) {
 	const log = {info: vi.fn(), warn: vi.fn()}
 	const readBacklinks = vi.fn(
-		async ({entityId, ...args}: {geoSpaceIds: string[] | "every"; entityId: string; limit: number}) => {
+		async ({
+			entityId,
+			...args
+		}: {
+			geoSpaceIds: string[] | "every"
+			entityId: string
+			limit: number
+			timeoutMs?: number
+		}) => {
 			// The `*` line reads every Space the store holds and prints the multi-Space form.
 			const geoSpaceIds = args.geoSpaceIds === "every" ? Object.keys(outputs) : args.geoSpaceIds
 			const spaces = args.geoSpaceIds === "every" || geoSpaceIds.length > 1
@@ -95,6 +104,7 @@ function setup(
 		multiSpace: true,
 		everySpaceChunks: options.chunks,
 		backlinks: options.flag !== false,
+		...(options.everySpaceTimeoutMs ? {everySpaceTimeoutMs: options.everySpaceTimeoutMs} : {}),
 		geoDb,
 		geoSpaceOf: async (space: string) => (space === UNMAPPED ? null : geoSpace(space)),
 		log,
@@ -204,6 +214,18 @@ describe("entity shadow, backlinks", () => {
 			entityId: HEX,
 			limit: BACKLINKS_LIMIT,
 		})
+	})
+
+	it("gives the every-Space read the every-Space timeout, and a one-Space read none", async () => {
+		const every = setup({[geoSpace(SPACE)]: fixtureRefs()}, {everySpaceTimeoutMs: 1500})
+		await call(every.shadow as never, FIXTURE.request.variables)
+		expect(every.readBacklinks.mock.calls[0]?.[0].timeoutMs).toBe(1500)
+		const one = setup({[geoSpace(SPACE)]: fixtureRefs()}, {everySpaceTimeoutMs: 1500})
+		await call(one.shadow as never, {id: ENTITY, spaceId: SPACE})
+		expect(one.readBacklinks.mock.calls[0]?.[0]).not.toHaveProperty("timeoutMs")
+		const unset = setup({[geoSpace(SPACE)]: fixtureRefs()})
+		await call(unset.shadow as never, FIXTURE.request.variables)
+		expect(unset.readBacklinks.mock.calls[0]?.[0]).not.toHaveProperty("timeoutMs")
 	})
 
 	it("reads only the filter's Space when there is one", async () => {

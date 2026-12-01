@@ -2,6 +2,8 @@ import {parse} from "graphql"
 import {describe, expect, it, vi} from "vitest"
 import {conformingId} from "../../geodb/card"
 import {GeoDbError} from "../../geodb/client"
+import type {GeoDbCardConfig} from "../../geodb/config"
+import {createCliGeoDbSearchClient} from "../../geodb/search"
 import {readGatewayConfig} from "../config"
 import {createGateway, type ResolveContext} from "../gateway"
 import {createSearchResolver, planSearchServe, type SearchServeDeps} from "../searchServe"
@@ -282,5 +284,105 @@ describe("search=on through the gateway", () => {
 		expect(await response.text()).toBe("pg")
 		expect(delegate).toHaveBeenCalledTimes(1)
 		expect(renderServeMetrics()).toContain('gaia_api_gateway_serve_fallback_total{field="search",reason="empty"} 1')
+	})
+
+	const cardConfig: GeoDbCardConfig = {
+		mode: "on",
+		clientBin: "geodb-client",
+		keyPath: "/k",
+		bindingPath: "/b",
+		spaceMapPath: "/m",
+		timeoutMs: 500,
+		poolSize: 2,
+	}
+
+	it("falls back to Postgres on queue_full and counts the reason without erroring to the user", async () => {
+		__resetServeMetricsForTests()
+		const releases: ((output: string) => void)[] = []
+		const runSearch = vi.fn(
+			() =>
+				new Promise<string>((resolve) => {
+					releases.push(resolve)
+				}),
+		)
+		const searchClient = createCliGeoDbSearchClient(cardConfig, {
+			run: runSearch,
+			maxConcurrent: 1,
+			maxQueue: 1,
+			queueTimeoutMs: 200,
+		})
+		const delegate = vi.fn(async () => new Response('{"data":{"search":[{"id":"pg"}]}}'))
+		const resolvers = new Map([
+			["search", createSearchResolver("search", make([], [], {search: searchClient}).deps)],
+		])
+		const config = readGatewayConfig({
+			GRAPHQL_GATEWAY: "on",
+			GRAPHQL_GATEWAY_FIELDS: "search=on",
+			GRAPHQL_GATEWAY_SERVE_TIMEOUT_MS: "500",
+		})
+		const handle = createGateway({config, delegate, resolvers})
+
+		const r1 = handle(post(S), {})
+		await vi.waitFor(() => expect(runSearch).toHaveBeenCalledTimes(1))
+		const r2 = handle(post(S), {})
+		const r3 = await handle(post(S), {})
+
+		expect(r3.status).toBe(200)
+		expect(await r3.text()).toBe('{"data":{"search":[{"id":"pg"}]}}')
+		expect(delegate).toHaveBeenCalledTimes(1)
+		expect(renderServeMetrics()).toContain(
+			'gaia_api_gateway_serve_fallback_total{field="search",reason="queue_full"} 1',
+		)
+		expect(renderServeMetrics()).toContain('gaia_api_gateway_served_total{field="search",source="postgres"} 1')
+
+		releases[0]?.(`${A}\t1\ts\tAda\t1\n${B}\t1\ts\tBob\t1\n${C}\t1\ts\tCarol\t1\n`)
+		await vi.waitFor(() => expect(runSearch).toHaveBeenCalledTimes(2))
+		releases[1]?.(`${A}\t1\ts\tAda\t1\n${B}\t1\ts\tBob\t1\n${C}\t1\ts\tCarol\t1\n`)
+		const [res1, res2] = await Promise.all([r1, r2])
+		expect(res1.headers.get("x-gaia-source")).toBe("geodb")
+		expect(res2.headers.get("x-gaia-source")).toBe("geodb")
+	})
+
+	it("falls back to Postgres on queue_timeout and counts the reason without erroring to the user", async () => {
+		__resetServeMetricsForTests()
+		const releases: ((output: string) => void)[] = []
+		const runSearch = vi.fn(
+			() =>
+				new Promise<string>((resolve) => {
+					releases.push(resolve)
+				}),
+		)
+		const searchClient = createCliGeoDbSearchClient(cardConfig, {
+			run: runSearch,
+			maxConcurrent: 1,
+			maxQueue: 2,
+			queueTimeoutMs: 25,
+		})
+		const delegate = vi.fn(async () => new Response('{"data":{"search":[{"id":"pg"}]}}'))
+		const resolvers = new Map([
+			["search", createSearchResolver("search", make([], [], {search: searchClient}).deps)],
+		])
+		const config = readGatewayConfig({
+			GRAPHQL_GATEWAY: "on",
+			GRAPHQL_GATEWAY_FIELDS: "search=on",
+			GRAPHQL_GATEWAY_SERVE_TIMEOUT_MS: "500",
+		})
+		const handle = createGateway({config, delegate, resolvers})
+
+		const r1 = handle(post(S), {})
+		await vi.waitFor(() => expect(runSearch).toHaveBeenCalledTimes(1))
+		const r2 = await handle(post(S), {})
+
+		expect(r2.status).toBe(200)
+		expect(await r2.text()).toBe('{"data":{"search":[{"id":"pg"}]}}')
+		expect(delegate).toHaveBeenCalledTimes(1)
+		expect(renderServeMetrics()).toContain(
+			'gaia_api_gateway_serve_fallback_total{field="search",reason="queue_timeout"} 1',
+		)
+		expect(renderServeMetrics()).toContain('gaia_api_gateway_served_total{field="search",source="postgres"} 1')
+
+		releases[0]?.(`${A}\t1\ts\tAda\t1\n${B}\t1\ts\tBob\t1\n${C}\t1\ts\tCarol\t1\n`)
+		const res1 = await r1
+		expect(res1.headers.get("x-gaia-source")).toBe("geodb")
 	})
 })

@@ -111,7 +111,7 @@ import {
 import {createReplayPairsRouter} from "./src/geodb/replayPairs"
 import {createGeoDbRouter} from "./src/geodb/router"
 import {createScoresShadow, readScoresShadowConfig} from "./src/geodb/scoresShadow"
-import {createCliGeoDbSearchClient} from "./src/geodb/search"
+import {createCliGeoDbSearchClient, readGeoDbSearchConfig} from "./src/geodb/search"
 import {createSearchRelationShadow, readSearchRelationShadowConfig} from "./src/geodb/searchRelationShadow"
 import {readServeGateConfig} from "./src/geodb/serveGate"
 import {
@@ -920,14 +920,7 @@ if (sharedGeoDb) {
 	}
 	const wiredSearchFields = wireForRuntime ? SEARCH_FIELDS : gatewayServeSearchFields
 	if (wiredSearchFields.length > 0) {
-		const searchClient = createCliGeoDbSearchClient(geoDbCardConfig, {
-			...(Number(process.env.GEODB_SEARCH_TIMEOUT_MS) > 0
-				? {timeoutMs: Math.floor(Number(process.env.GEODB_SEARCH_TIMEOUT_MS))}
-				: {}),
-			...(Number(process.env.GEODB_SEARCH_MAX_CONCURRENT) > 0
-				? {maxConcurrent: Math.floor(Number(process.env.GEODB_SEARCH_MAX_CONCURRENT))}
-				: {}),
-		})
+		const searchClient = createCliGeoDbSearchClient(geoDbCardConfig, readGeoDbSearchConfig(process.env))
 		const searchGaiaIdsOf = createGaiaIdMap(idMapQuery(db))
 		const searchServeEnvOn = process.env.GEODB_SEARCH_SERVE?.trim().toLowerCase() === "on"
 		for (const field of wiredSearchFields) {
@@ -1120,15 +1113,8 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							geoSpaceOf: sharedGeoDb.geoSpaceOf,
 							allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
 							log,
-							search: createCliGeoDbSearchClient(geoDbCardConfig, {
-								// Unset keeps the defaults (3000 ms, 2 at once). A novel multi-word query is cold on geo-db and can take 2-5 s.
-								...(Number(process.env.GEODB_SEARCH_TIMEOUT_MS) > 0
-									? {timeoutMs: Math.floor(Number(process.env.GEODB_SEARCH_TIMEOUT_MS))}
-									: {}),
-								...(Number(process.env.GEODB_SEARCH_MAX_CONCURRENT) > 0
-									? {maxConcurrent: Math.floor(Number(process.env.GEODB_SEARCH_MAX_CONCURRENT))}
-									: {}),
-							}),
+							// Unset keeps the defaults (3000 ms, 2 at once, bounded queue). A novel multi-word query is cold on geo-db and can take 2-5 s.
+							search: createCliGeoDbSearchClient(geoDbCardConfig, readGeoDbSearchConfig(process.env)),
 							mode: process.env.GEODB_SEARCH_MODE === "bm25" ? "bm25" : "typeahead",
 							// GEODB_SEARCH_WORD_LEG=engine: one call, geo-db's own typeahead word leg widens it.
 							wordLeg:

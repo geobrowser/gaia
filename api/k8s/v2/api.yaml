@@ -425,6 +425,12 @@ spec:
             # (2026-11-06 logs: every one a timeout). Shadow reads only; serving keeps GEODB_TIMEOUT_MS.
             - name: GEODB_EVERY_SPACE_TIMEOUT_MS
               value: "1500"
+            # relation / relations / relationsConnection shadows read one card per (entity, Space) and fail the whole comparison if
+            # one read passes the pool's 500 ms. 24 h to 2026-12-01: relation 1.24%, relationsConnection 1.75% failed, every one a
+            # timeout, the reads' wait for a pool slot p99.9 98 ms but their answer p99.9 465 ms (a slow geo-db tail, not api queueing).
+            # Same shadow-only widening as GEODB_EVERY_SPACE_TIMEOUT_MS above; serving keeps GEODB_TIMEOUT_MS. Unset: 500 ms.
+            - name: GEODB_SHADOW_POINT_READ_TIMEOUT_MS
+              value: "1500"
             # CREATED_AT/UPDATED_AT ordered pages via `.pick`/`.ties`; needs serve at or past geo-db d3967dffbf
             # (serve runs 6b34f9feda).
             - name: GEODB_ORDER_PICK_SHADOW

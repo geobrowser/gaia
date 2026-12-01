@@ -383,12 +383,19 @@ async function readBacklinks(
 	deps: EntityShadowDeps,
 	entityId: string,
 	geoSpaceIds: GeoSpaceScope,
+	everySpace: boolean,
 ): Promise<GeoBacklinkRow[]> {
 	const read = deps.geoDb.readBacklinks?.bind(deps.geoDb)
 	if (!read) throw new GeoDbError("client_failed", "the geo-db client cannot read backlinks")
 	const started = performance.now()
 	try {
-		const rows = await read({geoSpaceIds, entityId: conformingId("entity", entityId), limit: BACKLINKS_LIMIT})
+		// An every-Space read gets GEODB_EVERY_SPACE_TIMEOUT_MS, like the entity shadow's other every-Space reads.
+		const rows = await read({
+			geoSpaceIds,
+			entityId: conformingId("entity", entityId),
+			limit: BACKLINKS_LIMIT,
+			...(everySpace && deps.everySpaceTimeoutMs ? {timeoutMs: deps.everySpaceTimeoutMs} : {}),
+		})
 		observeGeoDbRead((performance.now() - started) / 1000, "ok")
 		return rows
 	} catch (error) {
@@ -538,7 +545,7 @@ export async function compareBacklinks(
 			for (let at = 0; at < geoSpaces.length; at += MAX_LINE_SPACES)
 				lines.push(geoSpaces.slice(at, at + MAX_LINE_SPACES))
 		for (const line of lines) {
-			const got = await readBacklinks(deps, entityId, line)
+			const got = await readBacklinks(deps, entityId, line, everySpace)
 			if (got.length >= BACKLINKS_LIMIT) geoTruncated = true
 			// A one-Space line prints bare rows, so a lone last Space names itself.
 			const only = Array.isArray(line) && line.length === 1 && geoSpaces.length > 1 ? line[0] : undefined

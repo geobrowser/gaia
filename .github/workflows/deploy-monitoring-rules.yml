@@ -1,0 +1,83 @@
+name: Deploy monitoring rules on merge
+
+# Applies every PrometheusRule in monitoring/k8s/v2/*-alerts.yaml to geo-testnet-k8s (namespace
+# monitoring) when a push to main touches one. Until this existed nothing applied them: each file
+# ended in a "kubectl apply" comment, and geodb-freshness-alerts.yaml (GeoDbBehindPostgres) was never
+# run by hand, so the rule sat in the repo and not in the cluster.
+#
+# The rule tests (promtool check and test, series lint) run first and gate the apply. The apply is a
+# plain client-side kubectl apply, the same as the hand applies that produced the live rules, so it
+# adopts them without a field-ownership change. Rules only: ServiceMonitors, PodMonitors, dashboards and
+# the chain-tip-exporter in the same directory are not matched by the *-alerts.yaml glob and stay manual.
+#
+# Kill switch: set the repository variable AUTO_DEPLOY_MONITORING_RULES=off. Run by hand with
+# workflow_dispatch to re-apply without a change.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'monitoring/k8s/v2/*-alerts.yaml'
+      - '.github/workflows/deploy-monitoring-rules.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-monitoring-rules
+  cancel-in-progress: false
+
+jobs:
+  tests:
+    uses: ./.github/workflows/monitoring-rules-tests.yml
+
+  apply:
+    needs: tests
+    if: vars.AUTO_DEPLOY_MONITORING_RULES != 'off'
+    runs-on: ubuntu-latest
+    env:
+      CLUSTER: geo-testnet-k8s
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install doctl
+        uses: digitalocean/action-doctl@3cb3953159719656269e044e0e24ca16dd2a690f # v2.5.2
+        with:
+          token: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v5
+
+      - name: Configure kubectl for DigitalOcean
+        run: doctl kubernetes cluster kubeconfig save "$CLUSTER"
+
+      - name: Check every file is a PrometheusRule in monitoring
+        run: |
+          set -euo pipefail
+          for f in monitoring/k8s/v2/*-alerts.yaml; do
+            kind="$(grep -m1 '^kind:' "$f" | awk '{print $2}')"
+            ns="$(grep -m1 '^  namespace:' "$f" | awk '{print $2}')"
+            if [ "$kind" != "PrometheusRule" ] || [ "$ns" != "monitoring" ]; then
+              echo "::error::$f is kind=$kind namespace=$ns; only PrometheusRule in monitoring is applied from here."
+              exit 1
+            fi
+          done
+
+      - name: Dry run against the cluster
+        run: |
+          set -euo pipefail
+          for f in monitoring/k8s/v2/*-alerts.yaml; do
+            kubectl apply --dry-run=server -f "$f"
+          done
+
+      - name: Apply rules
+        run: |
+          set -euo pipefail
+          for f in monitoring/k8s/v2/*-alerts.yaml; do
+            kubectl apply -f "$f"
+          done
+
+      - name: Show result
+        if: always()
+        run: kubectl -n monitoring get prometheusrule -l release=kube-prometheus-stack --sort-by=.metadata.creationTimestamp | tee -a "$GITHUB_STEP_SUMMARY"

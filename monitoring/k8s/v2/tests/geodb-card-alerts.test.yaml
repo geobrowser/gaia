@@ -151,3 +151,58 @@ tests:
         values: '0+10x60'
     alert_rule_test:
       - {eval_time: 30m, alertname: ApiGeoDbCardShadowFailing, exp_alerts: []}
+
+  # 10 reads a minute, every one in the 0.25 to 0.5 s bucket: p99 over 250 ms, 100 reads in 10m, fires after 10m.
+  # Under the floor (1 a minute is 10 in 10m) the same latency stays silent, tested below.
+  - name: card read p99 over 250 ms fires after 10m
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_card_read_seconds_bucket{namespace="gaia", job="api", outcome="ok", le="0.25"}'
+        values: '0x60'
+      - series: 'gaia_api_geodb_card_read_seconds_bucket{namespace="gaia", job="api", outcome="ok", le="0.5"}'
+        values: '0+10x60'
+      - series: 'gaia_api_geodb_card_read_seconds_bucket{namespace="gaia", job="api", outcome="ok", le="+Inf"}'
+        values: '0+10x60'
+      - series: 'gaia_api_geodb_card_read_seconds_count{namespace="gaia", job="api", outcome="ok"}'
+        values: '0+10x60'
+    alert_rule_test:
+      - {eval_time: 8m, alertname: ApiGeoDbCardReadLatencyHigh, exp_alerts: []}
+      - eval_time: 30m
+        alertname: ApiGeoDbCardReadLatencyHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+            exp_annotations:
+              summary: geo-db entity-card read p99 is over 250 ms
+              description: >-
+                A slow but successful geo-db card read raises no fallback, so nothing else pages it. The
+                histogram is the geo-db read of one card (route and shadow) and is recorded in modes on and
+                shadow; at least 20 reads in 10m are needed. Compare with
+                histogram_quantile(0.99, sum by (le) (rate(gaia_api_postgres_card_read_seconds_bucket[10m]))).
+                250 ms mirrors the gateway serve timeout; 12-01 p99 over 48 h peaked at 66 ms.
+
+  - name: card read slow but under 20 reads in 10m stays silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_card_read_seconds_bucket{namespace="gaia", job="api", outcome="ok", le="0.25"}'
+        values: '0x60'
+      - series: 'gaia_api_geodb_card_read_seconds_bucket{namespace="gaia", job="api", outcome="ok", le="+Inf"}'
+        values: '0+1x60'
+      - series: 'gaia_api_geodb_card_read_seconds_count{namespace="gaia", job="api", outcome="ok"}'
+        values: '0+1x60'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: ApiGeoDbCardReadLatencyHigh, exp_alerts: []}
+
+  - name: card read fast stays silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_card_read_seconds_bucket{namespace="gaia", job="api", outcome="ok", le="0.05"}'
+        values: '0+10x60'
+      - series: 'gaia_api_geodb_card_read_seconds_bucket{namespace="gaia", job="api", outcome="ok", le="+Inf"}'
+        values: '0+10x60'
+      - series: 'gaia_api_geodb_card_read_seconds_count{namespace="gaia", job="api", outcome="ok"}'
+        values: '0+10x60'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: ApiGeoDbCardReadLatencyHigh, exp_alerts: []}

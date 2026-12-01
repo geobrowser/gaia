@@ -66,15 +66,18 @@ export async function askGeoDb(
 	deps: Pick<CardDeps, "geoDb" | "geoSpaceOf">,
 	entityId: string,
 	spaceId: string,
-	options: {names?: boolean; card?: boolean} = {},
+	options: {names?: boolean; card?: boolean; timeoutMs?: number} = {},
 ) {
 	const geoSpaceId = await deps.geoSpaceOf(spaceId)
 	if (!geoSpaceId) throw new GeoDbError("unmapped_space", `space ${spaceId} is not loaded in geo-db`)
 	const started = performance.now()
 	try {
-		const rows = await deps.geoDb.readCard(
-			options.names ? {geoSpaceId, entityId, names: true} : {geoSpaceId, entityId},
-		)
+		const rows = await deps.geoDb.readCard({
+			geoSpaceId,
+			entityId,
+			...(options.names ? {names: true} : {}),
+			...(options.timeoutMs ? {timeoutMs: options.timeoutMs} : {}),
+		})
 		const seconds = (performance.now() - started) / 1000
 		observeGeoDbRead(seconds, "ok")
 		if (options.card) observeGeoDbCardRead(seconds, "ok")

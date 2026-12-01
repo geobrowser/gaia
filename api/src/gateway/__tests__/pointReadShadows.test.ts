@@ -51,7 +51,10 @@ const geoRows = (id: string, name: string) => [
 ]
 
 /** geo-db's pipe output by (conformed) entity id; entities not listed have no statements. */
-function setup(outputs: Record<string, string[]> = {[hex(A)]: geoRows(A, "Ada"), [hex(B)]: geoRows(B, "Bob")}) {
+function setup(
+	outputs: Record<string, string[]> = {[hex(A)]: geoRows(A, "Ada"), [hex(B)]: geoRows(B, "Bob")},
+	extra: {shadowPointReadTimeoutMs?: number} = {},
+) {
 	const log = {info: vi.fn(), warn: vi.fn()}
 	const readCard = vi.fn(async ({entityId}: {geoSpaceId: string; entityId: string}) => {
 		const failure = outputs.fail
@@ -62,6 +65,7 @@ function setup(outputs: Record<string, string[]> = {[hex(A)]: geoRows(A, "Ada"),
 		geoDb: {readCard},
 		geoSpaceOf: async (space) => (space === hex(SPACE) ? GEO_SPACE : null),
 		log,
+		...extra,
 	})
 	return {log, readCard, shadows}
 }
@@ -346,6 +350,17 @@ describe("relation shadow", () => {
 		expect(totals("relation")).toEqual({match: 1})
 		expect(readCard).toHaveBeenCalledWith(expect.objectContaining({entityId: hex(B)}))
 		expect(readCard).toHaveBeenCalledWith(expect.objectContaining({entityId: hex(A)}))
+	})
+
+	it("gives the from-entity's edge read the shadow point-read timeout when one is set, and none otherwise", async () => {
+		const set = setup(outputs(), {shadowPointReadTimeoutMs: 1500})
+		await run(set.shadows, "relation", RELATION, {data: {relation: node(cardOf(A, "Ada"))}}, vars)
+		expect(set.readCard).toHaveBeenCalledWith(expect.objectContaining({entityId: hex(B), timeoutMs: 1500}))
+		const unset = setup(outputs())
+		await run(unset.shadows, "relation", RELATION, {data: {relation: node(cardOf(A, "Ada"))}}, vars)
+		const edgeRead = unset.readCard.mock.calls.find(([args]) => args.entityId === hex(B))?.[0]
+		expect(edgeRead).toBeDefined()
+		expect(edgeRead).not.toHaveProperty("timeoutMs")
 	})
 
 	it("is a mismatch when the edge is missing from geo-db", async () => {

@@ -269,8 +269,8 @@ describe("readSourceSwitch", () => {
 
 		// 1. Starts in shadow: PostGraphile answers, shadow runs
 		expect(await (await gateway(json(query), {})).json()).toEqual({data: {entity: {id: "pg"}}})
-		await new Promise((r) => setTimeout(r, 10))
-		expect(shadow).toHaveBeenCalledTimes(1)
+		// The shadow is dispatched after the response; wait for it rather than a fixed 10 ms a loaded CI runner can overrun.
+		await vi.waitFor(() => expect(shadow).toHaveBeenCalledTimes(1), {timeout: 2_000})
 
 		// 2. Flip to on at runtime: geo-db resolver answers
 		writeConfig({fields: {entity: "on"}}, 2_000)

@@ -48,6 +48,10 @@ Then this directory:
 kubectl --context $CTX apply -f monitoring/k8s/v2/
 ```
 
+The `*-alerts.yaml` PrometheusRules in this directory are also applied on every merge to `main` that touches
+one, by `.github/workflows/deploy-monitoring-rules.yml` (rule tests gate it; kill switch: repository variable
+`AUTO_DEPLOY_MONITORING_RULES=off`). Everything else here (monitors, dashboards, chain-tip-exporter) is still manual.
+
 ## What is here and why
 
 | file | why it differs from the parent copy |

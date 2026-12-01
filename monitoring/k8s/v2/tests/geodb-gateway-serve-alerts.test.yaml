@@ -152,54 +152,6 @@ tests:
                 (rate(gaia_api_gateway_serve_seconds_bucket{field="entities", outcome="served"}[15m]))).
                 RUNBOOK section 13.
 
-  # gaia_api_gateway_shadow_total (shadow reads, not the served path). Threshold 500 in 30m per field, for 30m.
-  # search: 20 failed a minute (600 in 30m) fires. entity: 10 failed + 10 mismatch a minute (600) fires.
-  # relation: 10 failed a minute (300) is under the threshold. searchConnection: 100 refused_busy and 100
-  # unsupported_selection a minute are excluded by name. entities: 20 failed a minute for only 20 minutes
-  # does not outlast the 30m for.
-  - name: shadow failed or mismatch over threshold fires for that field only, refused_busy and unsupported_selection excluded
-    interval: 1m
-    input_series:
-      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="search", result="failed"}'
-        values: '0+20x90'
-      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="failed"}'
-        values: '0+10x90'
-      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="mismatch"}'
-        values: '0+10x90'
-      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="relation", result="failed"}'
-        values: '0+10x90'
-      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="searchConnection", result="refused_busy"}'
-        values: '0+100x90'
-      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="searchConnection", result="unsupported_selection"}'
-        values: '0+100x90'
-      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entities", result="failed"}'
-        values: '0+20x20 400x70'
-    alert_rule_test:
-      - {eval_time: 20m, alertname: GatewayShadowFailing, exp_alerts: []}
-      - eval_time: 75m
-        alertname: GatewayShadowFailing
-        exp_alerts:
-          - exp_labels: {severity: warning, service: api, namespace: gaia, field: entity}
-            exp_annotations:
-              summary: Gateway shadow reads of entity are failing or mismatching (over 500 in 30m)
-              description: >-
-                geo-db shadow reads for the field returned failed or mismatch results above 500 in 30m, sustained
-                for 30m. refused_busy (the typeahead share taken) and unsupported_selection (a shape geo-db
-                declines) are not counted. Break it down with
-                sum by (result) (increase(gaia_api_gateway_shadow_total{field="entity"}[30m])) and
-                sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="entity"}[30m])).
-                RUNBOOK section 7.
-          - exp_labels: {severity: warning, service: api, namespace: gaia, field: search}
-            exp_annotations:
-              summary: Gateway shadow reads of search are failing or mismatching (over 500 in 30m)
-              description: >-
-                geo-db shadow reads for the field returned failed or mismatch results above 500 in 30m, sustained
-                for 30m. refused_busy (the typeahead share taken) and unsupported_selection (a shape geo-db
-                declines) are not counted. Break it down with
-                sum by (result) (increase(gaia_api_gateway_shadow_total{field="search"}[30m])) and
-                sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="search"}[30m])).
-                RUNBOOK section 7.
-
   # refused_busy and definite_refusal are non-failure declines and must never fire GatewayServeFallbackHigh.
   - name: refused_busy and definite_refusal fallbacks stay silent
     interval: 1m
@@ -246,81 +198,6 @@ tests:
                 reverted.entity in ConfigMap geodb-read-source. Check the reason with
                 sum by (reason) (increase(gaia_api_gateway_read_source_auto_revert_total{field="entity"}[1h])).
                 RUNBOOK section 13.
-
-  # GatewayShadowFailing: exact 30m for-duration boundary, pure mismatch, multi-pod sum by (field),
-  # exact 500 threshold boundary, transient >500 burst shorter than 30m, non-failure results, and window expiry.
-  # search: pure mismatch, 0x30 baseline then +20/min for 60m (crosses >500 at 56m -> pending 30m -> fires at 86m, clears at 95m).
-  # entity: two pods each at +10/min (300/30m alone, 600/30m combined) fire once for entity and clear at 95m.
-  # entities: +30/min for 30m crosses >500 at 47m and drops below 500 at 74m (26m pending < 30m for) -> stays silent.
-  # relations: single jump to 500 (exact threshold == 500, not > 500) -> stays silent.
-  # searchConnection: definite_refusal and match at +100/min -> excluded, stays silent.
-  - name: shadow failing respects 30m for boundary, pure mismatch, multi-pod sum, and clears after window expiry
-    interval: 1m
-    input_series:
-      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="search", result="mismatch"}'
-        values: '0x30 20+20x59 1200x40'
-      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="failed", pod="api-0"}'
-        values: '0x30 10+10x59 600x40'
-      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="mismatch", pod="api-1"}'
-        values: '0x30 10+10x59 600x40'
-      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entities", result="failed"}'
-        values: '0x30 30+30x29 900x70'
-      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="relations", result="failed"}'
-        values: '0x30 500x100'
-      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="searchConnection", result="definite_refusal"}'
-        values: '0x30 100+100x99'
-      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="searchConnection", result="match"}'
-        values: '0x30 100+100x99'
-    alert_rule_test:
-      - {eval_time: 73m, alertname: GatewayShadowFailing, exp_alerts: []}
-      - {eval_time: 85m, alertname: GatewayShadowFailing, exp_alerts: []}
-      - eval_time: 86m
-        alertname: GatewayShadowFailing
-        exp_alerts:
-          - exp_labels: {severity: warning, service: api, namespace: gaia, field: entity}
-            exp_annotations:
-              summary: Gateway shadow reads of entity are failing or mismatching (over 500 in 30m)
-              description: >-
-                geo-db shadow reads for the field returned failed or mismatch results above 500 in 30m, sustained
-                for 30m. refused_busy (the typeahead share taken) and unsupported_selection (a shape geo-db
-                declines) are not counted. Break it down with
-                sum by (result) (increase(gaia_api_gateway_shadow_total{field="entity"}[30m])) and
-                sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="entity"}[30m])).
-                RUNBOOK section 7.
-          - exp_labels: {severity: warning, service: api, namespace: gaia, field: search}
-            exp_annotations:
-              summary: Gateway shadow reads of search are failing or mismatching (over 500 in 30m)
-              description: >-
-                geo-db shadow reads for the field returned failed or mismatch results above 500 in 30m, sustained
-                for 30m. refused_busy (the typeahead share taken) and unsupported_selection (a shape geo-db
-                declines) are not counted. Break it down with
-                sum by (result) (increase(gaia_api_gateway_shadow_total{field="search"}[30m])) and
-                sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="search"}[30m])).
-                RUNBOOK section 7.
-      - eval_time: 94m
-        alertname: GatewayShadowFailing
-        exp_alerts:
-          - exp_labels: {severity: warning, service: api, namespace: gaia, field: entity}
-            exp_annotations:
-              summary: Gateway shadow reads of entity are failing or mismatching (over 500 in 30m)
-              description: >-
-                geo-db shadow reads for the field returned failed or mismatch results above 500 in 30m, sustained
-                for 30m. refused_busy (the typeahead share taken) and unsupported_selection (a shape geo-db
-                declines) are not counted. Break it down with
-                sum by (result) (increase(gaia_api_gateway_shadow_total{field="entity"}[30m])) and
-                sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="entity"}[30m])).
-                RUNBOOK section 7.
-          - exp_labels: {severity: warning, service: api, namespace: gaia, field: search}
-            exp_annotations:
-              summary: Gateway shadow reads of search are failing or mismatching (over 500 in 30m)
-              description: >-
-                geo-db shadow reads for the field returned failed or mismatch results above 500 in 30m, sustained
-                for 30m. refused_busy (the typeahead share taken) and unsupported_selection (a shape geo-db
-                declines) are not counted. Break it down with
-                sum by (result) (increase(gaia_api_gateway_shadow_total{field="search"}[30m])) and
-                sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="search"}[30m])).
-                RUNBOOK section 7.
-      - {eval_time: 95m, alertname: GatewayShadowFailing, exp_alerts: []}
 
   # GatewayServeFallbackHigh: mixed refused_busy + definite_refusal with a 10% timeout rate stays silent,
   # while a separate field crossing >10% failure-class respects the 5m for boundary and clears after the 15m window.
@@ -463,3 +340,48 @@ tests:
                 reverted.relations in ConfigMap geodb-read-source. Check the reason with
                 sum by (reason) (increase(gaia_api_gateway_read_source_auto_revert_total{field="relations"}[1h])).
                 RUNBOOK section 13.
+
+  # GatewayShadowFailing is a ratio over 1h with a floor of 30 compared (match, mismatch, failed) in that hour, for 30m.
+  # entitiesConnection: 10 compared a minute, 2 of them mismatch (20%) fires, summed over two pods.
+  # relation: 10 a minute, 0.5 mismatch (5%) is under the 10% line and stays silent.
+  # space: 0.4 a minute, all failed (100%) but only 24 compared an hour: under the floor, silent.
+  # searchConnection: 100 refused_busy and 100 unsupported_selection a minute are not compared; with 10 match a minute stays silent.
+  - name: shadow failing ratio fires per field above 10 percent with enough volume and ignores low volume and declines
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entitiesConnection", result="match", pod="api-0"}'
+        values: '0+4x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entitiesConnection", result="match", pod="api-1"}'
+        values: '0+4x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entitiesConnection", result="mismatch", pod="api-0"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entitiesConnection", result="mismatch", pod="api-1"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="relation", result="match"}'
+        values: '0+9.5x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="relation", result="mismatch"}'
+        values: '0+0.5x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="space", result="failed"}'
+        values: '0+0.4x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="searchConnection", result="refused_busy"}'
+        values: '0+100x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="searchConnection", result="unsupported_selection"}'
+        values: '0+100x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="searchConnection", result="match"}'
+        values: '0+10x120'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: GatewayShadowFailing, exp_alerts: []}
+      - eval_time: 60m
+        alertname: GatewayShadowFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, service: api, namespace: gaia, field: entitiesConnection}
+            exp_annotations:
+              summary: More than 10% of compared entitiesConnection shadow reads failed or mismatched (1h, at least 30 compared)
+              description: >-
+                geo-db shadow reads for the field failed or differed from Postgres in more than 10% of the
+                comparisons made in the last hour, sustained for 30m, with at least 30 compared. refused_busy
+                (the typeahead share taken) and unsupported_selection (a shape geo-db declines) are not
+                compared. Break it down with
+                sum by (result) (increase(gaia_api_gateway_shadow_total{field="entitiesConnection"}[1h])) and
+                sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="entitiesConnection"}[1h])).
+                RUNBOOK section 7.
