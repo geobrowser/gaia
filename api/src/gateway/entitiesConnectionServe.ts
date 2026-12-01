@@ -2,6 +2,7 @@ import {type FieldNode, Kind, type OperationDefinitionNode} from "graphql"
 import {conformingId, ENTITY_TIME_PROPERTIES} from "../geodb/card"
 import {GeoDbError, MAX_LINE_SPACES, MAX_TYPE_SCAN, MAX_TYPE_SCAN_TYPES} from "../geodb/client"
 import {type NodeCardsDeps, readNodeCards} from "./cardFieldsServe"
+import {planCreatedAtServe, serveCreatedAt} from "./entitiesConnectionCreatedAtServe"
 import {ENTITIES_CONNECTION_FIELD} from "./entitiesConnectionShadow"
 import type {EntitiesServeDeps} from "./entitiesServe"
 import {argsOf, fieldsOf, isPlainField, parseOperation, responseKeyOf, Unsupported, uuidArg} from "./entityShadow"
@@ -386,6 +387,13 @@ export function createEntitiesConnectionResolver(deps: EntitiesConnectionServeDe
 			if (counted) return counted
 		} catch {
 			return decline("error")
+		}
+		try {
+			// The createdAt range / order page (filter or orderBy named): its own plan, read and paging.
+			const created = planCreatedAtServe(document, params.operationName, params.variables ?? {})
+			if (created) return await serveCreatedAt(deps, created, signal)
+		} catch (error) {
+			return decline(error instanceof Unsupported ? error.reason : "error")
 		}
 		let plan: Plan
 		try {
