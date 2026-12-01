@@ -71,6 +71,12 @@ export type GeoDbCardConfig = {
 	 */
 	everySpaceTimeoutMs?: number
 	/**
+	 * Timeout in ms for the point-read shadows' (`relation`, `relations`, `relationsConnection`) per-card geo-db
+	 * reads, in place of the pool's 500 ms (GEODB_SHADOW_POINT_READ_TIMEOUT_MS). Unset: the pool's `timeoutMs`. Shadow reads
+	 * only; serving keeps GEODB_TIMEOUT_MS.
+	 */
+	shadowPointReadTimeoutMs?: number
+	/**
 	 * Let the light `entities` shadow read a single-key `orderBy: CREATED_AT_* | UPDATED_AT_*` page from geo-db (`.pick` and
 	 * `.ties = .entity` on the order) and compare it with PostGraphile's. Needs a serve whose store has geo-db d3967dffbf: an
 	 * older one refuses the members, so turn it on only after the serve pin passes that commit. Also needs
@@ -203,6 +209,9 @@ export function readGeoDbCardConfig(env: Record<string, string | undefined>): Ge
 		everySpaceChunks: env.GEODB_EVERY_SPACE_CHUNKS?.trim().toLowerCase() === "on",
 		...(Number(env.GEODB_EVERY_SPACE_TIMEOUT_MS) > 0
 			? {everySpaceTimeoutMs: Number(env.GEODB_EVERY_SPACE_TIMEOUT_MS)}
+			: {}),
+		...(Number(env.GEODB_SHADOW_POINT_READ_TIMEOUT_MS) > 0
+			? {shadowPointReadTimeoutMs: Number(env.GEODB_SHADOW_POINT_READ_TIMEOUT_MS)}
 			: {}),
 		entitiesBatch: env.GEODB_ENTITIES_BATCH_SHADOW?.trim().toLowerCase() === "on",
 		derivedFields: env.GEODB_DERIVED_FIELDS_SHADOW?.trim().toLowerCase() === "on",

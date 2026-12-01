@@ -62,7 +62,7 @@ export const MAX_CARD_IDS = 32
 /** Rows of one entity's card as geo-db answered them, in geo-db's id space. */
 export type GeoDbCardClient = {
 	/** `names` also asks for the display names of each row's property and target (rows then carry them). */
-	readCard(args: {geoSpaceId: string; entityId: string; names?: boolean}): Promise<GeoCardRow[]>
+	readCard(args: {geoSpaceId: string; entityId: string; names?: boolean; timeoutMs?: number}): Promise<GeoCardRow[]>
 	/**
 	 * One Space's card as the Space stood at its version `seq` (`pipe` line `<space>@<seq>\t<geoql>`, geo-db 'at-version'
 	 * reads): the same rows `readCard` gives, read at that version in place of the head. `seq` is a version_seq from the
@@ -1031,11 +1031,20 @@ export function createPipeGeoDbClient(
 	warmTimer.unref()
 
 	return {
-		readCard({geoSpaceId, entityId, names = false}) {
+		readCard({geoSpaceId, entityId, names = false, timeoutMs}) {
 			if (!HEX32.test(geoSpaceId) || !HEX32.test(entityId)) {
 				return Promise.reject(new GeoDbError("bad_request", "ids must be 32 hex digits"))
 			}
-			return submit(`${geoSpaceId}\t${cardDocument(entityId, {names})}\n`, entityId, names, false)
+			return submit(
+				`${geoSpaceId}\t${cardDocument(entityId, {names})}\n`,
+				entityId,
+				names,
+				false,
+				false,
+				false,
+				false,
+				timeoutMs,
+			)
 		},
 		readCardAt({geoSpaceId, entityId, seq, timeoutMs}) {
 			if (!HEX32.test(geoSpaceId) || !HEX32.test(entityId) || !Number.isSafeInteger(seq) || seq < 1)
