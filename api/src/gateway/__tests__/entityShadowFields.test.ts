@@ -368,11 +368,12 @@ describe("the real Entity and EntityPage queries", () => {
 		})
 	})
 
-	it("EntityPage, space A: match, and the co-root relations field is uncompared", async () => {
+	it("EntityPage, space A: match, and the co-root relations field is checked (no root_relations left)", async () => {
 		const {shadow} = setup(geoOutput(PAGE_A))
 		await run(shadow, PAGE_A, ["entity", "relations"])
 		expect(results()).toEqual({match: 1})
-		expect(uncompared()).toMatchObject({root_relations: 1, cross_space: 1})
+		expect(uncompared()).toMatchObject({cross_space: 1})
+		expect(uncompared().root_relations).toBeUndefined()
 	})
 
 	it("Entity, space B: a Name PostGraphile took from space A is not a mismatch (cross_space)", async () => {
