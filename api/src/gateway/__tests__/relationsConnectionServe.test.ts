@@ -87,7 +87,7 @@ describe("createRelationsConnectionResolver", () => {
 			await reason(
 				q("nodes { toEntityId }", `filter: {toEntityId: {in: ["${T1}"]}, typeId: {is: "${TYPE}"}}, first: 50`),
 			),
-		).toBe("filter")
+		).toBe("no_space")
 		expect(await reason(q("nodes { toEntityId }", `filter: ${filter}, first: 2`))).toBe("truncated")
 		expect(await reason(Q, [])).toBe("empty")
 	})
