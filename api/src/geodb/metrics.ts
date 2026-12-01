@@ -7,6 +7,7 @@
 
  */
 
+import {geodbBuildLabel} from "./build"
 import {FAIL_REASONS, type FailReason} from "./failReason"
 
 export const FALLBACK_REASONS = [
@@ -178,9 +179,16 @@ function keyedHistogram(
 	return lines
 }
 
-function counter(name: string, help: string, label: string, keys: readonly string[], map: Map<string, number>) {
+function counter(
+	name: string,
+	help: string,
+	label: string,
+	keys: readonly string[],
+	map: Map<string, number>,
+	extra = "",
+) {
 	const lines = [`# HELP ${name} ${help}`, `# TYPE ${name} counter`]
-	for (const key of keys) lines.push(`${name}{${label}="${key}"} ${map.get(key) ?? 0}`)
+	for (const key of keys) lines.push(`${name}{${label}="${key}"${extra}} ${map.get(key) ?? 0}`)
 	return lines
 }
 
@@ -207,6 +215,7 @@ export function renderGeoDbCardMetrics(): string {
 			"result",
 			SHADOW_RESULTS,
 			shadow,
+			geodbBuildLabel(),
 		),
 		...counter(
 			"gaia_api_geodb_card_shadow_failed_total",

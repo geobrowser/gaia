@@ -286,6 +286,10 @@ spec:
               mountPath: /etc/geodb/private-key
               readOnly: true
           env:
+            # The geodb image tag the geodb-setup init container above pins (the geodb-client the api runs comes from it).
+            # Labels the shadow counters as geodb_build. Keep it equal to that tag: the pin roll's sed rewrites both.
+            - name: GEODB_BUILD
+              value: "9fb1312796"
             # geo-db entity cards. OFF: the route is not mounted and none of the GEODB_* values
             # below is read. Turn on in two steps (geodb/RUNBOOK.md): "shadow", then "on".
             - name: GEODB_ENTITY_CARDS

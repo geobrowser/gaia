@@ -5,6 +5,7 @@
  * active, every series for a registered field is created at zero so `increase()` sees the first event.
  */
 
+import {geodbBuildLabel} from "../geodb/build"
 import {FAIL_REASONS, notedFailReason} from "../geodb/failReason"
 import {__resetSearchMetricsForTests, renderSearchMetrics} from "./searchMetrics"
 
@@ -312,14 +313,15 @@ export function recordGatewayUnsupportedShape(field: string, reason: Unsupported
 
 export function renderGatewayMetrics(): string {
 	if (fields.size === 0) return `${renderFieldRequests()}${renderSearchMetrics()}`
+	const build = geodbBuildLabel()
 	const lines = [
-		"# HELP gaia_api_gateway_shadow_total Gateway shadow comparisons by root field and result: match, mismatch, unsupported_selection (geo-db cannot answer the selection), refused_busy (the serve refused the read at once because its share of the worker pool for it was taken; not a read failure) or failed (geo-db read failed).",
+		"# HELP gaia_api_gateway_shadow_total Gateway shadow comparisons by root field and result: match, mismatch, unsupported_selection (geo-db cannot answer the selection), refused_busy (the serve refused the read at once because its share of the worker pool for it was taken; not a read failure) or failed (geo-db read failed). Carries geodb_build, the geo-db pin the pod runs against.",
 		"# TYPE gaia_api_gateway_shadow_total counter",
 	]
 	for (const field of fields)
 		for (const result of SHADOW_RESULTS)
 			lines.push(
-				`gaia_api_gateway_shadow_total{field="${field}",result="${result}"} ${results.get(`${field}\t${result}`) ?? 0}`,
+				`gaia_api_gateway_shadow_total{field="${field}",result="${result}"${build}} ${results.get(`${field}\t${result}`) ?? 0}`,
 			)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_mismatch_total Gateway shadow comparisons counted mismatch, by root field and the part that differed. An operation counts each differing part once, so the parts can sum to more than the mismatch result.",
@@ -328,7 +330,7 @@ export function renderGatewayMetrics(): string {
 	for (const field of fields)
 		for (const part of MISMATCH_PARTS)
 			lines.push(
-				`gaia_api_gateway_shadow_mismatch_total{field="${field}",part="${part}"} ${mismatchParts.get(`${field}\t${part}`) ?? 0}`,
+				`gaia_api_gateway_shadow_mismatch_total{field="${field}",part="${part}"${build}} ${mismatchParts.get(`${field}\t${part}`) ?? 0}`,
 			)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_requests_total Operations whose root field has a shadow mounted, counted before the sample rate decides whether one is compared, by root field.",
