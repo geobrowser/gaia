@@ -954,8 +954,10 @@ if (sharedGeoDb) {
 		const searchClient = createCliGeoDbSearchClient(geoDbCardConfig, readGeoDbSearchConfig(process.env))
 		const searchGaiaIdsOf = createGaiaIdMap(idMapQuery(db))
 		const searchServeEnvOn = process.env.GEODB_SEARCH_SERVE?.trim().toLowerCase() === "on"
+		const searchEverySpaceServe = process.env.GEODB_SEARCH_SERVE_EVERY_SPACE?.trim().toLowerCase() === "on"
 		for (const field of wiredSearchFields) {
 			const searchResolver = createSearchResolver(field, {
+				everySpaceServe: searchEverySpaceServe,
 				geoSpaceOf: sharedGeoDb.geoSpaceOf,
 				search: searchClient,
 				readCards: sharedGeoDb.geoDb.readCards?.bind(sharedGeoDb.geoDb),

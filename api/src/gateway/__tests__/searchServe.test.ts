@@ -145,8 +145,8 @@ describe("createSearchResolver", () => {
 		const result = await createSearchResolver("search", deps)(context("search", S))
 		expect(result).toEqual({ok: true, data: {search: [{id: A}, {id: C}, {id: D}]}})
 	})
-	it("searches every Space when none is named", async () => {
-		const {deps, calls} = make([A])
+	it("searches every Space when none is named and every-Space serve is on", async () => {
+		const {deps, calls} = make([A], [], {everySpaceServe: true})
 		const q = `{ search(query: "ada", first: 1) { id } }`
 		await createSearchResolver("search", deps)(context("search", q))
 		expect(calls[0]?.geoSpaceIds).toEqual([GEO_SPACE, GEO_SPACE_2])
@@ -194,15 +194,41 @@ describe("createSearchResolver", () => {
 			reason: "legacy_id",
 		})
 	})
+	it("declines an unscoped search as every_space unless every-Space serve is on, without touching geo-db", async () => {
+		const q = `{ search(query: "ada", first: 3) { id } }`
+		const off = make([A])
+		expect(await createSearchResolver("search", off.deps)(context("search", q))).toEqual({
+			ok: false,
+			reason: "every_space",
+		})
+		expect(off.searchLexical).not.toHaveBeenCalled()
+		const qc = `{ searchConnection(query: "ada", first: 3) { nodes { id } } }`
+		expect(await createSearchResolver("searchConnection", off.deps)(context("searchConnection", qc))).toEqual({
+			ok: false,
+			reason: "every_space",
+		})
+		const on = make([A], [], {everySpaceServe: true})
+		expect(await createSearchResolver("search", on.deps)(context("search", q))).toEqual({
+			ok: true,
+			data: {search: [{id: A}]},
+		})
+		const dynamic = make([A], [], {everySpaceServe: () => false})
+		expect(await createSearchResolver("search", dynamic.deps)(context("search", q))).toEqual({
+			ok: false,
+			reason: "every_space",
+		})
+		// A named Space is still served with the switch off.
+		expect(await createSearchResolver("search", off.deps)(context("search", S))).toMatchObject({ok: true})
+	})
 	it("declines no_space for an empty Space map and many_spaces past geo-db's bound", async () => {
 		const q = `{ search(query: "ada", first: 3) { id } }`
-		const none = make([A])
+		const none = make([A], [], {everySpaceServe: true})
 		none.deps.geoSpaceOf = Object.assign(async () => null, {all: async () => []})
 		expect(await createSearchResolver("search", none.deps)(context("search", q))).toEqual({
 			ok: false,
 			reason: "no_space",
 		})
-		const many = make([A])
+		const many = make([A], [], {everySpaceServe: true})
 		many.deps.geoSpaceOf = Object.assign(async () => null, {
 			all: async () => Array.from({length: 4097}, (_, i) => hex(i).slice(0, 32)),
 		})

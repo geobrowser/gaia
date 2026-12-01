@@ -440,6 +440,7 @@ describe("readSourceSwitch", () => {
 
 		let nextErr: Error | null = null
 		const searchResolver = createSearchResolver("search", {
+			everySpaceServe: true,
 			geoSpaceOf: Object.assign(async () => "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", {
 				all: async () => ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
 			}),
@@ -567,6 +568,7 @@ describe("readSourceSwitch", () => {
 		await sw.refreshIfDue()
 
 		const searchResolver = createSearchResolver("search", {
+			everySpaceServe: true,
 			geoSpaceOf: Object.assign(async () => "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", {
 				all: async () => ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
 			}),
