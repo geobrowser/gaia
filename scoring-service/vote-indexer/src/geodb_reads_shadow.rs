@@ -14,6 +14,11 @@
 //!   it holds the tally Postgres held before the batch or the one the batch wrote. Runs in the
 //!   background after the commit, one observation at a time (an observation is skipped while the last
 //!   is running), so it never delays the vote path.
+//!   A background sweep (`VOTE_INDEXER_GEODB_READS_SHADOW_SWEEP_SECS`, off unless set to `1..=86400`) also
+//!   reads one keyset page of `SWEEP_PAGE` (64) `votes_count` rows from Postgres per interval, with a
+//!   plain `SELECT` outside any vote transaction, and compares them with collection 26 under
+//!   `read="votes_count_sweep"`. It covers keys no vote touched that day; rows changed in the last 60 s are
+//!   left for the next lap. It shares the one observation slot and skips (counted `busy`) when it is taken.
 //! * `unscored_entities` (the `new_entity_sweep` page, `Storage::unscored_entities_page`): every entity
 //!   Postgres calls unscored must hold no row in the engaged-only overlay (collection 21), because an
 //!   overlay row exists only for an engaged entity and an engaged entity has a score row. This checks
@@ -54,6 +59,49 @@ pub const TOTAL: &str = "vote_indexer_geodb_reads_shadow_total";
 pub const FAILED: &str = "vote_indexer_geodb_reads_shadow_failed_total";
 
 pub const VOTES_COUNT: &str = "votes_count";
+/// The background sweep's own label, so the per-batch `votes_count` series stays comparable.
+pub const VOTES_COUNT_SWEEP: &str = "votes_count_sweep";
+
+/// Seconds between sweep pages. Unset, empty or `0` leaves the sweep off (the default); valid is
+/// `1..=86400`, anything else leaves it off (logged).
+pub const SWEEP_VAR: &str = "VOTE_INDEXER_GEODB_READS_SHADOW_SWEEP_SECS";
+/// Rows one sweep page reads from Postgres and from collection 26.
+pub const SWEEP_PAGE: usize = 64;
+const MAX_SWEEP_SECS: u64 = 86_400;
+/// A row Postgres changed in the last seconds may not have reached geo-db yet; the sweep leaves it for
+/// a later lap instead of calling the lag a mismatch.
+pub const SWEEP_QUIET_SECS: i64 = 60;
+
+/// `None` (sweep off) unless `raw` is a whole number of seconds in `1..=86400`.
+pub fn sweep_interval_from(raw: Option<String>) -> Option<std::time::Duration> {
+    let raw = raw?;
+    let raw = raw.trim();
+    if raw.is_empty() || raw == "0" {
+        return None;
+    }
+    match raw.parse::<u64>() {
+        Ok(n) if (1..=MAX_SWEEP_SECS).contains(&n) => Some(std::time::Duration::from_secs(n)),
+        _ => {
+            warn!(
+                event = "geodb_reads_shadow.sweep_misconfigured",
+                "{SWEEP_VAR} must be 1..={MAX_SWEEP_SECS} seconds; sweep stays off"
+            );
+            None
+        }
+    }
+}
+
+/// Where the next sweep page starts: after the page's last row, or the table start when the page is
+/// empty (the lap ended).
+pub fn next_sweep_cursor(page: &[VotesCountItem]) -> Option<VoteCountCriteria> {
+    page.last()
+        .map(|c| (c.object_id, c.space_id, c.object_type, c.kind))
+}
+
+/// One row of a quiescent sweep: Postgres's tally against geo-db's.
+pub fn judge_votes_count_sweep(pg: (i64, i64), geo: Option<&Got>) -> Verdict {
+    judge_votes_count(Some(pg), Some(pg), geo)
+}
 pub const UNSCORED_ENTITIES: &str = "unscored_entities";
 
 /// The result of comparing one key.
@@ -139,7 +187,7 @@ pub fn describe() {
         FAILED,
         "Shadow observations that could not run: a read failed, or another observation was still running"
     );
-    for read in [VOTES_COUNT, UNSCORED_ENTITIES] {
+    for read in [VOTES_COUNT, VOTES_COUNT_SWEEP, UNSCORED_ENTITIES] {
         for reason in ["read_failed", "busy"] {
             metrics::counter!(FAILED, "read" => read, "reason" => reason).absolute(0);
         }
@@ -182,7 +230,7 @@ fn record(read: &'static str, verdicts: &[Verdict]) {
     }
 }
 
-fn failed(read: &'static str, reason: &'static str) {
+pub fn failed(read: &'static str, reason: &'static str) {
     metrics::counter!(FAILED, "read" => read, "reason" => reason).increment(1);
 }
 
@@ -190,6 +238,8 @@ pub struct ReadsShadow {
     reader: DerivedReader,
     sample: usize,
     busy: AtomicBool,
+    /// Pause between sweep pages; `None` (the default) means no sweep.
+    sweep: Option<std::time::Duration>,
 }
 
 impl ReadsShadow {
@@ -198,6 +248,7 @@ impl ReadsShadow {
             reader,
             sample,
             busy: AtomicBool::new(false),
+            sweep: None,
         }
     }
 
@@ -216,13 +267,58 @@ impl ReadsShadow {
                 }
             },
         };
-        let reader = DerivedReader::from_vars_for(FLAG, get)?;
+        let reader = DerivedReader::from_vars_for(FLAG, &get)?;
         describe();
-        Some(Arc::new(Self::new(reader, sample)))
+        let mut shadow = Self::new(reader, sample);
+        shadow.sweep = sweep_interval_from(get(SWEEP_VAR));
+        Some(Arc::new(shadow))
     }
 
     pub fn from_env() -> Option<Arc<Self>> {
         Self::from_vars(|k| std::env::var(k).ok())
+    }
+
+    /// Pause between sweep pages, or `None` when the sweep is off.
+    pub fn sweep_interval(&self) -> Option<std::time::Duration> {
+        self.sweep
+    }
+
+    /// Compares one page of `votes_count` rows read from Postgres with collection 26, every key (the
+    /// per-batch sample cap does not apply). Counted under `read="votes_count_sweep"`. Never fails the caller.
+    pub async fn observe_votes_count_sweep(&self, rows: &[VotesCountItem]) {
+        if rows.is_empty() || !self.claim(VOTES_COUNT_SWEEP) {
+            return;
+        }
+        let keys: Vec<Vec<u8>> = rows
+            .iter()
+            .map(|c| {
+                crate::votes_count_mirror::key_of(
+                    c.object_id,
+                    c.space_id,
+                    i16::from(c.object_type),
+                    i16::from(c.kind),
+                )
+            })
+            .collect();
+        match self
+            .reader
+            .get_many(crate::votes_count_mirror::COLLECTION, &keys)
+            .await
+        {
+            Ok(got) => {
+                let verdicts: Vec<Verdict> = rows
+                    .iter()
+                    .zip(got.iter())
+                    .map(|(c, g)| judge_votes_count_sweep((c.positive, c.negative), g.as_ref()))
+                    .collect();
+                record(VOTES_COUNT_SWEEP, &verdicts);
+            }
+            Err(e) => {
+                warn!(event = "geodb_reads_shadow.read_failed", read = VOTES_COUNT_SWEEP, error = %e, "shadow read failed");
+                failed(VOTES_COUNT_SWEEP, "read_failed");
+            }
+        }
+        self.busy.store(false, Ordering::Release);
     }
 
     /// Takes the one observation slot; false (counted) while another runs.
@@ -502,5 +598,103 @@ mod tests {
             .observe_votes_count(&[crit(&a)], &[], std::slice::from_ref(&a))
             .await;
         assert!(!shadow.busy.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn sweep_is_off_unless_the_interval_is_set_to_a_valid_number_of_seconds() {
+        let v = |x: Option<&str>| x.map(str::to_string);
+        assert_eq!(sweep_interval_from(v(None)), None);
+        assert_eq!(sweep_interval_from(v(Some(""))), None);
+        assert_eq!(sweep_interval_from(v(Some("0"))), None);
+        assert_eq!(
+            sweep_interval_from(v(Some(" 600 "))),
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(
+            sweep_interval_from(v(Some("86400"))),
+            Some(Duration::from_secs(86_400))
+        );
+        for bad in ["x", "-5", "86401", "1.5"] {
+            assert_eq!(sweep_interval_from(v(Some(bad))), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_sweep_is_off_by_default_on_a_working_shadow() {
+        let get = |k: &str| match k {
+            FLAG => Some("1".to_string()),
+            _ => None,
+        };
+        // No key or binding path, so the shadow itself is off; the sweep var alone never turns it on.
+        let with_sweep = |k: &str| match k {
+            SWEEP_VAR => Some("600".to_string()),
+            other => get(other),
+        };
+        assert!(ReadsShadow::from_vars(with_sweep).is_none());
+        assert_eq!(fake("exit 1", 8).sweep, None);
+    }
+
+    #[test]
+    fn a_sweep_page_is_64_rows_and_the_cursor_follows_its_last_row_then_wraps() {
+        assert_eq!(SWEEP_PAGE, 64);
+        let (a, b) = (item(1, 1, 0), item(2, 1, 0));
+        assert_eq!(next_sweep_cursor(&[a.clone(), b.clone()]), Some(crit(&b)));
+        // An empty page means the table end: start over.
+        assert_eq!(next_sweep_cursor(&[]), None);
+    }
+
+    #[test]
+    fn sweep_verdicts_compare_the_row_postgres_holds_with_geo_db() {
+        let g = |p, n| got(p, n);
+        assert_eq!(
+            judge_votes_count_sweep((3, 1), Some(&g(3, 1))),
+            Verdict::Match
+        );
+        assert_eq!(
+            judge_votes_count_sweep((3, 1), Some(&g(4, 1))),
+            Verdict::Mismatch
+        );
+        assert_eq!(
+            judge_votes_count_sweep((3, 1), None),
+            Verdict::MissingInGeodb
+        );
+        let odd = Got {
+            value: vec![1, 2, 3],
+            ..g(0, 0)
+        };
+        assert_eq!(
+            judge_votes_count_sweep((3, 1), Some(&odd)),
+            Verdict::Unsupported
+        );
+    }
+
+    #[tokio::test]
+    async fn sweep_observation_reads_the_page_under_its_own_label_and_frees_the_slot() {
+        let (script, log) = script_in("sw", "+4\nnone");
+        let shadow = fake(&script, 2);
+        // The sample cap of 2 must not cut a sweep page.
+        let rows = [item(1, 3, 1), item(2, 1, 0), item(3, 1, 0)];
+        shadow.observe_votes_count_sweep(&rows).await;
+        let sent = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(sent.lines().count(), 3, "{sent}");
+        assert!(sent.lines().all(|l| l.starts_with("get\t26\thex:")));
+        assert!(!shadow.busy.load(Ordering::Acquire), "slot freed");
+        // A busy slot skips the sweep and leaves it held.
+        shadow.busy.store(true, Ordering::Release);
+        shadow.observe_votes_count_sweep(&rows).await;
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 3);
+        assert!(shadow.busy.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn an_empty_sweep_page_reads_nothing_and_a_dead_pipe_frees_the_slot() {
+        let (script, log) = script_in("sw0", "+4\nnone");
+        let shadow = fake(&script, 8);
+        shadow.observe_votes_count_sweep(&[]).await;
+        assert!(!log.exists() || std::fs::read_to_string(&log).unwrap().is_empty());
+        assert!(!shadow.busy.load(Ordering::Acquire));
+        let dead = fake("exit 1", 8);
+        dead.observe_votes_count_sweep(&[item(1, 1, 0)]).await;
+        assert!(!dead.busy.load(Ordering::Acquire));
     }
 }
