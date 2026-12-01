@@ -24,7 +24,7 @@ import type {FieldResolver, ResolveResult} from "./gateway"
  * - a page that may have been cut short (as many rows as `first`): `truncated`.
  * - an id Postgres cannot place (reverse id map, geodb/idMap.ts): `legacy_id`; a failed map read: `id_map`.
  *
- * `relationsConnection` also answers `toEntity { id name __typename }` and `fromEntity { ... }`: a target's name is the
+ * `relations` and `relationsConnection` also answer `toEntity { id name __typename }` and `fromEntity { ... }`: a target's name is the
  * card's target name (`names: true`), the from entity's its one Name row; a missing or ambiguous name declines `selection`.
  * The from-entity slice never serves a cursor: PostGraphile's are minted from the relation id, which a card row does not carry and the
  * reverse id map (entities only) cannot recover from geo-db's statement id; `after`/`before` decline the same way.
@@ -244,7 +244,7 @@ export function planRelationsServe(
 	for (const field of fieldsOf(rowSet, parsed.fragments)) {
 		const name = field.name.value
 		// `toEntity { id name }` / `fromEntity { name }`: the names come from the card read (`names: true`).
-		if (isConnection && (name === "toEntity" || name === "fromEntity")) {
+		if (name === "toEntity" || name === "fromEntity") {
 			if (field.arguments?.length || field.directives?.length || !field.selectionSet)
 				throw new Unsupported("selection")
 			const inner: {key: string; name: "id" | "name" | "__typename"}[] = []
