@@ -1616,7 +1616,9 @@ export function reverseCheck(
 			)
 				continue
 			const reference = REFERENCE_RAW.test(row.raw)
-			if (filter ? !filter.has(row.prop) : (list.kind === "relations") !== reference) continue
+			// The shape test holds under a filter too: a values list never holds a reference row, a relations list never a text value.
+			if ((list.kind === "relations") !== reference) continue
+			if (filter && !filter.has(row.prop)) continue
 			if (list.kind === "values" && row.raw === "") continue
 			const key = list.kind === "values" ? row.prop : `${row.prop}\t${row.raw}`
 			const left = pool.get(key) ?? 0
