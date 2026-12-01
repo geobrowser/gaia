@@ -112,9 +112,8 @@ describe("node valuesList served from datatype card rows", () => {
 				})
 				const result = await create(deps as never)(context(root, wrap(NODE)))
 				expect(result).toMatchObject({ok: true})
-				const first = (result as {data: Record<string, {nodes: {valuesList: Record<string, unknown>[]}[]}>}).data[
-					root
-				]?.nodes[0]?.valuesList[0]
+				const first = (result as {data: Record<string, {nodes: {valuesList: Record<string, unknown>[]}[]}>})
+					.data[root]?.nodes[0]?.valuesList[0]
 				expect(first).toMatchObject({integer: "42", text: null, boolean: null})
 			})
 
