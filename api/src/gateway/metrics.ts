@@ -48,6 +48,8 @@ export const UNSUPPORTED_REASONS = [
 	"count_only_targets_over_4",
 	/** A `totalCount`-only `entitiesConnection` root carrying a vote filter (`votedBy`, `votedByKinds`, `votedByTypes`): geo-db holds no count form over user votes. */
 	"count_only_voted_by",
+	/** A `totalCount`-only `entitiesConnection` root whose relation filter also names the Space of the relation (`relations: {some: {spaceId, typeId, toEntityId}}`): geo-db's count form holds no Space of the relation. */
+	"count_only_edge_space",
 	/** A `totalCount`-only `entitiesConnection` lowered to geo-db's count form that the serve refused (`.args.count` with `.where` is geo-db DR-154 item 8 or later): the serve has not rolled yet. */
 	"count_refused",
 	/** A `totalCount`-only `entitiesConnection` lowered to the count form whose walk did not reach the end within the pages the tool fetched, so the sum is not the count. */
@@ -82,13 +84,16 @@ export const UNCOMPARED_REASONS = [
 	"property_info",
 	"membership_only",
 	"relation_names",
+	/** A list hit PostGraphile's `first` / `PAGE_CAP` (1000) cap or `offset > 0`, or geo-db's backlinks hit `BACKLINKS_LIMIT` (1024): the omitted tail cannot be checked for completeness without changing the client query. */
 	"truncated",
+	/** A co-root `relations` field beside `entity` that could not be planned, extracted, or read from geo-db (when checkable, `checkRelationsRoots` verifies it and drops this reason). */
 	"root_relations",
 	"relation_edge",
 	"created_at",
 	"relation_count",
+	/** `backlinks { totalCount }` without an exact non-derived `typeId` filter (unfiltered counts include derived relations and unloaded Spaces geo-db does not hold), or when backlinks reads are off / truncated. */
 	"backlink_count",
-	/** `backlinks { nodes }` / `backlinksList` rows: the relations pointing at the entity, which a card does not hold. */
+	/** `backlinks { nodes }` / `backlinksList` rows that omit `fromEntityId` / `fromEntity { id }`, or when backlinks reads are disabled/unmapped/throttled. */
 	"backlink_rows",
 	"partial_values",
 	"filter_completeness",
@@ -173,6 +178,9 @@ export const MISMATCH_PARTS = [
 	"space_type",
 	"space_address",
 	"space_topic_id",
+	"space_members",
+	"space_editors",
+	"space_voting",
 	/** An `entitiesConnection` createdAt page: PostGraphile's `pageInfo.hasNextPage` differed from the page geo-db's rows make. */
 	"page_info",
 	/** An `entitiesConnection` createdAt page: PostGraphile's `pageInfo.endCursor` differed from the cursor of geo-db's last row. */

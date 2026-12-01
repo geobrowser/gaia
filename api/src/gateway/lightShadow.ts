@@ -40,7 +40,7 @@ import {
 import {GeoDbError} from "../geodb/client"
 import {askGeoDbCards} from "../geodb/service"
 import {isValidUuid, normalizeUuid} from "../utils/uuid"
-import {type BacklinkRowsPlan, compareBacklinks, extractBacklinkRows} from "./backlinksShadow"
+import {type BacklinkRowsPlan, compareBacklinkCount, compareBacklinks, extractBacklinkRows} from "./backlinksShadow"
 import {
 	argsOf,
 	asRecord,
@@ -227,9 +227,38 @@ export function shapeOfRoot(
 		// The metric label holds 200 characters (SHAPE_PATTERN): the fields are dropped when they would not fit.
 		const shape = selects && base.length + selects.length + 5 <= 200 ? `${base};sel=${selects}` : base
 		return shape.length > 300 ? "long" : shape
-	} catch {
-		return "unparsed"
+	} catch (error) {
+		return unparsedShape(document, error)
 	}
+}
+
+/** A fragment spread (anywhere in the document) whose definition the document does not hold. */
+function hasUndefinedFragment(document: DocumentNode): boolean {
+	const defined = new Set<string>()
+	const spread = new Set<string>()
+	visit(document, {
+		FragmentDefinition: (node) => {
+			defined.add(node.name.value)
+		},
+		FragmentSpread: (node) => {
+			spread.add(node.name.value)
+		},
+	})
+	return [...spread].some((name) => !defined.has(name))
+}
+
+/**
+ * The label of a document `shapeOfRoot` could not read, with why: `unparsed;unknown_fragment`, `unparsed;fragment_depth`
+ * (a spread chain deeper than the planner follows), `unparsed;directives` (an `@include`/`@skip` it cannot evaluate),
+ * `unparsed;not_single_root` (several operations and no operation name) or bare `unparsed` for any other error. Before
+ * this a refused document of any of these kinds was the one label `unparsed`, which named nothing to act on (12-01:
+ * 129 entitiesConnection ops in 6h were root-level `@skip` documents, read as `directives` by this very parse).
+ */
+function unparsedShape(document: DocumentNode, error: unknown): string {
+	if (!(error instanceof Unsupported)) return "unparsed"
+	if (error.reason === "selection")
+		return hasUndefinedFragment(document) ? "unparsed;unknown_fragment" : "unparsed;fragment_depth"
+	return `unparsed;${error.reason}`
 }
 
 const MAX_QUERY_LOGGED = 4000
@@ -358,8 +387,8 @@ export type LightEntitiesPlan = LightPlan & {
  * What decides the order of an `entitiesOrderedByProperty` page, as the SQL function `entities_ordered_by_property` reads it:
  * an entity's key is its least (`asc`) or greatest (`desc`) value of the property among its rows in the Spaces (and, with
  * `typeIds`, among the rows of a Space where it has one of those Types); entities are ordered by key, equal keys by
- * entity id ascending. Present only when `spaceIds` and `dataType` are given and `includeWithoutValue` is not (the
- * function's value-less branch orders nulls its own way).
+ * entity id ascending. When `includeWithoutValue` is true (with `typeIds`), numeric properties treat a missing value as
+ * `0` and non-numeric properties sort missing values `NULLS LAST` in both directions.
  */
 export type PropertyOrder = {
 	propertyId: string
@@ -367,6 +396,7 @@ export type PropertyOrder = {
 	direction: "asc" | "desc"
 	spaceIds: string[]
 	typeIds: string[] | null
+	includeWithoutValue?: boolean
 }
 
 export type EntitiesOrder = {property: "createdAt" | "updatedAt"; direction: "asc" | "desc"}
@@ -1023,11 +1053,21 @@ function readOrderedArgs(
 	if (given("dataType") && typeof args.dataType !== "string") refuse("args")
 	for (const name of ["votedBy", "votedByKinds", "votedByTypes", "entityIds"])
 		if (given(name)) uncompared.add("filter_completeness")
-	const withoutValue = args.includeWithoutValue === true
+	// `includeWithoutValue: true` without `typeIds` falls back to scored-only in Postgres, so only set it with `typeIds`.
+	const withoutValue = args.includeWithoutValue === true && types !== null
 	if (given("includeWithoutValue")) uncompared.add("filter_completeness")
 	const dataType = typeof args.dataType === "string" ? args.dataType.toLowerCase() : null
 	const order =
-		spaces && dataType && !withoutValue ? {propertyId, dataType, direction, spaceIds: spaces, typeIds: types} : null
+		spaces && dataType
+			? {
+					propertyId,
+					dataType,
+					direction,
+					spaceIds: spaces,
+					typeIds: types,
+					...(withoutValue ? {includeWithoutValue: true} : {}),
+				}
+			: null
 	return {spaces, order}
 }
 
@@ -1290,9 +1330,21 @@ const COUNT_ONLY_VOTED_BY_ARGS = new Set(["votedBy", "votedByKinds", "votedByTyp
  * `filter: {and: [{typeIds: {overlaps: [T]}}, {relations: {some: {typeId: {is: R}, toEntityId: {is|in: [..]}}}}]}` becomes the
  * members of type T whose statements of the Reference property R name one of the targets. A root the form cannot state
  * leaves the whole operation unlowered, split into bounded subreasons when a root breaks a specific constraint
- * (`count_only_multi_type`, `count_only_targets_over_4`, `count_only_voted_by`) and `count_only` otherwise. `first`,
+ * (`count_only_multi_type`, `count_only_targets_over_4`, `count_only_voted_by`, `count_only_edge_space`) and `count_only` otherwise. `first`,
  * `offset`, `after` and `orderBy` do not change a `totalCount`, so they are ignored.
  */
+/**
+ * A `relations: {some: {..}}` clause (at the top of the filter or inside its `and`) that names the Space of the relation
+ * (`spaceId`) as well as its type and target: geo-db's count form holds the relation's type and targets but no Space of the
+ * relation itself.
+ */
+function edgeNamesSpace(filter: unknown, depth = 0): boolean {
+	const object = asRecord(filter)
+	if (!object || depth > 4) return false
+	if (Array.isArray(object.and) && object.and.some((inner) => edgeNamesSpace(inner, depth + 1))) return true
+	return asRecord(asRecord(asRecord(object.relations)?.some))?.spaceId !== undefined
+}
+
 export function analyzeCountOnly(
 	document: DocumentNode,
 	operationName: string | null,
@@ -1317,6 +1369,7 @@ export function analyzeCountOnly(
 			if (args.systemTypeId != null || args.systemTypeIds != null) return notLowerable
 			const sink = new Set<UncomparedReason>()
 			const {claims, ids, exact} = readFilter(args.filter, sink)
+			if (!exact && edgeNamesSpace(args.filter)) return {ok: false, reason: "count_only_edge_space"}
 			if (ids !== null || !exact) return notLowerable
 			const spaceIds = readRootArgs(args, claims, sink)
 			const types = claims.filter((c): c is Extract<FilterClaim, {kind: "type"}> => c.kind === "type")
@@ -2197,6 +2250,22 @@ export async function runLight(
 				checks.push({id, check: outcome, backlink: true})
 			// A question geo-db cannot be asked (flag off, unloaded Space, no budget) leaves the rows uncompared.
 			else backlinkUncompared.add("backlink_rows")
+		}
+		for (const countPlan of plan.card.backlinkCounts ?? []) {
+			const rawCount = asRecord(asRecord(node)?.[countPlan.key])?.[countPlan.totalCountKey]
+			if (typeof rawCount !== "number" || !Number.isInteger(rawCount) || !countPlan.filter.types) {
+				backlinkUncompared.add("backlink_count")
+				continue
+			}
+			const outcome = await compareBacklinkCount(
+				deps,
+				{entityId: id, spaces: countPlan.filter.spaces, types: countPlan.filter.types, postgresCount: rawCount},
+				label,
+			)
+			if (outcome.result === "match") for (const r of outcome.uncompared) backlinkUncompared.add(r)
+			else if (outcome.result === "mismatch" || outcome.result === "failed")
+				checks.push({id, check: outcome, backlink: true})
+			else backlinkUncompared.add("backlink_count")
 		}
 	}
 	const mismatched = checks.filter((c) => c.check.result === "mismatch")

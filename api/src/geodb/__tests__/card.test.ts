@@ -72,6 +72,20 @@ describe("statementsFromPostgres", () => {
 	})
 })
 
+describe("rowsFromGeoDbOutput statementCells", () => {
+	it("keeps each batch row's statement and entity without a claims read", () => {
+		const T = "8f151ba4de204e3c9cb499ddf96f48f1"
+		const V = "6b9f649e38b24b9a8e3c1b6a0b3c3c3a"
+		const S = "0d4f1a2b3c4d4e5f8a6b7c8d9e0f1a2b"
+		const E = "3d4f1a2b3c4d4e5f8a6b7c8d9e0f1a2b"
+		const out = `${T}\t${V}\t${S}\t${E}\t1\n`
+		expect(rowsFromGeoDbOutput(out, null, {statementCells: true})).toEqual([
+			{prop: T, raw: V, entity: E, statement: S},
+		])
+		expect(rowsFromGeoDbOutput(out, null)).toEqual([{prop: T, raw: V, entity: E}])
+	})
+})
+
 describe("rowsFromGeoDbOutput", () => {
 	it("keeps the entity's own rows and unescapes text cells", () => {
 		const out = `${PROP}\ta\\tb\\nc\\\\d\tstmt1\t${ENTITY}\t1\n${PROP}\tother\tstmt2\tffffffffffffffffffffffffffffffff\t1\n\n`

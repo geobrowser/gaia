@@ -984,6 +984,76 @@ function collectItems(
 	return {items, truncated}
 }
 
+export type RootRelationsCheck =
+	| {checked: false}
+	| {
+			checked: true
+			result: "match" | "mismatch"
+			uncompared: UncomparedReason[]
+			detail?: Record<string, unknown>
+	  }
+
+/**
+ * Checks every co-root `relations(...)` field in a multi-root `entity` operation (e.g. `EntityPage`) against geo-db,
+ * reusing the `relations` shadow's planner, extractor and judge. Returns `{checked: false}` if any `relations` root
+ * cannot be planned, extracted or read (so the `entity` card comparison keeps `root_relations` uncompared and is never
+ * downgraded to unsupported or failed).
+ */
+export async function checkRelationsRoots(
+	deps: EntityShadowDeps,
+	document: Parameters<typeof parseOperation>[0],
+	operationName: string | null,
+	variables: Args,
+	body: unknown,
+	label: string,
+): Promise<RootRelationsCheck> {
+	let plans: RelationsPointPlan[]
+	try {
+		const {fragments, variables: resolved, roots} = parseOperation(document, operationName, variables)
+		const relationRoots = roots.filter((r) => r.name.value === RELATIONS_FIELD)
+		if (relationRoots.length === 0) return {checked: false}
+		const card = (set: SelectionSetNode, uncompared: Set<UncomparedReason>) =>
+			planEntitySelection(set, fragments, resolved, uncompared)
+		plans = relationRoots.map((root) => planRelationsRoot(root, false, fragments, resolved, card))
+	} catch {
+		return {checked: false}
+	}
+	const items: Item[] = []
+	const uncompared = new Set<UncomparedReason>()
+	for (const plan of plans) {
+		const collected = collectItems(plan, body, deps.relationFacets === true)
+		if (!collected || collected.truncated) return {checked: false}
+		items.push(...collected.items)
+		for (const r of plan.relation.uncompared) uncompared.add(r)
+		for (const r of collected.uncompared ?? []) uncompared.add(r)
+	}
+	let toJudge = items
+	if (items.length > MAX_BATCH_IDS) {
+		uncompared.add("sampled_rows")
+		toJudge = spread(items, MAX_BATCH_IDS)
+	}
+	if (toJudge.length === 0) return {checked: true, result: "match", uncompared: [...uncompared]}
+	const reads: CardReads = new Map()
+	const judged = await Promise.all(toJudge.map((item) => judge(deps, item, label, reads)))
+	if (judged.some((j) => j.result === "failed" || j.result === "unsupported")) return {checked: false}
+	for (const j of judged) for (const r of j.uncompared) uncompared.add(r)
+	const mismatched = judged.filter((j) => j.result === "mismatch")
+	if (mismatched.length > 0) {
+		return {
+			checked: true,
+			result: "mismatch",
+			uncompared: [...uncompared],
+			detail: {
+				items: judged.length,
+				mismatches: mismatched.length,
+				first: mismatched[0]?.detail,
+				parts: [...new Set(mismatched.flatMap((j) => mismatchPartsOf(j.detail)))],
+			},
+		}
+	}
+	return {checked: true, result: "match", uncompared: [...uncompared]}
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // The shadows
 // ---------------------------------------------------------------------------------------------------------
