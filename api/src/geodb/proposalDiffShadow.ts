@@ -280,6 +280,15 @@ async function readBaseAt(
 	return (geoDb.readCardsAt as NonNullable<GeoDbCardClient["readCardsAt"]>)({geoSpaceId, entityIds, seq})
 }
 
+/**
+ * Whether geo-db refused the base read because the Space holds no version at or before the instant
+ * (`refused: DefiniteRefusal NotFoundOrRestricted VersionNotFound`): the proposal's base predates the Space's first
+ * sealed version, so there is no base to compare. The request's own answer, not a read failure.
+ */
+export function versionNotFound(error: unknown): boolean {
+	return error instanceof GeoDbError && error.reason === "client_failed" && /\bVersionNotFound\b/.test(error.message)
+}
+
 export function createProposalDiffShadow(deps: {
 	config: ProposalDiffShadowConfig
 	geoDb: GeoDbCardClient
@@ -332,6 +341,7 @@ export function createProposalDiffShadow(deps: {
 			if (error instanceof GeoDbError && error.reason === "unmapped_space")
 				return recordUnsupported("unmapped_space")
 			if (error instanceof GeoDbError && error.reason === "overloaded") return recordUnsupported("busy")
+			if (versionNotFound(error)) return recordUnsupported("no_base")
 			bump(results, "failed")
 			bump(failedWhy, error instanceof GeoDbError ? (error.reason as FailedWhy) : "non_geodb")
 			if (!(error instanceof GeoDbError)) log.warn("proposal diff shadow failed", {error: String(error)})
