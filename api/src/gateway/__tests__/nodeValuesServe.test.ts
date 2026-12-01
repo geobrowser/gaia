@@ -105,8 +105,21 @@ describe("node valuesList served from datatype card rows", () => {
 				expect(readCards).not.toHaveBeenCalled()
 			})
 
+			it("renders an integer row in the integer column", async () => {
+				const {deps} = make({
+					[geo(A)]: [{prop: geo(PROP), raw: "42", datatype: "integer"}],
+					[geo(B)]: [text(PROP, "x")],
+				})
+				const result = await create(deps as never)(context(root, wrap(NODE)))
+				expect(result).toMatchObject({ok: true})
+				const first = (result as {data: Record<string, {nodes: {valuesList: Record<string, unknown>[]}[]}>}).data[
+					root
+				]?.nodes[0]?.valuesList[0]
+				expect(first).toMatchObject({integer: "42", text: null, boolean: null})
+			})
+
 			it("declines datatypes it cannot render exactly", async () => {
-				for (const datatype of ["integer", "decimal", "instant", "date", "point", "bytes", "none", undefined]) {
+				for (const datatype of ["decimal", "instant", "date", "point", "bytes", "none", undefined]) {
 					const {deps} = make({
 						[geo(A)]: [{prop: geo(PROP), raw: "1", datatype}],
 						[geo(B)]: [text(PROP, "x")],
