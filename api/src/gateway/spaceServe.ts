@@ -7,7 +7,17 @@ import {askGeoDb, type CardDeps} from "../geodb/service"
 import {entityRef, idPart, recordEntityId, textPart} from "../proposals/governance/recordKey"
 import {wholeNumber} from "../proposals/governance/records"
 import type {AnySystemSpaceLookup} from "../proposals/governance/systemSpaces"
-import {argsOf, fieldsOf, parseOperation, responseKeyOf, Unsupported, uuidArg} from "./entityShadow"
+import {onlyValue, readEverySpaceCard} from "./entityServe"
+import {
+	argsOf,
+	DESCRIPTION_PROPERTY,
+	fieldsOf,
+	NAME_PROPERTY,
+	parseOperation,
+	responseKeyOf,
+	Unsupported,
+	uuidArg,
+} from "./entityShadow"
 import type {FieldResolver, ResolveResult} from "./gateway"
 
 /**
@@ -45,7 +55,12 @@ import type {FieldResolver, ResolveResult} from "./gateway"
  *   `governance` Space (BigInt columns as strings, `updatedAt` / `updatedAtBlock` not served): null for a Personal Space
  *   with no record, `empty` for a DAO with none (or a record that is partial, doubled, not this Space's or not a whole number).
  *   The connection's and the rows' generated type names are not asserted, so `__typename` on them declines `selection`.
- * - `page`, `topic` and the rest decline `selection`: joins not read here.
+ * - `page`, `topic` and the rest decline `selection`: joins not read here. With `deps.pageTopic` (GEODB_SPACES_PAGE_TOPIC_SERVE=on, off by
+ *   default) `page { .. }` and `topic { .. }` are served for the leaves `id name description __typename` only: the topic is the
+ *   record's reference, the page the one entity typed Space in that Space (PostGraphile's `spaces_page` is LIMIT 1 without an
+ *   ORDER BY, so none or several decline). `name` and `description` use the entity serve's every-Space rule (one distinct value,
+ *   else `selection`). The app's FullEntity fragment (spaceIds, createdAt/createdAtBlock/updatedAt, types, valuesList and
+ *   relationsList with relation ids, positions and property metadata) is not matchable from a card and declines `selection`.
  *   A filter other than the id list or an address (`members some`) or any paging declines `filter` / `args`.
  * - `spaces(filter: {address: {equalTo | equalToInsensitive: "0x<40 hex>"}})` reads the feeder's reverse index (spaceByAddress,
  *   keyed by the lowercase address, GEODB_SPACE_BY_ADDRESS) for the one Space it names, then that Space's own address record,
@@ -69,6 +84,8 @@ export const MAX_SPACES_PER_PAGE = 50
 const SYSTEM_TYPES_RELATION_TYPE_ID = "88b3d6ad-288c-529c-a212-0e1c24819185"
 const EOA_SPACE_TYPE_ID = "09d28123-178f-5828-b85a-81979389c746"
 const DAO_SPACE_TYPE_ID = "afd76215-db11-5cba-81b9-e7f77f865805"
+/** SystemIds.SPACE_TYPE: PostGraphile's `spaces_page` is an entity of this Type in the Space. */
+const PAGE_TYPE = conformingId("entity", "362c1dbd-dc64-44bb-a3c4-652f38a642d7")
 const KIND_RELATION = conformingId("entity", SYSTEM_TYPES_RELATION_TYPE_ID)
 const EOA = conformingId("entity", EOA_SPACE_TYPE_ID)
 const DAO = conformingId("entity", DAO_SPACE_TYPE_ID)
@@ -131,11 +148,20 @@ export type SpaceServeDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	multiSpace?: boolean
 	/** Unfiltered `spaces`: every geo-db Space id the space map holds (the Spaces the scans read). */
 	allGeoSpaces?: () => Promise<string[]>
+	/** GEODB_SPACES_PAGE_TOPIC_SERVE=on: also serve `page { .. }` and `topic { .. }` (id, name, description, __typename). Needs `readCards`, `typeScan`. */
+	pageTopic?: boolean
 }
 
 type Role = "member" | "editor"
 type PlanField =
 	| {key: string; name: "id" | "type" | "__typename" | "address" | "topicId"}
+	/** `page { .. }` / `topic { .. }`: the leaves of the entity. */
+	| {
+			key: string
+			name: "entity"
+			of: "page" | "topic"
+			sub: {key: string; name: "id" | "name" | "description" | "__typename"}[]
+	  }
 	/** `members` / `editors`: the connection, of which only `totalCount` is served. */
 	| {key: string; name: "count"; role: Role; sub: {key: string}[]}
 	/** `membersList` / `editorsList`. */
@@ -161,6 +187,7 @@ export function planSpaceServe(
 	operationName: string | null,
 	variables: Record<string, unknown>,
 	root: typeof SPACE_ROOT | typeof SPACES_ROOT,
+	pageTopic = false,
 ): Plan {
 	const parsed = parseOperation(document, operationName, variables)
 	const [node] = parsed.roots as FieldNode[]
@@ -223,7 +250,18 @@ export function planSpaceServe(
 			!field.selectionSet
 		)
 			fields.push({key: responseKeyOf(field), name})
-		else if (name === "members" || name === "editors" || name === "membersList" || name === "editorsList") {
+		else if (pageTopic && (name === "page" || name === "topic")) {
+			if (field.arguments?.length) throw new Unsupported("args")
+			const sub = subFields(field, parsed.fragments)
+			for (const f of sub)
+				if (!["id", "name", "description", "__typename"].includes(f.name)) throw new Unsupported("selection")
+			fields.push({
+				key: responseKeyOf(field),
+				name: "entity",
+				of: name,
+				sub: sub as Extract<PlanField, {name: "entity"}>["sub"],
+			})
+		} else if (name === "members" || name === "editors" || name === "membersList" || name === "editorsList") {
 			if (field.arguments?.length) throw new Unsupported("args")
 			const role: Role = name.startsWith("member") ? "member" : "editor"
 			const sub = subFields(field, parsed.fragments)
@@ -448,13 +486,15 @@ export function createSpaceResolver(deps: SpaceServeDeps, root: typeof SPACE_ROO
 	return async ({params, document, signal}) => {
 		let plan: Plan
 		try {
-			plan = planSpaceServe(document, params.operationName, params.variables ?? {}, root)
+			plan = planSpaceServe(document, params.operationName, params.variables ?? {}, root, deps.pageTopic === true)
 		} catch (error) {
 			if (error instanceof Unsupported) return decline(error.reason)
 			throw error
 		}
 		const wantAddress = plan.fields.some((f) => f.name === "address")
-		const wantTopic = plan.fields.some((f) => f.name === "topicId")
+		const entityField = (of: "page" | "topic") =>
+			plan.fields.find((f): f is Extract<PlanField, {name: "entity"}> => f.name === "entity" && f.of === of)
+		const wantTopic = plan.fields.some((f) => f.name === "topicId") || entityField("topic") !== undefined
 		const wantVoting = plan.fields.some((f) => f.name === "voting")
 		const wantRoles = plan.fields.some((f) => f.name === "count" || f.name === "list")
 		let governance: string | null = null
@@ -490,6 +530,7 @@ export function createSpaceResolver(deps: SpaceServeDeps, root: typeof SPACE_ROO
 			if (type === null) return decline("empty")
 			let address: string | null | undefined
 			let topic: string | null | undefined
+			let topicGeo: string | null = null
 			try {
 				if (wantAddress && governance) {
 					const record = recordEntityId(SPACE_ADDRESS_KIND, [idPart(id)])
@@ -508,6 +549,7 @@ export function createSpaceResolver(deps: SpaceServeDeps, root: typeof SPACE_ROO
 						if (!deps.gaiaIdsOf) return decline("legacy_id")
 						const gaia = (await deps.gaiaIdsOf([topic])).get(topic)
 						if (!gaia) return decline("legacy_id")
+						topicGeo = topic
 						topic = gaia
 					}
 				}
@@ -526,10 +568,59 @@ export function createSpaceResolver(deps: SpaceServeDeps, root: typeof SPACE_ROO
 				if (typeof found === "string") return decline(found)
 				roles = found
 			}
+			const entities: Record<string, Record<string, unknown> | null> = {}
+			for (const f of plan.fields) {
+				if (f.name !== "entity") continue
+				let gaiaId: string | null = null
+				let geoId: string | null = null
+				if (f.of === "topic") {
+					// `topic` is the record's reference, mapped to its gaia id above.
+					if (topic === null || topic === undefined) {
+						entities[f.key] = null
+						continue
+					}
+					gaiaId = topic
+					geoId = topicGeo
+				} else {
+					const readTypeScan = deps.geoDb.readTypeScan?.bind(deps.geoDb)
+					if (!deps.typeScan || !readTypeScan) return decline("not_enabled")
+					const geoSpace = await deps.geoSpaceOf(id)
+					if (!geoSpace) return decline("unmapped_space")
+					// spaces_page is LIMIT 1 with no ORDER BY: only a Space with exactly one such entity has one answer.
+					const found = await readTypeScan({geoSpaceIds: [geoSpace], typeIds: [PAGE_TYPE], first: 2})
+					if (found.length === 0) return decline("empty")
+					if (found.length > 1) return decline("selection")
+					geoId = found[0] as string
+					if (!deps.gaiaIdsOf) return decline("legacy_id")
+					gaiaId = (await deps.gaiaIdsOf([geoId])).get(geoId) ?? null
+					if (!gaiaId) return decline("legacy_id")
+				}
+				if (!geoId) return decline("empty")
+				const out: Record<string, unknown> = {}
+				const wantsText = f.sub.some((g) => g.name === "name" || g.name === "description")
+				let texts: GeoCardRow[] = []
+				if (wantsText) {
+					const read = await readEverySpaceCard(deps, geoId, false)
+					if (typeof read === "string") return decline(read)
+					texts = read
+				}
+				for (const g of f.sub) {
+					if (g.name === "id") out[g.key] = gaiaId
+					else if (g.name === "__typename") out[g.key] = "Entity"
+					else {
+						// PostGraphile takes a name from an arbitrary Space: only a value every Space agrees on is its answer.
+						const value = onlyValue(texts, g.name === "name" ? NAME_PROPERTY : DESCRIPTION_PROPERTY)
+						if (value === null) return decline("selection")
+						out[g.key] = value
+					}
+				}
+				entities[f.key] = out
+			}
 			if (signal.aborted) return decline("timeout")
 			const item: Record<string, unknown> = {}
 			for (const f of plan.fields) {
-				if (f.name === "count" || f.name === "list") {
+				if (f.name === "entity") item[f.key] = entities[f.key]
+				else if (f.name === "count" || f.name === "list") {
 					const held = (roles as Record<Role, string[]>)[f.role]
 					if (f.name === "count") item[f.key] = Object.fromEntries(f.sub.map((s) => [s.key, held.length]))
 					else
