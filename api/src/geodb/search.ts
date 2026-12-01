@@ -1,13 +1,13 @@
 /**
- * geo-db lexical search for the gateway's search shadow.
+ * geo-db lexical search for the gateway's search shadow and serve resolver.
  *
  * The long-lived `geodb-client pipe` workers (client.ts) only answer GeoQL documents, and GeoQL has no lexical
  * root: a lexical search is its own request (`LexicalSearch`, docs/api/09 §1), which the client tool sends with
  * its `search` verb. So each search starts one `geodb-client ... search` process, bounded in number and time,
  * and reads the ranked hits it prints, one per line: the entity first (32 hex digits), then the score, the
- * statement and its value, tab-separated. Searches are only ever started for a sampled fraction of shadowed
- * operations, so a process start and handshake per search is affordable; past `maxConcurrent` a search is
- * refused `overloaded` instead of queued.
+ * statement and its value, tab-separated. Up to `maxConcurrent` searches run in parallel per pod; overflow
+ * waits in a bounded FIFO queue (`maxQueue`) for up to `queueTimeoutMs`, after which (or when the queue is
+ * full) it rejects with `GeoDbError("overloaded", ...)` so serve callers fall back cleanly to Postgres.
  */
 
 import {execFile} from "node:child_process"
@@ -17,8 +17,14 @@ import type {GeoDbCardConfig} from "./config"
 import {recordRowSkipped} from "./metrics"
 
 const HEX32 = /^[0-9a-f]{32}$/
-const DEFAULT_TIMEOUT_MS = 3000
-const DEFAULT_MAX_CONCURRENT = 2
+export const DEFAULT_SEARCH_TIMEOUT_MS = 3000
+export const DEFAULT_SEARCH_MAX_CONCURRENT = 2
+export const DEFAULT_SEARCH_MAX_QUEUE = 8
+export const DEFAULT_SEARCH_QUEUE_TIMEOUT_MS = 150
+const MAX_SEARCH_TIMEOUT_MS = 60_000
+const MAX_SEARCH_CONCURRENT = 64
+const MAX_SEARCH_QUEUE = 256
+const MAX_SEARCH_QUEUE_TIMEOUT_MS = 30_000
 /** geo-db's bound on the Spaces a search lists one by one (`source.MAX_SOURCES`). */
 export const MAX_LISTED_SPACES = 1024
 /**
@@ -27,6 +33,39 @@ export const MAX_LISTED_SPACES = 1024
  */
 export const MAX_EVERY_SPACE_SEARCH = 4096
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+
+export type GeoDbSearchConfig = {
+	timeoutMs: number
+	maxConcurrent: number
+	maxQueue: number
+	queueTimeoutMs: number
+}
+
+function parseIntBound(raw: string | undefined, fallback: number, min: number, max: number): number {
+	if (raw === undefined || raw.trim() === "") return fallback
+	const n = Number(raw)
+	return Number.isFinite(n) && n >= min ? Math.min(Math.floor(n), max) : fallback
+}
+
+/** Reads per-pod search timeout, concurrency cap, and bounded wait-queue settings from env (defaults unchanged). */
+export function readGeoDbSearchConfig(env: Record<string, string | undefined>): GeoDbSearchConfig {
+	return {
+		timeoutMs: parseIntBound(env.GEODB_SEARCH_TIMEOUT_MS, DEFAULT_SEARCH_TIMEOUT_MS, 1, MAX_SEARCH_TIMEOUT_MS),
+		maxConcurrent: parseIntBound(
+			env.GEODB_SEARCH_MAX_CONCURRENT,
+			DEFAULT_SEARCH_MAX_CONCURRENT,
+			1,
+			MAX_SEARCH_CONCURRENT,
+		),
+		maxQueue: parseIntBound(env.GEODB_SEARCH_MAX_QUEUE, DEFAULT_SEARCH_MAX_QUEUE, 0, MAX_SEARCH_QUEUE),
+		queueTimeoutMs: parseIntBound(
+			env.GEODB_SEARCH_QUEUE_TIMEOUT_MS,
+			DEFAULT_SEARCH_QUEUE_TIMEOUT_MS,
+			1,
+			MAX_SEARCH_QUEUE_TIMEOUT_MS,
+		),
+	}
+}
 
 export type GeoDbSearchMode = "typeahead" | "bm25"
 
@@ -96,6 +135,18 @@ export function lexicalBusyRefusal(error: unknown): boolean {
 	return error instanceof GeoDbError && error.reason === "client_failed" && LEXICAL_BUSY_REFUSAL.test(error.message)
 }
 
+/** Whether a lexical search was refused immediately because this pod's bounded wait queue is full. */
+export function searchQueueFull(error: unknown): boolean {
+	return error instanceof GeoDbError && error.reason === "overloaded" && error.message.startsWith("search queue full")
+}
+
+/** Whether a queued lexical search timed out waiting for a concurrency slot on this pod. */
+export function searchQueueTimeout(error: unknown): boolean {
+	return (
+		error instanceof GeoDbError && error.reason === "overloaded" && error.message.startsWith("search queue timeout")
+	)
+}
+
 /** The entities of the tool's `search` output, in order, each once. A `partial: <n>` line is not a hit. */
 export function parseSearchOutput(output: string): string[] {
 	const seen = new Set<string>()
@@ -108,14 +159,77 @@ export function parseSearchOutput(output: string): string[] {
 	return [...seen]
 }
 
+type QueueWaiter = {
+	resolve: () => void
+	reject: (error: GeoDbError) => void
+	timer: ReturnType<typeof setTimeout>
+}
+
 export function createCliGeoDbSearchClient(
 	config: GeoDbCardConfig,
-	options: {run?: RunSearch; timeoutMs?: number; maxConcurrent?: number} = {},
+	options: {
+		run?: RunSearch
+		timeoutMs?: number
+		maxConcurrent?: number
+		maxQueue?: number
+		queueTimeoutMs?: number
+	} = {},
 ): GeoDbSearchClient {
 	const run = options.run ?? defaultRun
-	const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
-	const maxConcurrent = options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT
+	const timeoutMs =
+		options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs >= 1
+			? Math.floor(options.timeoutMs)
+			: DEFAULT_SEARCH_TIMEOUT_MS
+	const maxConcurrent =
+		options.maxConcurrent !== undefined && Number.isFinite(options.maxConcurrent) && options.maxConcurrent >= 1
+			? Math.floor(options.maxConcurrent)
+			: DEFAULT_SEARCH_MAX_CONCURRENT
+	const maxQueue =
+		options.maxQueue !== undefined && Number.isFinite(options.maxQueue) && options.maxQueue >= 0
+			? Math.floor(options.maxQueue)
+			: DEFAULT_SEARCH_MAX_QUEUE
+	const queueTimeoutMs =
+		options.queueTimeoutMs !== undefined && Number.isFinite(options.queueTimeoutMs) && options.queueTimeoutMs >= 1
+			? Math.floor(options.queueTimeoutMs)
+			: DEFAULT_SEARCH_QUEUE_TIMEOUT_MS
 	let inFlight = 0
+	const queue: QueueWaiter[] = []
+
+	const waitForSlot = (): Promise<void> => {
+		if (queue.length >= maxQueue) {
+			return Promise.reject(
+				new GeoDbError("overloaded", `search queue full (${inFlight} running, ${queue.length} waiting)`),
+			)
+		}
+		return new Promise<void>((resolve, reject) => {
+			const waiter: QueueWaiter = {
+				resolve,
+				reject,
+				timer: setTimeout(() => {
+					const idx = queue.indexOf(waiter)
+					if (idx !== -1) queue.splice(idx, 1)
+					reject(
+						new GeoDbError(
+							"overloaded",
+							`search queue timeout after ${queueTimeoutMs} ms (${inFlight} running, ${queue.length} waiting)`,
+						),
+					)
+				}, queueTimeoutMs),
+			}
+			queue.push(waiter)
+		})
+	}
+
+	const releaseSlot = (): void => {
+		const next = queue.shift()
+		if (next) {
+			clearTimeout(next.timer)
+			next.resolve()
+		} else {
+			inFlight--
+		}
+	}
+
 	return {
 		async searchLexical({geoSpaceIds, text, mode, limit, everySpace}) {
 			const bound = everySpace ? MAX_EVERY_SPACE_SEARCH : MAX_LISTED_SPACES
@@ -125,8 +239,8 @@ export function createCliGeoDbSearchClient(
 				throw new GeoDbError("bad_request", "space id must be 32 hex digits")
 			// The tool reads any later argument that looks like a flag as a flag, so text cannot start with `-`.
 			if (text.length === 0 || text.startsWith("-")) throw new GeoDbError("bad_request", "unusable query text")
-			if (inFlight >= maxConcurrent) throw new GeoDbError("overloaded", `${inFlight} geo-db searches running`)
-			inFlight++
+			if (inFlight < maxConcurrent) inFlight++
+			else await waitForSlot()
 			try {
 				const n = String(Math.max(1, Math.min(Math.floor(limit), 100)))
 				const output = await run(
@@ -140,7 +254,7 @@ export function createCliGeoDbSearchClient(
 				)
 				return parseSearchOutput(output)
 			} finally {
-				inFlight--
+				releaseSlot()
 			}
 		},
 	}

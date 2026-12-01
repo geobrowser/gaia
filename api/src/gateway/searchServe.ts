@@ -7,6 +7,8 @@ import {
 	lexicalDefiniteRefusal,
 	MAX_EVERY_SPACE_SEARCH,
 	MAX_LISTED_SPACES,
+	searchQueueFull,
+	searchQueueTimeout,
 } from "../geodb/search"
 import type {CardDeps} from "../geodb/service"
 import {argsOf, fieldsOf, isPlainField, parseOperation, responseKeyOf, Unsupported, uuidArg} from "./entityShadow"
@@ -42,6 +44,7 @@ import {queryTokens, SEARCH_FIELD, type SearchField, withoutExcludedTypes} from 
  *   - legacy_id: a hit the reverse id map (geodb/idMap.ts) cannot place; without the map nothing is served.
  *   - definite_refusal: geo-db refused the query text by design (`DefiniteRefusal`, e.g. folds under 2 code points).
  *   - refused_busy: geo-db shed the read because its every-Space typeahead share of the worker pool was taken (load, not a fault).
+ *   - queue_full, queue_timeout: the pod's local search concurrency queue was full or a waiter timed out waiting for a slot; Postgres answers.
  *   - timeout, overloaded, client_failed, bad_request: geo-db failing, passed through for the gateway to count.
  *
  * Postgres's rules the answer does not reproduce (OpenSearch candidate ids, Claim and block exclusions beyond the
@@ -178,6 +181,8 @@ export function createSearchResolver(field: SearchField, deps: SearchServeDeps):
 			} catch (error) {
 				if (lexicalDefiniteRefusal(error)) return decline("definite_refusal")
 				if (lexicalBusyRefusal(error)) return decline("refused_busy")
+				if (searchQueueFull(error)) return decline("queue_full")
+				if (searchQueueTimeout(error)) return decline("queue_timeout")
 				throw error
 			}
 		}
