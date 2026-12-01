@@ -1,14 +1,14 @@
 import {Kind, type OperationDefinitionNode, type SelectionSetNode} from "graphql"
 import {MAX_PAGE} from "../geodb/client"
-import {argsOf, fieldsOf, isPlainField, parseOperation, responseKeyOf, Unsupported} from "./entityShadow"
-import type {FieldResolver, ResolveResult} from "./gateway"
-import {ORDERED_CONNECTION_ROOT} from "./lightShadow"
 import {
 	type EntitiesOrderedByPropertyServeDeps,
 	type OrderedPlan,
 	planOrderedArgs,
 	readOrderedSet,
 } from "./entitiesOrderedByPropertyServe"
+import {argsOf, fieldsOf, isPlainField, parseOperation, responseKeyOf, Unsupported} from "./entityShadow"
+import type {FieldResolver, ResolveResult} from "./gateway"
+import {ORDERED_CONNECTION_ROOT} from "./lightShadow"
 
 /**
  * The geo-db resolver for the `entitiesOrderedByPropertyConnection` root field (GRAPHQL_GATEWAY_FIELDS
