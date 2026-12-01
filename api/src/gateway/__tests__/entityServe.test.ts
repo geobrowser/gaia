@@ -1,7 +1,14 @@
 import {parse} from "graphql"
 import {describe, expect, it, vi} from "vitest"
 import {conformingId, type GeoCardRow} from "../../geodb/card"
-import {createEntityResolver, type EntityServeDeps, planEntityServe, statementOfRow} from "../entityServe"
+import {
+	createEntityResolver,
+	type EntityServeDeps,
+	planEntityServe,
+	renderValueColumns,
+	statementOfRow,
+	VALUE_COLUMN_NAMES,
+} from "../entityServe"
 import type {ResolveContext} from "../gateway"
 
 const ENTITY = "6b9f649e38b24b9a8e3c1b6a0b3c3c3a"
@@ -96,7 +103,6 @@ describe("statementOfRow", () => {
 
 	it("declines what Postgres shapes differently or cannot be told apart, and a row without a datatype", () => {
 		for (const datatype of [
-			"integer",
 			"decimal",
 			"instant",
 			"date",
@@ -111,6 +117,124 @@ describe("statementOfRow", () => {
 			expect(statementOfRow(row(datatype, "1")).kind).toBe("decline")
 		expect(statementOfRow(row(undefined, "1"))).toEqual({kind: "decline", reason: "datatype_unknown"})
 		expect(statementOfRow(row("reference", "not hex"))).toEqual({kind: "decline", reason: "datatype_value"})
+	})
+})
+
+describe("statementOfRow: integer and the reasons the other datatypes decline", () => {
+	const row = (datatype: string, raw: string): GeoCardRow => ({prop: TYPE, raw, datatype})
+
+	it("renders an integer into the integer column as the string PostGraphile's bigint gives", () => {
+		expect(statementOfRow(row("integer", "366741"))).toEqual({kind: "value", columns: {integer: "366741"}})
+		expect(statementOfRow(row("integer", "-7"))).toEqual({kind: "value", columns: {integer: "-7"}})
+		expect(statementOfRow(row("integer", "9223372036854775807"))).toEqual({
+			kind: "value",
+			columns: {integer: "9223372036854775807"},
+		})
+	})
+
+	it("declines an integer that is not a digit string or does not fit a bigint", () => {
+		for (const raw of ["1.5", "", "1e3", "+1", "9223372036854775808", "-9223372036854775809"])
+			expect(statementOfRow(row("integer", raw))).toEqual({kind: "decline", reason: "datatype_value"})
+	})
+
+	it("names why each other datatype declines", () => {
+		const reasons: Record<string, string> = {
+			// geo-db's decimal is a float, a decimal or a decimal with its zeros stripped; Postgres keeps the three apart.
+			decimal: "decimal_column_unknown",
+			// geo-db rounds a point to 9 fractional digits, the kg-indexer keeps the f64 as written.
+			point: "point_rounded",
+			// Postgres holds the datetime and date text as the edit wrote it; geo-db keeps an instant and a precision.
+			instant: "instant_text_lost",
+			date: "date_text_lost",
+			bytes: "datatype_not_carried",
+			content: "datatype_not_carried",
+			embedding: "datatype_not_carried",
+			extension: "datatype_not_carried",
+			none: "datatype_not_carried",
+		}
+		for (const [datatype, reason] of Object.entries(reasons))
+			expect(statementOfRow(row(datatype, "1"))).toEqual({kind: "decline", reason})
+		expect(statementOfRow(row("future", "1"))).toEqual({kind: "decline", reason: "datatype_unsupported"})
+	})
+})
+
+describe("renderValueColumns", () => {
+	const row = (datatype: string, raw: string): GeoCardRow => ({prop: TYPE, raw, datatype})
+	const ALL = VALUE_COLUMN_NAMES
+
+	it("lists the twelve columns of the live EntityValueFields fragment", () => {
+		expect([...ALL].sort()).toEqual(
+			[
+				"boolean",
+				"date",
+				"datetime",
+				"decimal",
+				"float",
+				"integer",
+				"language",
+				"point",
+				"schedule",
+				"text",
+				"time",
+				"unit",
+			].sort(),
+		)
+	})
+
+	it("fills every selected column, null where the row has none, when nothing selected is unknown", () => {
+		const result = renderValueColumns(row("boolean", "true"), ALL)
+		expect(result).toEqual({
+			ok: true,
+			columns: {
+				text: null,
+				integer: null,
+				float: null,
+				point: null,
+				boolean: true,
+				time: null,
+				language: null,
+				unit: null,
+				datetime: null,
+				date: null,
+				decimal: null,
+				schedule: null,
+			},
+		})
+	})
+
+	it("returns only the selected columns", () => {
+		expect(renderValueColumns(row("text", "hi"), ["text", "integer"])).toEqual({
+			ok: true,
+			columns: {text: "hi", integer: null},
+		})
+		expect(renderValueColumns(row("integer", "5"), ["integer", "text"])).toEqual({
+			ok: true,
+			columns: {integer: "5", text: null},
+		})
+	})
+
+	it("declines a text row when its language is selected: geo-db's card row carries no language cell", () => {
+		expect(renderValueColumns(row("text", "hi"), ["text", "language"])).toEqual({
+			ok: false,
+			reason: "language_unknown",
+		})
+		expect(renderValueColumns(row("text", "hi"), ALL)).toEqual({ok: false, reason: "language_unknown"})
+	})
+
+	it("declines an integer row when its unit is selected: the feeder drops units", () => {
+		expect(renderValueColumns(row("integer", "5"), ["integer", "unit"])).toEqual({
+			ok: false,
+			reason: "unit_unknown",
+		})
+	})
+
+	it("serves a boolean row whole, and passes a row's own decline through", () => {
+		expect(renderValueColumns(row("boolean", "false"), ["boolean", "language", "unit"])).toMatchObject({ok: true})
+		expect(renderValueColumns(row("decimal", "1.5"), ["decimal"])).toEqual({
+			ok: false,
+			reason: "decimal_column_unknown",
+		})
+		expect(renderValueColumns(row("reference", TARGET), ["text"])).toEqual({ok: false, reason: "not_a_value"})
 	})
 })
 
