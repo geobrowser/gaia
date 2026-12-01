@@ -1,5 +1,11 @@
 import type {FieldNode} from "graphql"
-import {conformingId, DERIVED_PROPERTIES, ENTITY_TIME_PROPERTIES, MEMBERSHIP_PROPERTIES} from "../geodb/card"
+import {
+	conformingId,
+	DERIVED_PROPERTIES,
+	ENTITY_TIME_PROPERTIES,
+	type GeoCardRow,
+	MEMBERSHIP_PROPERTIES,
+} from "../geodb/card"
 import type {GaiaIdsOf} from "../geodb/idMap"
 import {askGeoDb, type CardDeps} from "../geodb/service"
 import {argsOf, ENTITY_FIELD, fieldsOf, parseOperation, responseKeyOf, Unsupported, uuidArg} from "./entityShadow"
@@ -21,7 +27,7 @@ import type {FieldResolver, ResolveResult} from "./gateway"
  * maps every id in the answer, the entity's own included, in one read after the card read; an id it cannot place
  * (Postgres does not hold it yet) declines with `legacy_id`, and a failed map read with `id_map`. Without the map
  * the resolver declines with `legacy_id` before asking geo-db anything. Known remaining gaps for an exact answer:
- * a 32-hex text value reads as a reference, the feeder collapses duplicate relations (same type and target), and
+ * a 32-hex text value reads as a reference unless the rows carry their datatype (`statementOfRow`; the read does not ask for it yet), the feeder collapses duplicate relations (same type and target), and
  * derived relations (rank position) live only in Postgres; see the PR and the postgres-dependency inventory.
  */
 
@@ -44,6 +50,39 @@ type Plan = {
 		spaceId: string
 		fields: {key: string; name: "typeId" | "toEntityId" | "__typename"}[]
 	} | null
+}
+
+/** One card row as PostGraphile would hold it: a value (its `valuesList` columns), a relation, or a decline. */
+export type RowStatement =
+	| {kind: "value"; columns: {text: string} | {boolean: boolean}}
+	| {kind: "relation"; target: string}
+	| {kind: "decline"; reason: string}
+
+/**
+ * The statement a card row stands for, by the datatype geo-db named for its value (a read with `.args.datatypes = true`).
+ * Only what renders identically is rendered: `text` fills the text column (32 hex digits or not), `boolean` the boolean
+ * column, `reference` is a relation. Everything else declines to Postgres, never errors: integer and decimal (Postgres
+ * keeps integer, float and decimal columns and geo-db's decimal does not say which), instant and date (Postgres holds
+ * the text as written, in forms geo-db's canonical instant does not reproduce), point (coordinate order and rounding),
+ * and the types the card does not carry as values (bytes, content, embedding, extension, none).
+ */
+export function statementOfRow(row: GeoCardRow): RowStatement {
+	switch (row.datatype) {
+		case undefined:
+			return {kind: "decline", reason: "datatype_unknown"}
+		case "text":
+			return {kind: "value", columns: {text: row.raw}}
+		case "boolean":
+			return row.raw === "true" || row.raw === "false"
+				? {kind: "value", columns: {boolean: row.raw === "true"}}
+				: {kind: "decline", reason: "datatype_value"}
+		case "reference":
+			return REFERENCE.test(row.raw)
+				? {kind: "relation", target: row.raw}
+				: {kind: "decline", reason: "datatype_value"}
+		default:
+			return {kind: "decline", reason: "datatype_unsupported"}
+	}
 }
 
 const decline = (reason: string): ResolveResult => ({ok: false, reason})
@@ -122,7 +161,9 @@ export function createEntityResolver(deps: EntityServeDeps): FieldResolver {
 		for (const row of rows) {
 			if (MEMBERSHIP_PROPERTIES.has(row.prop) || ENTITY_TIME_PROPERTIES.has(row.prop)) continue
 			if (DERIVED_PROPERTIES.has(row.prop)) return decline("selection")
-			if (REFERENCE.test(row.raw)) references.push(row)
+			// A row that names its datatype is a relation by that; one that does not, by its value looking like an id.
+			if (row.datatype !== undefined ? row.datatype === "reference" : REFERENCE.test(row.raw))
+				references.push(row)
 		}
 		if (references.length > PAGE_CAP) return decline("truncated")
 		const gaia = await gaiaIdsOf([geoEntity, ...references.flatMap((r) => [r.prop, r.raw])])

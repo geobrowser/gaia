@@ -1,7 +1,7 @@
 import {parse} from "graphql"
 import {describe, expect, it, vi} from "vitest"
 import {conformingId, type GeoCardRow} from "../../geodb/card"
-import {createEntityResolver, type EntityServeDeps, planEntityServe} from "../entityServe"
+import {createEntityResolver, type EntityServeDeps, planEntityServe, statementOfRow} from "../entityServe"
 import type {ResolveContext} from "../gateway"
 
 const ENTITY = "6b9f649e38b24b9a8e3c1b6a0b3c3c3a"
@@ -75,6 +75,45 @@ describe("planEntityServe", () => {
 	})
 })
 
+describe("statementOfRow", () => {
+	const row = (datatype: string | undefined, raw: string): GeoCardRow => ({
+		prop: TYPE,
+		raw,
+		...(datatype ? {datatype} : {}),
+	})
+
+	it("renders text into the text column even when it is 32 hex digits, and a reference as a relation", () => {
+		expect(statementOfRow(row("text", "hello"))).toEqual({kind: "value", columns: {text: "hello"}})
+		expect(statementOfRow(row("text", TARGET))).toEqual({kind: "value", columns: {text: TARGET}})
+		expect(statementOfRow(row("reference", TARGET))).toEqual({kind: "relation", target: TARGET})
+	})
+
+	it("renders a boolean into the boolean column", () => {
+		expect(statementOfRow(row("boolean", "true"))).toEqual({kind: "value", columns: {boolean: true}})
+		expect(statementOfRow(row("boolean", "false"))).toEqual({kind: "value", columns: {boolean: false}})
+		expect(statementOfRow(row("boolean", "yes"))).toEqual({kind: "decline", reason: "datatype_value"})
+	})
+
+	it("declines what Postgres shapes differently or cannot be told apart, and a row without a datatype", () => {
+		for (const datatype of [
+			"integer",
+			"decimal",
+			"instant",
+			"date",
+			"point",
+			"bytes",
+			"content",
+			"embedding",
+			"extension",
+			"none",
+			"future",
+		])
+			expect(statementOfRow(row(datatype, "1")).kind).toBe("decline")
+		expect(statementOfRow(row(undefined, "1"))).toEqual({kind: "decline", reason: "datatype_unknown"})
+		expect(statementOfRow(row("reference", "not hex"))).toEqual({kind: "decline", reason: "datatype_value"})
+	})
+})
+
 describe("createEntityResolver", () => {
 	const query = `{ entity(id: "${ENTITY}") { __typename id rels: ${RELATIONS} } }`
 
@@ -111,6 +150,23 @@ describe("createEntityResolver", () => {
 		})
 		const result = await createEntityResolver(d)(context(query))
 		expect(result.ok && Object.keys(result.data.entity as object)).toEqual(["__typename", "id", "rels"])
+	})
+
+	it("reads a 32-hex text value as text, not a relation, when the rows carry their datatype", async () => {
+		const {deps: d} = deps([
+			{prop: TYPE, raw: TARGET, datatype: "reference"},
+			{prop: TYPE, raw: "0d4f1a2b3c4d4e5f8a6b7c8d9e0f1a2c", datatype: "text"},
+		])
+		expect(await createEntityResolver(d)(context(query))).toEqual({
+			ok: true,
+			data: {
+				entity: {
+					__typename: "Entity",
+					id: ENTITY,
+					rels: [{typeId: TYPE, toEntityId: TARGET, __typename: "Relation"}],
+				},
+			},
+		})
 	})
 
 	it("declines an empty card, an unmapped id and a derived property", async () => {
