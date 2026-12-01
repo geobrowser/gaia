@@ -272,6 +272,25 @@ export type GeoDbCardClient = {
 	 * cannot do it.
 	 */
 	readRelationEntity?(args: {relationId: string; timeoutMs?: number}): Promise<GeoCardRow[]>
+	/**
+	 * Every active relation of one relation property (`typeId`, a geo-db id) in one Space, one row a relation: its
+	 * statement id, from-entity and to-entity (geo-db ids). At most `limit` rows come back, so `limit` rows means there may
+	 * be more. Rows come in geo-db's statement order, which is not the relation id's order for a relation whose gaia id is
+	 * not v4. Needs a store with a type-wide relations read (not in geo-db yet). Absent on a client that cannot do it.
+	 */
+	readRelationsOfType?(args: {
+		geoSpaceId: string
+		typeId: string
+		limit: number
+		timeoutMs?: number
+	}): Promise<{statement: string; from: string; to: string}[]>
+	/**
+	 * The gaia (Postgres) relation id of each statement id (32 hex): the original id of a statement the relation legacy id
+	 * map holds (geo-db `legacy_of` over a statement subject, df7f3a9a44), the statement id itself for a native v4 relation.
+	 * A statement it cannot place has no entry. It chunks its own reads (at most `MAX_CARD_IDS` ids each). Absent on a
+	 * client that cannot do it.
+	 */
+	readRelationIds?(args: {statementIds: string[]; timeoutMs?: number}): Promise<Map<string, string>>
 }
 
 export type TypeScanRequest = {

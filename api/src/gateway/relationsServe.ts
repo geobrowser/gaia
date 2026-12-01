@@ -47,6 +47,11 @@ import type {FieldResolver, ResolveResult} from "./gateway"
  * answered from it (a page short of `first` is the whole slice: no next page, total = its length). A cursor
  * (`endCursor`, `startCursor`), an `after`, or no `nodes` (count-only) declines with `selection`/`args`.
  *
+ * With `idKeyset` (GEODB_RELATIONS_ID_KEYSET_SERVE, default off) `relations` also answers the keyset page
+ * `relations(filter: {id: {greaterThan}, spaceId: {is}, typeId: {is}}, orderBy: ID_ASC, first: n) {id fromEntityId
+ * toEntityId ...}` (`serveIdKeyset`): the whole (Space, type) set is read, mapped to real ids, sorted and cut in gaia.
+ * Any set over `MAX_KEYSET_ROWS`, any statement with no real id and any other shape declines.
+ *
  * Known gaps, shared with the `entity` resolver (entityServe.ts): rows come in card order, not the relation id's
  * order PostGraphile uses; a 32-hex text value reads as a reference; the feeder collapses duplicate relations (same
  * type and target).
@@ -57,7 +62,18 @@ export type RelationsServeDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	gaiaIdsOf?: GaiaIdsOf
 	/** Whether any relation pointing at the targets has a non-v4 id (the backlink page's soundness check). Absent: never serve it. */
 	hasLegacyRelations?: HasLegacyRelations
+	/** GEODB_RELATIONS_ID_KEYSET_SERVE: also answer the id keyset page (`id greaterThan`, `orderBy: ID_ASC`). Off by default. */
+	idKeyset?: boolean
 }
+
+/** GEODB_RELATIONS_ID_KEYSET_SERVE: off unless `1`, `on` or `true`. */
+export function readRelationsIdKeysetEnabled(env: Record<string, string | undefined>): boolean {
+	const flag = env.GEODB_RELATIONS_ID_KEYSET_SERVE?.trim().toLowerCase()
+	return flag === "1" || flag === "on" || flag === "true"
+}
+
+/** Most relations of one (Space, type) the keyset page will sort in gaia; a larger set declines `truncated`. */
+export const MAX_KEYSET_ROWS = 512
 
 const NAME_PROP = conformingId("entity", "a126ca53-0c8e-48d5-b888-82c734c38935")
 const REFERENCE = /^[0-9a-f]{32}$/
@@ -99,6 +115,130 @@ type Plan = {
 }
 
 const decline = (reason: string): ResolveResult => ({ok: false, reason})
+
+const KEYSET_COLUMNS = ["id", "fromEntityId", "toEntityId", "typeId", "spaceId", "__typename"] as const
+
+type KeysetPlan = {
+	key: string
+	fields: {key: string; name: (typeof KEYSET_COLUMNS)[number]}[]
+	spaceId: string
+	typeId: string
+	/** The cursor: only relations whose id sorts strictly after it (undashed lowercase hex), or null for the first page. */
+	after: string | null
+	first: number
+}
+
+/**
+ * The keyset page: `relations(filter: {id: {greaterThan}, spaceId: {is}, typeId: {is}}, orderBy: ID_ASC, first: n)`.
+ * Null when the root is not this shape (no `orderBy`), so the from-entity slice's plan decides; throws `Unsupported`
+ * for a root that is this shape in part.
+ */
+export function planRelationsIdKeyset(
+	document: Parameters<typeof parseOperation>[0],
+	operationName: string | null,
+	variables: Record<string, unknown>,
+): KeysetPlan | null {
+	const parsed = parseOperation(document, operationName, variables)
+	const [root] = parsed.roots
+	if (parsed.roots.length !== 1 || !root || root.name.value !== "relations") throw new Unsupported("not_single_root")
+	const args = argsOf(root, parsed.variables)
+	const clauses = args.filter
+	const hasId = !!clauses && typeof clauses === "object" && "id" in clauses
+	if ((args.orderBy === undefined || args.orderBy === null) && !hasId) return null
+	for (const [name, value] of Object.entries(args))
+		if (value != null && name !== "filter" && name !== "first" && name !== "orderBy") throw new Unsupported("args")
+	const order = Array.isArray(args.orderBy) && args.orderBy.length === 1 ? args.orderBy[0] : args.orderBy
+	if (order !== "ID_ASC" && order !== "PRIMARY_KEY_ASC") throw new Unsupported("args")
+	const first = args.first
+	if (typeof first !== "number" || !Number.isInteger(first) || first < 1) throw new Unsupported("args")
+	if (!clauses || typeof clauses !== "object" || Array.isArray(clauses)) throw new Unsupported("filter")
+	const filter = clauses as Record<string, unknown>
+	for (const column of Object.keys(filter))
+		if (column !== "id" && column !== "spaceId" && column !== "typeId") throw new Unsupported("filter")
+	const spaceId = single(filter.spaceId)
+	if (!spaceId) throw new Unsupported("no_space")
+	const typeId = single(filter.typeId)
+	if (!typeId) throw new Unsupported("filter")
+	let after: string | null = null
+	if (hasId) {
+		const idClause = filter.id
+		if (!idClause || typeof idClause !== "object" || Array.isArray(idClause)) throw new Unsupported("filter")
+		const entries = Object.entries(idClause)
+		const [only] = entries
+		if (entries.length !== 1 || !only || only[0] !== "greaterThan" || only[1] == null)
+			throw new Unsupported("filter")
+		after = uuidArg(only[1])
+	}
+	if (!root.selectionSet) throw new Unsupported("selection")
+	const fields: KeysetPlan["fields"] = []
+	for (const field of fieldsOf(root.selectionSet, parsed.fragments)) {
+		const name = field.name.value
+		if (!isPlainField(field) || !(KEYSET_COLUMNS as readonly string[]).includes(name))
+			throw new Unsupported("selection")
+		fields.push({key: responseKeyOf(field), name: name as KeysetPlan["fields"][number]["name"]})
+	}
+	if (fields.length === 0) throw new Unsupported("selection")
+	return {key: responseKeyOf(root), fields, spaceId, typeId, after, first}
+}
+
+/**
+ * Answers the keyset page exactly or declines. geo-db's pages are in statement order, not the relation id's, so the
+ * whole (Space, type) set is read (at most `MAX_KEYSET_ROWS`, else `truncated`), every statement is mapped to its real
+ * id (one that cannot be placed declines `legacy_id`), and gaia sorts by that id, then applies the cursor and limit.
+ */
+async function serveIdKeyset(deps: RelationsServeDeps, plan: KeysetPlan, signal: AbortSignal): Promise<ResolveResult> {
+	const {gaiaIdsOf} = deps
+	const readRelationsOfType = deps.geoDb.readRelationsOfType?.bind(deps.geoDb)
+	const readRelationIds = deps.geoDb.readRelationIds?.bind(deps.geoDb)
+	if (!gaiaIdsOf) return decline("legacy_id")
+	if (!readRelationsOfType || !readRelationIds) return decline("not_enabled")
+	const type = conformingId("entity", plan.typeId)
+	if (DERIVED_PROPERTIES.has(type) || MEMBERSHIP_PROPERTIES.has(type) || ENTITY_TIME_PROPERTIES.has(type))
+		return decline("selection")
+	const geoSpaceId = await deps.geoSpaceOf(plan.spaceId)
+	if (!geoSpaceId) return decline("unmapped_space")
+	const found = await readRelationsOfType({geoSpaceId, typeId: type, limit: MAX_KEYSET_ROWS + 1})
+	if (signal.aborted) return decline("timeout")
+	if (found.length > MAX_KEYSET_ROWS) return decline("truncated")
+	// Nothing could be no relations or a Space not fully loaded; Postgres decides.
+	if (found.length === 0) return decline("empty")
+	const real = (await readRelationIds({statementIds: found.map((r) => r.statement)})) ?? new Map<string, string>()
+	if (signal.aborted) return decline("timeout")
+	const gaia = await gaiaIdsOf(found.flatMap((r) => [r.from, r.to, type]))
+	if (signal.aborted) return decline("timeout")
+	const typeId = gaia.get(type)
+	if (typeId !== plan.typeId) return decline("legacy_id")
+	const relations: {id: string; fromEntityId: string; toEntityId: string}[] = []
+	for (const row of found) {
+		const id = real.get(row.statement)
+		const fromEntityId = gaia.get(row.from)
+		const toEntityId = gaia.get(row.to)
+		if (!id || !REFERENCE.test(id) || !fromEntityId || !toEntityId) return decline("legacy_id")
+		relations.push({id, fromEntityId, toEntityId})
+	}
+	// PostGraphile orders by the uuid's bytes; undashed lowercase hex sorts the same.
+	relations.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+	const after = plan.after
+	const page = relations.filter((r) => after === null || r.id > after).slice(0, plan.first)
+	const values = {typeId: plan.typeId, spaceId: plan.spaceId}
+	return {
+		ok: true,
+		data: {
+			[plan.key]: page.map((r) =>
+				Object.fromEntries(
+					plan.fields.map((f) => [
+						f.key,
+						f.name === "__typename"
+							? "Relation"
+							: f.name in values
+								? values[f.name as keyof typeof values]
+								: r[f.name as keyof typeof r],
+					]),
+				),
+			),
+		},
+	}
+}
 
 const dashed = (hex: string) =>
 	`${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
@@ -380,6 +520,16 @@ export function createRelationsResolver(
 ): FieldResolver {
 	return async ({params, document, signal}) => {
 		let plan: Plan
+		if (deps.idKeyset && rootName === "relations") {
+			let keyset: KeysetPlan | null
+			try {
+				keyset = planRelationsIdKeyset(document, params.operationName, params.variables ?? {})
+			} catch (error) {
+				if (error instanceof Unsupported) return decline(error.reason)
+				throw error
+			}
+			if (keyset) return serveIdKeyset(deps, keyset, signal)
+		}
 		try {
 			plan = planRelationsServe(document, params.operationName, params.variables ?? {}, rootName)
 		} catch (error) {
