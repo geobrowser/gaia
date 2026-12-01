@@ -32,6 +32,7 @@ import {
 } from "./entityShadow"
 import type {LightOutcome} from "./lightShadow"
 import type {UncomparedReason, UnsupportedReason} from "./metrics"
+import {SPACE_ADDRESS_COLUMNS, SPACE_BY_ADDRESS_COLUMNS, SPACE_TOPIC_COLUMNS} from "./spaceServe"
 
 /** Most backlinks one geo-db read asks for. More than PostGraphile's page, so its page fits inside. */
 export const BACKLINKS_LIMIT = 1024
@@ -447,7 +448,15 @@ export async function compareBacklinks(
 	const typeSet = input.types ? new Set(input.types.map((id) => conformingId("entity", id))) : null
 	// Only geo-db holds membership references and derived statements an edit carried; neither is a relation
 	// PostGraphile lists (and PostGraphile's derived relation rows are not ones geo-db can hold).
-	const foreign = (prop: string) => MEMBERSHIP_PROPERTIES.has(prop) || DERIVED_PROPERTIES.has(prop)
+	// The feeder's record columns (Space topic/address, by-address) are geo-db-only too: PostGraphile keeps them in
+	// spaces.topic_id / spaces.address, never as a relation.
+	const record = new Set<string>(
+		[SPACE_TOPIC_COLUMNS, SPACE_ADDRESS_COLUMNS, SPACE_BY_ADDRESS_COLUMNS].flatMap((c) =>
+			Object.values(c).map((id) => conformingId("entity", id)),
+		),
+	)
+	const foreign = (prop: string) =>
+		MEMBERSHIP_PROPERTIES.has(prop) || DERIVED_PROPERTIES.has(prop) || record.has(prop)
 
 	const postgresSet = new Set<string>()
 	for (const row of postgres.rows) {
