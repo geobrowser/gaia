@@ -687,7 +687,12 @@ function readOnce(deps: EntityShadowDeps, reads: CardReads, entityId: string, sp
 	const key = `${entityId}\t${spaceId}`
 	let read = reads.get(key)
 	if (!read) {
-		read = askGeoDb(deps, conformingId("entity", entityId), spaceId)
+		read = askGeoDb(
+			deps,
+			conformingId("entity", entityId),
+			spaceId,
+			deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {},
+		)
 		reads.set(key, read)
 	}
 	return read

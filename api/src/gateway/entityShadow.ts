@@ -1418,6 +1418,8 @@ export type EntityShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	everySpaceChunks?: boolean
 	/** Timeout in ms of an every-Space read, in place of the pool's (`GEODB_EVERY_SPACE_TIMEOUT_MS`). */
 	everySpaceTimeoutMs?: number
+	/** Timeout in ms of a point-read shadow's per-card read, in place of the pool's (`GEODB_SHADOW_POINT_READ_TIMEOUT_MS`). */
+	shadowPointReadTimeoutMs?: number
 	/**
 	 * Settle an every-Space read by asking geo-db which Spaces hold the entity (`.args.holders`) and reading the card in
 	 * those alone (`GEODB_HOLDERS_LOOKUP`). Absent: the card is read across every Space as before. A store that refuses
