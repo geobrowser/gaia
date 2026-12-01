@@ -547,7 +547,8 @@ describe("the card selection with no space filter", () => {
 		}
 		await call(s.entity as never, query, {id: HEX, spaceId: null}, body)
 		expect(results()).toEqual({match: 1})
-		expect(uncompared()).toMatchObject({created_at: 1, relation_count: 1})
+		expect(uncompared()).toMatchObject({created_at: 1})
+		expect(uncompared().relation_count ?? 0).toBe(0)
 		expect(s.readCard).toHaveBeenCalledTimes(2)
 	})
 

@@ -151,6 +151,7 @@ export const MISMATCH_PARTS = [
 	"nested_entity",
 	"property_info",
 	"relations_membership",
+	"relation_count",
 	"relation_facets",
 	"relation_edge",
 	"relation_from_entity",

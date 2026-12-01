@@ -92,6 +92,8 @@ export type GeoDbCardConfig = {
 	typeScan?: boolean
 	/** GEODB_ENTITIES_CARDS_SERVE=on: `entities` type-scan pages that select name/description/types are served (default off). */
 	entitiesCards?: boolean
+	/** GEODB_ENTITIES_FILTER_SERVE=on: `entities` type-scan pages serve id/typeIds filters and ID_ASC/ID_DESC orderBy (default off). */
+	entitiesFilter?: boolean
 	/** GEODB_NODE_VALUES_SERVE=on: connection nodes' `valuesList` is served from datatype card rows (needs geo-db 5f5ebe4736). */
 	nodeValues?: boolean
 	/** GEODB_NODE_CARDS_SERVE=on: a connection node's `name`, `description` and `types` are served (every-Space card reads; default off). */
@@ -224,6 +226,7 @@ export function readGeoDbCardConfig(env: Record<string, string | undefined>): Ge
 		orderPick: env.GEODB_ORDER_PICK_SHADOW?.trim().toLowerCase() === "on",
 		typeScan: env.GEODB_TYPE_SCAN_SHADOW?.trim().toLowerCase() === "on",
 		entitiesCards: env.GEODB_ENTITIES_CARDS_SERVE?.trim().toLowerCase() === "on",
+		entitiesFilter: env.GEODB_ENTITIES_FILTER_SERVE?.trim().toLowerCase() === "on",
 		nodeValues: env.GEODB_NODE_VALUES_SERVE?.trim().toLowerCase() === "on",
 		nodeCards: env.GEODB_NODE_CARDS_SERVE?.trim().toLowerCase() === "on",
 		countOnly: env.GEODB_COUNT_ONLY_SHADOW?.trim().toLowerCase() === "on",

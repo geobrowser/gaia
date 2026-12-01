@@ -1,8 +1,20 @@
 import {Kind, type OperationDefinitionNode} from "graphql"
 import {MAX_TYPE_SCAN} from "../geodb/client"
 import {type CardField, type CardFieldsDeps, MAX_CARD_PAGE, planCardField, readCardFields} from "./cardFieldsServe"
-import {decline, type EntitiesServeDeps, given, oneOf, readScannedIds, whole} from "./entitiesServe"
-import {argsOf, fieldsOf, isPlainField, parseOperation, responseKeyOf, Unsupported, uuidArg} from "./entityShadow"
+import {
+	applyEntitiesFilter,
+	decline,
+	type EntitiesIdBounds,
+	type EntitiesServeDeps,
+	given,
+	mergeTypeIds,
+	oneOf,
+	readEntitiesFilter,
+	readEntitiesOrder,
+	readScannedIds,
+	whole,
+} from "./entitiesServe"
+import {argsOf, fieldsOf, isPlainField, parseOperation, responseKeyOf, Unsupported} from "./entityShadow"
 import type {FieldResolver, ResolveResult} from "./gateway"
 import {typeScanWindow} from "./typeScanShadow"
 
@@ -34,9 +46,6 @@ export {MAX_CARD_PAGE}
 
 export type EntitiesCardsServeDeps = EntitiesServeDeps & Pick<CardFieldsDeps, "allGeoSpaces">
 
-type IdOp = "greaterThan" | "greaterThanOrEqualTo" | "lessThan" | "lessThanOrEqualTo"
-const ID_OPS: readonly string[] = ["greaterThan", "greaterThanOrEqualTo", "lessThan", "lessThanOrEqualTo"]
-
 type Field = {key: string; name: "id" | "__typename"} | CardField
 
 export type CardsPlan = {
@@ -47,40 +56,17 @@ export type CardsPlan = {
 	first: number
 	offset: number
 	descending: boolean
-	idFilter: {op: IdOp; id: string} | null
+	bounds: EntitiesIdBounds | null
 }
 
 const ARGS = new Set(["spaceId", "spaceIds", "typeId", "typeIds", "first", "offset", "orderBy", "filter"])
-
-/** `orderBy` as one `ID_ASC`/`ID_DESC` key (a bare enum or a one-item list), `[]` and null as no order. True when descending. */
-function readOrder(value: unknown): boolean {
-	if (!given(value)) return false
-	const names = Array.isArray(value) ? value : [value]
-	if (names.length === 0) return false
-	if (names.length > 1) throw new Unsupported("args")
-	if (names[0] === "ID_ASC") return false
-	if (names[0] === "ID_DESC") return true
-	throw new Unsupported("args")
-}
-
-/** `{id: {<op>: <uuid>}}` and nothing else. */
-function readFilter(value: unknown): CardsPlan["idFilter"] {
-	if (!given(value)) return null
-	const clause = typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null
-	if (!clause || Object.keys(clause).length !== 1 || !given(clause.id)) throw new Unsupported("filter")
-	const id = clause.id
-	if (typeof id !== "object" || Array.isArray(id) || Object.keys(id as object).length !== 1)
-		throw new Unsupported("filter")
-	const [op, operand] = Object.entries(id as Record<string, unknown>)[0] as [string, unknown]
-	if (!ID_OPS.includes(op)) throw new Unsupported("filter")
-	return {op: op as IdOp, id: uuidArg(operand)}
-}
 
 /** Plans the card page, or throws `Unsupported` with the reason. */
 export function planEntitiesCards(
 	document: Parameters<typeof parseOperation>[0],
 	operationName: string | null,
 	variables: Record<string, unknown>,
+	options: {entitiesFilter?: boolean} = {},
 ): CardsPlan {
 	const parsed = parseOperation(document, operationName, variables)
 	const operation = document.definitions.find(
@@ -92,11 +78,11 @@ export function planEntitiesCards(
 	if (parsed.roots.length !== 1 || !root || root.name.value !== "entities") throw new Unsupported("not_single_root")
 	const args = argsOf(root, parsed.variables)
 	for (const [name, value] of Object.entries(args)) if (given(value) && !ARGS.has(name)) throw new Unsupported("args")
-	const idFilter = readFilter(args.filter)
-	const descending = readOrder(args.orderBy)
+	const filter = readEntitiesFilter(args.filter, options.entitiesFilter === true)
+	const descending = readEntitiesOrder(args.orderBy)
 	const spaceIds = oneOf(args, "spaceId", "spaceIds")
 	if (!spaceIds) throw new Unsupported("no_space")
-	const typeIds = oneOf(args, "typeId", "typeIds")
+	const typeIds = mergeTypeIds(oneOf(args, "typeId", "typeIds"), filter.typeIds)
 	if (!typeIds) throw new Unsupported("filter")
 	const first = whole(args.first, 1)
 	if (first > MAX_CARD_PAGE) throw new Unsupported("args")
@@ -118,14 +104,16 @@ export function planEntitiesCards(
 	}
 	// An id-only page is entitiesServe.ts's.
 	if (!cards) throw new Unsupported("selection")
-	return {key: responseKeyOf(root), fields, spaceIds, typeIds, first, offset, descending, idFilter}
+	return {key: responseKeyOf(root), fields, spaceIds, typeIds, first, offset, descending, bounds: filter.bounds}
 }
 
 export function createEntitiesCardsResolver(deps: EntitiesCardsServeDeps): FieldResolver {
 	return async ({params, document, signal}) => {
 		let plan: CardsPlan
 		try {
-			plan = planEntitiesCards(document, params.operationName, params.variables ?? {})
+			plan = planEntitiesCards(document, params.operationName, params.variables ?? {}, {
+				entitiesFilter: deps.entitiesFilter === true,
+			})
 		} catch (error) {
 			if (error instanceof Unsupported) return decline(error.reason)
 			return decline("selection")
@@ -142,23 +130,10 @@ export function createEntitiesCardsResolver(deps: EntitiesCardsServeDeps): Field
 async function serve(deps: EntitiesCardsServeDeps, plan: CardsPlan, signal: AbortSignal): Promise<ResolveResult> {
 	const readCards = deps.geoDb.readCards?.bind(deps.geoDb)
 	if (!readCards || !deps.allGeoSpaces || !deps.gaiaIdsOf) return decline(deps.gaiaIdsOf ? "no_space" : "legacy_id")
-	const filtered = plan.idFilter !== null || plan.descending
+	const filtered = plan.bounds !== null || plan.descending
 	const scanned = await readScannedIds(deps, {...plan, ...(filtered ? {ask: MAX_TYPE_SCAN} : {})}, signal)
 	if (!Array.isArray(scanned)) return scanned
-	let ids = scanned
-	if (plan.idFilter) {
-		const {op, id} = plan.idFilter
-		ids = ids.filter((x) =>
-			op === "greaterThan"
-				? x > id
-				: op === "greaterThanOrEqualTo"
-					? x >= id
-					: op === "lessThan"
-						? x < id
-						: x <= id,
-		)
-	}
-	if (plan.descending) ids = [...ids].reverse()
+	const ids = applyEntitiesFilter(scanned, plan.bounds, plan.descending)
 	const page = typeScanWindow(ids, plan)
 	const read = await readCardFields(
 		deps,

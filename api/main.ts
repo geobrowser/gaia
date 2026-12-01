@@ -891,6 +891,7 @@ if (sharedGeoDb) {
 			gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
 			typeScan: geoDbCardConfig.typeScan === true,
 			multiSpace: geoDbCardConfig.multiSpaceReads === true,
+			entitiesFilter: geoDbCardConfig.entitiesFilter === true,
 		})
 		// GEODB_ENTITIES_CARDS_SERVE (default off): pages that select name/description/types go to the card resolver first.
 		const resolvedEntities =
@@ -901,6 +902,7 @@ if (sharedGeoDb) {
 							gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
 							typeScan: geoDbCardConfig.typeScan === true,
 							multiSpace: geoDbCardConfig.multiSpaceReads === true,
+							entitiesFilter: geoDbCardConfig.entitiesFilter === true,
 							allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
 						}),
 						entitiesResolver,
