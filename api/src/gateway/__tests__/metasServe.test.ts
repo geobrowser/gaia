@@ -1,7 +1,7 @@
 import {parse} from "graphql"
 import {describe, expect, it, vi} from "vitest"
-import {createMetasResolver, planMetasServe} from "../metasServe"
 import type {ResolveContext} from "../gateway"
+import {createMetasResolver, planMetasServe} from "../metasServe"
 
 const hex = (s: string) => Buffer.from(s, "utf8").toString("hex")
 const row = (id: string, value: string) => ({score: 0, keyHex: hex(id), valueHex: hex(value)})
