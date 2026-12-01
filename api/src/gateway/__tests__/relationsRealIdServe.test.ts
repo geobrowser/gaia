@@ -36,9 +36,13 @@ const claimRows: GeoCardRow[] = [3, 2, 1].flatMap((n) => [
 ])
 const realOf = new Map([1, 2, 3].map((n) => [STMT(n), RID(n)]))
 
-const make = (over: {real?: Map<string, string> | null; rows?: GeoCardRow[]; deps?: Partial<RelationsServeDeps>} = {}) => {
+const make = (
+	over: {real?: Map<string, string> | null; rows?: GeoCardRow[]; deps?: Partial<RelationsServeDeps>} = {},
+) => {
 	const readRelationClaims = vi.fn(async (_a: unknown) => over.rows ?? claimRows)
-	const readRelationIds = vi.fn(async (_a: unknown) => (over.real === undefined ? realOf : (over.real as Map<string, string>)))
+	const readRelationIds = vi.fn(async (_a: unknown) =>
+		over.real === undefined ? realOf : (over.real as Map<string, string>),
+	)
 	const readCard = vi.fn(async (_a: unknown) => [] as GeoCardRow[])
 	const deps = {
 		geoDb: {readRelationClaims, readRelationIds, readCard} as unknown as RelationsServeDeps["geoDb"],
@@ -70,7 +74,9 @@ describe("relations real-id serve (GEODB_RELATIONS_REAL_ID_SERVE)", () => {
 	})
 
 	it("renders ids on relationsConnection nodes", async () => {
-		const out = await createRelationsConnectionResolver(make().deps)(context(conn("id typeId"), "relationsConnection"))
+		const out = await createRelationsConnectionResolver(make().deps)(
+			context(conn("id typeId"), "relationsConnection"),
+		)
 		expect(out).toEqual({
 			ok: true,
 			data: {relationsConnection: {nodes: [1, 2, 3].map((n) => ({id: RID(n), typeId: TYPE}))}},
@@ -112,8 +118,7 @@ describe("relations real-id serve (GEODB_RELATIONS_REAL_ID_SERVE)", () => {
 	})
 
 	it("the plan accepts id only when asked to", () => {
-		const plan = (allowId: boolean) =>
-			planRelationsServe(parse(list("id")), null, {}, "relations", allowId)
+		const plan = (allowId: boolean) => planRelationsServe(parse(list("id")), null, {}, "relations", allowId)
 		expect(() => plan(false)).toThrow()
 		expect(plan(true).fields).toEqual([{key: "id", name: "id"}])
 	})
