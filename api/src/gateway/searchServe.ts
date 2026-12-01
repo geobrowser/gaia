@@ -38,6 +38,7 @@ import {queryTokens, SEARCH_FIELD, type SearchField, withoutExcludedTypes} from 
  *   - selection: anything beside `id` and `__typename` (a card needs a read this resolver does not make), or on a
  *     connection anything beside `nodes`.
  *   - not_enabled: GEODB_SEARCH_SERVE is off, or the card read that applies the type exclusion is missing.
+ *   - every_space: the search names no Space and GEODB_SEARCH_SERVE_EVERY_SPACE is not on (see SearchServeDeps.everySpaceServe).
  *   - no_space, many_spaces, unmapped_space: the space map names no Space, more than geo-db searches in one request,
  *     or not the named one.
  *   - empty: geo-db found nothing; PostgreSQL's similarity search may still.
@@ -61,6 +62,12 @@ export type SearchServeDeps = Pick<CardDeps, "geoSpaceOf"> & {
 	gaiaIdsOf?: GaiaIdsOf
 	/** GEODB_SEARCH_SERVE=on, or a dynamic check (e.g. runtime readSourceSwitch mode). */
 	enabled: boolean | (() => boolean)
+	/**
+	 * GEODB_SEARCH_SERVE_EVERY_SPACE=on: also serve a search that names no Space. Absent or false: such a search declines
+	 * `every_space` before any geo-db call. An every-Space lexical read costs 0.1 to 1 s on geo-db (bm25 0.4 to 1 s), far past
+	 * the 250 ms serve timeout and auto-revert latency bar, while a one-Space read answers in about 10 ms.
+	 */
+	everySpaceServe?: boolean | (() => boolean)
 }
 
 type SearchPlan = {
@@ -164,6 +171,9 @@ export function createSearchResolver(field: SearchField, deps: SearchServeDeps):
 		if (!gaiaIdsOf) return decline("legacy_id")
 		let geoSpaceIds: string[]
 		if (plan.spaceId === null) {
+			const everySpaceServe =
+				typeof deps.everySpaceServe === "function" ? deps.everySpaceServe() : deps.everySpaceServe === true
+			if (!everySpaceServe) return decline("every_space")
 			geoSpaceIds = await deps.geoSpaceOf.all()
 			if (geoSpaceIds.length === 0) return decline("no_space")
 			if (geoSpaceIds.length > MAX_EVERY_SPACE_SEARCH) return decline("many_spaces")
