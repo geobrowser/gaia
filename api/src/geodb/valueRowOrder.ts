@@ -34,7 +34,7 @@ export function sipHash13(bytes: Uint8Array): bigint {
 	}
 	const word = (at: number, n: number) => {
 		let m = 0n
-		for (let i = n - 1; i >= 0; i--) m = (m << 8n) | BigInt(bytes[at + i])
+		for (let i = n - 1; i >= 0; i--) m = (m << 8n) | BigInt(bytes[at + i] ?? 0)
 		return m
 	}
 	const whole = bytes.length - (bytes.length % 8)
@@ -76,7 +76,11 @@ export function valueRowId(entity: string, property: string, space: string): str
 }
 
 /** Rows in Postgres's values order for `space`: ascending by the derived id. Stable; the input is not changed. */
-export function sortValuesLikePostgres<T>(rows: readonly T[], space: string, key: (row: T) => {entity: string; property: string}): T[] {
+export function sortValuesLikePostgres<T>(
+	rows: readonly T[],
+	space: string,
+	key: (row: T) => {entity: string; property: string},
+): T[] {
 	return rows
 		.map((row) => ({row, id: valueRowId(key(row).entity, key(row).property, space)}))
 		.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
