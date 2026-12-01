@@ -41,6 +41,7 @@ function setup(hits: string[] | Error, mapped = true, all: string[] = [GEO_SPACE
 	})
 	const shadows = createSearchShadows({
 		search: {searchLexical},
+		mode: "typeahead",
 		allGeoSpaces: async () => all,
 		geoSpaceOf: async (space) => (mapped && space === SPACE.replaceAll("-", "") ? GEO_SPACE : null),
 		log,
@@ -450,6 +451,7 @@ describe("shadow stage seconds (read vs compare)", () => {
 		const pg = ids(10)
 		const log = {info: vi.fn(), warn: vi.fn()}
 		const shadows = createSearchShadows({
+			mode: "typeahead",
 			search: {
 				searchLexical: async () => {
 					await new Promise((resolve) => setTimeout(resolve, 120))
@@ -659,6 +661,7 @@ describe("type exclusion", () => {
 		const searchLexical = vi.fn(async () => ids(12).map(geo))
 		const shadows = createSearchShadows({
 			search: {searchLexical},
+			mode: "typeahead",
 			allGeoSpaces: async () => [GEO_SPACE],
 			geoSpaceOf: async () => GEO_SPACE,
 			log,
@@ -701,6 +704,7 @@ describe("type exclusion", () => {
 			async (_args: {geoSpaceIds: string[] | "every"; entityIds: string[]; timeoutMs?: number}) => [],
 		)
 		const shadows = createSearchShadows({
+			mode: "typeahead",
 			search: {searchLexical: vi.fn(async () => ids(4).map(geo))},
 			allGeoSpaces: async () => manySpaces,
 			geoSpaceOf: async () => GEO_SPACE,
@@ -730,6 +734,80 @@ describe("type exclusion", () => {
 		expect(none.searchLexical).toHaveBeenCalledWith(expect.objectContaining({limit: 20}))
 		expect(typeMetric()["field=search,result=unavailable"]).toBe(2)
 		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({"field=search,outcome=compared": 1})
+	})
+})
+
+describe("search shadow ranks like the serve by default", () => {
+	const CLAIM = "96f859ef-a1ca-4b22-9372-c86ad58b694b"
+	const typeRow = (entity: string, type: string) => ({prop: TYPES_PROPERTY, raw: geo(type), entity})
+	function setupServe(
+		answers: Record<string, string[]>,
+		opts: {readCards?: Parameters<typeof createSearchShadows>[0]["readCards"]} = {},
+	) {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const searchLexical = vi.fn(async ({text}: {text: string; mode: string}) => answers[text] ?? [])
+		const shadows = createSearchShadows({
+			search: {searchLexical},
+			allGeoSpaces: async () => [GEO_SPACE],
+			geoSpaceOf: async () => GEO_SPACE,
+			log,
+			excludeTypes: opts.readCards !== undefined,
+			...(opts.readCards ? {readCards: opts.readCards} : {}),
+		})
+		return {log, searchLexical, shadows}
+	}
+	const compare = (shadows: ReturnType<typeof setup>["shadows"], q = "ada") =>
+		run(shadows, "search", SEARCH, {data: {search: ids(10).map((id) => ({id}))}}, {q, spaceId: SPACE})
+
+	it("asks bm25, as the serve does, not typeahead", async () => {
+		const {shadows, searchLexical, log} = setupServe({ada: ids(25).map(geo)})
+		await compare(shadows)
+		expect(searchLexical).toHaveBeenCalledTimes(1)
+		expect(searchLexical).toHaveBeenCalledWith({geoSpaceIds: [GEO_SPACE], text: "ada", mode: "bm25", limit: 60})
+		expect(log.info).toHaveBeenCalledWith(
+			expect.stringContaining("compared"),
+			expect.objectContaining({mode: "serve", geodb: 20}),
+		)
+	})
+
+	it("appends a typeahead search of the final token when bm25 leaves the window short, bm25 rows first", async () => {
+		const [a, b, c] = ids(3).map(geo) as [string, string, string]
+		const {shadows, searchLexical, log} = setupServe({"ada lov": [a, b], lov: [b, c]})
+		await compare(shadows, "ada lov")
+		expect(searchLexical.mock.calls.map(([x]) => [x.text, x.mode])).toEqual([
+			["ada lov", "bm25"],
+			["lov", "typeahead"],
+		])
+		expect(log.info).toHaveBeenCalledWith(
+			expect.stringContaining("compared"),
+			expect.objectContaining({sampleGeoDb: [a, b, c]}),
+		)
+	})
+
+	it("drops excluded types before deciding the window is short, and keeps the filter accounting", async () => {
+		const hits = ids(25).map(geo)
+		const readCards = vi.fn(async () => [typeRow(hits[0] as string, CLAIM)])
+		const {shadows, searchLexical} = setupServe({ada: hits}, {readCards})
+		await compare(shadows)
+		expect(searchLexical).toHaveBeenCalledTimes(1)
+		expect(metric("gaia_api_gateway_shadow_search_type_filter_total")).toEqual({"field=search,result=applied": 1})
+		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({"field=search,outcome=compared": 1})
+	})
+
+	it("counts a failed card read as its own result and skips the comparison", async () => {
+		const {shadows, log} = setupServe(
+			{ada: ids(5).map(geo)},
+			{
+				readCards: async () => {
+					throw new GeoDbError("timeout", "slow")
+				},
+			},
+		)
+		await compare(shadows)
+		expect(metric("gaia_api_gateway_shadow_search_type_filter_total")).toEqual({"field=search,result=error": 1})
+		expect(metric("gaia_api_gateway_shadow_total")).toEqual({})
+		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({})
+		expect(log.warn).toHaveBeenCalledWith(expect.stringContaining("type filter read failed"), expect.anything())
 	})
 })
 
@@ -911,6 +989,7 @@ describe("word leg owned by geo-db (wordLeg: engine)", () => {
 		const log = {info: vi.fn(), warn: vi.fn()}
 		const searchLexical = vi.fn(async () => ["a"])
 		const shadows = createSearchShadows({
+			mode: "typeahead",
 			search: {searchLexical},
 			allGeoSpaces: async () => [GEO_SPACE],
 			geoSpaceOf: async () => GEO_SPACE,
@@ -959,6 +1038,7 @@ describe("every_space typeahead concurrency cap", () => {
 			return second.promise
 		})
 		const shadows = createSearchShadows({
+			mode: "typeahead",
 			search: {searchLexical},
 			allGeoSpaces: async () => MANY_SPACES,
 			geoSpaceOf: async () => GEO_SPACE,
@@ -997,6 +1077,7 @@ describe("every_space typeahead concurrency cap", () => {
 		})
 		// Default cap is 1 per pod, shared across search and searchConnection.
 		const shadows = createSearchShadows({
+			mode: "typeahead",
 			search: {searchLexical},
 			allGeoSpaces: async () => MANY_SPACES,
 			geoSpaceOf: async () => GEO_SPACE,
@@ -1044,6 +1125,7 @@ describe("every_space typeahead concurrency cap", () => {
 			return queue.shift() ?? Promise.resolve([])
 		})
 		const shadows = createSearchShadows({
+			mode: "typeahead",
 			search: {searchLexical},
 			allGeoSpaces: async () => MANY_SPACES,
 			geoSpaceOf: async () => GEO_SPACE,
@@ -1095,6 +1177,7 @@ describe("every_space typeahead concurrency cap", () => {
 			return Promise.resolve(ids(1).map(geo))
 		})
 		const shadows = createSearchShadows({
+			mode: "typeahead",
 			search: {searchLexical},
 			allGeoSpaces: async () => MANY_SPACES,
 			geoSpaceOf: async () => GEO_SPACE,
@@ -1131,6 +1214,7 @@ describe("every_space typeahead concurrency cap", () => {
 			return listed2.promise
 		})
 		const listedShadows = createSearchShadows({
+			mode: "typeahead",
 			search: {searchLexical: listedSearchLexical},
 			allGeoSpaces: async () => [GEO_SPACE, GEO_SPACE_2],
 			geoSpaceOf: async () => GEO_SPACE,
