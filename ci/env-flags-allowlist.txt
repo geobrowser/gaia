@@ -71,7 +71,9 @@ GEODB_SCORES_SERVE_BUDGET_S  tuning knob (interval, sample, cap, timeout or budg
 GEODB_SCORES_SHADOW_SAMPLE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_SCORING_READS_BUDGET_S  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_SEARCH_MAX_CONCURRENT  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
+GEODB_SEARCH_MAX_QUEUE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_SEARCH_MODE  selector, unset = typeahead, the intended default
+GEODB_SEARCH_QUEUE_TIMEOUT_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_SHADOW_BATCH  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_SHADOW_EXTRA_GRACE_SECS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_SHADOW_INTERVAL_SECS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value

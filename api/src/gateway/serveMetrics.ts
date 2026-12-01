@@ -32,6 +32,9 @@ export const SERVE_FALLBACK_REASONS = [
 	// geo-db declined the query text by design (DefiniteRefusal) or shed an every-Space typeahead under load (ResourceExhausted with no diagnostics).
 	"definite_refusal",
 	"refused_busy",
+	// The pod's local search concurrency queue was full or a waiter timed out waiting for a slot; Postgres answers.
+	"queue_full",
+	"queue_timeout",
 	// The read this resolver needs is not switched on for this process (a GEODB_* flag), so geo-db was not asked.
 	"not_enabled",
 	// The reverse id map (geodb/idMap.ts) could not be read.

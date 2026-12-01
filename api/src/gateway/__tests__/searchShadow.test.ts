@@ -579,7 +579,7 @@ describe("geo-db search client", () => {
 		).rejects.toMatchObject({reason: "bad_request"})
 	})
 
-	it("refuses past the concurrency cap instead of queueing", async () => {
+	it("refuses past the concurrency cap when the wait queue is disabled", async () => {
 		const releases: ((v: string) => void)[] = []
 		const run = vi.fn(
 			() =>
@@ -587,7 +587,7 @@ describe("geo-db search client", () => {
 					releases.push(r)
 				}),
 		)
-		const client = createCliGeoDbSearchClient(config, {run, maxConcurrent: 1})
+		const client = createCliGeoDbSearchClient(config, {run, maxConcurrent: 1, maxQueue: 0})
 		const first = client.searchLexical({geoSpaceIds: [GEO_SPACE], text: "ada", mode: "typeahead", limit: 5})
 		await expect(
 			client.searchLexical({geoSpaceIds: [GEO_SPACE], text: "bob", mode: "typeahead", limit: 5}),
