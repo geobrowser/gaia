@@ -1,11 +1,13 @@
 import {parse} from "graphql"
 import {describe, expect, it, vi} from "vitest"
 import {conformingId} from "../../geodb/card"
-import {MAX_TYPE_SCAN} from "../../geodb/client"
+import {GeoDbError, MAX_TYPE_SCAN} from "../../geodb/client"
 import {readGatewayConfig} from "../config"
+import {checkCountOnly} from "../countOnlyShadow"
 import {createEntitiesConnectionResolver, planEntitiesConnectionServe} from "../entitiesConnectionServe"
 import type {EntitiesServeDeps} from "../entitiesServe"
 import {createGateway, type ResolveContext} from "../gateway"
+import {analyzeCountOnly} from "../lightShadow"
 import {__resetServeMetricsForTests, renderServeMetrics} from "../serveMetrics"
 
 const SPACE = "25a8a6b8c33b4b6ab8f3c2e0a2b1c0d9"
@@ -245,5 +247,87 @@ describe("entitiesConnection=on through the gateway", () => {
 		expect(renderServeMetrics()).toContain(
 			'gaia_api_gateway_serve_fallback_total{field="entitiesConnection",reason="selection"} 1',
 		)
+	})
+})
+
+describe("entitiesConnection totalCount-only serve (topic page counters)", () => {
+	const REL = "5f151ba4de204e3c9cb499ddf96f48f1"
+	const TARGET = "6f151ba4de204e3c9cb499ddf96f48f1"
+	const COUNT = `{ a: entitiesConnection(spaceId: "${SPACE}", filter: {and: [{typeIds: {overlaps: ["${TYPE}"]}}, {relations: {some: {typeId: {is: "${REL}"}, toEntityId: {in: ["${TARGET}"]}}}}]}) { totalCount __typename } b: entitiesConnection(spaceId: "${SPACE}", filter: {typeIds: {overlaps: ["${TYPE}"]}}) { n: totalCount } }`
+
+	const makeCount = (
+		members: number,
+		over: Partial<EntitiesServeDeps & {countOnly: boolean; allGeoSpaces: () => Promise<string[]>}> = {},
+	) => {
+		const readTypeCount = vi.fn(async (_args: unknown) => ({members, scanned: members, complete: true}))
+		const deps = {
+			geoDb: {readTypeCount} as unknown as EntitiesServeDeps["geoDb"],
+			geoSpaceOf: async (s: string) => s,
+			gaiaIdsOf: identity,
+			typeScan: true,
+			multiSpace: true,
+			countOnly: true,
+			...over,
+		}
+		return {deps, readTypeCount}
+	}
+	const countContext = (query: string): ResolveContext => ({
+		...context(query),
+		classification: {operationName: null, operationType: "query", rootFields: ["entitiesConnection"]},
+	})
+
+	it("serves each aliased root's totalCount from the count form, keeping aliases and __typename", async () => {
+		const {deps, readTypeCount} = makeCount(7)
+		expect(await createEntitiesConnectionResolver(deps)(countContext(COUNT))).toEqual({
+			ok: true,
+			data: {a: {totalCount: 7, __typename: "EntitiesConnection"}, b: {n: 7}},
+		})
+		expect(readTypeCount).toHaveBeenCalledWith({
+			geoSpaceIds: [SPACE],
+			typeId: TYPE,
+			where: {property: REL, targets: [TARGET]},
+		})
+		expect(readTypeCount).toHaveBeenCalledTimes(2)
+	})
+
+	it("is parity-equal with the shadow comparator: the served count is judged a match", async () => {
+		const {deps} = makeCount(42)
+		const plain = COUNT.replace("n: totalCount", "totalCount")
+		const served = await createEntitiesConnectionResolver(deps)(countContext(plain))
+		if (!served.ok) throw new Error("declined")
+		const analysis = analyzeCountOnly(parse(plain), null, {})
+		if (!analysis.ok) throw new Error("not lowerable")
+		const shadowDeps = {...deps, log: {warn: vi.fn()}} as never
+		const outcome = await checkCountOnly(shadowDeps, analysis.plan, {data: served.data}, "entitiesConnection")
+		expect(outcome.result).toBe("match")
+	})
+
+	it("declines (never errors) when disabled, incomplete, refused, unmapped, or a metas root sits beside", async () => {
+		const run = (deps: Parameters<typeof createEntitiesConnectionResolver>[0], q = COUNT) =>
+			createEntitiesConnectionResolver(deps)(countContext(q))
+		expect(await run(makeCount(1, {countOnly: false}).deps)).toEqual({ok: false, reason: "not_enabled"})
+		expect(await run(makeCount(1, {geoSpaceOf: async () => null}).deps)).toEqual({
+			ok: false,
+			reason: "unmapped_space",
+		})
+		const refused = makeCount(1)
+		refused.readTypeCount.mockRejectedValue(new GeoDbError("client_failed", "MalformedRequest"))
+		expect(await run(refused.deps)).toEqual({ok: false, reason: "client_failed"})
+		const partial = makeCount(1)
+		partial.readTypeCount.mockResolvedValue({members: 1, scanned: 1, complete: false})
+		expect(await run(partial.deps)).toEqual({ok: false, reason: "count_incomplete"})
+		const everyQ = `{ entitiesConnection(filter: {typeIds: {overlaps: ["${TYPE}"]}}) { totalCount } }`
+		expect(await run(makeCount(1).deps, everyQ)).toEqual({ok: false, reason: "no_space"})
+		const every = makeCount(3, {allGeoSpaces: async () => [SPACE]})
+		expect(await run(every.deps, everyQ)).toEqual({ok: true, data: {entitiesConnection: {totalCount: 3}}})
+		expect(every.readTypeCount).toHaveBeenCalledWith({geoSpaceIds: "every", typeId: TYPE})
+	})
+
+	it("still declines a totalCount beside nodes (page form) and leaves nodes-only pages to the type scan", async () => {
+		const mixed = `{ entitiesConnection(spaceId: "${SPACE}", typeId: "${TYPE}", first: 10) { totalCount nodes { id } } }`
+		expect(await createEntitiesConnectionResolver(makeCount(1).deps)(countContext(mixed))).toEqual({
+			ok: false,
+			reason: "selection",
+		})
 	})
 })

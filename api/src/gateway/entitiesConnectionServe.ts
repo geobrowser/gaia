@@ -1,10 +1,11 @@
 import {Kind, type OperationDefinitionNode} from "graphql"
 import {conformingId} from "../geodb/card"
-import {MAX_LINE_SPACES, MAX_TYPE_SCAN, MAX_TYPE_SCAN_TYPES} from "../geodb/client"
+import {GeoDbError, MAX_LINE_SPACES, MAX_TYPE_SCAN, MAX_TYPE_SCAN_TYPES} from "../geodb/client"
 import {ENTITIES_CONNECTION_FIELD} from "./entitiesConnectionShadow"
 import type {EntitiesServeDeps} from "./entitiesServe"
 import {argsOf, fieldsOf, isPlainField, parseOperation, responseKeyOf, Unsupported, uuidArg} from "./entityShadow"
 import type {FieldResolver, ResolveResult} from "./gateway"
+import {analyzeCountOnly} from "./lightShadow"
 import {typeScanAsk, typeScanWindow} from "./typeScanShadow"
 
 /**
@@ -111,8 +112,91 @@ export function planEntitiesConnectionServe(
 	return {key: responseKeyOf(root), connectionFields, nodeFields, spaceIds, typeIds, first, offset}
 }
 
-export function createEntitiesConnectionResolver(deps: EntitiesServeDeps): FieldResolver {
-	return async ({params, document, signal}) => {
+export type EntitiesConnectionServeDeps = EntitiesServeDeps & {
+	/** The `totalCount`-only form is served from geo-db's count read (GEODB_COUNT_ONLY_SHADOW=on, the same store feature). */
+	countOnly?: boolean
+	/** Every geo-db Space, for a count with no Space argument (GEODB_EVERY_SPACE_READS). Absent: such a count declines. */
+	allGeoSpaces?: () => Promise<string[]>
+}
+
+/**
+ * The `totalCount`-only operation (the topic page's counters: `filter: {and: [{typeIds: {overlaps: [T]}}, {relations: {some: ..}}]}`
+ * `{ totalCount }`, one or several aliased roots) answered from geo-db's entities count form. Same lowering as the shadow
+ * (`analyzeCountOnly`), so the served count is the one the shadow compares. Returns null when the document is not that form
+ * (the caller tries the page form), a decline when it is but geo-db cannot answer it exactly. Never throws.
+ */
+async function serveCountOnly(
+	deps: EntitiesConnectionServeDeps,
+	{params, document, signal, classification}: Parameters<FieldResolver>[0],
+): Promise<ResolveResult | null> {
+	const analysis = analyzeCountOnly(document, params.operationName, params.variables ?? {})
+	if (!analysis.ok) return null
+	const {plan} = analysis
+	if (!deps.countOnly) return decline("not_enabled")
+	// A `metas` (or other) root beside the counters is not ours to answer.
+	if (classification.rootFields.some((f) => f !== ENTITIES_CONNECTION_FIELD)) return decline("not_single_root")
+	const readTypeCount = deps.geoDb.readTypeCount?.bind(deps.geoDb)
+	if (!readTypeCount) return decline("not_enabled")
+	const parsed = parseOperation(document, params.operationName, params.variables ?? {}, {evaluateDirectives: true})
+	const roots = parsed.roots.filter((r) => r.name.value === ENTITIES_CONNECTION_FIELD)
+	if (roots.length !== plan.roots.length || parsed.roots.length !== roots.length) return decline("not_single_root")
+	const data: Record<string, unknown> = {}
+	for (const [at, root] of plan.roots.entries()) {
+		let geoSpaceIds: string[] | "every"
+		if (root.spaceIds === null) {
+			if (!deps.allGeoSpaces) return decline("no_space")
+			geoSpaceIds = "every"
+		} else {
+			if (root.spaceIds.length > MAX_LINE_SPACES) return decline("many_spaces")
+			if (root.spaceIds.length > 1 && !deps.multiSpace) return decline("no_space")
+			const mapped: string[] = []
+			for (const space of root.spaceIds) {
+				const geo = await deps.geoSpaceOf(space)
+				if (!geo) return decline("unmapped_space")
+				mapped.push(geo)
+			}
+			geoSpaceIds = [...new Set(mapped)]
+		}
+		let count: Awaited<ReturnType<typeof readTypeCount>>
+		try {
+			count = await readTypeCount({
+				geoSpaceIds,
+				typeId: conformingId("entity", root.typeId),
+				...(root.edge
+					? {
+							where: {
+								property: conformingId("entity", root.edge.typeId),
+								targets: [...new Set(root.edge.targets.map((id) => conformingId("entity", id)))],
+							},
+						}
+					: {}),
+			})
+		} catch (error) {
+			// An older store refuses the form, a slow one times out: PostGraphile answers either way.
+			return decline(error instanceof GeoDbError ? error.reason : "error")
+		}
+		if (signal.aborted) return decline("timeout")
+		if (!count.complete) return decline("count_incomplete")
+		const rootNode = roots[at]
+		if (!rootNode?.selectionSet) return decline("selection")
+		const out: Record<string, unknown> = {}
+		for (const field of fieldsOf(rootNode.selectionSet, parsed.fragments, 0, [], parsed.variables)) {
+			out[responseKeyOf(field)] = field.name.value === "totalCount" ? count.members : "EntitiesConnection"
+		}
+		data[root.key] = out
+	}
+	return {ok: true, data}
+}
+
+export function createEntitiesConnectionResolver(deps: EntitiesConnectionServeDeps): FieldResolver {
+	return async (context) => {
+		const {params, document, signal} = context
+		try {
+			const counted = await serveCountOnly(deps, context)
+			if (counted) return counted
+		} catch {
+			return decline("error")
+		}
 		let plan: Plan
 		try {
 			plan = planEntitiesConnectionServe(document, params.operationName, params.variables ?? {})
