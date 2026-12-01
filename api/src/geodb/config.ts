@@ -92,6 +92,10 @@ export type GeoDbCardConfig = {
 	typeScan?: boolean
 	/** GEODB_NODE_VALUES_SERVE=on: connection nodes' `valuesList` is served from datatype card rows (needs geo-db 5f5ebe4736). */
 	nodeValues?: boolean
+	/** Compare an `entitiesConnection` createdAt range / order page against geo-db's createdAt page read. Needs geo-db bea6d50c97. Off by default. GEODB_CREATED_AT_PAGE_SHADOW=on. */
+	createdAtPage?: boolean
+	/** Hold the single-Space card shadow's values to geo-db's datatypes (`.args.datatypes`). Needs geo-db 5f5ebe4736. Off by default. GEODB_DATATYPE_SHADOW=on. */
+	datatypes?: boolean
 	/** GEODB_ENTITIES_CARDS_SERVE=on: `entities` type-scan pages that select name/description/types are served (default off). */
 	entitiesCards?: boolean
 	/**
@@ -102,6 +106,11 @@ export type GeoDbCardConfig = {
 	 * needs `GEODB_EVERY_SPACE_READS`. Off by default. GEODB_COUNT_ONLY_SHADOW=on.
 	 */
 	countOnly?: boolean
+	/**
+	 * Serve a node's `relationsList { spaceId }` in several Spaces from geo-db in Space id order, though PostgreSQL orders the rows by
+	 * relation id (the shadow compares the list as a set of Spaces). Off by default. GEODB_RELATIONS_LIST_SPACE_ORDER_SERVE=on.
+	 */
+	relationSpacesUnordered?: boolean
 	/**
 	 * Let the `relationsConnection` shadow compare an operation that asks only `totalCount` by two caller-side routes: a
 	 * `typeId` + `toEntityId` target set is one geo-db relations count read a target (`.args = .{ .type, .to, .count = true }`, at most
@@ -222,8 +231,11 @@ export function readGeoDbCardConfig(env: Record<string, string | undefined>): Ge
 		orderPick: env.GEODB_ORDER_PICK_SHADOW?.trim().toLowerCase() === "on",
 		typeScan: env.GEODB_TYPE_SCAN_SHADOW?.trim().toLowerCase() === "on",
 		nodeValues: env.GEODB_NODE_VALUES_SERVE?.trim().toLowerCase() === "on",
+		createdAtPage: env.GEODB_CREATED_AT_PAGE_SHADOW?.trim().toLowerCase() === "on",
+		datatypes: env.GEODB_DATATYPE_SHADOW?.trim().toLowerCase() === "on",
 		entitiesCards: env.GEODB_ENTITIES_CARDS_SERVE?.trim().toLowerCase() === "on",
 		countOnly: env.GEODB_COUNT_ONLY_SHADOW?.trim().toLowerCase() === "on",
+		relationSpacesUnordered: env.GEODB_RELATIONS_LIST_SPACE_ORDER_SERVE?.trim().toLowerCase() === "on",
 		relationsCount: env.GEODB_RELATIONS_COUNT_SHADOW?.trim().toLowerCase() === "on",
 		relationsTypeFilter: env.GEODB_RELATIONS_TYPE_FILTER_SHADOW?.trim().toLowerCase() === "on",
 		relationFacets: env.GEODB_RELATION_FACETS_SHADOW?.trim().toLowerCase() === "on",

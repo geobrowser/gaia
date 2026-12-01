@@ -14,6 +14,7 @@ const DERIVED_PARTS: Readonly<Record<string, MismatchPart>> = {
 	spaceIds: "space_ids",
 	updatedAt: "updated_at",
 	createdAt: "created_at",
+	datatype: "datatype",
 	allValuesList: "all_values_list",
 	propertyNames: "property_names",
 	typeNames: "type_names",
