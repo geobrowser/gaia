@@ -70,7 +70,13 @@ import {GeoDbError, type GeoSpaceScope, isHoldersUnknownArgument, MAX_LINE_SPACE
 import {observeGeoDbRead} from "../geodb/metrics"
 import {askGeoDb, askGeoDbRelationClaims, askGeoDbSpaces, type CardDeps, type CardLogger} from "../geodb/service"
 import {isValidUuid, normalizeUuid} from "../utils/uuid"
-import {analyzeBacklinks, type BacklinkRowsPlan, readBacklinkFilter, runBacklinks} from "./backlinksShadow"
+import {
+	analyzeBacklinks,
+	type BacklinkRowsPlan,
+	type BacklinkTypesLookup,
+	readBacklinkFilter,
+	runBacklinks,
+} from "./backlinksShadow"
 import type {FieldShadow} from "./gateway"
 import {analyzeLightEntityMulti, type LightOutcome, noteUnsupported, runLightEntitiesMulti} from "./lightShadow"
 import {
@@ -1410,6 +1416,12 @@ export type EntityShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	 * a filtered list reads its Space under `budget`, an unfiltered one every Space under `everySpaceBudget`.
 	 */
 	backlinks?: boolean
+	/**
+	 * Looks up Postgres relation types for unmatched backlink referrers when the GraphQL selection omitted `typeId`,
+	 * so referrers reached solely through derived relation types (`DERIVED_PROPERTIES`) are skipped instead of
+	 * counting as mismatches.
+	 */
+	backlinkTypesOf?: BacklinkTypesLookup
 	/** Accept the EntitiesBatch selection's membership-only `allRelationsList { spaceId }` in the light `entities` shadow (`GEODB_ENTITIES_BATCH_SHADOW`). */
 	entitiesBatch?: boolean
 	/** Accept the Postgres-computed vote scores (`upvotes` ..) in the light `entities` shadow, uncompared (`GEODB_DERIVED_FIELDS_SHADOW`). */

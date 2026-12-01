@@ -10,6 +10,7 @@ import {
 } from "./src/forYou/entityRankingConfigShadow"
 import {createFeedExperimentShadow, readFeedExperimentShadowConfig} from "./src/forYou/feedExperimentShadow"
 import {MIN_INTERNAL_TOKEN_LENGTH, mountInternalRoutes} from "./src/forYou/router"
+import {createBacklinkTypesReader} from "./src/gateway/backlinksShadow"
 import {readGatewayConfig} from "./src/gateway/config"
 import {createEntitiesConnectionResolver} from "./src/gateway/entitiesConnectionServe"
 import {
@@ -1005,6 +1006,9 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										budget: wideReadBudget,
 										multiSpace: geoDbCardConfig.multiSpaceReads === true,
 										backlinks: geoDbCardConfig.backlinkReads === true,
+										...(geoDbCardConfig.backlinkReads === true
+											? {backlinkTypesOf: createBacklinkTypesReader(db)}
+											: {}),
 										derivedFields: geoDbCardConfig.derivedFields === true,
 										relationsTypeFilter: geoDbCardConfig.relationsTypeFilter === true,
 										relationFacets: geoDbCardConfig.relationFacets === true,

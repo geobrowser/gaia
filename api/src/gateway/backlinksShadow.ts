@@ -9,10 +9,13 @@
  * Space, and, when neither side was cut short, each of geo-db's among PostGraphile's.
  *
  * What is not compared: the referrer's own fields (`name`, `spaceIds`, `types`; `nested_entity`), and how many
- * relations a referrer holds to the entity (a set, not a multiset). PostGraphile's list carries no relation type,
- * so a derived relation (one an indexer writes straight into Postgres, which geo-db never holds) cannot be told
- * apart and shows as a referrer only PostGraphile has.
+ * relations a referrer holds to the entity (a set, not a multiset). PostGraphile's list carries no relation type;
+ * when a referrer appears only on PostGraphile's side and `backlinkTypesOf` is wired, the comparator queries
+ * Postgres `relations` for that referrer's relation types and skips it (`derived_referrer_skipped`) if every
+ * matching relation is in `DERIVED_PROPERTIES` (which geo-db never holds).
  */
+import {sql} from "drizzle-orm"
+import type {NodePgDatabase} from "drizzle-orm/node-postgres"
 import type {DocumentNode, FieldNode} from "graphql"
 import {conformingId, DERIVED_PROPERTIES, type GeoBacklinkRow, MEMBERSHIP_PROPERTIES} from "../geodb/card"
 import {GeoDbError, type GeoSpaceScope, MAX_LINE_SPACES} from "../geodb/client"
@@ -36,6 +39,64 @@ import type {UncomparedReason, UnsupportedReason} from "./metrics"
 /** Most backlinks one geo-db read asks for. More than PostGraphile's page, so its page fits inside. */
 export const BACKLINKS_LIMIT = 1024
 const SAMPLE = 5
+
+/** One relation row from Postgres `relations`, used to check whether an unmatched backlink referrer is derived-only. */
+export type BacklinkTypeRow = {spaceId: string; fromEntityId: string; typeId: string}
+
+/** Looks up Postgres relation types connecting `fromEntityIds` to `entityId` (in `spaceIds` when given). */
+export type BacklinkTypesLookup = (args: {
+	entityId: string
+	fromEntityIds: string[]
+	spaceIds: string[] | null
+}) => Promise<BacklinkTypeRow[]>
+
+/**
+ * Queries Postgres `relations` for the relation types connecting `fromEntityIds` to `entityId` (in `spaceIds` when
+ * given). Called only when a backlinks shadow without `typeId` finds `onlyPostgres` referrers, to distinguish
+ * referrers reached solely via `DERIVED_PROPERTIES` from real missing referrers.
+ */
+export function createBacklinkTypesReader(
+	db: Pick<NodePgDatabase<Record<string, unknown>>, "execute">,
+): BacklinkTypesLookup {
+	return async ({entityId, fromEntityIds, spaceIds}) => {
+		const froms = [...new Set(fromEntityIds.filter((id) => isValidUuid(id)).map((id) => normalizeUuid(id)))]
+		if (!isValidUuid(entityId) || froms.length === 0) return []
+		const toId = normalizeUuid(entityId)
+		const fromArray = `{${froms.join(",")}}`
+		const spaces = spaceIds
+			? [...new Set(spaceIds.filter((id) => isValidUuid(id)).map((id) => normalizeUuid(id)))]
+			: null
+		if (spaces && spaces.length === 0) return []
+		const result = await db.execute<{space_id: string; from_entity_id: string; type_id: string}>(
+			spaces
+				? sql`SELECT replace(space_id::text, '-', '') AS space_id,
+				             replace(from_entity_id::text, '-', '') AS from_entity_id,
+				             replace(type_id::text, '-', '') AS type_id
+				      FROM relations
+				      WHERE to_entity_id = ${toId}::uuid
+				        AND from_entity_id = ANY(${fromArray}::uuid[])
+				        AND space_id = ANY(${`{${spaces.join(",")}}`}::uuid[])`
+				: sql`SELECT replace(space_id::text, '-', '') AS space_id,
+				             replace(from_entity_id::text, '-', '') AS from_entity_id,
+				             replace(type_id::text, '-', '') AS type_id
+				      FROM relations
+				      WHERE to_entity_id = ${toId}::uuid
+				        AND from_entity_id = ANY(${fromArray}::uuid[])`,
+		)
+		const rows = (result as {rows?: {space_id: unknown; from_entity_id: unknown; type_id: unknown}[]}).rows ?? []
+		return rows.flatMap((r) =>
+			typeof r.space_id === "string" && typeof r.from_entity_id === "string" && typeof r.type_id === "string"
+				? [
+						{
+							spaceId: normalizeUuid(r.space_id),
+							fromEntityId: normalizeUuid(r.from_entity_id),
+							typeId: normalizeUuid(r.type_id),
+						},
+					]
+				: [],
+		)
+	}
+}
 
 export type BacklinksPlan = {
 	entityId: string
@@ -443,6 +504,7 @@ export async function compareBacklinks(
 	const foreign = (prop: string) => MEMBERSHIP_PROPERTIES.has(prop) || DERIVED_PROPERTIES.has(prop)
 
 	const postgresSet = new Set<string>()
+	const postgresKeyMeta = new Map<string, {rawFrom: string; rawSpace: string | null}>()
 	for (const row of postgres.rows) {
 		const from = conformingId("entity", row.from)
 		const type = row.type === null ? null : conformingId("entity", row.type)
@@ -454,7 +516,14 @@ export async function compareBacklinks(
 			// A Space geo-db has not loaded cannot hold the row: it is not a question geo-db can answer.
 			if (!space) return {result: "unsupported", reason: "unmapped_space"}
 		}
-		postgresSet.add(keyOf(bySpace, byType, space, type, from))
+		const key = keyOf(bySpace, byType, space, type, from)
+		postgresSet.add(key)
+		if (!byType && !postgresKeyMeta.has(key)) {
+			postgresKeyMeta.set(key, {
+				rawFrom: row.from,
+				rawSpace: bySpace ? (row.spaceId ?? input.spaces?.[0] ?? null) : null,
+			})
+		}
 	}
 
 	const geoRows: GeoBacklinkRow[] = []
@@ -497,7 +566,65 @@ export async function compareBacklinks(
 
 	const uncompared = new Set<UncomparedReason>(input.uncompared)
 	// Every row PostGraphile listed must be geo-db's, unless geo-db's answer was cut short.
-	const onlyPostgres = geoTruncated ? [] : [...postgresSet].filter((k) => !geoSet.has(k))
+	let onlyPostgres = geoTruncated ? [] : [...postgresSet].filter((k) => !geoSet.has(k))
+	let derivedSkipped = 0
+	// When PostGraphile's selection omitted `typeId`, a referrer reached solely through a derived relation type
+	// (such as Rank position, in DERIVED_PROPERTIES, which geo-db never holds) lands in `onlyPostgres`. Check
+	// Postgres' relation types for those unmatched referrers alone so real missing referrers still mismatch.
+	if (!byType && onlyPostgres.length > 0 && deps.backlinkTypesOf) {
+		const fromEntityIds = [
+			...new Set(
+				onlyPostgres.flatMap((k) => {
+					const meta = postgresKeyMeta.get(k)
+					return meta ? [meta.rawFrom] : []
+				}),
+			),
+		]
+		const rawSpaces = bySpace
+			? [
+					...new Set(
+						onlyPostgres.flatMap((k) => {
+							const s = postgresKeyMeta.get(k)?.rawSpace
+							return s ? [s] : []
+						}),
+					),
+				]
+			: input.spaces
+		try {
+			const relTypes = await deps.backlinkTypesOf({
+				entityId,
+				fromEntityIds,
+				spaceIds: rawSpaces && rawSpaces.length > 0 ? rawSpaces : null,
+			})
+			const byKey = new Map<string, string[]>()
+			for (const r of relTypes) {
+				const conformedType = conformingId("entity", r.typeId)
+				if (typeSet && !typeSet.has(conformedType)) continue
+				const lookupKey = `${bySpace ? normalizeUuid(r.spaceId) : ""}:${normalizeUuid(r.fromEntityId)}`
+				const list = byKey.get(lookupKey) ?? []
+				list.push(conformedType)
+				byKey.set(lookupKey, list)
+			}
+			const remaining: string[] = []
+			for (const k of onlyPostgres) {
+				const meta = postgresKeyMeta.get(k)
+				const lookupKey = meta ? `${bySpace ? (meta.rawSpace ?? "") : ""}:${meta.rawFrom}` : ""
+				const types = byKey.get(lookupKey)
+				if (types && types.length > 0 && types.every((t) => DERIVED_PROPERTIES.has(t))) {
+					derivedSkipped++
+				} else {
+					remaining.push(k)
+				}
+			}
+			onlyPostgres = remaining
+		} catch (error) {
+			deps.log.warn(`${label} backlinks derived-type lookup failed`, {
+				entityId,
+				error: String(error),
+			})
+		}
+	}
+	if (derivedSkipped > 0) uncompared.add("derived_referrer_skipped")
 	if (geoTruncated) uncompared.add("truncated")
 	// And every one geo-db holds PostGraphile's, unless PostGraphile's page was full or held a row whose referrer
 	// it could not resolve (which may be the one geo-db names), or the filter says more than geo-db applied.
@@ -516,6 +643,7 @@ export async function compareBacklinks(
 			geoDb: geoSet.size,
 			geoRows: geoRows.length,
 			dangling: postgres.dangling,
+			...(derivedSkipped > 0 ? {derivedSkipped} : {}),
 			onlyPostgres: onlyPostgres.slice(0, SAMPLE),
 			onlyGeoDb: onlyGeoDb.slice(0, SAMPLE),
 		},
