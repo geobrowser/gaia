@@ -867,6 +867,9 @@ if (sharedGeoDb) {
 	if (gatewayServeEntity || wireForRuntime) {
 		const entityResolver = createEntityResolver({
 			...sharedGeoDb,
+			// GEODB_ENTITY_NESTED_SERVE (off by default): also serve nested toEntity/fromEntity names and cross-space name/description.
+			nested: process.env.GEODB_ENTITY_NESTED_SERVE?.trim().toLowerCase() === "on",
+			allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
 			// GEODB_ID_MAP_TWIN (off by default) also asks geo-db's legacy-id read about each Postgres answer, in the background.
 			gaiaIdsOf: withIdMapTwin(createGaiaIdMap(idMapQuery(db)), {
 				client: sharedGeoDb.geoDb,
@@ -925,6 +928,9 @@ if (sharedGeoDb) {
 			...sharedGeoDb,
 			gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
 			orderPick: geoDbCardConfig.orderPick === true,
+			nodeValues: geoDbCardConfig.nodeValues === true,
+			nodeCards: geoDbCardConfig.nodeCards === true,
+			allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
 		})
 		if (gatewayServeEntitiesOrderedByPropertyConnection)
 			gatewayResolvers.set(ENTITIES_ORDERED_CONNECTION_FIELD, entitiesOrderedByPropertyConnectionResolver)
@@ -937,6 +943,8 @@ if (sharedGeoDb) {
 			typeScan: geoDbCardConfig.typeScan === true,
 			multiSpace: geoDbCardConfig.multiSpaceReads === true,
 			countOnly: geoDbCardConfig.countOnly === true,
+			nodeValues: geoDbCardConfig.nodeValues === true,
+			nodeCards: geoDbCardConfig.nodeCards === true,
 			relationSpacesUnordered: geoDbCardConfig.relationSpacesUnordered === true,
 			allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
 			spacesOf: createSpacesOf(sharedGeoDb.geoSpaceOf.reverse, spaceTypeQuery(db)),
@@ -996,6 +1004,15 @@ if (sharedGeoDb) {
 			...sharedGeoDb,
 			systemSpaceOf: createSystemSpaceLookup(geoDbCardConfig.spaceMapPath),
 			gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+			// GEODB_SPACES_PAGE_TOPIC_SERVE (off by default): also serve page/topic { id name description __typename }; reads
+			// every Space's card and scans for the page entity. Unset leaves the deps exactly as they were.
+			...(process.env.GEODB_SPACES_PAGE_TOPIC_SERVE?.trim().toLowerCase() === "on"
+				? {
+						pageTopic: true,
+						typeScan: geoDbCardConfig.typeScan === true,
+						allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
+					}
+				: {}),
 		}
 		if (gatewayServeSpace || wireForRuntime) {
 			const spaceResolver = createSpaceResolver(spaceDeps, SPACE_ROOT)

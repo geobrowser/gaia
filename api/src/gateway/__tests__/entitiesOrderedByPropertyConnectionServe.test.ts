@@ -197,8 +197,9 @@ describe("entitiesOrderedByPropertyConnection serve: shapes it declines", () => 
 		}
 	}
 
-	it("declines the card selection the web asks (name, valuesList, ...)", () => {
-		expect(reason(q("pageInfo { endCursor hasNextPage } nodes { id name valuesList { text } }"))).toBe("selection")
+	it("declines the selection the web asks when it holds an unfiltered valuesList or an unknown field", () => {
+		expect(reason(q("pageInfo { endCursor hasNextPage } nodes { id name valuesList { text } }"))).toBe("args")
+		expect(reason(q("nodes { id votes }"))).toBe("selection")
 	})
 
 	it("declines last, before, filter, vote and id narrowing, orderBy and both after and offset", () => {
@@ -296,9 +297,9 @@ describe("entitiesOrderedByPropertyConnection=on through the gateway", () => {
 		)
 	})
 
-	it("falls back to PostGraphile for a card selection and counts the reason", async () => {
+	it("falls back to PostGraphile for a node field it does not serve and counts the reason", async () => {
 		const {delegate, run} = gateway(ROWS)
-		const response = await run(post(q("nodes { id name }")), {})
+		const response = await run(post(q("nodes { id votes }")), {})
 		expect(await response.text()).toBe("pg")
 		expect(delegate).toHaveBeenCalledTimes(1)
 		expect(renderServeMetrics()).toContain(
