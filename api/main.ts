@@ -1055,6 +1055,7 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										budget: wideReadBudget,
 										multiSpace: geoDbCardConfig.multiSpaceReads === true,
 										backlinks: geoDbCardConfig.backlinkReads === true,
+										datatypes: geoDbCardConfig.datatypes === true,
 										derivedFields: geoDbCardConfig.derivedFields === true,
 										relationsTypeFilter: geoDbCardConfig.relationsTypeFilter === true,
 										relationFacets: geoDbCardConfig.relationFacets === true,
@@ -1127,6 +1128,9 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										relationsTypeFilter: geoDbCardConfig.relationsTypeFilter === true,
 										relationFacets: geoDbCardConfig.relationFacets === true,
 										countOnly: geoDbCardConfig.countOnly === true,
+										createdAtPage: geoDbCardConfig.createdAtPage === true,
+										datatypes: geoDbCardConfig.datatypes === true,
+										gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
 										...(geoDbCardConfig.everySpaceReads === true &&
 										geoDbCardConfig.everySpaceEntities === true
 											? {
