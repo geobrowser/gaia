@@ -1,7 +1,14 @@
 import {readFileSync} from "node:fs"
 import {parse} from "graphql"
 import {beforeEach, describe, expect, it, vi} from "vitest"
-import {CREATED_AT_PROPERTY, conformingId, rowsFromGeoDbOutput, UPDATED_AT_PROPERTY, valueKey} from "../../geodb/card"
+import {
+	CREATED_AT_PROPERTY,
+	conformingId,
+	type GeoCardRow,
+	rowsFromGeoDbOutput,
+	UPDATED_AT_PROPERTY,
+	valueKey,
+} from "../../geodb/card"
 import {GeoDbError, holdersDocument} from "../../geodb/client"
 import {readGatewayConfig} from "../config"
 import {
@@ -13,7 +20,7 @@ import {
 } from "../entitiesConnectionShadow"
 import {createEntityShadow, createHoldersGate, type HoldersGate, isEmptyFilter} from "../entityShadow"
 import {createGateway, createShadowTracker} from "../gateway"
-import {analyzeLightEntities, analyzeLightEntity} from "../lightShadow"
+import {analyzeLightEntities, analyzeLightEntity, reverseCheck} from "../lightShadow"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
 import {createPointReadShadows} from "../pointReadShadows"
 import {createReadBudget} from "../readBudget"
@@ -3329,5 +3336,38 @@ describe("entitiesOrderedByPropertyConnection shadow", () => {
 		const shadow = createEntitiesOrderedConnectionShadow(s.deps)
 		await call(shadow as never, connection(args), {}, {data: {[ROOT]: null}})
 		expect(results()).toEqual({})
+	})
+})
+
+type ReverseLists = Parameters<typeof reverseCheck>[0]
+
+describe("reverseCheck with a property or type filter", () => {
+	const LOCATION = "95d770021faf4f7cb7deb21a7d48cda0"
+	const TARGET = "0123456789abcdef0123456789abcdef"
+	const row = (raw: string) => ({prop: LOCATION, raw}) as GeoCardRow
+
+	it("does not count a geo-db text value under Location against a typeId-filtered relations list", () => {
+		const lists: ReverseLists = [{kind: "relations", props: [LOCATION], first: 10, rows: []}]
+		expect(reverseCheck(lists, [row("US")]).geoOnly).toEqual([])
+	})
+
+	it("still counts a geo-db reference under Location that the filtered relations list lacks", () => {
+		const lists: ReverseLists = [{kind: "relations", props: [LOCATION], first: 10, rows: []}]
+		expect(reverseCheck(lists, [row(TARGET)]).geoOnly).toEqual([{prop: LOCATION, raw: TARGET}])
+	})
+
+	it("does not count a geo-db reference under Location against a propertyId-filtered values list", () => {
+		const lists: ReverseLists = [{kind: "values", props: [LOCATION], first: 10, rows: []}]
+		expect(reverseCheck(lists, [row(TARGET)]).geoOnly).toEqual([])
+	})
+
+	it("still counts a geo-db text value under Location that the filtered values list lacks", () => {
+		const lists: ReverseLists = [{kind: "values", props: [LOCATION], first: 10, rows: []}]
+		expect(reverseCheck(lists, [row("US")]).geoOnly).toEqual([{prop: LOCATION, raw: ""}])
+	})
+
+	it("ignores rows outside the filter", () => {
+		const lists: ReverseLists = [{kind: "relations", props: [TARGET], first: 10, rows: []}]
+		expect(reverseCheck(lists, [row(TARGET)]).geoOnly).toEqual([])
 	})
 })
