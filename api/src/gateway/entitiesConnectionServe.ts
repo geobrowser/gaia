@@ -1,13 +1,14 @@
 import {type FieldNode, Kind, type OperationDefinitionNode} from "graphql"
 import {conformingId, ENTITY_TIME_PROPERTIES} from "../geodb/card"
 import {GeoDbError, MAX_LINE_SPACES, MAX_TYPE_SCAN, MAX_TYPE_SCAN_TYPES} from "../geodb/client"
+import {type NodeCardsDeps, readNodeCards} from "./cardFieldsServe"
 import {planCreatedAtServe, serveCreatedAt} from "./entitiesConnectionCreatedAtServe"
 import {ENTITIES_CONNECTION_FIELD} from "./entitiesConnectionShadow"
 import type {EntitiesServeDeps} from "./entitiesServe"
 import {argsOf, fieldsOf, isPlainField, parseOperation, responseKeyOf, Unsupported, uuidArg} from "./entityShadow"
 import type {FieldResolver, ResolveResult} from "./gateway"
 import {analyzeCountOnly} from "./lightShadow"
-import {type NodeValuesDeps, planValuesList, readNodeValues, type ValuesPlan} from "./nodeValuesServe"
+import {type NodePlan, type NodeValuesDeps, planNode, readNodeValues, renderNode} from "./nodeValuesServe"
 import {typeScanAsk, typeScanWindow} from "./typeScanShadow"
 
 /**
@@ -20,7 +21,8 @@ import {typeScanAsk, typeScanWindow} from "./typeScanShadow"
  *     __typename
  *   }
  *
- * A node may also select `spacesIn { id type }` (the Spaces holding the entity, from geo-db's batched `holders_of` read, the
+ * A node may select `name`, `description` and `types { id name __typename }` (cardFieldsServe.ts, GEODB_NODE_CARDS_SERVE=on) and a
+ * filtered `valuesList` (nodeValuesServe.ts). It may also select `spacesIn { id type }` (the Spaces holding the entity, from geo-db's batched `holders_of` read, the
  * type joined from gaia's Space table through `spacesOf`) and `relationsList(filter: {typeId: {is: R}, toEntityId: {is: T}})
  * { spaceId }` (geo-db's `relation_spaces`). PostGraphile lists `spacesIn` once a Space, in Space id order; a Space holding only
  * the reserved createdAt/updatedAt statements is dropped (Postgres holds no value there), read from the entities' cards.
@@ -41,13 +43,12 @@ type NodeField =
 	| {key: string; name: "id" | "__typename"}
 	| {key: string; name: "spacesIn"; leaves: SpaceLeaf[]}
 	| {key: string; name: "relationsList"; typeId: string; toEntityId: string | null; leaves: RelationLeaf[]}
-	| {key: string; name: "valuesList"; values: ValuesPlan}
 
 type Plan = {
 	key: string
 	/** Response keys on the EntitiesConnection wrapper: `"nodes"` stands for the node list. */
 	connectionFields: {key: string; name: "nodes" | "__typename"}[]
-	nodeFields: NodeField[]
+	node: NodePlan<NodeField>
 	spaceIds: string[]
 	typeIds: string[]
 	first: number
@@ -150,7 +151,7 @@ export function planEntitiesConnectionServe(
 	if (!root.selectionSet) throw new Unsupported("selection")
 
 	const connectionFields: Plan["connectionFields"] = []
-	let nodeFields: Plan["nodeFields"] | null = null
+	let nodeFields: NodePlan<NodeField> | null = null
 	for (const field of fieldsOf(root.selectionSet, parsed.fragments)) {
 		const name = field.name.value
 		if (name === "__typename") {
@@ -162,39 +163,22 @@ export function planEntitiesConnectionServe(
 			throw new Unsupported("selection")
 		}
 		if (nodeFields !== null) throw new Unsupported("selection")
-		const selected: Plan["nodeFields"] = []
-		for (const leaf of fieldsOf(field.selectionSet, parsed.fragments)) {
-			const leafName = leaf.name.value
-			if (leafName === "spacesIn") {
-				selected.push(planSpacesIn(leaf, parsed))
-				continue
-			}
-			if (leafName === "relationsList") {
-				selected.push(planRelationsList(leaf, parsed))
-				continue
-			}
-			if (leafName === "valuesList") {
-				selected.push({
-					key: responseKeyOf(leaf),
-					name: "valuesList",
-					values: planValuesList(leaf, parsed.fragments, parsed.variables),
-				})
-				continue
-			}
-			if ((leafName !== "id" && leafName !== "__typename") || !isPlainField(leaf))
-				throw new Unsupported("selection")
-			selected.push({key: responseKeyOf(leaf), name: leafName})
-		}
-		if (selected.length === 0) throw new Unsupported("selection")
-		nodeFields = selected
+		nodeFields = planNode(field.selectionSet, parsed.fragments, parsed.variables, (leaf) =>
+			leaf.name.value === "spacesIn"
+				? planSpacesIn(leaf, parsed)
+				: leaf.name.value === "relationsList"
+					? planRelationsList(leaf, parsed)
+					: null,
+		)
 		connectionFields.push({key: responseKeyOf(field), name: "nodes"})
 	}
 	if (!nodeFields) throw new Unsupported("selection")
-	return {key: responseKeyOf(root), connectionFields, nodeFields, spaceIds, typeIds, first, offset}
+	return {key: responseKeyOf(root), connectionFields, node: nodeFields, spaceIds, typeIds, first, offset}
 }
 
 export type EntitiesConnectionServeDeps = EntitiesServeDeps &
-	Pick<NodeValuesDeps, "nodeValues"> & {
+	Pick<NodeValuesDeps, "nodeValues"> &
+	Pick<NodeCardsDeps, "nodeCards"> & {
 		/**
 		 * Serve `relationsList { spaceId }` for a node in several Spaces, rows in Space id order. PostgreSQL's order is relation id
 		 * (a uuid with no tie to the Space), so this order can differ from it; the shadow compares the list as a set of Spaces
@@ -203,7 +187,7 @@ export type EntitiesConnectionServeDeps = EntitiesServeDeps &
 		relationSpacesUnordered?: boolean
 		/** The `totalCount`-only form is served from geo-db's count read (GEODB_COUNT_ONLY_SHADOW=on, the same store feature). */
 		countOnly?: boolean
-		/** Every geo-db Space, for a count with no Space argument (GEODB_EVERY_SPACE_READS). Absent: such a count declines. */
+		/** Every geo-db Space, for a count with no Space argument (GEODB_EVERY_SPACE_READS) and a node's card reads. Absent: those decline. */
 		allGeoSpaces?: () => Promise<string[]>
 		/**
 		 * A node's `spacesIn` and `relationsList { spaceId }`: each geo-db Space as the gaia Space id and `type` (gaia's own
@@ -307,7 +291,7 @@ async function nestedSpaces(
 	try {
 		/** Geo Space ids per geo entity, then the gaia Space for each (one Postgres read for all of them). */
 		const lookups: {field: NodeField; spaces: Map<string, string[]>}[] = []
-		for (const field of plan.nodeFields) {
+		for (const field of plan.node.fields.flatMap((f) => (f.name === "extra" ? [f.extra] : []))) {
 			if (field.name === "spacesIn") {
 				if (!readHoldersOf) return {reason: "not_enabled"}
 				const held = groupByEntity(await readHoldersOf({geoSpaceIds: "every", entityIds: geoIds}))
@@ -459,28 +443,24 @@ export function createEntitiesConnectionResolver(deps: EntitiesConnectionServeDe
 		}
 		ids.sort()
 		const page = typeScanWindow(ids, plan)
+		const values = await readNodeValues(deps, plan.node.values, page, signal)
+		if (!values.ok) return values
+		const cards = await readNodeCards(deps, [plan.node], page, signal)
+		if (!cards.ok) return cards
 		let perNode: Map<string, Record<string, unknown>> | null = null
-		if (plan.nodeFields.some((f) => f.name === "spacesIn" || f.name === "relationsList")) {
+		if (plan.node.fields.some((f) => f.name === "extra")) {
 			const geoOf = new Map(scanned.map((geo) => [gaia.get(geo) as string, geo]))
 			const nested = await nestedSpaces(deps, plan, page, geoOf, signal)
 			if ("reason" in nested) return decline(nested.reason)
 			perNode = nested.byNode
 		}
-		const valuesPlans = plan.nodeFields.flatMap((f) => (f.name === "valuesList" ? [f.values] : []))
-		const values = await readNodeValues(deps, valuesPlans, page, signal)
-		if (!values.ok) return values
 		const nodes = page.map((id) =>
-			Object.fromEntries(
-				plan.nodeFields.map((f) => [
-					f.key,
-					f.name === "id"
-						? id
-						: f.name === "__typename"
-							? "Entity"
-							: f.name === "valuesList"
-								? (values.rendered.get(id)?.get(f.values) ?? [])
-								: (perNode?.get(id) as Record<string, unknown>)[f.key],
-				]),
+			renderNode(
+				plan.node,
+				id,
+				values.rendered,
+				cards.items,
+				(field, gaiaId) => perNode?.get(gaiaId)?.[field.key],
 			),
 		)
 		const connection = Object.fromEntries(

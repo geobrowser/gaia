@@ -48,6 +48,8 @@ export const UNSUPPORTED_REASONS = [
 	"count_only_targets_over_4",
 	/** A `totalCount`-only `entitiesConnection` root carrying a vote filter (`votedBy`, `votedByKinds`, `votedByTypes`): geo-db holds no count form over user votes. */
 	"count_only_voted_by",
+	/** A `totalCount`-only `entitiesConnection` root whose relation filter also names the Space of the relation (`relations: {some: {spaceId, typeId, toEntityId}}`): geo-db's count form holds no Space of the relation. */
+	"count_only_edge_space",
 	/** A `totalCount`-only `entitiesConnection` lowered to geo-db's count form that the serve refused (`.args.count` with `.where` is geo-db DR-154 item 8 or later): the serve has not rolled yet. */
 	"count_refused",
 	/** A `totalCount`-only `entitiesConnection` lowered to the count form whose walk did not reach the end within the pages the tool fetched, so the sum is not the count. */
@@ -173,6 +175,9 @@ export const MISMATCH_PARTS = [
 	"space_type",
 	"space_address",
 	"space_topic_id",
+	"space_members",
+	"space_editors",
+	"space_voting",
 	/** An `entitiesConnection` createdAt page: PostGraphile's `pageInfo.hasNextPage` differed from the page geo-db's rows make. */
 	"page_info",
 	/** An `entitiesConnection` createdAt page: PostGraphile's `pageInfo.endCursor` differed from the cursor of geo-db's last row. */

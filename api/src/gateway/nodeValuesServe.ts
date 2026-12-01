@@ -8,6 +8,7 @@ import {
 } from "../geodb/card"
 import type {GaiaIdsOf} from "../geodb/idMap"
 import {askGeoDbCards, type CardDeps} from "../geodb/service"
+import {type CardField, planCardField} from "./cardFieldsServe"
 import {statementOfRow} from "./entityServe"
 import {argsOf, fieldsOf, isPlainField, responseKeyOf, Unsupported, uuidArg} from "./entityShadow"
 import type {ResolveResult} from "./gateway"
@@ -20,8 +21,8 @@ import type {ResolveResult} from "./gateway"
  *           integer float decimal datetime date spaceId } }
  *
  * Only what renders exactly is served; everything else declines, so PostGraphile answers it:
- * - `name` and `relationsList` on a node decline: PostGraphile takes a name from any Space (a card knows one), and a
- *   relations list carries derived (rank) rows and collapsed duplicates a card cannot see.
+ * - `name`, `description` and `types` on a node are cardFieldsServe.ts's (GEODB_ENTITIES_CARDS_SERVE, every Space); with that
+ *   flag off the node declines. `relationsList` declines: it carries derived (rank) rows and collapsed duplicates a card cannot see.
  * - The list must be filtered to one Space (the card is read there), no other argument, no `first`.
  * - A row is a value by its datatype (`statementOfRow`): `text` fills `text`, `boolean` fills `boolean`; the other
  *   value columns of such a row are null (one column is set per value row). integer, decimal, instant, date, point and
@@ -50,11 +51,18 @@ export type ValuesPlan = {
 	leaves: {key: string; name: string}[]
 }
 
-export type NodeField = {key: string; name: "id" | "__typename"} | {key: string; name: "valuesList"; values: ValuesPlan}
+/** `E` is a resolver's own node field (the connection's `spacesIn` and `relationsList`), planned by the `extra` hook. */
+export type NodeField<E = never> =
+	| {key: string; name: "id" | "__typename"}
+	| {key: string; name: "valuesList"; values: ValuesPlan}
+	| {key: string; name: "card"; card: CardField}
+	| {key: string; name: "extra"; extra: E}
 
-export type NodePlan = {
-	fields: NodeField[]
+export type NodePlan<E = never> = {
+	fields: NodeField<E>[]
 	values: ValuesPlan[]
+	/** The `name`, `description` and `types` fields, read once for the page by cardFieldsServe.ts (GEODB_ENTITIES_CARDS_SERVE). */
+	cards: CardField[]
 }
 
 const hasNoClauses = (field: FieldNode) => !field.directives?.length
@@ -82,42 +90,44 @@ function filterOf(field: FieldNode, variables: Record<string, unknown>): {spaceI
 	return {spaceId, propertyId: is("propertyId")}
 }
 
-/** Plans one filtered `valuesList` (`filter: {spaceId: {is}, propertyId?: {is}}`, plain leaves), or throws `Unsupported`. */
-export function planValuesList(
-	field: FieldNode,
-	fragments: Parameters<typeof fieldsOf>[1],
-	variables: Record<string, unknown>,
-): ValuesPlan {
-	if (!field.selectionSet || !hasNoClauses(field)) throw new Unsupported("selection")
-	const {spaceId, propertyId} = filterOf(field, variables)
-	const leaves: ValuesPlan["leaves"] = []
-	for (const leaf of fieldsOf(field.selectionSet, fragments)) {
-		if (!LEAVES.has(leaf.name.value) || !isPlainField(leaf)) throw new Unsupported("selection")
-		leaves.push({key: responseKeyOf(leaf), name: leaf.name.value})
-	}
-	if (leaves.length === 0) throw new Unsupported("selection")
-	return {key: responseKeyOf(field), spaceId, propertyId, leaves}
-}
-
-/** Plans a node's selection: `id`, `__typename` and filtered `valuesList`s, or throws `Unsupported`. */
-export function planNode(
+/**
+ * Plans a node's selection: `id`, `__typename`, filtered `valuesList`s, and the `name`, `description` and `types` cards, plus
+ * whatever `extra` plans (it returns null for a field it does not know), or throws `Unsupported`.
+ */
+export function planNode<E = never>(
 	selectionSet: SelectionSetNode | undefined,
 	fragments: Parameters<typeof fieldsOf>[1],
 	variables: Record<string, unknown>,
-): NodePlan {
+	extra?: (field: FieldNode) => E | null,
+): NodePlan<E> {
 	if (!selectionSet) throw new Unsupported("selection")
-	const plan: NodePlan = {fields: [], values: []}
+	const plan: NodePlan<E> = {fields: [], values: [], cards: []}
 	for (const field of fieldsOf(selectionSet, fragments)) {
 		const name = field.name.value
 		if (name === "id" || name === "__typename") {
 			if (!isPlainField(field)) throw new Unsupported("selection")
 			plan.fields.push({key: responseKeyOf(field), name})
-		} else if (name === "valuesList") {
-			const values = planValuesList(field, fragments, variables)
+		} else if (name === "valuesList" && field.selectionSet && hasNoClauses(field)) {
+			const {spaceId, propertyId} = filterOf(field, variables)
+			const leaves: ValuesPlan["leaves"] = []
+			for (const leaf of fieldsOf(field.selectionSet, fragments)) {
+				if (!LEAVES.has(leaf.name.value) || !isPlainField(leaf)) throw new Unsupported("selection")
+				leaves.push({key: responseKeyOf(leaf), name: leaf.name.value})
+			}
+			if (leaves.length === 0) throw new Unsupported("selection")
+			const values: ValuesPlan = {key: responseKeyOf(field), spaceId, propertyId, leaves}
 			plan.values.push(values)
 			plan.fields.push({key: values.key, name: "valuesList", values})
 		} else {
-			throw new Unsupported("selection")
+			const card = planCardField(field, fragments)
+			if (card) {
+				plan.cards.push(card)
+				plan.fields.push({key: card.key, name: "card", card})
+				continue
+			}
+			const own = extra?.(field) ?? null
+			if (own === null) throw new Unsupported("selection")
+			plan.fields.push({key: responseKeyOf(field), name: "extra", extra: own})
 		}
 	}
 	if (plan.fields.length === 0) throw new Unsupported("selection")
@@ -196,11 +206,22 @@ export async function readNodeValues(
 	return {ok: true, rendered}
 }
 
-/** One node as PostGraphile answers it: `id` (the gaia id), `__typename` and the rendered `valuesList`s. */
-export function renderNode(plan: NodePlan, gaiaId: string, rendered: Rendered): Record<string, unknown> {
+/**
+ * One node as PostGraphile answers it: `id` (the gaia id), `__typename`, the rendered `valuesList`s, the `cards` read for it
+ * (by response key) and a resolver's own fields through `own`.
+ */
+export function renderNode<E = never>(
+	plan: NodePlan<E>,
+	gaiaId: string,
+	rendered: Rendered,
+	cards: Map<string, Record<string, unknown>> = new Map(),
+	own: (extra: E, gaiaId: string) => unknown = () => null,
+): Record<string, unknown> {
 	const node: Record<string, unknown> = {}
 	for (const field of plan.fields) {
 		if (field.name === "valuesList") node[field.key] = rendered.get(gaiaId)?.get(field.values) ?? []
+		else if (field.name === "card") node[field.key] = cards.get(gaiaId)?.[field.key] ?? null
+		else if (field.name === "extra") node[field.key] = own(field.extra, gaiaId)
 		else node[field.key] = field.name === "id" ? gaiaId : "Entity"
 	}
 	return node

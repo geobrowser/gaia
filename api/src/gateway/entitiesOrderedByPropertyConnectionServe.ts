@@ -1,5 +1,6 @@
 import {Kind, type OperationDefinitionNode, type SelectionSetNode} from "graphql"
 import {MAX_PAGE} from "../geodb/client"
+import {type NodeCardsDeps, readNodeCards} from "./cardFieldsServe"
 import {
 	type EntitiesOrderedByPropertyServeDeps,
 	type OrderedPlan,
@@ -177,7 +178,9 @@ export function planEntitiesOrderedByPropertyConnectionServe(
 }
 
 export function createEntitiesOrderedByPropertyConnectionResolver(
-	deps: EntitiesOrderedByPropertyServeDeps & Pick<NodeValuesDeps, "nodeValues">,
+	deps: EntitiesOrderedByPropertyServeDeps &
+		Pick<NodeValuesDeps, "nodeValues"> &
+		Pick<NodeCardsDeps, "allGeoSpaces" | "nodeCards">,
 ): FieldResolver {
 	return async ({params, document, signal}) => {
 		let plan: Plan
@@ -200,7 +203,14 @@ export function createEntitiesOrderedByPropertyConnectionResolver(
 			signal,
 		)
 		if (!values.ok) return values
-		const nodeOf = (node: NodePlan, gaiaId: string) => renderNode(node, gaiaId, values.rendered)
+		const cards = await readNodeCards(
+			deps,
+			nodePlans,
+			page.map((p) => p.gaiaId),
+			signal,
+		)
+		if (!cards.ok) return cards
+		const nodeOf = (node: NodePlan, gaiaId: string) => renderNode(node, gaiaId, values.rendered, cards.items)
 		const connection: Record<string, unknown> = {}
 		for (const f of plan.root) connection[f.key] = f.name === "totalCount" ? total : "EntitiesConnection"
 		for (const n of plan.connectionNodes) connection[n.key] = page.map((p) => nodeOf(n.node, p.gaiaId))
