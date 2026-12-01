@@ -67,6 +67,7 @@ import {
 	valueKey,
 } from "../geodb/card"
 import {GeoDbError, type GeoSpaceScope, isHoldersUnknownArgument, MAX_LINE_SPACES} from "../geodb/client"
+import {notedFailReason} from "../geodb/failReason"
 import {observeGeoDbRead} from "../geodb/metrics"
 import {askGeoDb, askGeoDbRelationClaims, askGeoDbSpaces, type CardDeps, type CardLogger} from "../geodb/service"
 import {isValidUuid, normalizeUuid} from "../utils/uuid"
@@ -1976,7 +1977,7 @@ export async function checkCard(
 	}
 }
 
-/** Counts a light outcome under `field`, and logs a mismatch. */
+/** Counts a light outcome under `field`, and logs a mismatch or failure. */
 export function countLight(
 	deps: Pick<EntityShadowDeps, "log">,
 	field: string,
@@ -1986,6 +1987,7 @@ export function countLight(
 	if (outcome.result === "skip") return
 	if (outcome.result === "failed") {
 		recordGatewayShadow(field, "failed")
+		deps.log.warn(`gateway ${field} shadow failed (light)`, {...context, reason: notedFailReason()})
 		return
 	}
 	if (outcome.result === "unsupported") {
@@ -2004,6 +2006,7 @@ export function countLight(
 export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 	activateGatewayMetrics(ENTITY_FIELD)
 	const shadow: FieldShadow = async ({params, document, classification, response}) => {
+		let entityId: string | null = null
 		try {
 			const analysis = analyzeEntityOperation(document, classification.operationName, params.variables)
 			if (!analysis.ok) {
@@ -2013,6 +2016,7 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 					derivedFields: deps.derivedFields === true,
 				})
 				if (light.ok) {
+					entityId = light.plan.plans[0]?.entityId ?? null
 					let lightBody: unknown
 					try {
 						lightBody = await response.json()
@@ -2025,6 +2029,7 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 						await runLightEntitiesMulti(deps, light.plan, lightBody, "gateway entity shadow"),
 						{
 							operationName: classification.operationName,
+							...(entityId ? {entityId} : {}),
 						},
 					)
 					return
@@ -2033,6 +2038,7 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 					? analyzeBacklinks(document, classification.operationName, params.variables)
 					: null
 				if (backlinks?.ok) {
+					entityId = backlinks.plan.entityId
 					let backlinksBody: unknown
 					try {
 						backlinksBody = await response.json()
@@ -2043,7 +2049,7 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 						deps,
 						ENTITY_FIELD,
 						await runBacklinks(deps, backlinks.plan, backlinksBody, "gateway entity shadow"),
-						{operationName: classification.operationName},
+						{operationName: classification.operationName, entityId},
 					)
 					return
 				}
@@ -2054,6 +2060,7 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 				return
 			}
 			const {plan} = analysis
+			entityId = plan.entityId
 			let body: unknown
 			try {
 				body = await response.json()
@@ -2158,7 +2165,12 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 			// Whatever went wrong, the user's response is already gone; count it and move on.
 			try {
 				recordGatewayShadow(ENTITY_FIELD, "failed")
-				deps.log.warn("gateway entity shadow errored", {error: String(error)})
+				deps.log.warn("gateway entity shadow errored", {
+					entityId,
+					operationName: classification.operationName,
+					reason: notedFailReason(),
+					error: String(error),
+				})
 			} catch {}
 		}
 	}
