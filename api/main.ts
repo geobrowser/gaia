@@ -52,6 +52,7 @@ import {createRelationResolver} from "./src/gateway/relationServe"
 import {
 	createRelationsConnectionResolver,
 	createRelationsResolver,
+	readRelationsConnectionEdgesEnabled,
 	readRelationsIdKeysetEnabled,
 	readRelationsRealIdServeEnabled,
 } from "./src/gateway/relationsServe"
@@ -983,6 +984,8 @@ if (sharedGeoDb) {
 			gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
 			hasLegacyRelations: legacyRelationsProbe(db),
 			realIds: readRelationsRealIdServeEnabled(process.env),
+			// GEODB_RELATIONS_CONNECTION_EDGES_SERVE (off by default): the backlink page asked as `edges { cursor node }`.
+			edgesServe: readRelationsConnectionEdgesEnabled(process.env),
 		})
 		if (gatewayServeRelationsConnection) gatewayResolvers.set("relationsConnection", resolver)
 		else runtimeGatewayResolvers.set("relationsConnection", resolver)

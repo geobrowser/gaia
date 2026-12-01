@@ -72,6 +72,8 @@ import type {FieldResolver, ResolveResult} from "./gateway"
 export type RelationsServeDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	/** The reverse id map (geo-db id -> gaia id). Absent: never serve. */
 	gaiaIdsOf?: GaiaIdsOf
+	/** GEODB_RELATIONS_CONNECTION_EDGES_SERVE: serve a backlink page asked as `edges { cursor node { .. } }`. Off: it declines `selection`. */
+	edgesServe?: boolean
 	/** Whether any relation pointing at the targets has a non-v4 id (the backlink page's soundness check). Absent: never serve it. */
 	hasLegacyRelations?: HasLegacyRelations
 	/** GEODB_RELATIONS_ID_KEYSET_SERVE: also answer the id keyset page (`id greaterThan`, `orderBy: ID_ASC`). Off by default. */
@@ -98,6 +100,12 @@ export function readRelationsIdKeysetEnabled(env: Record<string, string | undefi
 /** Most relations of one (Space, type) the keyset page will sort in gaia; a larger set declines `truncated`. */
 export const MAX_KEYSET_ROWS = 512
 
+/** GEODB_RELATIONS_CONNECTION_EDGES_SERVE: off unless `1`, `on` or `true`. */
+export function readRelationsConnectionEdgesEnabled(env: Record<string, string | undefined>): boolean {
+	const flag = env.GEODB_RELATIONS_CONNECTION_EDGES_SERVE?.trim().toLowerCase()
+	return flag === "1" || flag === "on" || flag === "true"
+}
+
 const NAME_PROP = conformingId("entity", "a126ca53-0c8e-48d5-b888-82c734c38935")
 const REFERENCE = /^[0-9a-f]{32}$/
 const ARGS = new Set(["filter", "first"])
@@ -115,6 +123,11 @@ type Plan = {
 	/** `relationsConnection`: the rows sit under `nodes`; `pageInfo` and `totalCount` are answered from the whole slice. */
 	connection?: {
 		nodesKey: string
+		/** A backlink page asked as `edges { cursor node { .. } }`: the rows sit in each edge's `node`. */
+		edges: {
+			key: string
+			fields: ({key: string; name: "cursor" | "__typename"} | {key: string; name: "node"})[]
+		} | null
 		totalCountKey: string | null
 		pageInfo: {
 			key: string
@@ -377,12 +390,34 @@ export function planRelationsServe(
 	let connection: Plan["connection"]
 	if (isConnection) {
 		let nodes: typeof rowSet | null = null
-		connection = {nodesKey: "nodes", totalCountKey: null, pageInfo: null, typenameKey: null}
+		connection = {nodesKey: "nodes", edges: null, totalCountKey: null, pageInfo: null, typenameKey: null}
 		for (const field of fieldsOf(root.selectionSet, parsed.fragments)) {
 			const name = field.name.value
-			if (name === "nodes" && !nodes && !field.arguments?.length && field.selectionSet) {
+			if (name === "nodes" && !nodes && !connection.edges && !field.arguments?.length && field.selectionSet) {
 				nodes = field.selectionSet
 				connection.nodesKey = responseKeyOf(field)
+			} else if (
+				name === "edges" &&
+				isBacklink &&
+				!nodes &&
+				!connection.edges &&
+				!field.arguments?.length &&
+				field.selectionSet
+			) {
+				const edges: NonNullable<NonNullable<Plan["connection"]>["edges"]> = {
+					key: responseKeyOf(field),
+					fields: [],
+				}
+				for (const inner of fieldsOf(field.selectionSet, parsed.fragments)) {
+					const innerName = inner.name.value
+					if (innerName === "node" && !nodes && !inner.arguments?.length && inner.selectionSet) {
+						nodes = inner.selectionSet
+						edges.fields.push({key: responseKeyOf(inner), name: "node"})
+					} else if ((innerName === "cursor" || innerName === "__typename") && isPlainField(inner))
+						edges.fields.push({key: responseKeyOf(inner), name: innerName})
+					else throw new Unsupported("selection")
+				}
+				connection.edges = edges
 			} else if (name === "totalCount" && isPlainField(field) && !isBacklink)
 				connection.totalCountKey = responseKeyOf(field)
 			else if (name === "__typename" && isPlainField(field)) connection.typenameKey = responseKeyOf(field)
@@ -523,7 +558,22 @@ async function serveBacklinkPage(
 	}
 	const {connection} = plan
 	if (!connection) return decline("selection")
-	const answer: Record<string, unknown> = {[connection.nodesKey]: items}
+	const answer: Record<string, unknown> = {}
+	if (connection.edges) {
+		const edgeFields = connection.edges.fields
+		answer[connection.edges.key] = items.map((item, at) =>
+			Object.fromEntries(
+				edgeFields.map((f) => [
+					f.key,
+					f.name === "node"
+						? item
+						: f.name === "cursor"
+							? relationCursor((page[at] as {statement: string}).statement)
+							: "RelationsEdge",
+				]),
+			),
+		)
+	} else answer[connection.nodesKey] = items
 	if (connection.typenameKey) answer[connection.typenameKey] = "RelationsConnection"
 	if (connection.pageInfo) {
 		const first = page[0]?.statement
@@ -570,6 +620,7 @@ export function createRelationsResolver(
 		for (const type of types)
 			if (DERIVED_PROPERTIES.has(type) || MEMBERSHIP_PROPERTIES.has(type) || ENTITY_TIME_PROPERTIES.has(type))
 				return decline("selection")
+		if (plan.connection?.edges && !deps.edgesServe) return decline("selection")
 		if (plan.backlink) return serveBacklinkPage(deps, gaiaIdsOf, plan, plan.backlink, types, signal)
 		const geoFrom = conformingId("entity", plan.fromEntityId as string)
 		const wantsId = plan.fields.some((f) => "name" in f && f.name === "id")
@@ -651,7 +702,7 @@ export function createRelationsResolver(
 								),
 							]
 						}
-						return [f.key, f.name === "__typename" ? "Relation" : f.name === "id" ? null : values[f.name]]
+						return [f.key, f.name === "__typename" ? "Relation" : values[f.name]]
 					}),
 				),
 			)

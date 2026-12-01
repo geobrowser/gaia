@@ -122,6 +122,48 @@ describe("relationsConnection backlink page", () => {
 			data: {relationsConnection: {nodes: [], pageInfo: {hasNextPage: false, endCursor: null}}},
 		})
 	})
+	it("serves the live edges+pageInfo shape for toEntityId is, behind the edges flag", async () => {
+		const isFilter = `{toEntityId: {is: "${TARGET}"}, spaceId: {is: "${SPACE}"}}`
+		const query = q(
+			`filter: ${isFilter}, first: 2, after: "${relationCursor(R1)}"`,
+			"edges { cursor node { id typeId toEntityId fromEntityId spaceId } } pageInfo { hasNextPage endCursor }",
+		)
+		expect(await reason(query)).toBe("selection")
+		const {deps, readBacklinkPage} = make(PAGE, {edgesServe: true})
+		const out = await createRelationsConnectionResolver(deps)(context(query))
+		expect(readBacklinkPage).toHaveBeenCalledWith(
+			expect.objectContaining({targetIds: [TARGET], after: R1, limit: 3}),
+		)
+		expect(out).toEqual({
+			ok: true,
+			data: {
+				relationsConnection: {
+					edges: [R1, R2].map((id, i) => ({
+						cursor: relationCursor(id),
+						node: {id, typeId: TYPE, toEntityId: TARGET, fromEntityId: [F1, F2][i], spaceId: SPACE},
+					})),
+					pageInfo: {hasNextPage: true, endCursor: relationCursor(R2)},
+				},
+			},
+		})
+	})
+	it("declines edges beside nodes, edges arguments and unknown edge fields", async () => {
+		const over = {edgesServe: true}
+		const f = `filter: ${filter}, first: 2`
+		expect(await reason(q(f, "nodes { id } edges { node { id } }"), PAGE, over)).toBe("selection")
+		expect(await reason(q(f, "edges { node { id } } nodes { id }"), PAGE, over)).toBe("selection")
+		expect(await reason(q(f, "edges { foo }"), PAGE, over)).toBe("selection")
+	})
+	it("answers an empty edges page", async () => {
+		const out = await run(
+			q(`filter: ${filter}, first: 2`, "edges { cursor node { id } } pageInfo { hasNextPage }"),
+			[],
+			{
+				edgesServe: true,
+			},
+		)
+		expect(out).toEqual({ok: true, data: {relationsConnection: {edges: [], pageInfo: {hasNextPage: false}}}})
+	})
 	it("declines when a target has a legacy relation, the probe is absent or fails", async () => {
 		expect(await reason(Q, PAGE, {hasLegacyRelations: async () => true})).toBe("legacy_id")
 		expect(await reason(Q, PAGE, {hasLegacyRelations: undefined})).toBe("legacy_id")
