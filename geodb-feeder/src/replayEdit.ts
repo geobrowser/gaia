@@ -152,6 +152,7 @@ export type ReplayEditDeps = Omit<ApplyDeps, "allowPut"> & {
 	facets?: boolean
 	entityTimes?: boolean
 	legacyMap?: boolean
+	valueClaims?: boolean
 	allowPut?: boolean
 	/** The feeder's dead-letter record (`errors.jsonl` text); "" when the file does not exist. Read only. */
 	deadLetters?: string
@@ -188,6 +189,7 @@ export async function runReplayEdit(deps: ReplayEditDeps, args: ReplayEditArgs, 
 		positions: deps.positions,
 		facets: deps.facets,
 		legacyMap: deps.legacyMap,
+		valueClaims: deps.valueClaims,
 		blockSeconds: deps.entityTimes ? args.createdAt : undefined,
 	})
 	const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))

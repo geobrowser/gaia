@@ -4,8 +4,9 @@
  *
  * The kg-indexer keeps one `values` row per (entity, property, space), with the value in the column of its
  * type (handlers/edits.rs `value_to_value_op`). Each column maps back to the GRC value it came from; the
- * types the feeder does not carry (rect, time, schedule, bytes, embedding) are not selected, so a row holding
- * only those has nothing to map and is skipped, as the feeder skips them.
+ * types the feeder does not carry (rect, bytes, embedding) are not selected, so a row holding only those has
+ * nothing to map and is skipped, as the feeder skips them. Time and schedule are carried as text of their kind (only
+ * written with the value claims on); a number's unit rides along.
  */
 import {cid} from "./ids.js"
 import type {GrcOp, GrcPropertyValue, GrcValue} from "./translate.js"
@@ -22,6 +23,9 @@ export type PgValueRow = {
 	datetime: string | null
 	date: string | null
 	point: string | null
+	time?: string | null
+	schedule?: string | null
+	unit?: string | null
 }
 
 export type PgRelationRow = {id: string; from_entity_id: string; to_entity_id: string; type_id: string; position?: string | null}
@@ -41,23 +45,34 @@ export function decimalValue(text: string): GrcValue | null {
 	return {type: "decimal", mantissa: {type: fits ? "i64" : "big", value: fits ? mantissa : text}, exponent: frac.length === 0 ? 0 : -frac.length}
 }
 
-/** `lat,lon[,alt]`, the kg-indexer's text form of a point. */
+/**
+ * `lat,lon[,alt]`, the kg-indexer's text form of a point. `text` is the same point as the feeder's `lon, lat[, alt]`,
+ * the digits as Postgres kept them, for the original-text claim.
+ */
 export function pointValue(text: string): GrcValue | null {
 	const parts = text.split(",").map((p) => Number(p.trim()))
 	if (parts.length < 2 || parts.length > 3 || parts.some((n) => !Number.isFinite(n))) return null
-	return {type: "point", lat: parts[0], lon: parts[1], alt: parts[2] ?? null}
+	const raw = text.split(",").map((p) => p.trim())
+	const ordered = [raw[1], raw[0], ...raw.slice(2)]
+	return {type: "point", lat: parts[0], lon: parts[1], alt: parts[2] ?? null, text: ordered.join(", ")}
 }
 
 /** One `values` row as the GRC value it was written from, or null when it holds nothing the feeder carries. */
 export function grcValue(row: PgValueRow): GrcValue | null {
+	const unit = row.unit != null ? {unit: compactId(row.unit)} : {}
 	if (row.text != null) return {type: "text", value: row.text, language: row.language}
-	if (row.integer != null) return {type: "integer", value: BigInt(row.integer)}
-	if (row.float != null) return {type: "float", value: Number(row.float)}
-	if (row.decimal != null) return decimalValue(row.decimal)
+	if (row.integer != null) return {type: "integer", value: BigInt(row.integer), ...unit}
+	if (row.float != null) return {type: "float", value: Number(row.float), ...unit}
+	if (row.decimal != null) {
+		const d = decimalValue(row.decimal)
+		return d ? {...d, ...unit} : null
+	}
 	if (row.boolean != null) return {type: "boolean", value: row.boolean}
 	if (row.datetime != null) return {type: "datetime", value: row.datetime}
 	if (row.date != null) return {type: "date", value: row.date}
 	if (row.point != null) return pointValue(row.point)
+	if (row.time != null) return {type: "time", value: row.time}
+	if (row.schedule != null) return {type: "schedule", value: row.schedule}
 	return null
 }
 

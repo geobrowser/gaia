@@ -77,6 +77,13 @@ export type Config = {
 	 */
 	legacyIdMap: boolean
 	/**
+	 * GEODB_VALUE_CLAIMS: write a value's unit, float / time / schedule kind and exact original text as claims on its
+	 * statement (`.unit`, `.kind`, `.original` on a `set`) and carry time and schedule values. Default off: a geodb-client
+	 * that predates geo-db's card value cells refuses the unknown keys (the whole edit with them); turn it on only once
+	 * the client image has them. Existing rows get them from the backfill, not the stream.
+	 */
+	valueClaims: boolean
+	/**
 	 * GEODB_APPLIED_BLOCK: mirror the applied chain block into geo-db's `cursors` row `geodb-feeder-applied` (appliedBlock.ts,
 	 * geo-db plan 10.22 section 19). Off by default. The feeder's own key has no `derived=` grant, so it writes with the
 	 * `geodb-cursor-key` at GEODB_APPLIED_BLOCK_KEY_PATH, required when the flag is on.
@@ -177,6 +184,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: {kafka?: 
 		relationFacets: flag(env.GEODB_RELATION_FACETS),
 		entityTimes: flag(env.GEODB_ENTITY_TIMES),
 		legacyIdMap: flag(env.GEODB_LEGACY_ID_MAP),
+		valueClaims: flag(env.GEODB_VALUE_CLAIMS),
 		appliedBlock: flag(env.GEODB_APPLIED_BLOCK)
 			? {enabled: true, keyPath: required(env, "GEODB_APPLIED_BLOCK_KEY_PATH")}
 			: {enabled: false, keyPath: ""},
