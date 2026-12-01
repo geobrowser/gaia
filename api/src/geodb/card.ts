@@ -259,6 +259,29 @@ export function holderSpacesFromGeoDbOutput(output: string, entityId: string): s
 		})
 }
 
+/** One Space an entity is in, from a batched Spaces read (`.args.relation_spaces` / `.args.holders_of`). */
+export type EntitySpace = {entity: string; space: string}
+
+/**
+ * geodb-client output for a batched per-entity Spaces read (`.args.relation_spaces`, `.args.holders_of`): one row an
+ * (entity, Space) in the card's columns (property and statement `none`, the value a reference to the Space, the entity
+ * the asked one). A row that names an entity not asked for, or no Space, is refused, never skipped, so a store that
+ * answered something else is never read as a Spaces list.
+ */
+export function entitySpacesFromGeoDbOutput(output: string, entityIds: ReadonlySet<string>): EntitySpace[] {
+	return output
+		.split("\n")
+		.filter((line) => line !== "")
+		.map((line) => {
+			const cells = line.split("\t")
+			const entity = cells[3] ?? ""
+			const space = cells[1] ?? ""
+			if (!entityIds.has(entity) || !/^[0-9a-f]{32}$/.test(space))
+				throw new Error(`a Spaces row is not a Space of an asked entity: ${line.slice(0, 60)}`)
+			return {entity, space}
+		})
+}
+
 /**
  * Of `spaces` (the Spaces a holders read named), those whose rows in a card read of the entity hold nothing but the
  * reserved createdAt and updatedAt statements. A holders row cannot say it: `holders` counts any active statement, and
