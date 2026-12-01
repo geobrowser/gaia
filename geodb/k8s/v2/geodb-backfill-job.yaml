@@ -120,9 +120,12 @@ spec:
             # list was frozen (a Space marked loaded is otherwise never revisited). Set it for a repair run.
             - name: BACKFILL_RELIST
               value: "0"
-            # The journals of what geo-db holds are kept in memory; they grow with the backfill.
+            # The Store loads the feeder's whole journals (known-entities, known-statements, known-relations: ~800k
+            # relation records) into the heap in its constructor, before the first log line. The live feeder needs
+            # a 6144 MB heap for them (geodb-feeder.yaml); 2048 died at startup ("heap out of memory", 12-01).
+            # Keep this equal to the feeder's, and the limit above it with room for the geodb-client child.
             - name: NODE_OPTIONS
-              value: "--max-old-space-size=2048"
+              value: "--max-old-space-size=6144"
             - name: ENVIRONMENT
               value: testnet
             - name: KAFKA_GROUP_ID
@@ -190,10 +193,10 @@ spec:
               readOnly: true
           resources:
             requests:
-              memory: "512Mi"
+              memory: "3Gi"
               cpu: "200m"
             limits:
-              memory: "3Gi"
+              memory: "7Gi"
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
