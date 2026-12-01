@@ -58,6 +58,7 @@ const result = (r: string) => count("gaia_api_proposal_diff_shadow_total", "resu
 const statements = (o: string) => count("gaia_api_proposal_diff_shadow_statements_total", "outcome", o)
 const unsupported = (r: string) => count("gaia_api_proposal_diff_shadow_unsupported_total", "reason", r)
 const skipped = (r: string) => count("gaia_api_proposal_diff_shadow_skipped_total", "reason", r)
+const failedWhy = (w: string) => count("gaia_api_proposal_diff_shadow_failed_total", "why", w)
 const based = (r: string) => count("gaia_api_proposal_diff_shadow_base_total", "resolved", r)
 const settle = () => new Promise((r) => setTimeout(r, 0))
 
@@ -325,5 +326,46 @@ describe("createProposalDiffShadow", () => {
 		})
 		shadow.diff(served())
 		expect(result("match") + result("mismatch")).toBe(0)
+	})
+})
+
+describe("sampling after the base filter, and why a read failed", () => {
+	const addOnly = () =>
+		served({
+			entities: [{entityId: ENTITY, values: [{propertyId: PROP, spaceId: SPACE, before: null}], relations: []}],
+		})
+
+	it("draws the 1-in-N sample only from pages that have a base", async () => {
+		const readCards = vi.fn(async () => geoRows())
+		const {shadow} = make({readCards}, {sampleEvery: 2})
+		for (let i = 0; i < 5; i++) shadow.diff(addOnly())
+		shadow.diff(served())
+		shadow.diff(served())
+		await settle()
+		expect(unsupported("no_base")).toBe(5)
+		// The no-base pages did not advance the counter: the first based page is the sampled one, the second is skipped.
+		expect(readCards).toHaveBeenCalledTimes(1)
+		expect(result("match")).toBe(1)
+		expect(skipped("sample")).toBe(1)
+	})
+
+	it("names the failure in a bounded why label", async () => {
+		for (const [error, why] of [
+			[new GeoDbError("timeout", "slow"), "timeout"],
+			[new GeoDbError("client_failed", "x"), "client_failed"],
+			[new GeoDbError("bad_request", "x"), "bad_request"],
+			[new Error("boom"), "non_geodb"],
+		] as const) {
+			__resetProposalDiffShadowMetricsForTests()
+			const {shadow} = make({
+				readCards: async () => {
+					throw error
+				},
+			})
+			shadow.diff(served())
+			await settle()
+			expect(result("failed")).toBe(1)
+			expect(failedWhy(why)).toBe(1)
+		}
 	})
 })
