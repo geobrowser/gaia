@@ -115,6 +115,7 @@ import {createScoresShadow, readScoresShadowConfig} from "./src/geodb/scoresShad
 import {createCliGeoDbSearchClient, readGeoDbSearchConfig} from "./src/geodb/search"
 import {createSearchRelationShadow, readSearchRelationShadowConfig} from "./src/geodb/searchRelationShadow"
 import {readServeGateConfig} from "./src/geodb/serveGate"
+import {createSpacesOf, spaceTypeQuery} from "./src/geodb/spaceInfo"
 import {
 	createPostgresTypeCountsSource,
 	createTypeCountsShadow,
@@ -921,6 +922,7 @@ if (sharedGeoDb) {
 			multiSpace: geoDbCardConfig.multiSpaceReads === true,
 			countOnly: geoDbCardConfig.countOnly === true,
 			allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
+			spacesOf: createSpacesOf(sharedGeoDb.geoSpaceOf.reverse, spaceTypeQuery(db)),
 		})
 		if (gatewayServeEntitiesConnection) gatewayResolvers.set(ENTITIES_CONNECTION_FIELD, entitiesConnectionResolver)
 		else runtimeGatewayResolvers.set(ENTITIES_CONNECTION_FIELD, entitiesConnectionResolver)

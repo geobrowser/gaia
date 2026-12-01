@@ -5,6 +5,7 @@ import {
 	conformingId,
 	DERIVED_PROPERTIES,
 	diffCards,
+	entitySpacesFromGeoDbOutput,
 	isEmptyDiff,
 	MEMBERSHIP_PROPERTIES,
 	pageRowsFromGeoDbOutput,
@@ -330,5 +331,17 @@ describe("statement rows in geo-db output", () => {
 		expect(timeOnlySpaces([row(CREATED), row(PROP)], [SP_A]).size).toBe(0)
 		// No row at all: nothing is said, so the Space stays a holder.
 		expect(timeOnlySpaces([], [SP_A]).size).toBe(0)
+	})
+})
+
+describe("entitySpacesFromGeoDbOutput", () => {
+	const E = "073ff16be7fe4591a984c325d629d92d"
+	const S = "22222222222242228222222222222222"
+	it("reads one (entity, Space) a row and refuses a row for another entity or no Space", () => {
+		const row = ["-", S, "-", E, "1"].join("\t")
+		expect(entitySpacesFromGeoDbOutput(`${row}\n`, new Set([E]))).toEqual([{entity: E, space: S}])
+		expect(entitySpacesFromGeoDbOutput("", new Set([E]))).toEqual([])
+		expect(() => entitySpacesFromGeoDbOutput(`${row}\n`, new Set(["1".repeat(32)]))).toThrow(/not a Space/)
+		expect(() => entitySpacesFromGeoDbOutput(["-", "nope", "-", E].join("\t"), new Set([E]))).toThrow(/not a Space/)
 	})
 })
