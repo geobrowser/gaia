@@ -23,6 +23,10 @@ import type {FieldResolver, ResolveResult} from "./gateway"
  * - a page that may have been cut short (as many rows as `first`): `truncated`.
  * - an id Postgres cannot place (reverse id map, geodb/idMap.ts): `legacy_id`; a failed map read: `id_map`.
  *
+ * `relationsConnection` is the same slice under `nodes`, with `totalCount` and `pageInfo {hasNextPage hasPreviousPage}`
+ * answered from it (a page short of `first` is the whole slice: no next page, total = its length). A cursor
+ * (`endCursor`, `startCursor`), an `after`, or no `nodes` (count-only) declines with `selection`/`args`.
+ *
  * Known gaps, shared with the `entity` resolver (entityServe.ts): rows come in card order, not the relation id's
  * order PostGraphile uses; a 32-hex text value reads as a reference; the feeder collapses duplicate relations (same
  * type and target).
@@ -39,6 +43,13 @@ const COLUMNS = ["typeId", "toEntityId", "fromEntityId", "spaceId"] as const
 
 type Plan = {
 	key: string
+	/** `relationsConnection`: the rows sit under `nodes`; `pageInfo` and `totalCount` are answered from the whole slice. */
+	connection?: {
+		nodesKey: string
+		totalCountKey: string | null
+		pageInfo: {key: string; fields: {key: string; name: "hasNextPage" | "hasPreviousPage" | "__typename"}[]} | null
+		typenameKey: string | null
+	}
 	fields: {key: string; name: (typeof COLUMNS)[number] | "__typename"}[]
 	fromEntityId: string
 	spaceId: string
@@ -62,11 +73,14 @@ export function planRelationsServe(
 	document: Parameters<typeof parseOperation>[0],
 	operationName: string | null,
 	variables: Record<string, unknown>,
+	rootName: "relations" | "relationsConnection" = "relations",
 ): Plan {
 	const parsed = parseOperation(document, operationName, variables)
 	const [root] = parsed.roots
-	if (parsed.roots.length !== 1 || !root || root.name.value !== "relations") throw new Unsupported("not_single_root")
+	if (parsed.roots.length !== 1 || !root || root.name.value !== rootName) throw new Unsupported("not_single_root")
+	const isConnection = rootName === "relationsConnection"
 	const args = argsOf(root, parsed.variables)
+	// A cursor (`after`) is Postgres' own paging, which geo-db has no view of: anything but null declines.
 	for (const [name, value] of Object.entries(args))
 		if (value != null && !ARGS.has(name)) throw new Unsupported("args")
 	const filter = args.filter
@@ -97,22 +111,61 @@ export function planRelationsServe(
 	const first = args.first
 	if (typeof first !== "number" || !Number.isInteger(first) || first < 1) throw new Unsupported("args")
 	if (!root.selectionSet) throw new Unsupported("selection")
+	let rowSet = root.selectionSet
+	let connection: Plan["connection"]
+	if (isConnection) {
+		let nodes: typeof rowSet | null = null
+		connection = {nodesKey: "nodes", totalCountKey: null, pageInfo: null, typenameKey: null}
+		for (const field of fieldsOf(root.selectionSet, parsed.fragments)) {
+			const name = field.name.value
+			if (name === "nodes" && !nodes && !field.arguments?.length && field.selectionSet) {
+				nodes = field.selectionSet
+				connection.nodesKey = responseKeyOf(field)
+			} else if (name === "totalCount" && isPlainField(field)) connection.totalCountKey = responseKeyOf(field)
+			else if (name === "__typename" && isPlainField(field)) connection.typenameKey = responseKeyOf(field)
+			else if (name === "pageInfo" && !connection.pageInfo && !field.arguments?.length && field.selectionSet) {
+				const info: NonNullable<Plan["connection"]>["pageInfo"] = {key: responseKeyOf(field), fields: []}
+				// The cursors are Postgres'; only the flags are answerable (a slice shorter than `first` is the last page).
+				for (const inner of fieldsOf(field.selectionSet, parsed.fragments)) {
+					const innerName = inner.name.value
+					if (!isPlainField(inner) || !["hasNextPage", "hasPreviousPage", "__typename"].includes(innerName))
+						throw new Unsupported("selection")
+					info?.fields.push({key: responseKeyOf(inner), name: innerName as "hasNextPage"})
+				}
+				connection.pageInfo = info
+			} else throw new Unsupported("selection")
+		}
+		// No nodes is a count-only read, which the count shadow's routes cover and this resolver does not.
+		if (!nodes) throw new Unsupported("selection")
+		rowSet = nodes
+	}
 	const fields: Plan["fields"] = []
-	for (const field of fieldsOf(root.selectionSet, parsed.fragments)) {
+	for (const field of fieldsOf(rowSet, parsed.fragments)) {
 		const name = field.name.value
 		if (!isPlainField(field) || !(name === "__typename" || (COLUMNS as readonly string[]).includes(name)))
 			throw new Unsupported("selection")
 		fields.push({key: responseKeyOf(field), name: name as Plan["fields"][number]["name"]})
 	}
 	if (fields.length === 0) throw new Unsupported("selection")
-	return {key: responseKeyOf(root), fields, fromEntityId, spaceId, typeIds, first}
+	return {
+		key: responseKeyOf(root),
+		...(connection ? {connection} : {}),
+		fields,
+		fromEntityId,
+		spaceId,
+		typeIds,
+		first,
+	}
 }
 
-export function createRelationsResolver(deps: RelationsServeDeps): FieldResolver {
+export function createRelationsResolver(
+	deps: RelationsServeDeps,
+	rootName: "relations" | "relationsConnection" = "relations",
+): FieldResolver {
 	return async ({params, document, signal}) => {
 		let plan: Plan
 		try {
-			plan = planRelationsServe(document, params.operationName, params.variables ?? {})
+			plan = planRelationsServe(document, params.operationName, params.variables ?? {}, rootName)
 		} catch (error) {
 			if (error instanceof Unsupported) return decline(error.reason)
 			throw error
@@ -147,6 +200,20 @@ export function createRelationsResolver(deps: RelationsServeDeps): FieldResolver
 				),
 			)
 		}
-		return {ok: true, data: {[plan.key]: items}}
+		const {connection} = plan
+		if (!connection) return {ok: true, data: {[plan.key]: items}}
+		// The slice is whole (a page short of `first`), so it is the last page and its length the total.
+		const answer: Record<string, unknown> = {[connection.nodesKey]: items}
+		if (connection.totalCountKey) answer[connection.totalCountKey] = items.length
+		if (connection.typenameKey) answer[connection.typenameKey] = "RelationsConnection"
+		if (connection.pageInfo)
+			answer[connection.pageInfo.key] = Object.fromEntries(
+				connection.pageInfo.fields.map((f) => [f.key, f.name === "__typename" ? "PageInfo" : false]),
+			)
+		return {ok: true, data: {[plan.key]: answer}}
 	}
 }
+
+/** The geo-db resolver for `relationsConnection` (`relationsConnection=on`): the `relations` slice under `nodes`. */
+export const createRelationsConnectionResolver = (deps: RelationsServeDeps): FieldResolver =>
+	createRelationsResolver(deps, "relationsConnection")

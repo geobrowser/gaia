@@ -46,7 +46,7 @@ import {
 	readAutoRevertConfig,
 } from "./src/gateway/readSourceSwitch"
 import {createRelationResolver} from "./src/gateway/relationServe"
-import {createRelationsResolver} from "./src/gateway/relationsServe"
+import {createRelationsConnectionResolver, createRelationsResolver} from "./src/gateway/relationsServe"
 import {createSearchResolver} from "./src/gateway/searchServe"
 import {createSearchShadows, SEARCH_FIELDS} from "./src/gateway/searchShadow"
 import {createSpaceResolver, SPACE_ROOT, SPACES_ROOT} from "./src/gateway/spaceServe"
@@ -353,6 +353,9 @@ const gatewayServeEntitiesConnection =
 const gatewayServeRelation = gatewayConfig.mode === "on" && fieldModeOf(gatewayConfig, RELATION_FIELD) === "on"
 // `relations=on` has its own resolver (gateway/relationsServe.ts): one entity's relations of some types in one Space, else PostGraphile.
 const gatewayServeRelations = gatewayConfig.mode === "on" && fieldModeOf(gatewayConfig, "relations") === "on"
+// `relationsConnection=on` has its own resolver (gateway/relationsServe.ts): the same slice under nodes/totalCount/pageInfo flags, else PostGraphile.
+const gatewayServeRelationsConnection =
+	gatewayConfig.mode === "on" && fieldModeOf(gatewayConfig, "relationsConnection") === "on"
 // `search` / `searchConnection` =on have their own resolver (gateway/searchServe.ts); it also needs GEODB_SEARCH_SERVE=on (off by default).
 const gatewayServeSearchFields = SEARCH_FIELDS.filter(
 	(field) => gatewayConfig.mode === "on" && fieldModeOf(gatewayConfig, field) === "on",
@@ -399,6 +402,7 @@ const sharedGeoDb =
 	gatewayServeEntitiesConnection ||
 	gatewayServeRelation ||
 	gatewayServeRelations ||
+	gatewayServeRelationsConnection ||
 	gatewayServeSearchFields.length > 0 ||
 	gatewayServeSpace ||
 	gatewayServeSpaces ||
@@ -916,6 +920,14 @@ if (sharedGeoDb) {
 		})
 		if (gatewayServeRelations) gatewayResolvers.set("relations", relationsResolver)
 		else runtimeGatewayResolvers.set("relations", relationsResolver)
+	}
+	if (gatewayServeRelationsConnection || wireForRuntime) {
+		const resolver = createRelationsConnectionResolver({
+			...sharedGeoDb,
+			gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+		})
+		if (gatewayServeRelationsConnection) gatewayResolvers.set("relationsConnection", resolver)
+		else runtimeGatewayResolvers.set("relationsConnection", resolver)
 	}
 	const wiredSearchFields = wireForRuntime ? SEARCH_FIELDS : gatewayServeSearchFields
 	if (wiredSearchFields.length > 0) {
