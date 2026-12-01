@@ -122,6 +122,13 @@ spec:
             # with the scores key above (derived=...,21,26), which grants those collections; no reader key is needed.
             - name: VOTE_INDEXER_GEODB_READS_SHADOW
               value: "1"
+            # Optional background votes_count shadow sweep (gaia#1808, 7df92ded): reads one keyset page of 64
+            # quiescent rows (updated >60 s ago) from Postgres and compares against geo-db collection 26 under
+            # read="votes_count_sweep", sharing the single shadow observation slot. Unset/0 leaves it OFF by
+            # default (valid: 1..=86400 s). Proposed value: "600" (10 min -> 64 rows / 600 s ≈ 0.107 reads/s,
+            # 9,216 keys/day; see geo-db 6d8e2c3b98). Uncomment only when ready to enable the sweep.
+            # - name: VOTE_INDEXER_GEODB_READS_SHADOW_SWEEP_SECS
+            #   value: "600"
             # Database configuration
             - name: DATABASE_URL
               valueFrom:
