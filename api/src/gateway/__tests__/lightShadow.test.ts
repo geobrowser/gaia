@@ -20,7 +20,7 @@ import {
 } from "../entitiesConnectionShadow"
 import {createEntityShadow, createHoldersGate, type HoldersGate, isEmptyFilter} from "../entityShadow"
 import {createGateway, createShadowTracker} from "../gateway"
-import {analyzeLightEntities, analyzeLightEntity, reverseCheck} from "../lightShadow"
+import {analyzeLightEntities, analyzeLightEntity, reverseCheck, shapeOfRoot} from "../lightShadow"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
 import {createPointReadShadows} from "../pointReadShadows"
 import {createReadBudget} from "../readBudget"
@@ -3459,5 +3459,14 @@ describe("reverseCheck with a property or type filter", () => {
 	it("ignores rows outside the filter", () => {
 		const lists: ReverseLists = [{kind: "relations", props: [TARGET], first: 10, rows: []}]
 		expect(reverseCheck(lists, [row(TARGET)]).geoOnly).toEqual([])
+	})
+})
+
+describe("shapeOfRoot", () => {
+	it("names the real shape of a document whose field carries @skip", () => {
+		const document = parse(`query Q($skip: Boolean!, $first: Int) {
+			entitiesConnection(first: $first) @skip(if: $skip) { nodes { id } }
+		}`)
+		expect(shapeOfRoot(document, "Q", {skip: false, first: 5}, "entitiesConnection")).toBe("args=first;sel=nodes")
 	})
 })

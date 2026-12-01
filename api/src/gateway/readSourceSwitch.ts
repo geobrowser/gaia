@@ -60,7 +60,7 @@ export type SwitchLogger = {
 export type AutoRevertConfig = {
 	/** Sliding window duration in milliseconds (default 15m, matching GatewayServeFallbackHigh / GatewayServeLatencyHigh). */
 	windowMs: number
-	/** Minimum operations in the window before auto-revert can trip (default 20). */
+	/** Minimum operations in the window before auto-revert can trip (default 100, per pod). */
 	minSamples: number
 	/** Maximum allowed failure-class fallback fraction over served_total in [0, 1] (default 0.10). */
 	maxErrorRate: number
@@ -70,7 +70,7 @@ export type AutoRevertConfig = {
 
 export const DEFAULT_AUTO_REVERT_CONFIG: AutoRevertConfig = {
 	windowMs: 15 * 60_000,
-	minSamples: 20,
+	minSamples: 100,
 	maxErrorRate: 0.1,
 	maxLatencyMs: 250,
 }
