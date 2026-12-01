@@ -48,6 +48,8 @@ export const UNSUPPORTED_REASONS = [
 	"count_only_targets_over_4",
 	/** A `totalCount`-only `entitiesConnection` root carrying a vote filter (`votedBy`, `votedByKinds`, `votedByTypes`): geo-db holds no count form over user votes. */
 	"count_only_voted_by",
+	/** A `totalCount`-only `entitiesConnection` root whose relation filter also names the Space of the relation (`relations: {some: {spaceId, typeId, toEntityId}}`): geo-db's count form holds no Space of the relation. */
+	"count_only_edge_space",
 	/** A `totalCount`-only `entitiesConnection` lowered to geo-db's count form that the serve refused (`.args.count` with `.where` is geo-db DR-154 item 8 or later): the serve has not rolled yet. */
 	"count_refused",
 	/** A `totalCount`-only `entitiesConnection` lowered to the count form whose walk did not reach the end within the pages the tool fetched, so the sum is not the count. */
@@ -60,6 +62,10 @@ export const UNSUPPORTED_REASONS = [
 	"filter_operator",
 	/** The pool refused to try the read: it was backing off after a worker that exited before ready (`failed{reason=cooling_down}` before; the read never reached geo-db, so it says nothing about geo-db's answer). */
 	"cooling_down",
+	/** An `entitiesConnection` createdAt range / order page the store refused (`.where` on an instant needs geo-db bea6d50c97): the serve has not rolled yet. */
+	"created_at_refused",
+	/** An `entitiesConnection` createdAt page holding an entity geo-db has no gaia id for (a legacy id Postgres has not got yet), so its rows cannot be named. */
+	"created_at_legacy_id",
 ] as const
 
 /** Why a sampled shadow was not run at all: the gateway's own cap on shadows at once, the geo-db pool already saturated, or the per-pod every-Space typeahead concurrency cap reached. */
@@ -127,6 +133,10 @@ export const UNCOMPARED_REASONS = [
 	"relation_facets",
 	/** `relationsConnection { pageInfo }`: the cursor and has-next flag are Postgres' own paging, which geo-db has no view of. */
 	"page_info",
+	/** A value geo-db renders by a datatype that does not render identically to PostGraphile's column (integer, decimal, instant, date, point, bytes ..): its datatype is known, its value is not compared. */
+	"datatype_unrendered",
+	/** The datatype read could not say what a value is: the store refused `.args.datatypes` (geo-db 5f5ebe4736 or later) or a row carried no datatype cell. */
+	"datatype_unknown",
 ] as const
 
 /**
@@ -165,6 +175,15 @@ export const MISMATCH_PARTS = [
 	"space_type",
 	"space_address",
 	"space_topic_id",
+	"space_members",
+	"space_editors",
+	"space_voting",
+	/** An `entitiesConnection` createdAt page: PostGraphile's `pageInfo.hasNextPage` differed from the page geo-db's rows make. */
+	"page_info",
+	/** An `entitiesConnection` createdAt page: PostGraphile's `pageInfo.endCursor` differed from the cursor of geo-db's last row. */
+	"page_cursor",
+	/** A value geo-db's datatype renders as one thing (text, boolean, reference) and PostGraphile holds as another (a text that reads as an id against a relation, a column of another type). */
+	"datatype",
 	"other",
 ] as const
 

@@ -8,9 +8,16 @@
  *   operation is `unsupported_selection{unmapped_space}`.
  * - the name of its `page` / `topic` entity, when selected: geo-db's card of that entity in that Space holds it.
  *
+ * - `members` / `editors` (`totalCount`) and `membersList` / `editorsList` (`memberSpaceId`): the id sets geo-db's membership
+ *   references on the Space's own card hold (mismatch parts `space_members` / `space_editors`; the detail counts how many
+ *   ids each side lacks). A Space geo-db holds no member and no editor for, or an id with no gaia name, is a feeder gap:
+ *   `space_members` uncompared, so backfill completeness reads off that series.
+ * - `spaceVotingSetting`: the feeder's governance record (mismatch part `space_voting`); a DAO with no record or an
+ *   unreadable one is `space_settings` uncompared.
+ *
  * Counted uncompared, by reason: which Spaces the page holds and in what order (`filter_completeness`,
- * `order_completeness`), `members` / `editors` (`space_members`), the Space's own settings and any other nested part of
- * `page` / `topic` (`space_settings`, `nested_entity`).
+ * `order_completeness`), connection or voting fields geo-db cannot be asked (`space_members`, `space_settings`) and any
+ * other nested part of `page` / `topic` (`nested_entity`).
  *
  * `space(id)` is the same comparison on one Space (SPACE_FIELD). It names its Space in the argument, so a selection
  * that omits `id` (`space(id) { type }`, `{ topicId }`, `{ membersList .. }`, `{ subspaceTopics .. }`) is still compared:
@@ -41,11 +48,15 @@ import {
 	type UnsupportedReason,
 } from "./metrics"
 import {
+	type Role,
+	rolesOf,
 	SPACE_ADDRESS_COLUMNS,
 	SPACE_ADDRESS_KIND,
 	SPACE_TOPIC_COLUMNS,
 	SPACE_TOPIC_KIND,
 	spaceTypeOf,
+	VOTING_FIELDS,
+	votingOf,
 } from "./spaceServe"
 
 export const SPACES_FIELD = "spaces"
@@ -57,8 +68,8 @@ export const MAX_SAMPLED_SPACES = 3
 
 const NAME = conformingId("entity", SystemIds.NAME_PROPERTY)
 
-/** Space settings no entity card or governance record holds: counted `space_settings`. */
-const UNCOMPARED_SETTINGS = new Set(["spaceVotingSetting"])
+/** Space settings no entity card or governance record holds: counted `space_settings` (none today). */
+const UNCOMPARED_SETTINGS = new Set<string>()
 const MEMBERS = new Set(["members", "editors", "membersList", "editorsList"])
 /** Space-to-Space links (`subspaceTopics`): a Space read no entity card holds. */
 const SUBSPACES = new Set(["subspaceTopics"])
@@ -69,7 +80,13 @@ export type SpacesSettingsPlan = {
 	addressKey?: string
 	topicIdKey?: string
 }
+/** A `members` / `editors` connection (`totalCount` only) or a `membersList` / `editorsList` list (`memberSpaceId` only). */
+export type RoleSelection = {role: Role; key: string; kind: "count" | "list"; subKey: string}
+/** `spaceVotingSetting`: the sub-fields geo-db can be asked (a record column or the Space id), by response key. */
+export type VotingSelection = {key: string; subs: {key: string; name: keyof typeof VOTING_FIELDS | "spaceId"}[]}
 export type SpacesPlan = {
+	roles: RoleSelection[]
+	voting: VotingSelection | null
 	/** Response key of the root (an alias, else `spaces` / `space`). */
 	key: string
 	/** The root is `space(id)`: its answer is one object, not a list. */
@@ -119,6 +136,8 @@ export function analyzeSpaces(
 
 		let idKey: string | null = null
 		const settings: SpacesSettingsPlan = {}
+		const roles: RoleSelection[] = []
+		let voting: VotingSelection | null = null
 		const parts: SpacesPlan["parts"] = {}
 		for (const field of fieldsOf(set, fragments)) {
 			const name = field.name.value
@@ -132,9 +151,27 @@ export function analyzeSpaces(
 				if (name === "type") settings.typeKey = responseKeyOf(field)
 				else if (name === "address") settings.addressKey = responseKeyOf(field)
 				else settings.topicIdKey = responseKeyOf(field)
+			} else if (name === "spaceVotingSetting") {
+				const subs = plainSubs(field, fragments)
+				const known = subs?.filter((f) => Object.hasOwn(VOTING_FIELDS, f.name) || f.name === "spaceId") ?? []
+				if (!subs || known.length !== subs.length) uncompared.add("space_settings")
+				if (known.length > 0 && !voting)
+					voting = {key: responseKeyOf(field), subs: known as VotingSelection["subs"]}
+				else if (known.length > 0) uncompared.add("space_settings")
 			} else if (UNCOMPARED_SETTINGS.has(name)) uncompared.add("space_settings")
-			else if (MEMBERS.has(name)) uncompared.add("space_members")
-			else if (SUBSPACES.has(name)) uncompared.add("space_subspace_topics")
+			else if (MEMBERS.has(name)) {
+				const kind = name.endsWith("List") ? "list" : "count"
+				const subs = field.arguments?.length ? null : plainSubs(field, fragments)
+				const want = kind === "count" ? "totalCount" : "memberSpaceId"
+				if (subs && subs.length === 1 && subs[0]?.name === want)
+					roles.push({
+						role: name.startsWith("member") ? "member" : "editor",
+						key: responseKeyOf(field),
+						kind,
+						subKey: subs[0].key,
+					})
+				else uncompared.add("space_members")
+			} else if (SUBSPACES.has(name)) uncompared.add("space_subspace_topics")
 			else if (name === "page" || name === "topic") {
 				if (field.arguments?.length || !field.selectionSet) return {ok: false, reason: "args"}
 				let nameSelected = false
@@ -160,12 +197,36 @@ export function analyzeSpaces(
 		if (idKey === null && !(single && spaceId)) return {ok: false, reason: "selection"}
 		return {
 			ok: true,
-			plan: {key: responseKeyOf(root), single, idKey, spaceId, settings, parts, uncompared: [...uncompared]},
+			plan: {
+				key: responseKeyOf(root),
+				single,
+				idKey,
+				spaceId,
+				settings,
+				roles,
+				voting,
+				parts,
+				uncompared: [...uncompared],
+			},
 		}
 	} catch (error) {
 		if (error instanceof Unsupported) return {ok: false, reason: error.reason}
 		return {ok: false, reason: "selection"}
 	}
+}
+
+/** The plain fields of a nested selection (no arguments, directives or nesting), or null when it is anything else. */
+function plainSubs(
+	field: {selectionSet?: SelectionSetNode},
+	fragments: Map<string, SelectionSetNode>,
+): {key: string; name: string}[] | null {
+	if (!field.selectionSet) return null
+	const out: {key: string; name: string}[] = []
+	for (const inner of fieldsOf(field.selectionSet, fragments)) {
+		if (inner.directives?.length || inner.arguments?.length || inner.selectionSet) return null
+		out.push({key: responseKeyOf(inner), name: inner.name.value})
+	}
+	return out.length === 0 ? null : out
 }
 
 function innerKey(set: SelectionSetNode, fragments: Map<string, SelectionSetNode>, name: string): string {
@@ -245,8 +306,12 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 	let typeMismatch = 0
 	let addressMismatch = 0
 	let topicIdMismatch = 0
+	let membersMismatch = 0
+	let editorsMismatch = 0
+	let votingMismatch = 0
+	const listDiff = {member: {missing: 0, extra: 0}, editor: {missing: 0, extra: 0}}
 	try {
-		const needGov = Boolean(plan.settings.addressKey || plan.settings.topicIdKey)
+		const needGov = Boolean(plan.settings.addressKey || plan.settings.topicIdKey || plan.voting)
 		const governance = needGov ? ((await deps.systemSpaceOf?.("governance")) ?? null) : null
 		for (const space of spaces) {
 			const record = space as Record<string, unknown> | null
@@ -257,7 +322,7 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 				continue
 			}
 			held++
-			if (plan.settings.typeKey) {
+			if (plan.settings.typeKey || plan.roles.length > 0 || plan.voting) {
 				let rows: GeoCardRow[]
 				try {
 					rows = await askGeoDb(deps, conformingId("entity", spaceId), spaceId)
@@ -269,11 +334,87 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 					throw error
 				}
 				const geoType = spaceTypeOf(rows)
-				const servedType = record?.[plan.settings.typeKey]
-				if (geoType === null || typeof servedType !== "string") uncompared.add("space_settings")
-				else if (servedType !== geoType) {
-					typeMismatch++
-					mismatchParts.add("space_type")
+				if (plan.settings.typeKey) {
+					const servedType = record?.[plan.settings.typeKey]
+					if (geoType === null || typeof servedType !== "string") uncompared.add("space_settings")
+					else if (servedType !== geoType) {
+						typeMismatch++
+						mismatchParts.add("space_type")
+					}
+				}
+				if (plan.roles.length > 0) {
+					// No member and no editor held is a Space the feeder has not reached, not a difference.
+					const geo = await rolesOf(deps, rows)
+					if (typeof geo === "string") uncompared.add("space_members")
+					else
+						for (const sel of plan.roles) {
+							const held = geo[sel.role]
+							const served = record?.[sel.key] as Record<string, unknown> | unknown[] | null | undefined
+							let differs: boolean
+							if (sel.kind === "count") {
+								const n = (served as Record<string, unknown> | null | undefined)?.[sel.subKey]
+								if (typeof n !== "number") {
+									uncompared.add("space_members")
+									continue
+								}
+								differs = n !== held.length
+							} else {
+								if (!Array.isArray(served)) {
+									uncompared.add("space_members")
+									continue
+								}
+								const ids = served.map((r) =>
+									compact((r as Record<string, unknown> | null)?.[sel.subKey]),
+								)
+								if (ids.some((id) => id === null)) {
+									uncompared.add("space_members")
+									continue
+								}
+								const have = new Set(held)
+								const got = new Set(ids as string[])
+								const missing = [...got].filter((id) => !have.has(id)).length
+								const extra = [...have].filter((id) => !got.has(id)).length
+								listDiff[sel.role].missing += missing
+								listDiff[sel.role].extra += extra
+								differs = missing + extra > 0
+							}
+							if (differs) {
+								if (sel.role === "member") membersMismatch++
+								else editorsMismatch++
+								mismatchParts.add(sel.role === "member" ? "space_members" : "space_editors")
+							}
+						}
+				}
+				if (plan.voting) {
+					const served = record?.[plan.voting.key] as Record<string, unknown> | null | undefined
+					const geo =
+						!governance || geoType === null || served === undefined
+							? undefined
+							: await votingOf(deps, governance, spaceId, geoType)
+					if (geo === undefined) uncompared.add("space_settings")
+					else if (served === null) {
+						// PostgreSQL holds no settings row: geo-db holding one is a difference, holding none agrees.
+						if (geo !== null) {
+							votingMismatch++
+							mismatchParts.add("space_voting")
+						}
+					} else if (geo === null || typeof served !== "object") uncompared.add("space_settings")
+					else {
+						let differs = false
+						for (const sub of plan.voting.subs) {
+							const got = served[sub.key]
+							if (sub.name === "spaceId") {
+								if (compact(got) !== spaceId) differs = true
+								continue
+							}
+							const want = geo[VOTING_FIELDS[sub.name]]
+							if (typeof want === "boolean" ? got !== want : got !== String(want)) differs = true
+						}
+						if (differs) {
+							votingMismatch++
+							mismatchParts.add("space_voting")
+						}
+					}
 				}
 			}
 			if (plan.settings.addressKey) {
@@ -368,7 +509,14 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 	if (notHeld > 0) uncompared.add("space_not_held")
 	if (held === 0) return {result: "unsupported", reason: "unmapped_space"}
 	if (list.length > spaces.length) uncompared.add("sampled_rows")
-	const totalMismatch = nameMismatch + typeMismatch + addressMismatch + topicIdMismatch
+	const totalMismatch =
+		nameMismatch +
+		typeMismatch +
+		addressMismatch +
+		topicIdMismatch +
+		membersMismatch +
+		editorsMismatch +
+		votingMismatch
 	return {
 		result: totalMismatch === 0 ? "match" : "mismatch",
 		uncompared: [...uncompared],
@@ -383,6 +531,13 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 			typeMismatch,
 			addressMismatch,
 			topicIdMismatch,
+			membersMismatch,
+			editorsMismatch,
+			votingMismatch,
+			membersMissingInGeoDb: listDiff.member.missing,
+			membersExtraInGeoDb: listDiff.member.extra,
+			editorsMissingInGeoDb: listDiff.editor.missing,
+			editorsExtraInGeoDb: listDiff.editor.extra,
 		},
 	}
 }

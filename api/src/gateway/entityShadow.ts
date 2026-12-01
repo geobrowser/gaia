@@ -68,10 +68,12 @@ import {
 } from "../geodb/card"
 import {GeoDbError, type GeoSpaceScope, isHoldersUnknownArgument, MAX_LINE_SPACES} from "../geodb/client"
 import {notedFailReason} from "../geodb/failReason"
+import type {GaiaIdsOf} from "../geodb/idMap"
 import {observeGeoDbRead} from "../geodb/metrics"
 import {askGeoDb, askGeoDbRelationClaims, askGeoDbSpaces, type CardDeps, type CardLogger} from "../geodb/service"
 import {isValidUuid, normalizeUuid} from "../utils/uuid"
 import {analyzeBacklinks, type BacklinkRowsPlan, readBacklinkFilter, runBacklinks} from "./backlinksShadow"
+import {checkDatatypes} from "./datatypeShadow"
 import type {FieldShadow} from "./gateway"
 import {analyzeLightEntityMulti, type LightOutcome, noteUnsupported, runLightEntitiesMulti} from "./lightShadow"
 import {
@@ -1486,6 +1488,19 @@ export type EntityShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	 * Needs a serve from geo-db c2f9d09cfa; an older one refuses the argument, counted `type_scan_refused`.
 	 */
 	typeScan?: boolean
+	/**
+	 * Compare an `entitiesConnection` page narrowed by a createdAt range and ordered by createdAt (`nodes { id createdAt }`,
+	 * `pageInfo`) against geo-db's createdAt page read, the form `entitiesConnectionCreatedAtServe.ts` serves
+	 * (`GEODB_CREATED_AT_PAGE_SHADOW`; createdAtPageShadow.ts). Needs a serve from geo-db bea6d50c97 and `gaiaIdsOf`; an older one refuses the read, counted `created_at_refused`.
+	 */
+	createdAtPage?: boolean
+	/** The reverse id map (geo-db id -> gaia id), for the createdAt page's rows. */
+	gaiaIdsOf?: GaiaIdsOf
+	/**
+	 * Read each single-Space card a second time asking its values' datatypes (`.args.datatypes = true`) and hold PostGraphile's
+	 * columns to them (`GEODB_DATATYPE_SHADOW`; datatypeShadow.ts). Needs geo-db 5f5ebe4736; an older serve refuses it, counted `datatype_unknown`.
+	 */
+	datatypes?: boolean
 	/** Lower a `totalCount`-only `entitiesConnection` to geo-db's entities count form and compare the counts (`GEODB_COUNT_ONLY_SHADOW`; countOnlyShadow.ts). */
 	countOnly?: boolean
 	/** Compare a `totalCount`-only `relationsConnection` by a target set's summed relations counts or a from entity's card (`GEODB_RELATIONS_COUNT_SHADOW`; relationsCountShadow.ts). */
@@ -2004,7 +2019,13 @@ export async function checkCard(
 	// The relations' `toSpaceId` / `verified` against geo-db's facet claims (`GEODB_RELATION_FACETS_SHADOW`).
 	const facets =
 		deps.relationFacets === true ? await compareRelationFacets(deps, plan.spaceId, postgres, entityId) : null
+	// Each value held to the datatype geo-db names for it (`GEODB_DATATYPE_SHADOW`; single-Space reads only).
+	const datatypes = plan.spaceId
+		? await checkDatatypes(deps, plan.spaceId, entityId, postgres.values, postgres.relations, label)
+		: null
 	const uncompared = [...derived.uncompared]
+	for (const reason of datatypes?.uncompared ?? []) if (!uncompared.includes(reason)) uncompared.push(reason)
+	if (datatypes?.mismatches.length) wrong.push("datatype")
 	if (facets?.uncompared && !uncompared.includes("relation_facets")) uncompared.push("relation_facets")
 	if (facets?.mismatches.length) wrong.push("relationFacets")
 	return {
@@ -2014,6 +2035,7 @@ export async function checkCard(
 			entityId,
 			spaceId: plan.spaceId,
 			spaces: spaces.length,
+			...(datatypes?.mismatches.length ? {datatypeMismatches: datatypes.mismatches} : {}),
 			...(facets?.mismatches.length ? {relationFacets: facets.mismatches.slice(0, SAMPLE)} : {}),
 			onlyPostgres: diff.onlyPostgres.length,
 			onlyGeoDb: diff.onlyGeoDb.length,
