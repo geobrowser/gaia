@@ -147,6 +147,7 @@ export const MISMATCH_PARTS = [
 	"relations_membership",
 	"relation_facets",
 	"relation_edge",
+	"relation_from_entity",
 	"backlink_rows",
 	"unmet_filter",
 	"not_in_space",
@@ -155,6 +156,9 @@ export const MISMATCH_PARTS = [
 	"type_scan",
 	"property_order",
 	"absent_in_postgres",
+	"space_type",
+	"space_address",
+	"space_topic_id",
 	"other",
 ] as const
 

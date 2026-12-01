@@ -1094,13 +1094,33 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 									}),
 								] as const,
 						),
-					// spaces =shadow only: the Space list root, compared on held Spaces and their page / topic names.
+					// spaces =shadow only: the Space list root, compared on held Spaces, settings (`type`, `address`, `topicId`) and page / topic names.
 					...(gatewayShadowFields.has(SPACES_FIELD)
-						? [[SPACES_FIELD, createSpacesShadow({...sharedGeoDb, log})] as const]
+						? [
+								[
+									SPACES_FIELD,
+									createSpacesShadow({
+										...sharedGeoDb,
+										log,
+										systemSpaceOf: createSystemSpaceLookup(geoDbCardConfig.spaceMapPath),
+										gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+									}),
+								] as const,
+							]
 						: []),
 					// space =shadow: the single-Space root, the same comparison on one Space.
 					...(gatewayShadowFields.has(SPACE_FIELD)
-						? [[SPACE_FIELD, createSpaceShadow({...sharedGeoDb, log})] as const]
+						? [
+								[
+									SPACE_FIELD,
+									createSpaceShadow({
+										...sharedGeoDb,
+										log,
+										systemSpaceOf: createSystemSpaceLookup(geoDbCardConfig.spaceMapPath),
+										gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+									}),
+								] as const,
+							]
 						: []),
 					// metas =shadow: the indexer-cursor root, compared with derived collection 10 (`cursors`).
 					...(gatewayShadowFields.has(METAS_FIELD)
