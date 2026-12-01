@@ -68,6 +68,7 @@ GEODB_RANK_TYPED_SHADOW_SAMPLE  tuning knob (interval, sample, cap, timeout or b
 GEODB_REPLAY_PAIRS  shadow or mirror switch, off when unset by design
 GEODB_REPO  test-only variable, no workload reads it
 GEODB_RELATIONS_ID_KEYSET_SERVE  serve flags default off by design (unset = Postgres/current source)
+GEODB_RELATIONS_REAL_ID_SERVE  serve flags default off by design (unset = Postgres/current source)
 GEODB_SCORES_SERVE  serve flags default off by design (unset = Postgres/current source)
 GEODB_SCORES_SERVE_BUDGET_S  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_SCORES_SHADOW_SAMPLE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value

@@ -1,4 +1,10 @@
-import {conformingId, DERIVED_PROPERTIES, ENTITY_TIME_PROPERTIES, MEMBERSHIP_PROPERTIES} from "../geodb/card"
+import {
+	conformingId,
+	DERIVED_PROPERTIES,
+	ENTITY_TIME_PROPERTIES,
+	type GeoCardRow,
+	MEMBERSHIP_PROPERTIES,
+} from "../geodb/card"
 import type {GaiaIdsOf} from "../geodb/idMap"
 import type {HasLegacyRelations} from "../geodb/legacyRelations"
 import {askGeoDb, type CardDeps} from "../geodb/service"
@@ -52,6 +58,12 @@ import type {FieldResolver, ResolveResult} from "./gateway"
  * toEntityId ...}` (`serveIdKeyset`): the whole (Space, type) set is read, mapped to real ids, sorted and cut in gaia.
  * Any set over `MAX_KEYSET_ROWS`, any statement with no real id and any other shape declines.
  *
+ * With `realIds` (GEODB_RELATIONS_REAL_ID_SERVE, default off) the from-entity slice, under `relations` and
+ * `relationsConnection`, may also select `id`: the relation's real Postgres id, read from its statement id by
+ * `readRelationIds` (the relation legacy id map). Rows are then read with their statements and ordered by that id,
+ * PostGraphile's order. A statement with no entry declines the page `relation_id_unmapped`; `id` beside names, cursors
+ * and the backlink shape (#1841) are not served here.
+ *
  * Known gaps, shared with the `entity` resolver (entityServe.ts): rows come in card order, not the relation id's
  * order PostGraphile uses; a 32-hex text value reads as a reference; the feeder collapses duplicate relations (same
  * type and target).
@@ -64,6 +76,17 @@ export type RelationsServeDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	hasLegacyRelations?: HasLegacyRelations
 	/** GEODB_RELATIONS_ID_KEYSET_SERVE: also answer the id keyset page (`id greaterThan`, `orderBy: ID_ASC`). Off by default. */
 	idKeyset?: boolean
+	/**
+	 * GEODB_RELATIONS_REAL_ID_SERVE: the from-entity slice (`relations`, `relationsConnection`) also answers `id`, the real
+	 * Postgres relation id, read through `readRelationIds` (statement id -> legacy original). Off by default.
+	 */
+	realIds?: boolean
+}
+
+/** GEODB_RELATIONS_REAL_ID_SERVE: off unless `1`, `on` or `true`. Exact only after the relation legacy-map backfill (#1847). */
+export function readRelationsRealIdServeEnabled(env: Record<string, string | undefined>): boolean {
+	const flag = env.GEODB_RELATIONS_REAL_ID_SERVE?.trim().toLowerCase()
+	return flag === "1" || flag === "on" || flag === "true"
 }
 
 /** GEODB_RELATIONS_ID_KEYSET_SERVE: off unless `1`, `on` or `true`. */
@@ -211,9 +234,10 @@ async function serveIdKeyset(deps: RelationsServeDeps, plan: KeysetPlan, signal:
 	const relations: {id: string; fromEntityId: string; toEntityId: string}[] = []
 	for (const row of found) {
 		const id = real.get(row.statement)
+		if (!id || !REFERENCE.test(id)) return decline("relation_id_unmapped")
 		const fromEntityId = gaia.get(row.from)
 		const toEntityId = gaia.get(row.to)
-		if (!id || !REFERENCE.test(id) || !fromEntityId || !toEntityId) return decline("legacy_id")
+		if (!fromEntityId || !toEntityId) return decline("legacy_id")
 		relations.push({id, fromEntityId, toEntityId})
 	}
 	// PostGraphile orders by the uuid's bytes; undashed lowercase hex sorts the same.
@@ -277,6 +301,7 @@ export function planRelationsServe(
 	operationName: string | null,
 	variables: Record<string, unknown>,
 	rootName: "relations" | "relationsConnection" = "relations",
+	allowId = false,
 ): Plan {
 	const parsed = parseOperation(document, operationName, variables)
 	const [root] = parsed.roots
@@ -401,11 +426,13 @@ export function planRelationsServe(
 			fields.push({key: responseKeyOf(field), nested: name, fields: inner})
 			continue
 		}
-		const column = (COLUMNS as readonly string[]).includes(name) || (name === "id" && isBacklink)
+		const column = (COLUMNS as readonly string[]).includes(name) || (name === "id" && (isBacklink || allowId))
 		if (!isPlainField(field) || !(name === "__typename" || column)) throw new Unsupported("selection")
 		fields.push({key: responseKeyOf(field), name: name as (typeof COLUMNS)[number] | "id" | "__typename"})
 	}
 	if (fields.length === 0) throw new Unsupported("selection")
+	// The real id comes from a statement read; the names come from the card read. Not both in one answer.
+	if (needsNames && fields.some((f) => "name" in f && f.name === "id")) throw new Unsupported("selection")
 	return {
 		key: responseKeyOf(root),
 		...(connection ? {connection} : {}),
@@ -531,7 +558,7 @@ export function createRelationsResolver(
 			if (keyset) return serveIdKeyset(deps, keyset, signal)
 		}
 		try {
-			plan = planRelationsServe(document, params.operationName, params.variables ?? {}, rootName)
+			plan = planRelationsServe(document, params.operationName, params.variables ?? {}, rootName, !!deps.realIds)
 		} catch (error) {
 			if (error instanceof Unsupported) return decline(error.reason)
 			throw error
@@ -545,10 +572,25 @@ export function createRelationsResolver(
 				return decline("selection")
 		if (plan.backlink) return serveBacklinkPage(deps, gaiaIdsOf, plan, plan.backlink, types, signal)
 		const geoFrom = conformingId("entity", plan.fromEntityId as string)
-		const rows = await askGeoDb(deps, geoFrom, plan.spaceId, plan.needsNames ? {names: true} : {})
+		const wantsId = plan.fields.some((f) => "name" in f && f.name === "id")
+		let rows: GeoCardRow[]
+		if (wantsId) {
+			// Rows carry their statement id; a statement with several claims is several rows, so keep one each.
+			const readRelationClaims = deps.geoDb.readRelationClaims?.bind(deps.geoDb)
+			if (!readRelationClaims || !deps.geoDb.readRelationIds) return decline("not_enabled")
+			const geoSpaceId = await deps.geoSpaceOf(plan.spaceId)
+			if (!geoSpaceId) return decline("unmapped_space")
+			const read = await readRelationClaims({geoSpaceId, entityId: geoFrom})
+			const seen = new Set<string>()
+			rows = read.filter((row) => {
+				if (!row.statement || seen.has(row.statement)) return false
+				seen.add(row.statement)
+				return true
+			})
+		} else rows = await askGeoDb(deps, geoFrom, plan.spaceId, plan.needsNames ? {names: true} : {})
 		if (signal.aborted) return decline("timeout")
 		if (rows.length === 0) return decline("empty")
-		const edges = rows.filter((row) => types.has(row.prop) && REFERENCE.test(row.raw))
+		let edges = rows.filter((row) => types.has(row.prop) && REFERENCE.test(row.raw))
 		// A page as long as `first` may have been cut short; only a page short of it is the whole slice.
 		if (edges.length >= plan.first) return decline("truncated")
 		const gaia = await gaiaIdsOf([geoFrom, ...edges.flatMap((r) => [r.prop, r.raw])])
@@ -562,6 +604,23 @@ export function createRelationsResolver(
 			if (names.length !== 1) return decline("selection")
 			fromName = names[0]?.raw ?? null
 		}
+		// The real Postgres id of each relation (never guessed: one with no entry declines the whole page), and PostGraphile's
+		// order, the id's, which the card's own order is not.
+		const realIdOf = new Map<GeoCardRow, string>()
+		if (wantsId) {
+			const real =
+				(await deps.geoDb.readRelationIds?.({statementIds: edges.map((r) => r.statement ?? "")})) ?? new Map()
+			if (signal.aborted) return decline("timeout")
+			for (const row of edges) {
+				const id = real.get(row.statement ?? "")
+				if (!id || !REFERENCE.test(id)) return decline("relation_id_unmapped")
+				realIdOf.set(row, id)
+			}
+			edges = [...edges].sort((a, b) => {
+				const [x, y] = [realIdOf.get(a) as string, realIdOf.get(b) as string]
+				return x < y ? -1 : x > y ? 1 : 0
+			})
+		}
 		const items: Record<string, unknown>[] = []
 		for (const row of edges) {
 			const typeId = gaia.get(row.prop)
@@ -569,7 +628,13 @@ export function createRelationsResolver(
 			if (!typeId || !toEntityId) return decline("legacy_id")
 			// A target with no name here prints `-`: outside the Space or nameless, and Postgres may still hold one.
 			if (plan.needsNames && row.targetName == null) return decline("selection")
-			const values = {typeId, toEntityId, fromEntityId: plan.fromEntityId, spaceId: plan.spaceId}
+			const values = {
+				typeId,
+				toEntityId,
+				fromEntityId: plan.fromEntityId,
+				spaceId: plan.spaceId,
+				id: realIdOf.get(row) ?? "",
+			}
 			const entities = {
 				toEntity: {id: toEntityId, name: row.targetName},
 				fromEntity: {id: plan.fromEntityId, name: fromName},

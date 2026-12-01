@@ -91,8 +91,8 @@ describe("relations id keyset serve", () => {
 	it("declines when any statement has no real id", async () => {
 		const partial = new Map(real)
 		partial.delete(rows[2]?.statement as string)
-		expect(await run(q(null), make({real: partial}))).toEqual({ok: false, reason: "legacy_id"})
-		expect(await run(q(null), make({real: null}))).toEqual({ok: false, reason: "legacy_id"})
+		expect(await run(q(null), make({real: partial}))).toEqual({ok: false, reason: "relation_id_unmapped"})
+		expect(await run(q(null), make({real: null}))).toEqual({ok: false, reason: "relation_id_unmapped"})
 	})
 
 	it("declines a set over the bound", async () => {
