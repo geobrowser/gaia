@@ -52,9 +52,7 @@ export type EntitiesOrderedByPropertyServeDeps = Pick<CardDeps, "geoDb" | "geoSp
 
 type Key = NonNullable<ReturnType<typeof keyOfRow>>
 
-type Plan = {
-	key: string
-	fields: {key: string; name: "id" | "__typename"}[]
+export type OrderedPlan = {
 	propertyId: string
 	spaceId: string
 	typeId: string
@@ -62,6 +60,11 @@ type Plan = {
 	direction: "asc" | "desc"
 	first: number
 	offset: number
+}
+
+type Plan = OrderedPlan & {
+	key: string
+	fields: {key: string; name: "id" | "__typename"}[]
 }
 
 const decline = (reason: string): ResolveResult => ({ok: false, reason})
@@ -93,26 +96,12 @@ function whole(value: unknown, min: number): number {
 	return value
 }
 
-/** Plans the one supported shape, or throws `Unsupported` with the reason. */
-export function planEntitiesOrderedByPropertyServe(
-	document: Parameters<typeof parseOperation>[0],
-	operationName: string | null,
-	variables: Record<string, unknown>,
-): Plan {
-	const parsed = parseOperation(document, operationName, variables)
-	const operation = document.definitions.find(
-		(d): d is OperationDefinitionNode =>
-			d.kind === Kind.OPERATION_DEFINITION && (operationName ? d.name?.value === operationName : true),
-	)
-	// A root `__typename` beside the field is dropped by parseOperation; it would be missing from the answer.
-	if (!operation || operation.selectionSet.selections.length !== 1) throw new Unsupported("not_single_root")
-	const [root] = parsed.roots
-	if (parsed.roots.length !== 1 || !root || root.name.value !== ORDERED_ROOT) throw new Unsupported("not_single_root")
-	const args = argsOf(root, parsed.variables)
+/** The ordering arguments both property-ordered roots share, planned for the one exact shape. `extra` names arguments the caller reads itself. */
+export function planOrderedArgs(args: Record<string, unknown>, extra: ReadonlySet<string> = new Set()): OrderedPlan {
 	for (const [name, value] of Object.entries(args)) {
 		if (!given(value)) continue
 		if (FILTER_ARGS.has(name)) throw new Unsupported("filter")
-		if (!ARGS.has(name)) throw new Unsupported("args")
+		if (!ARGS.has(name) && !extra.has(name)) throw new Unsupported("args")
 	}
 	if (!given(args.propertyId)) throw new Unsupported("args")
 	const propertyId = uuidArg(args.propertyId)
@@ -135,17 +124,7 @@ export function planEntitiesOrderedByPropertyServe(
 	if (given(args.includeWithoutValue) && args.includeWithoutValue !== false) throw new Unsupported("args")
 	const first = whole(args.first, 1)
 	const offset = given(args.offset) ? whole(args.offset, 0) : 0
-	if (!root.selectionSet) throw new Unsupported("selection")
-	const fields: Plan["fields"] = []
-	for (const field of fieldsOf(root.selectionSet, parsed.fragments)) {
-		const name = field.name.value
-		if ((name !== "id" && name !== "__typename") || !isPlainField(field)) throw new Unsupported("selection")
-		fields.push({key: responseKeyOf(field), name})
-	}
-	if (fields.length === 0) throw new Unsupported("selection")
 	return {
-		key: responseKeyOf(root),
-		fields,
 		propertyId,
 		spaceId: spaceIds[0] as string,
 		typeId: typeIds[0] as string,
@@ -154,6 +133,103 @@ export function planEntitiesOrderedByPropertyServe(
 		first,
 		offset,
 	}
+}
+
+/** Plans the one supported shape, or throws `Unsupported` with the reason. */
+export function planEntitiesOrderedByPropertyServe(
+	document: Parameters<typeof parseOperation>[0],
+	operationName: string | null,
+	variables: Record<string, unknown>,
+): Plan {
+	const parsed = parseOperation(document, operationName, variables)
+	const operation = document.definitions.find(
+		(d): d is OperationDefinitionNode =>
+			d.kind === Kind.OPERATION_DEFINITION && (operationName ? d.name?.value === operationName : true),
+	)
+	// A root `__typename` beside the field is dropped by parseOperation; it would be missing from the answer.
+	if (!operation || operation.selectionSet.selections.length !== 1) throw new Unsupported("not_single_root")
+	const [root] = parsed.roots
+	if (parsed.roots.length !== 1 || !root || root.name.value !== ORDERED_ROOT) throw new Unsupported("not_single_root")
+	const ordering = planOrderedArgs(argsOf(root, parsed.variables))
+	if (!root.selectionSet) throw new Unsupported("selection")
+	const fields: Plan["fields"] = []
+	for (const field of fieldsOf(root.selectionSet, parsed.fragments)) {
+		const name = field.name.value
+		if ((name !== "id" && name !== "__typename") || !isPlainField(field)) throw new Unsupported("selection")
+		fields.push({key: responseKeyOf(field), name})
+	}
+	if (fields.length === 0) throw new Unsupported("selection")
+	return {key: responseKeyOf(root), fields, ...ordering}
+}
+
+export type OrderedSet = {ok: true; scored: {gaiaId: string; key: Key}[]; seen: number} | {ok: false; reason: string}
+
+/**
+ * Reads the property-ordered set for `plan` from geo-db and orders it as `entities_ordered_by_property` does. `ask` is how
+ * many distinct entities the read may return: a read that returns `>= ask` declines `truncated` (the cut could hide ties),
+ * so a returned set is always the whole set, `seen` entities of which `scored` carry a value.
+ */
+export async function readOrderedSet(
+	deps: EntitiesOrderedByPropertyServeDeps,
+	plan: OrderedPlan,
+	signal: AbortSignal,
+	ask: number,
+): Promise<OrderedSet> {
+	const decline = (reason: string): OrderedSet => ({ok: false, reason})
+	const {gaiaIdsOf} = deps
+	const readEntitiesPage = deps.geoDb.readEntitiesPage?.bind(deps.geoDb)
+	if (!deps.orderPick || !readEntitiesPage) return decline("not_enabled")
+	if (!gaiaIdsOf) return decline("legacy_id")
+	if (ask > MAX_PAGE) return decline("truncated")
+	const geoSpaceId = await deps.geoSpaceOf(plan.spaceId)
+	if (signal.aborted) return decline("timeout")
+	if (!geoSpaceId) return decline("unmapped_space")
+	const field = conformingId("entity", plan.propertyId)
+	const pick = plan.direction === "asc" ? "least" : "greatest"
+	const rows = await readEntitiesPage({
+		geoSpaceIds: [geoSpaceId],
+		typeId: conformingId("entity", plan.typeId),
+		field,
+		direction: plan.direction,
+		pick,
+		first: ask,
+	})
+	if (signal.aborted) return decline("timeout")
+	const seen = new Set<string>()
+	const bestKey = new Map<string, Key>()
+	for (const row of rows) {
+		seen.add(row.entity)
+		if (row.prop !== field) continue
+		if (row.raw.trim().length === 0) continue
+		const key = keyOfRow(plan.dataType, row.raw)
+		if (!key) return decline("args")
+		const held = bestKey.get(row.entity)
+		if (!held) {
+			bestKey.set(row.entity, key)
+		} else {
+			const cmp = compareKeys(key, held)
+			if (cmp === null) return decline("args")
+			if (plan.direction === "asc" ? cmp < 0 : cmp > 0) bestKey.set(row.entity, key)
+		}
+	}
+	// Cut at the page window: tied or legacy entities past the cut are unseen, so the order is not PostGraphile's.
+	if (seen.size >= ask) return decline("truncated")
+	if (bestKey.size === 0) return {ok: true, scored: [], seen: seen.size}
+	const gaia = await gaiaIdsOf([...bestKey.keys()])
+	if (signal.aborted) return decline("timeout")
+	const scored: {gaiaId: string; key: Key}[] = []
+	for (const [geoId, key] of bestKey) {
+		const mapped = gaia.get(geoId)
+		if (!mapped) return decline("legacy_id")
+		scored.push({gaiaId: mapped, key})
+	}
+	// `entities_ordered_by_property`: ORDER BY sub.sort_value <dir>, e.id ASC.
+	scored.sort((a, b) => {
+		const cmp = compareKeys(a.key, b.key)
+		if (cmp !== null && cmp !== 0) return plan.direction === "asc" ? cmp : -cmp
+		return a.gaiaId < b.gaiaId ? -1 : a.gaiaId > b.gaiaId ? 1 : 0
+	})
+	return {ok: true, scored, seen: seen.size}
 }
 
 export function createEntitiesOrderedByPropertyResolver(deps: EntitiesOrderedByPropertyServeDeps): FieldResolver {
@@ -165,60 +241,9 @@ export function createEntitiesOrderedByPropertyResolver(deps: EntitiesOrderedByP
 			if (error instanceof Unsupported) return decline(error.reason)
 			throw error
 		}
-		const {gaiaIdsOf} = deps
-		const readEntitiesPage = deps.geoDb.readEntitiesPage?.bind(deps.geoDb)
-		if (!deps.orderPick || !readEntitiesPage) return decline("not_enabled")
-		if (!gaiaIdsOf) return decline("legacy_id")
-		const ask = plan.offset + plan.first
-		if (ask > MAX_PAGE) return decline("truncated")
-		const geoSpaceId = await deps.geoSpaceOf(plan.spaceId)
-		if (signal.aborted) return decline("timeout")
-		if (!geoSpaceId) return decline("unmapped_space")
-		const field = conformingId("entity", plan.propertyId)
-		const pick = plan.direction === "asc" ? "least" : "greatest"
-		const rows = await readEntitiesPage({
-			geoSpaceIds: [geoSpaceId],
-			typeId: conformingId("entity", plan.typeId),
-			field,
-			direction: plan.direction,
-			pick,
-			first: ask,
-		})
-		if (signal.aborted) return decline("timeout")
-		const seen = new Set<string>()
-		const bestKey = new Map<string, Key>()
-		for (const row of rows) {
-			seen.add(row.entity)
-			if (row.prop !== field) continue
-			if (row.raw.trim().length === 0) continue
-			const key = keyOfRow(plan.dataType, row.raw)
-			if (!key) return decline("args")
-			const held = bestKey.get(row.entity)
-			if (!held) {
-				bestKey.set(row.entity, key)
-			} else {
-				const cmp = compareKeys(key, held)
-				if (cmp === null) return decline("args")
-				if (plan.direction === "asc" ? cmp < 0 : cmp > 0) bestKey.set(row.entity, key)
-			}
-		}
-		// Cut at the page window: tied or legacy entities past the cut are unseen, so the order is not PostGraphile's.
-		if (seen.size >= ask) return decline("truncated")
-		if (bestKey.size === 0) return {ok: true, data: {[plan.key]: []}}
-		const gaia = await gaiaIdsOf([...bestKey.keys()])
-		if (signal.aborted) return decline("timeout")
-		const scored: {gaiaId: string; key: Key}[] = []
-		for (const [geoId, key] of bestKey) {
-			const mapped = gaia.get(geoId)
-			if (!mapped) return decline("legacy_id")
-			scored.push({gaiaId: mapped, key})
-		}
-		// `entities_ordered_by_property`: ORDER BY sub.sort_value <dir>, e.id ASC.
-		scored.sort((a, b) => {
-			const cmp = compareKeys(a.key, b.key)
-			if (cmp !== null && cmp !== 0) return plan.direction === "asc" ? cmp : -cmp
-			return a.gaiaId < b.gaiaId ? -1 : a.gaiaId > b.gaiaId ? 1 : 0
-		})
+		const read = await readOrderedSet(deps, plan, signal, plan.offset + plan.first)
+		if (!read.ok) return read
+		const {scored} = read
 		const page = scored.slice(plan.offset, plan.offset + plan.first)
 		return {
 			ok: true,

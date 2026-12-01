@@ -20,6 +20,7 @@ import {
 	ENTITIES_ORDERED_CONNECTION_FIELD,
 	ENTITIES_ORDERED_FIELD,
 } from "./src/gateway/entitiesConnectionShadow"
+import {createEntitiesOrderedByPropertyConnectionResolver} from "./src/gateway/entitiesOrderedByPropertyConnectionServe"
 import {createEntitiesOrderedByPropertyResolver} from "./src/gateway/entitiesOrderedByPropertyServe"
 import {createEntitiesResolver} from "./src/gateway/entitiesServe"
 import {createEntityResolver} from "./src/gateway/entityServe"
@@ -346,6 +347,9 @@ const gatewayServeEntities = gatewayConfig.mode === "on" && fieldModeOf(gatewayC
 // `entitiesOrderedByProperty=on` has its own resolver (gateway/entitiesOrderedByPropertyServe.ts): a single-Space, single-Type, exact-order page selecting only id, else PostGraphile.
 const gatewayServeEntitiesOrderedByProperty =
 	gatewayConfig.mode === "on" && fieldModeOf(gatewayConfig, ENTITIES_ORDERED_FIELD) === "on"
+// `entitiesOrderedByPropertyConnection=on` serves the same ordered set as a connection (gateway/entitiesOrderedByPropertyConnectionServe.ts), else PostGraphile.
+const gatewayServeEntitiesOrderedByPropertyConnection =
+	gatewayConfig.mode === "on" && fieldModeOf(gatewayConfig, ENTITIES_ORDERED_CONNECTION_FIELD) === "on"
 // `entitiesConnection=on` serves the same type-scan page under `nodes { id }` (gateway/entitiesConnectionServe.ts), else PostGraphile.
 const gatewayServeEntitiesConnection =
 	gatewayConfig.mode === "on" && fieldModeOf(gatewayConfig, ENTITIES_CONNECTION_FIELD) === "on"
@@ -399,6 +403,7 @@ const sharedGeoDb =
 	gatewayServeEntity ||
 	gatewayServeEntities ||
 	gatewayServeEntitiesOrderedByProperty ||
+	gatewayServeEntitiesOrderedByPropertyConnection ||
 	gatewayServeEntitiesConnection ||
 	gatewayServeRelation ||
 	gatewayServeRelations ||
@@ -894,6 +899,16 @@ if (sharedGeoDb) {
 		if (gatewayServeEntitiesOrderedByProperty)
 			gatewayResolvers.set(ENTITIES_ORDERED_FIELD, entitiesOrderedByPropertyResolver)
 		else runtimeGatewayResolvers.set(ENTITIES_ORDERED_FIELD, entitiesOrderedByPropertyResolver)
+	}
+	if (gatewayServeEntitiesOrderedByPropertyConnection || wireForRuntime) {
+		const entitiesOrderedByPropertyConnectionResolver = createEntitiesOrderedByPropertyConnectionResolver({
+			...sharedGeoDb,
+			gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+			orderPick: geoDbCardConfig.orderPick === true,
+		})
+		if (gatewayServeEntitiesOrderedByPropertyConnection)
+			gatewayResolvers.set(ENTITIES_ORDERED_CONNECTION_FIELD, entitiesOrderedByPropertyConnectionResolver)
+		else runtimeGatewayResolvers.set(ENTITIES_ORDERED_CONNECTION_FIELD, entitiesOrderedByPropertyConnectionResolver)
 	}
 	if (gatewayServeEntitiesConnection || wireForRuntime) {
 		const entitiesConnectionResolver = createEntitiesConnectionResolver({
