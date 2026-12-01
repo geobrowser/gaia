@@ -465,3 +465,26 @@ describe("relationsConnection shadow @include/@skip directives", () => {
 		})
 	})
 })
+
+describe("entitiesConnection with a filtered relationsList { spaceId } (ClaimRecordClaims shape)", () => {
+	const query = `query ClaimRecordClaims($matchingFilter: RelationFilter) {
+		entitiesConnection(first: 10) {
+			nodes { id name spaceIds matchingRelations: relationsList(first: 1000, filter: $matchingFilter) { spaceId } }
+		}
+	}`
+	it("plans, counted membership_only and filter_completeness", () => {
+		const planned = analyzeLightEntitiesConnection(
+			parse(query),
+			"ClaimRecordClaims",
+			{matchingFilter: {spaceId: {is: SPACE_A}}},
+			{
+				entitiesBatch: true,
+			},
+		)
+		expect(planned).toMatchObject({ok: true})
+		if (planned.ok) {
+			const plan = planned.plan.plans[0]
+			expect(plan?.uncompared).toEqual(expect.arrayContaining(["membership_only", "filter_completeness"]))
+		}
+	})
+})

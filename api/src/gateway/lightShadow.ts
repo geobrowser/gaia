@@ -114,6 +114,12 @@ type LightList = {
 	 */
 	projection?: boolean
 	/**
+	 * A FILTERED relations list that selects `spaceId` and no edge (`relationsList(filter: $f) { spaceId }`): the
+	 * filter narrows the rows, so its Spaces are a SUBSET of the Spaces geo-db holds the entity's relations in
+	 * (`membership_only`, `filter_completeness`). A Space geo-db does not hold is a mismatch; geo-db holding more is not.
+	 */
+	filteredProjection?: boolean
+	/**
 	 * A relations list filtered by `typeId` (`is` or `in`) that selects no type: the filter's Types, one of which each
 	 * row has. Its rows are checked as "held under one of these Types" (`typeless`), not as exact statements. When the
 	 * rows select the target id and its `valuesList`, `target` holds those values to geo-db's card of the target.
@@ -559,10 +565,23 @@ function planLightList(
 		// answer says neither which Space a row is in nor which statement it is, and the names come from any Space, so
 		// no row can be held to a statement. The list is counted uncompared; the rest of the entity is compared.
 		const namesOnly = !rows.columns.spaceId && (rows.names.type !== undefined || rows.names.toEntity !== undefined)
-		if (!(options.projections && unfiltered && !connection && !has("typeId") && !has("toEntityId")))
-			refuse("selection")
+		if (!(options.projections && !connection && !has("typeId") && !has("toEntityId"))) refuse("selection")
 		if (!rows.columns.spaceId && !namesOnly) refuse("selection")
+		// A filtered list of names only says nothing a Space check could hold it to.
+		if (!unfiltered && namesOnly) refuse("selection")
 		uncompared.add(namesOnly ? "relation_names" : "membership_only")
+		if (!unfiltered) {
+			uncompared.add("filter_completeness")
+			return {
+				kind,
+				key: responseKeyOf(field),
+				nodesKey: null,
+				rows: {key: responseKeyOf(field), first, ...rows, nodesKey: null, hasNext: null},
+				spaceKey: rows.columns.spaceId ?? null,
+				projection: true,
+				filteredProjection: true,
+			}
+		}
 		return {
 			kind,
 			key: responseKeyOf(field),
@@ -1317,6 +1336,10 @@ type LightCard = {
 	projectionCut: boolean
 	/** The answer holds an unfiltered `allRelationsList { spaceId }` projection (possibly empty). */
 	hasProjection: boolean
+	/** The row spaces of the FILTERED `relationsList(filter) { spaceId }` projections (a subset of geo-db's). */
+	filteredSpaces: (string | null)[]
+	/** The answer holds a filtered projection (possibly empty). */
+	hasFilteredProjection: boolean
 	/** The property_info objects of the values rows, when a list selected any (`GEODB_PROPERTY_INFO_SHADOW`). */
 	propertyInfo?: PropertyInfos
 	/** Rows of a `typeId`-filtered relations list that selects no type: the Types the filter allowed, the target, the row space. */
@@ -1385,6 +1408,8 @@ export function lightCardFromEntity(entity: unknown, plan: LightPlan): LightCard
 	const projectionSpaces: (string | null)[] = []
 	let projectionCut = false
 	let hasProjection = false
+	const filteredSpaces: (string | null)[] = []
+	let hasFilteredProjection = false
 	const propertyInfo: PropertyInfos = {items: [], incomplete: false}
 	let planned = false
 	const typeless: LightCard["typeless"] = []
@@ -1395,6 +1420,14 @@ export function lightCardFromEntity(entity: unknown, plan: LightPlan): LightCard
 	const reverse: LightCard["reverse"] = []
 	const nested: NonNullable<NonNullable<PostgresCard>["nested"]> = {}
 	for (const list of plan.lists) {
+		if (list.projection && list.filteredProjection) {
+			hasFilteredProjection = true
+			const nodes = object[list.key]
+			// A cut filtered list is still a subset, so its rows are checked as they stand.
+			if (Array.isArray(nodes))
+				for (const raw of nodes) filteredSpaces.push(spaceOf(asRecord(raw) ?? {}, list.spaceKey))
+			continue
+		}
 		if (list.projection) {
 			hasProjection = true
 			const nodes = object[list.key]
@@ -1554,6 +1587,8 @@ export function lightCardFromEntity(entity: unknown, plan: LightPlan): LightCard
 		projectionSpaces,
 		projectionCut,
 		hasProjection,
+		filteredSpaces,
+		hasFilteredProjection,
 		...(planned ? {propertyInfo} : {}),
 		typeless,
 		typeOnly,
@@ -1941,6 +1976,21 @@ export async function checkLight(
 			label,
 		)
 		if (membership.read) settles.push("membership_only")
+	}
+	if (deps.relationsMembership === true && light.hasFilteredProjection) {
+		const subset = await checkRelationsMembership(
+			deps,
+			entityId,
+			{spaces: light.filteredSpaces, cut: false, subset: true},
+			read.scope.populated,
+			every,
+			async (space) => (every ? ((await deps.geoSpaceOf(space)) ?? null) : space),
+			label,
+		)
+		if (subset.read) {
+			settles.push("membership_only", "filter_completeness")
+			if (!membership.read || subset.mismatch) membership = subset
+		}
 	}
 	const badRelations = membership.read && membership.mismatch
 	const badInfo = propertyInfoMismatches !== undefined
