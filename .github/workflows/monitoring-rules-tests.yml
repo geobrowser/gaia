@@ -6,6 +6,8 @@ name: monitoring rule tests
 # No `branches:` filter on pull_request, so a PR stacked on another PR branch is tested too.
 
 on:
+  # deploy-monitoring-rules.yml calls this before applying anything.
+  workflow_call:
   push:
     branches: [main]
     paths:

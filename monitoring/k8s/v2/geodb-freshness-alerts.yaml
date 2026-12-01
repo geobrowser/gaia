@@ -1,6 +1,6 @@
 # How far geo-db is behind the source of truth, in time (plan 22 section 5 risk 3: a stalled writer
-# must not go unseen before a read cutover). NOT applied to the cluster: applying it is a separate,
-# manual step (kubectl apply -f monitoring/k8s/v2/geodb-freshness-alerts.yaml).
+# must not go unseen before a read cutover). Applied by
+# .github/workflows/deploy-monitoring-rules.yml on merge to main (it was left to a manual kubectl apply that never happened).
 #
 # Source series, both from the geodb-feeder Deployment (job "geodb-feeder"):
 #   geodb_feeder_consumer_lag                       messages on the edits topic not yet applied, per partition

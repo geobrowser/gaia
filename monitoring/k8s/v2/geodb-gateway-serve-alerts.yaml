@@ -9,13 +9,17 @@
 #   GatewayServeFallbackHigh       failure-class fallbacks over 10% of at least 20 operations in 15m, per field
 #   GatewayServeLatencyHigh        served p99 over the 250 ms serve timeout, at least 20 served in 15m, per field
 #   GatewayReadSourceAutoReverted  runtime read-source switch latched a field back to Postgres (gaia_api_gateway_read_source_reverted == 1)
-#   GatewayShadowFailing           shadow reads of a field failed or mismatched over 500 in 30m, sustained 30m
+#   GatewayShadowFailing           more than 10% of a field's compared shadow reads failed or mismatched over 1h, at least 30 compared, sustained 30m
 #
 # GatewayShadowFailing reads gaia_api_gateway_shadow_total{field,result}, the shadow path, not the served one.
-# It counts result failed and mismatch only: refused_busy (the typeahead share was taken, load not a fault) and
-# unsupported_selection (a shape geo-db declines by design) are excluded by the matcher. 500 is just above the
-# 24 h p95 of the worst field (entity, 492 failed per 30m on 11-25) and under its peak (941); search and
-# searchConnection sit near 260 failed per 30m, so a steady search failure does not page, a storm does.
+# It is a ratio: failed + mismatch over match + mismatch + failed in the last hour, per field. refused_busy (the
+# typeahead share was taken, load not a fault) and unsupported_selection (a shape geo-db declines by design) are
+# not compared and appear in neither side. The floor of 30 compared reads an hour keeps a quiet field from paging on
+# a handful of samples. It replaces an absolute 500 in 30m, which only entity (about 1.1k shadow reads per 30m at the
+# 5% sample) could ever reach: every other field has fewer than 500 shadow reads in 30m in total, so it could not
+# fire even at 100% failure. Shadow stops once a field is on, so this is a pre-flip and shadow-fields rule.
+# Back-test over 48 h on 12-01: 10% fires for entitiesConnection only (its real mismatch rate is 5 to 25%); 5% also
+# fires for relationsConnection.
 #
 # Failure-class reasons are geo-db failing a query it could have answered: timeout, overloaded,
 # client_failed, bad_request, error, and id_map (the reverse id map could not be read). The other
@@ -27,7 +31,7 @@
 #
 # Tests: monitoring/k8s/v2/tests/run.sh.
 #
-#   kubectl apply -f monitoring/k8s/v2/geodb-gateway-serve-alerts.yaml
+# Applied by .github/workflows/deploy-monitoring-rules.yml on merge to main.
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -97,18 +101,23 @@ spec:
 
         - alert: GatewayShadowFailing
           expr: |
-            sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"failed|mismatch"}[30m])) > 500
+            sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"failed|mismatch"}[1h]))
+              / sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[1h]))
+              > 0.1
+            and
+            sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[1h])) >= 30
           for: 30m
           labels:
             severity: warning
             service: api
             namespace: gaia
           annotations:
-            summary: Gateway shadow reads of {{ $labels.field }} are failing or mismatching (over 500 in 30m)
+            summary: More than 10% of compared {{ $labels.field }} shadow reads failed or mismatched (1h, at least 30 compared)
             description: >-
-              geo-db shadow reads for the field returned failed or mismatch results above 500 in 30m, sustained
-              for 30m. refused_busy (the typeahead share taken) and unsupported_selection (a shape geo-db
-              declines) are not counted. Break it down with
-              sum by (result) (increase(gaia_api_gateway_shadow_total{field="{{ $labels.field }}"}[30m])) and
-              sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="{{ $labels.field }}"}[30m])).
+              geo-db shadow reads for the field failed or differed from Postgres in more than 10% of the
+              comparisons made in the last hour, sustained for 30m, with at least 30 compared. refused_busy
+              (the typeahead share taken) and unsupported_selection (a shape geo-db declines) are not
+              compared. Break it down with
+              sum by (result) (increase(gaia_api_gateway_shadow_total{field="{{ $labels.field }}"}[1h])) and
+              sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="{{ $labels.field }}"}[1h])).
               RUNBOOK section 7.
