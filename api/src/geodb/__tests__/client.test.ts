@@ -5,6 +5,7 @@ import {join} from "node:path"
 import {describe, expect, it} from "vitest"
 import {
 	cardDocument,
+	cardsDocument,
 	createPipeGeoDbClient,
 	createSpaceMap,
 	entitiesPageDocument,
@@ -575,6 +576,20 @@ lines(() => {})
 		)
 	})
 
+	it("asks for datatypes only on request, last among the card arguments", () => {
+		expect(cardDocument(ENTITY, {datatypes: true})).toBe(
+			`.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${ENTITY}", .datatypes = true } } } }`,
+		)
+		expect(cardDocument(ENTITY, {names: true, claims: true, relations: true, datatypes: true})).toContain(
+			", .names = true, .relations = true, .claims = true, .datatypes = true } } } }",
+		)
+		expect(cardDocument(ENTITY, {datatypes: false})).toBe(cardDocument(ENTITY))
+		expect(cardsDocument([ENTITY], {datatypes: true, property: PROP})).toContain(
+			`.ids = .{ "${ENTITY}" }, .property = "${PROP}", .datatypes = true }`,
+		)
+		expect(cardsDocument([ENTITY], {datatypes: false})).toBe(cardsDocument([ENTITY]))
+	})
+
 	it("sends `.names = true` and parses the names cells only when the read asks for names", async () => {
 		const {client} = fakePipe(`
 process.stdout.write("ready\\n")
@@ -589,6 +604,28 @@ lines((line) => {
 		expect(await client.readCard({geoSpaceId: SPACE, entityId: ENTITY, names: true})).toEqual([
 			{prop: PROP, raw: "v", propName: "Prop", targetName: null},
 		])
+	})
+})
+
+describe("createPipeGeoDbClient, datatypes", () => {
+	it("sends `.datatypes = true` and parses the datatype cell of a single card and of a batch", async () => {
+		const {client} = fakePipe(`
+process.stdout.write("ready\\n")
+lines((line) => {
+	const [, doc] = line.split("\\t")
+	const entity = /(?:id = |ids = \\.\\{ )"([0-9a-f]{32})"/.exec(doc)[1]
+	const datatypes = doc.includes(".datatypes = true")
+	frame("+", ["${PROP}", "v", "stmt", entity, ...(datatypes ? ["text"] : []), "1"].join("\\t") + "\\n")
+})
+`)
+		expect(await client.readCard({geoSpaceId: SPACE, entityId: ENTITY})).toEqual([{prop: PROP, raw: "v"}])
+		expect(await client.readCard({geoSpaceId: SPACE, entityId: ENTITY, datatypes: true})).toEqual([
+			{prop: PROP, raw: "v", datatype: "text"},
+		])
+		expect(await client.readCards?.({geoSpaceIds: [SPACE], entityIds: [ENTITY], datatypes: true})).toEqual([
+			{prop: PROP, raw: "v", entity: ENTITY, datatype: "text"},
+		])
+		client.close()
 	})
 })
 

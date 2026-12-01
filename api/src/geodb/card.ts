@@ -162,6 +162,11 @@ export type GeoCardRow = {
 	propName?: string | null
 	/** The value's target's display name (a reference value only); null for `-`; absent as `propName`. */
 	targetName?: string | null
+	/**
+	 * The value's datatype tag (`text integer decimal boolean point reference instant date bytes content embedding
+	 * extension`, or `none` for a cell holding no value); present only when the read asked `.args.datatypes = true`.
+	 */
+	datatype?: string
 	/** The geo-db Space holding the statement; present only on a multi-Space read (`spaces: true`). */
 	space?: string
 	/** The entity owning the row; present only on a batch read of several entities' cards (`readCards`). */
@@ -180,6 +185,8 @@ export type CardOutputOptions = {
 	names?: boolean
 	/** The read asked `.args.claims = true`: two claim columns come before the names. */
 	claims?: boolean
+	/** The read asked `.args.datatypes = true`: one more text cell follows the names (or the claims), before the weight. */
+	datatypes?: boolean
 	/** Also keep each row's statement and claim (`GeoCardRow.statement` / `claim`); needs `claims`. */
 	claimCells?: boolean
 	/** The read named several Spaces: the statement cell is `<space>:<statement>`, and each row carries its `space`. */
@@ -195,7 +202,7 @@ const nameCell = (cell: string): string | null => (cell === "-" ? null : unescap
 /**
  * geodb-client `query` output for an entity card: one row a line, cells tab-separated, columns
  * (property, value, statement id, entity), then with `claims` the claim property and value, then with
- * `names` the property's name and the target's name, and last the weight the client appends. Keeps only
+ * `names` the property's name and the target's name, with `datatypes` the value's datatype tag, and last the weight the client appends. Keeps only
  * the rows of the entity asked for (a card query also returns the entities its backlinks name).
  *
  * Without options the answer is `{prop, raw}` rows exactly as before. A row too short to hold the names
@@ -237,6 +244,10 @@ export function rowsFromGeoDbOutput(
 				row.propName = nameCell(cells[nameAt] ?? "-")
 				row.targetName = nameCell(cells[nameAt + 1] ?? "-")
 			}
+			// The datatype cell is the last before the weight; a row too short to hold it leaves it absent.
+			const datatypeAt = nameAt + (options.names ? 2 : 0)
+			if (options.datatypes && cells.length >= datatypeAt + 2 && cells[datatypeAt])
+				row.datatype = cells[datatypeAt]
 			return row
 		})
 }

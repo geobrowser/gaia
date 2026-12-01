@@ -79,6 +79,31 @@ describe("rowsFromGeoDbOutput", () => {
 	})
 })
 
+describe("rowsFromGeoDbOutput with datatypes", () => {
+	it("reads the datatype cell last, after the claims and the names, before the weight", () => {
+		const out = `${PROP}\tv\ts1\t${ENTITY}\t-\t-\tProp\t-\treference\t1\n`
+		expect(rowsFromGeoDbOutput(out, ENTITY, {names: true, claims: true, datatypes: true})).toEqual([
+			{prop: PROP, raw: "v", propName: "Prop", targetName: null, datatype: "reference"},
+		])
+		expect(rowsFromGeoDbOutput(`${PROP}\tv\ts1\t${ENTITY}\ttext\t1\n`, ENTITY, {datatypes: true})).toEqual([
+			{prop: PROP, raw: "v", datatype: "text"},
+		])
+		expect(
+			rowsFromGeoDbOutput(`${PROP}\tv\ts1\t${ENTITY}\tA\t-\tinteger\t1\n`, ENTITY, {
+				names: true,
+				datatypes: true,
+			})[0]?.datatype,
+		).toBe("integer")
+	})
+
+	it("leaves the datatype absent on a row too short to hold it, or when not asked", () => {
+		expect(
+			rowsFromGeoDbOutput(`${PROP}\tv\ts1\t${ENTITY}\t1\n`, ENTITY, {datatypes: true})[0]?.datatype,
+		).toBeUndefined()
+		expect(rowsFromGeoDbOutput(`${PROP}\tv\ts1\t${ENTITY}\ttext\t1\n`, ENTITY)[0]).toEqual({prop: PROP, raw: "v"})
+	})
+})
+
 describe("rowsFromGeoDbOutput with names", () => {
 	const OTHER = "ffffffffffffffffffffffffffffffff"
 	// Columns: property, value, statement, entity; [claim property, claim value]; property name, target name; weight.

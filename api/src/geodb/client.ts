@@ -65,7 +65,14 @@ export const MAX_CARD_IDS = 32
 /** Rows of one entity's card as geo-db answered them, in geo-db's id space. */
 export type GeoDbCardClient = {
 	/** `names` also asks for the display names of each row's property and target (rows then carry them). */
-	readCard(args: {geoSpaceId: string; entityId: string; names?: boolean; timeoutMs?: number}): Promise<GeoCardRow[]>
+	readCard(args: {
+		geoSpaceId: string
+		entityId: string
+		names?: boolean
+		/** `datatypes` also asks for each row's value datatype (`.args.datatypes = true`, geo-db 5f5ebe4736; an older serve refuses it). */
+		datatypes?: boolean
+		timeoutMs?: number
+	}): Promise<GeoCardRow[]>
 	/**
 	 * One Space's card as the Space stood at its version `seq` (`pipe` line `<space>@<seq>\t<geoql>`, geo-db 'at-version'
 	 * reads): the same rows `readCard` gives, read at that version in place of the head. `seq` is a version_seq from the
@@ -123,6 +130,8 @@ export type GeoDbCardClient = {
 		geoSpaceIds: GeoSpaceScope
 		entityIds: string[]
 		names?: boolean
+		/** Each row also carries its value's datatype (`.args.datatypes = true`, geo-db 5f5ebe4736; an older serve refuses it). */
+		datatypes?: boolean
 		/**
 		 * Read this property's statements alone (`.args.property`, geo-db ISS-590-263), so the store reads no other
 		 * property's detached value. A caller that inspects one property must pass it.
@@ -419,7 +428,7 @@ export function isHoldersUnknownArgument(error: unknown): boolean {
 /** The geoql document for one entity's card. Ids are 32 hex digits, so nothing needs escaping. */
 export function cardDocument(
 	entityId: string,
-	options: {names?: boolean; backlinks?: number; relations?: boolean; claims?: boolean} = {},
+	options: {names?: boolean; backlinks?: number; relations?: boolean; claims?: boolean; datatypes?: boolean} = {},
 ): string {
 	const names = options.names ? ", .names = true" : ""
 	// `.claims = true` adds the claim columns (docs/api/10 section 5.5); read with `.relations = true`.
@@ -427,7 +436,9 @@ export function cardDocument(
 	const backlinks = options.backlinks ? `, .backlinks = ${options.backlinks}` : ""
 	// `.relations = true` reads the reference statements alone (geo-db ISS-590-263); beside `backlinks` it is refused.
 	const relations = options.relations ? ", .relations = true" : ""
-	return `.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${entityId}"${names}${backlinks}${relations}${claims} } } } }`
+	// `.datatypes = true` adds one last text cell per row, the value's datatype tag (geo-db 5f5ebe4736).
+	const datatypes = options.datatypes ? ", .datatypes = true" : ""
+	return `.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${entityId}"${names}${backlinks}${relations}${claims}${datatypes} } } } }`
 }
 
 /** The geoql document for the Spaces holding one entity (`.args.holders = true`). Ids are 32 hex digits, so nothing needs escaping. */
@@ -436,11 +447,15 @@ export function holdersDocument(entityId: string): string {
 }
 
 /** The geoql document for the cards of 1..32 entities (`.args.ids`). Ids are 32 hex digits, so nothing needs escaping. */
-export function cardsDocument(entityIds: string[], options: {names?: boolean; property?: string} = {}): string {
+export function cardsDocument(
+	entityIds: string[],
+	options: {names?: boolean; property?: string; datatypes?: boolean} = {},
+): string {
 	const names = options.names ? ", .names = true" : ""
 	const property = options.property ? `, .property = "${options.property}"` : ""
 	const ids = entityIds.map((id) => `"${id}"`).join(", ")
-	return `.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .ids = .{ ${ids} }${names}${property} } } } }`
+	const datatypes = options.datatypes ? ", .datatypes = true" : ""
+	return `.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .ids = .{ ${ids} }${names}${property}${datatypes} } } } }`
 }
 
 /** The geoql document for the batched Spaces read of 1..32 entities: `holders_of`, or `relation_spaces` with its optional filters. */
@@ -684,6 +699,8 @@ type Request = {
 	legacy?: boolean
 	/** The read asked `.args.claims = true`: two claim columns follow the row's four. */
 	claims?: boolean
+	/** The read asked `.args.datatypes = true`: the row's last cell before the weight is the value's datatype. */
+	datatypes?: boolean
 	/** A type scan: the answer is entity ids, one a line. */
 	ids?: boolean
 	/** A grouped relations read: the answer is one row a target, the target and its count. */
@@ -943,6 +960,7 @@ export function createPipeGeoDbClient(
 													: request.cards
 														? rowsFromGeoDbOutput(payload, null, {
 																names: request.names,
+																datatypes: request.datatypes,
 																spaces: request.spaces && !request.legacy,
 															})
 														: request.backlinks
@@ -951,6 +969,7 @@ export function createPipeGeoDbClient(
 																})
 															: rowsFromGeoDbOutput(payload, request.entityId, {
 																	names: request.names,
+																	datatypes: request.datatypes,
 																	spaces: request.spaces,
 																	claims: request.claims,
 																	claimCells: request.claims,
@@ -1042,6 +1061,7 @@ export function createPipeGeoDbClient(
 		versionOfEdit = false,
 		claims = false,
 		groups = false,
+		datatypes = false,
 		memberships?: string[],
 	): Promise<GeoCardRow[]> {
 		if (now() < backoffUntil) {
@@ -1065,6 +1085,7 @@ export function createPipeGeoDbClient(
 				...(versionOfEdit ? {versionOfEdit} : {}),
 				...(claims ? {claims} : {}),
 				...(groups ? {groups} : {}),
+				...(datatypes ? {datatypes} : {}),
 				...(memberships ? {memberships} : {}),
 				...(timeoutMs ? {timeoutMs} : {}),
 				resolve,
@@ -1112,6 +1133,7 @@ export function createPipeGeoDbClient(
 					false,
 					false,
 					timeoutMs,
+					false,
 					false,
 					false,
 					false,
@@ -1182,12 +1204,12 @@ export function createPipeGeoDbClient(
 	warmTimer.unref()
 
 	return {
-		readCard({geoSpaceId, entityId, names = false, timeoutMs}) {
+		readCard({geoSpaceId, entityId, names = false, datatypes = false, timeoutMs}) {
 			if (!HEX32.test(geoSpaceId) || !HEX32.test(entityId)) {
 				return Promise.reject(new GeoDbError("bad_request", "ids must be 32 hex digits"))
 			}
 			return submit(
-				`${geoSpaceId}\t${cardDocument(entityId, {names})}\n`,
+				`${geoSpaceId}\t${cardDocument(entityId, {names, datatypes})}\n`,
 				entityId,
 				names,
 				false,
@@ -1195,6 +1217,16 @@ export function createPipeGeoDbClient(
 				false,
 				false,
 				timeoutMs,
+				false,
+				false,
+				false,
+				false,
+				false,
+				false,
+				false,
+				false,
+				false,
+				datatypes,
 			)
 		},
 		readCardAt({geoSpaceId, entityId, seq, timeoutMs}) {
@@ -1319,7 +1351,7 @@ export function createPipeGeoDbClient(
 				timeoutMs,
 			)
 		},
-		async readCards({geoSpaceIds, entityIds, names = false, property, timeoutMs}) {
+		async readCards({geoSpaceIds, entityIds, names = false, datatypes = false, property, timeoutMs}) {
 			const scope = scopeCell(geoSpaceIds)
 			if (entityIds.length === 0) throw new GeoDbError("bad_request", "entity ids and 1 to 1024 space ids")
 			if (scope instanceof GeoDbError) throw scope
@@ -1334,7 +1366,7 @@ export function createPipeGeoDbClient(
 			const answers = await Promise.all(
 				chunks.map((chunk) =>
 					submit(
-						`${scope.cell}\t${cardsDocument(chunk, {names, property})}\n`,
+						`${scope.cell}\t${cardsDocument(chunk, {names, property, datatypes})}\n`,
 						NO_ENTITY,
 						names,
 						scope.multi,
@@ -1342,6 +1374,16 @@ export function createPipeGeoDbClient(
 						false,
 						true,
 						timeoutMs,
+						false,
+						false,
+						false,
+						false,
+						false,
+						false,
+						false,
+						false,
+						false,
+						datatypes,
 					),
 				),
 			)
