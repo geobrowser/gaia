@@ -1,7 +1,7 @@
 import {beforeEach, describe, expect, it, vi} from "vitest"
 import {GeoDbError} from "../client"
 import {__resetGeoDbMetricsForTests, activateGeoDbMetrics, renderGeoDbCardMetrics} from "../metrics"
-import {type CardDeps, resolveCard} from "../service"
+import {askGeoDb, type CardDeps, resolveCard} from "../service"
 
 const ENTITY = "073ff16be7fe4591a984c325d629d92d"
 const SPACE = "11111111111141118111111111111111"
@@ -74,6 +74,54 @@ describe("geo-db card metrics", () => {
 			"0.004",
 			"0.005",
 		])
+	})
+
+	it("registers the card-only geo-db histogram on the same buckets as the Postgres card read", () => {
+		activateGeoDbMetrics()
+		const text = renderGeoDbCardMetrics()
+		expect(line(text, 'gaia_api_geodb_card_read_seconds_bucket{outcome="ok",le="+Inf"}')).toBe("0")
+		const edges = (name: string) =>
+			text
+				.split("\n")
+				.filter((l) => l.startsWith(`${name}_bucket{outcome="ok",`))
+				.map((l) => l.match(/le="([^"]+)"/)?.[1])
+		expect(edges("gaia_api_geodb_card_read_seconds")).toEqual(edges("gaia_api_postgres_card_read_seconds"))
+	})
+
+	it("observes the card-only histogram from the card path, in shadow and in mode on, by outcome", async () => {
+		activateGeoDbMetrics()
+		await resolveCard(
+			deps("shadow", async () => [{prop: PROP, raw: "Noam"}]),
+			ENTITY,
+			SPACE,
+		)
+		await resolveCard(
+			deps("on", async () => [{prop: PROP, raw: "Noam"}]),
+			ENTITY,
+			SPACE,
+		)
+		await resolveCard(
+			deps("on", async () => {
+				throw new GeoDbError("timeout", "slow")
+			}),
+			ENTITY,
+			SPACE,
+		)
+		const text = renderGeoDbCardMetrics()
+		expect(line(text, 'gaia_api_geodb_card_read_seconds_count{outcome="ok"}')).toBe("2")
+		expect(line(text, 'gaia_api_geodb_card_read_seconds_count{outcome="error"}')).toBe("1")
+	})
+
+	it("does not observe the card-only histogram for other askGeoDb callers", async () => {
+		activateGeoDbMetrics()
+		await askGeoDb(
+			deps("on", async () => [{prop: PROP, raw: "Noam"}]),
+			ENTITY,
+			SPACE,
+		)
+		const text = renderGeoDbCardMetrics()
+		expect(line(text, 'gaia_api_geodb_read_seconds_count{outcome="ok"}')).toBe("1")
+		expect(line(text, 'gaia_api_geodb_card_read_seconds_count{outcome="ok"}')).toBe("0")
 	})
 
 	it("times the Postgres card read in shadow mode only, not the mode-on fallback", async () => {

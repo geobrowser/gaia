@@ -61,6 +61,8 @@ const buckets = new Map<string, number[]>()
 const sums = new Map<string, number>()
 const pgBuckets = new Map<string, number[]>()
 const pgSums = new Map<string, number>()
+const cardBuckets = new Map<string, number[]>()
+const cardSums = new Map<string, number>()
 const workerStarts = new Map<string, number>()
 const workerEnds = new Map<string, number>()
 const rowSkips = new Map<string, number>()
@@ -131,6 +133,13 @@ function observe(bucketMap: Map<string, number[]>, sumMap: Map<string, number>, 
 }
 
 export const observeGeoDbRead = (seconds: number, outcome: Outcome) => observe(buckets, sums, seconds, outcome)
+
+/**
+ * The geo-db read of one entity card only (the card route and its shadow comparison), not every askGeoDb caller, on
+ * the same buckets as the Postgres card read, so the cutover scorecard's L compares like with like.
+ */
+export const observeGeoDbCardRead = (seconds: number, outcome: Outcome) =>
+	observe(cardBuckets, cardSums, seconds, outcome)
 
 /** The Postgres read of the same card in shadow mode, on the same buckets, so the two histograms compare. */
 export const observePostgresCardRead = (seconds: number, outcome: Outcome) =>
@@ -262,6 +271,12 @@ export function renderGeoDbCardMetrics(): string {
 			pgBuckets,
 			pgSums,
 		),
+		...histogram(
+			"gaia_api_geodb_card_read_seconds",
+			"Latency of the geo-db read of one entity card only (card route and its shadow), the like-for-like counterpart of gaia_api_postgres_card_read_seconds.",
+			cardBuckets,
+			cardSums,
+		),
 	]
 	return `${lines.join("\n")}\n`
 }
@@ -280,6 +295,8 @@ export function __resetGeoDbMetricsForTests(): void {
 		sums,
 		pgBuckets,
 		pgSums,
+		cardBuckets,
+		cardSums,
 		workerStarts,
 		workerEnds,
 		rowSkips,

@@ -14,6 +14,7 @@ import {GeoDbError} from "./client"
 import type {GeoDbCardMode} from "./config"
 import {failReason} from "./failReason"
 import {
+	observeGeoDbCardRead,
 	observeGeoDbRead,
 	observePostgresCardRead,
 	recordFallback,
@@ -65,7 +66,7 @@ export async function askGeoDb(
 	deps: Pick<CardDeps, "geoDb" | "geoSpaceOf">,
 	entityId: string,
 	spaceId: string,
-	options: {names?: boolean} = {},
+	options: {names?: boolean; card?: boolean} = {},
 ) {
 	const geoSpaceId = await deps.geoSpaceOf(spaceId)
 	if (!geoSpaceId) throw new GeoDbError("unmapped_space", `space ${spaceId} is not loaded in geo-db`)
@@ -74,10 +75,14 @@ export async function askGeoDb(
 		const rows = await deps.geoDb.readCard(
 			options.names ? {geoSpaceId, entityId, names: true} : {geoSpaceId, entityId},
 		)
-		observeGeoDbRead((performance.now() - started) / 1000, "ok")
+		const seconds = (performance.now() - started) / 1000
+		observeGeoDbRead(seconds, "ok")
+		if (options.card) observeGeoDbCardRead(seconds, "ok")
 		return rows
 	} catch (error) {
-		observeGeoDbRead((performance.now() - started) / 1000, "error")
+		const seconds = (performance.now() - started) / 1000
+		observeGeoDbRead(seconds, "error")
+		if (options.card) observeGeoDbCardRead(seconds, "error")
 		throw error
 	}
 }
@@ -194,7 +199,7 @@ export async function shadowCompare(
 ): Promise<void> {
 	const started = performance.now()
 	try {
-		const rows = await askGeoDb(deps, conformedEntityId, spaceId)
+		const rows = await askGeoDb(deps, conformedEntityId, spaceId, {card: true})
 		const diff = diffCards(postgres, rows)
 		const result: ShadowResult = isEmptyDiff(diff)
 			? "match"
@@ -259,7 +264,7 @@ export async function resolveCard(
 	if (mode === "on") {
 		const started = performance.now()
 		try {
-			const rows = await askGeoDb(deps, geoEntityId, spaceId)
+			const rows = await askGeoDb(deps, geoEntityId, spaceId, {card: true})
 			// The reserved createdAt/updatedAt cells are not statements of the card: Postgres serves no such rows.
 			const statements = rows
 				.filter((r) => !ENTITY_TIME_PROPERTIES.has(r.prop))
