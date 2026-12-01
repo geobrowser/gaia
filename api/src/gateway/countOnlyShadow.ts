@@ -11,14 +11,28 @@
  * With `GEODB_COUNT_ONLY_SHADOW=on` only; off by default. It never changes a response. Needs a serve whose store has the count
  * form with `where`: an older one refuses the document (`unsupported_selection{count_refused}`, never a failed request).
  * A root with no Space argument is counted across every Space (a `*` line, which needs `GEODB_EVERY_SPACE_READS`).
- * A count the walk did not finish is `count_incomplete`. Ids are never logged or labelled: a mismatch logs the counts.
+ * A count the walk did not finish is `count_incomplete`. A mismatch logs only the counts; a `client_failed` read logs the
+ * lowered document shape (ids only, no user text) at most once per minute per pod.
  */
 
 import {conformingId} from "../geodb/card"
-import {GeoDbError, MAX_LINE_SPACES, type TypeCount} from "../geodb/client"
+import {GeoDbError, MAX_LINE_SPACES, type TypeCount, typeCountDocument} from "../geodb/client"
 import {observeGeoDbRead} from "../geodb/metrics"
 import type {EntityShadowDeps} from "./entityShadow"
 import type {CountOnlyPlan, CountOnlyRoot, LightOutcome} from "./lightShadow"
+
+/** Minimum gap between lowered-document logs on `client_failed`: one line per minute per pod. */
+export const CLIENT_FAILED_LOG_WINDOW_MS = 60_000
+/** Upper bound on the logged lowered document string. */
+const MAX_DOCUMENT_LOG_CHARS = 512
+
+let lastClientFailedLogAt = Number.NEGATIVE_INFINITY
+let suppressedClientFailedLogs = 0
+
+export function __resetCountOnlyShadowLogLimiterForTests(): void {
+	lastClientFailedLogAt = Number.NEGATIVE_INFINITY
+	suppressedClientFailedLogs = 0
+}
 
 /** A serve that predates the count form (or its `.where`) refuses the document; that refusal is the only one counted as unsupported. */
 export const isCountRefusal = (error: unknown): boolean =>
@@ -66,11 +80,41 @@ export async function geoScopeOf(
 	return {ok: true, geoSpaceIds: [...new Set(mapped)]}
 }
 
+/** Emits one bounded, rate-limited log line on `client_failed` carrying only ids and the lowered document shape. */
+function logClientFailedDocument(
+	deps: EntityShadowDeps,
+	label: string,
+	request: {geoSpaceIds: string[] | "every"; typeId: string; where?: {property: string; targets: string[]}},
+	rootCount: number,
+): void {
+	const now = Date.now()
+	if (now - lastClientFailedLogAt < CLIENT_FAILED_LOG_WINDOW_MS) {
+		suppressedClientFailedLogs++
+		return
+	}
+	lastClientFailedLogAt = now
+	const suppressed = suppressedClientFailedLogs
+	suppressedClientFailedLogs = 0
+	const {where} = request
+	deps.log.warn(`${label} count client_failed document`, {
+		typeId: request.typeId,
+		roots: rootCount,
+		propertyIds: where ? [where.property] : [],
+		whereShape: !where ? "none" : where.targets.length === 1 ? "eq" : "in",
+		targetCount: where ? where.targets.length : 0,
+		scope: request.geoSpaceIds === "every" ? "every" : "spaces",
+		spaceCount: request.geoSpaceIds === "every" ? 0 : request.geoSpaceIds.length,
+		document: typeCountDocument({typeId: request.typeId, where}).slice(0, MAX_DOCUMENT_LOG_CHARS),
+		suppressed,
+	})
+}
+
 /** Reads one root's count from geo-db. */
 async function readRoot(
 	deps: EntityShadowDeps,
 	root: CountOnlyRoot,
 	label: string,
+	rootCount: number,
 ): Promise<{ok: true; count: TypeCount} | {ok: false; outcome: LightOutcome}> {
 	const readTypeCount = deps.geoDb.readTypeCount?.bind(deps.geoDb)
 	if (!readTypeCount) return {ok: false, outcome: {result: "skip"}}
@@ -79,20 +123,21 @@ async function readRoot(
 	const geoSpaceIds = scope.geoSpaceIds
 	if (deps.budget && !deps.budget.tryAcquire(1))
 		return {ok: false, outcome: {result: "unsupported", reason: "throttled"}}
+	const request = {
+		geoSpaceIds,
+		typeId: conformingId("entity", root.typeId),
+		...(root.edge
+			? {
+					where: {
+						property: conformingId("entity", root.edge.typeId),
+						targets: [...new Set(root.edge.targets.map((id) => conformingId("entity", id)))],
+					},
+				}
+			: {}),
+	}
 	const started = performance.now()
 	try {
-		const count = await readTypeCount({
-			geoSpaceIds,
-			typeId: conformingId("entity", root.typeId),
-			...(root.edge
-				? {
-						where: {
-							property: conformingId("entity", root.edge.typeId),
-							targets: [...new Set(root.edge.targets.map((id) => conformingId("entity", id)))],
-						},
-					}
-				: {}),
-		})
+		const count = await readTypeCount(request)
 		observeGeoDbRead((performance.now() - started) / 1000, "ok")
 		return {ok: true, count}
 	} catch (error) {
@@ -102,6 +147,8 @@ async function readRoot(
 			reason: error instanceof GeoDbError ? error.reason : "error",
 			error: String(error),
 		})
+		if (error instanceof GeoDbError && error.reason === "client_failed")
+			logClientFailedDocument(deps, label, request, rootCount)
 		return {ok: false, outcome: {result: "failed"}}
 	}
 }
@@ -121,7 +168,7 @@ export async function checkCountOnly(
 	const differing: {root: number; postgres: number; geoDb: number; scanned: number}[] = []
 	let unread: LightOutcome | null = null
 	for (const [at, root] of plan.roots.entries()) {
-		const read = await readRoot(deps, root, label)
+		const read = await readRoot(deps, root, label, plan.roots.length)
 		if (!read.ok) {
 			unread ??= read.outcome
 			continue
