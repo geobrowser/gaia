@@ -66,7 +66,7 @@ export async function askGeoDb(
 	deps: Pick<CardDeps, "geoDb" | "geoSpaceOf">,
 	entityId: string,
 	spaceId: string,
-	options: {names?: boolean; card?: boolean; timeoutMs?: number} = {},
+	options: {names?: boolean; datatypes?: boolean; card?: boolean; timeoutMs?: number} = {},
 ) {
 	const geoSpaceId = await deps.geoSpaceOf(spaceId)
 	if (!geoSpaceId) throw new GeoDbError("unmapped_space", `space ${spaceId} is not loaded in geo-db`)
@@ -76,6 +76,7 @@ export async function askGeoDb(
 			geoSpaceId,
 			entityId,
 			...(options.names ? {names: true} : {}),
+			...(options.datatypes ? {datatypes: true} : {}),
 			...(options.timeoutMs ? {timeoutMs: options.timeoutMs} : {}),
 		})
 		const seconds = (performance.now() - started) / 1000
@@ -164,7 +165,7 @@ export async function askGeoDbCards(
 	deps: Pick<CardDeps, "geoDb" | "geoSpaceOf">,
 	entityIds: string[],
 	spaceIds: string[],
-	options: {names?: boolean} = {},
+	options: {names?: boolean; datatypes?: boolean} = {},
 ): Promise<Map<string, GeoCardRow[]>> {
 	const readCards = deps.geoDb.readCards?.bind(deps.geoDb)
 	if (!readCards) throw new GeoDbError("bad_request", "the geo-db client cannot read several cards at once")
@@ -177,7 +178,12 @@ export async function askGeoDbCards(
 	const started = performance.now()
 	let rows: GeoCardRow[]
 	try {
-		rows = await readCards({geoSpaceIds, entityIds, names: options.names})
+		rows = await readCards({
+			geoSpaceIds,
+			entityIds,
+			names: options.names,
+			...(options.datatypes ? {datatypes: true} : {}),
+		})
 		observeGeoDbRead((performance.now() - started) / 1000, "ok")
 	} catch (error) {
 		observeGeoDbRead((performance.now() - started) / 1000, "error")

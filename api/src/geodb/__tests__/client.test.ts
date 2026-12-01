@@ -5,6 +5,7 @@ import {join} from "node:path"
 import {describe, expect, it} from "vitest"
 import {
 	cardDocument,
+	cardsDocument,
 	createPipeGeoDbClient,
 	createSpaceMap,
 	entitiesPageDocument,
@@ -14,6 +15,7 @@ import {
 	holdersDocument,
 	isHoldersUnknownArgument,
 	MAX_TYPE_SCAN,
+	spacesOfDocument,
 	typeScanDocument,
 } from "../client"
 import type {GeoDbCardConfig} from "../config"
@@ -574,6 +576,20 @@ lines(() => {})
 		)
 	})
 
+	it("asks for datatypes only on request, last among the card arguments", () => {
+		expect(cardDocument(ENTITY, {datatypes: true})).toBe(
+			`.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${ENTITY}", .datatypes = true } } } }`,
+		)
+		expect(cardDocument(ENTITY, {names: true, claims: true, relations: true, datatypes: true})).toContain(
+			", .names = true, .relations = true, .claims = true, .datatypes = true } } } }",
+		)
+		expect(cardDocument(ENTITY, {datatypes: false})).toBe(cardDocument(ENTITY))
+		expect(cardsDocument([ENTITY], {datatypes: true, property: PROP})).toContain(
+			`.ids = .{ "${ENTITY}" }, .property = "${PROP}", .datatypes = true }`,
+		)
+		expect(cardsDocument([ENTITY], {datatypes: false})).toBe(cardsDocument([ENTITY]))
+	})
+
 	it("sends `.names = true` and parses the names cells only when the read asks for names", async () => {
 		const {client} = fakePipe(`
 process.stdout.write("ready\\n")
@@ -588,6 +604,28 @@ lines((line) => {
 		expect(await client.readCard({geoSpaceId: SPACE, entityId: ENTITY, names: true})).toEqual([
 			{prop: PROP, raw: "v", propName: "Prop", targetName: null},
 		])
+	})
+})
+
+describe("createPipeGeoDbClient, datatypes", () => {
+	it("sends `.datatypes = true` and parses the datatype cell of a single card and of a batch", async () => {
+		const {client} = fakePipe(`
+process.stdout.write("ready\\n")
+lines((line) => {
+	const [, doc] = line.split("\\t")
+	const entity = /(?:id = |ids = \\.\\{ )"([0-9a-f]{32})"/.exec(doc)[1]
+	const datatypes = doc.includes(".datatypes = true")
+	frame("+", ["${PROP}", "v", "stmt", entity, ...(datatypes ? ["text"] : []), "1"].join("\\t") + "\\n")
+})
+`)
+		expect(await client.readCard({geoSpaceId: SPACE, entityId: ENTITY})).toEqual([{prop: PROP, raw: "v"}])
+		expect(await client.readCard({geoSpaceId: SPACE, entityId: ENTITY, datatypes: true})).toEqual([
+			{prop: PROP, raw: "v", datatype: "text"},
+		])
+		expect(await client.readCards?.({geoSpaceIds: [SPACE], entityIds: [ENTITY], datatypes: true})).toEqual([
+			{prop: PROP, raw: "v", entity: ENTITY, datatype: "text"},
+		])
+		client.close()
 	})
 })
 
@@ -1422,5 +1460,107 @@ lines((line) => {
 			reason: "bad_request",
 		})
 		expect(starts()).toBe(0)
+	})
+})
+
+describe("readRelationSpaces and readHoldersOf", () => {
+	const ids = Array.from({length: 40}, (_, i) => (i + 1).toString(16).padStart(32, "0"))
+	// Answers each asked entity (the ids in the line's tuple) with the Space named by the last filter, or SPACE.
+	const echo = `
+process.stdout.write("ready\\n")
+lines((line) => {
+	const [scope, doc] = line.split("\\t")
+	const asked = [...doc.matchAll(/"([0-9a-f]{32})"/g)].map((m) => m[1])
+	if (!/\\.(relation_spaces|holders_of) = /.test(doc)) return frame("-", "MalformedRequest")
+	const rows = asked.filter((id) => !doc.includes("relation_to") || id !== asked[0]).flatMap((id) => ["${OTHER_SPACE}", "${SPACE}"].map((s) => ["-", s, "-", id, "1"].join("\\t")))
+	frame("+", rows.join("\\n") + (rows.length ? "\\n" : ""))
+})
+`
+
+	it("builds the documents", () => {
+		expect(spacesOfDocument([ENTITY, PROP], "holders_of")).toBe(
+			`.{ .version = 1, .select = .{ .s = .{ .field = "entity", .args = .{ .holders_of = .{ "${ENTITY}", "${PROP}" } } } } }`,
+		)
+		expect(spacesOfDocument([ENTITY], "relation_spaces", {typeId: PROP, toEntityId: SPACE})).toBe(
+			`.{ .version = 1, .select = .{ .s = .{ .field = "entity", .args = .{ .relation_spaces = .{ "${ENTITY}" }, .relation_type = "${PROP}", .relation_to = "${SPACE}" } } } }`,
+		)
+	})
+
+	it("chunks 40 entities into two reads of at most 32 and returns rows by entity then Space", async () => {
+		const {client} = fakePipe(echo)
+		const rows = await client.readHoldersOf?.({geoSpaceIds: "every", entityIds: [...ids].reverse()})
+		expect(rows).toHaveLength(80)
+		expect(rows?.slice(0, 2)).toEqual([
+			{entity: ids[0], space: SPACE},
+			{entity: ids[0], space: OTHER_SPACE},
+		])
+		client.close()
+	})
+
+	it("sends the relation filters and reads the star line", async () => {
+		const {client} = fakePipe(`
+process.stdout.write("ready\\n")
+lines((line) => {
+	const [scope, doc] = line.split("\\t")
+	const ok = scope === "*" && doc.includes('.relation_type = "${PROP}"') && doc.includes('.relation_to = "${ENTITY}"')
+	frame("+", ok ? ["-", "${SPACE}", "-", "${ids[0]}", "1"].join("\\t") + "\\n" : "")
+})
+`)
+		expect(
+			await client.readRelationSpaces?.({
+				geoSpaceIds: "every",
+				entityIds: [ids[0] as string],
+				typeId: PROP,
+				toEntityId: ENTITY,
+			}),
+		).toEqual([{entity: ids[0], space: SPACE}])
+		client.close()
+	})
+
+	it("rejects a malformed request before the worker, and a row for an entity not asked", async () => {
+		const {client, starts} = fakePipe(`
+process.stdout.write("ready\\n")
+lines(() => frame("+", ["-", "${SPACE}", "-", "${PROP}", "1"].join("\\t") + "\\n"))
+`)
+		for (const args of [
+			{geoSpaceIds: "every" as const, entityIds: []},
+			{geoSpaceIds: "every" as const, entityIds: ["nope"]},
+			{geoSpaceIds: [] as string[], entityIds: [ENTITY]},
+		])
+			await expect(client.readHoldersOf?.(args)).rejects.toMatchObject({reason: "bad_request"})
+		await expect(
+			client.readRelationSpaces?.({geoSpaceIds: "every", entityIds: [ENTITY], typeId: "nope"}),
+		).rejects.toMatchObject({reason: "bad_request"})
+		expect(starts()).toBe(0)
+		await expect(client.readHoldersOf?.({geoSpaceIds: "every", entityIds: [ENTITY]})).rejects.toMatchObject({
+			reason: "client_failed",
+		})
+		client.close()
+	})
+
+	it("rejects with client_failed when the store refuses the argument", async () => {
+		const {client} = fakePipe(`
+process.stdout.write("ready\\n")
+lines(() => frame("-", "refused: DefiniteRefusal ResourceExhausted"))
+`)
+		await expect(client.readRelationSpaces?.({geoSpaceIds: "every", entityIds: [ENTITY]})).rejects.toMatchObject({
+			reason: "client_failed",
+		})
+		client.close()
+	})
+})
+
+describe("createSpaceMap reverse", () => {
+	it("lists the gaia Spaces each geo-db Space belongs to", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "space-map-"))
+		const path = join(dir, "map.json")
+		writeFileSync(
+			path,
+			JSON.stringify({[PROP]: {geo: SPACE}, [ENTITY]: {geo: SPACE}, [OTHER_SPACE]: {geo: OTHER_SPACE}}),
+		)
+		const back = await createSpaceMap(path).reverse()
+		expect(back.get(SPACE)?.sort()).toEqual([PROP, ENTITY].sort())
+		expect(back.get(OTHER_SPACE)).toEqual([OTHER_SPACE])
+		expect((await createSpaceMap("").reverse()).size).toBe(0)
 	})
 })

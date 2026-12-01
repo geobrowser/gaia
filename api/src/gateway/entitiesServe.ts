@@ -48,13 +48,13 @@ type Plan = {
 	offset: number
 }
 
-const decline = (reason: string): ResolveResult => ({ok: false, reason})
+export const decline = (reason: string): ResolveResult => ({ok: false, reason})
 
 const ARGS = new Set(["spaceId", "spaceIds", "typeId", "typeIds", "first", "offset"])
-const given = (value: unknown) => value !== undefined && value !== null
+export const given = (value: unknown) => value !== undefined && value !== null
 
 /** `{in: [<uuid> ..]}` and nothing else: the ids, distinct. */
-function inList(value: unknown): string[] {
+export function inList(value: unknown): string[] {
 	const clause = value && typeof value === "object" ? (value as Record<string, unknown>) : null
 	if (!clause || Object.keys(clause).length !== 1 || !Array.isArray(clause.in) || clause.in.length === 0)
 		throw new Unsupported("args")
@@ -62,13 +62,13 @@ function inList(value: unknown): string[] {
 }
 
 /** A `first` or `offset`: a whole number, at least `min`. */
-function whole(value: unknown, min: number): number {
+export function whole(value: unknown, min: number): number {
 	if (typeof value !== "number" || !Number.isInteger(value) || value < min) throw new Unsupported("args")
 	return value
 }
 
 /** One of `single` or `list` (`{in: [..]}`) and not both; the ids it names, or null when neither is given. */
-function oneOf(args: Record<string, unknown>, single: string, list: string): string[] | null {
+export function oneOf(args: Record<string, unknown>, single: string, list: string): string[] | null {
 	if (given(args[single]) && given(args[list])) throw new Unsupported("args")
 	if (given(args[single])) return [uuidArg(args[single])]
 	return given(args[list]) ? inList(args[list]) : null
@@ -110,6 +110,51 @@ export function planEntitiesServe(
 	return {key: responseKeyOf(root), fields, spaceIds, typeIds, first, offset}
 }
 
+/**
+ * The whole set of gaia ids a type scan page covers, in PostGraphile's primary-key order, or the decline. The card
+ * resolver (entitiesCardsServe.ts) shares it, so both apply the same exactness rules.
+ */
+export async function readScannedIds(
+	deps: EntitiesServeDeps,
+	plan: {spaceIds: string[]; typeIds: string[]; first: number; offset: number; ask?: number},
+	signal: AbortSignal,
+): Promise<string[] | ResolveResult> {
+	const {gaiaIdsOf} = deps
+	const readTypeScan = deps.geoDb.readTypeScan?.bind(deps.geoDb)
+	if (!deps.typeScan || !readTypeScan) return decline("not_enabled")
+	if (!gaiaIdsOf) return decline("legacy_id")
+	// `ask` overrides the window for a page that is cut after a filter or a reversal: it needs the whole set.
+	const ask = plan.ask ?? typeScanAsk(plan)
+	if (ask > MAX_TYPE_SCAN || plan.typeIds.length > MAX_TYPE_SCAN_TYPES) return decline("truncated")
+	if (plan.spaceIds.length > MAX_LINE_SPACES) return decline("many_spaces")
+	if (plan.spaceIds.length > 1 && !deps.multiSpace) return decline("no_space")
+	const geoSpaceIds: string[] = []
+	for (const space of plan.spaceIds) {
+		const geo = await deps.geoSpaceOf(space)
+		if (!geo) return decline("unmapped_space")
+		geoSpaceIds.push(geo)
+	}
+	const scanned = await readTypeScan({
+		geoSpaceIds: [...new Set(geoSpaceIds)],
+		typeIds: [...new Set(plan.typeIds.map((id) => conformingId("entity", id)))],
+		first: ask,
+	})
+	if (signal.aborted) return decline("timeout")
+	// The scan was cut at its window: legacy entities past it are unseen, so the order is not PostGraphile's.
+	if (scanned.length >= ask) return decline("truncated")
+	const gaia = await gaiaIdsOf(scanned)
+	if (signal.aborted) return decline("timeout")
+	const ids: string[] = []
+	for (const id of scanned) {
+		const mapped = gaia.get(id)
+		if (!mapped) return decline("legacy_id")
+		ids.push(mapped)
+	}
+	// PostGraphile's order with no orderBy is the primary key, the id's bytes: undashed lowercase hex sorts the same.
+	ids.sort()
+	return ids
+}
+
 export function createEntitiesResolver(deps: EntitiesServeDeps): FieldResolver {
 	return async ({params, document, signal}) => {
 		let plan: Plan
@@ -119,38 +164,8 @@ export function createEntitiesResolver(deps: EntitiesServeDeps): FieldResolver {
 			if (error instanceof Unsupported) return decline(error.reason)
 			throw error
 		}
-		const {gaiaIdsOf} = deps
-		const readTypeScan = deps.geoDb.readTypeScan?.bind(deps.geoDb)
-		if (!deps.typeScan || !readTypeScan) return decline("not_enabled")
-		if (!gaiaIdsOf) return decline("legacy_id")
-		const ask = typeScanAsk(plan)
-		if (ask > MAX_TYPE_SCAN || plan.typeIds.length > MAX_TYPE_SCAN_TYPES) return decline("truncated")
-		if (plan.spaceIds.length > MAX_LINE_SPACES) return decline("many_spaces")
-		if (plan.spaceIds.length > 1 && !deps.multiSpace) return decline("no_space")
-		const geoSpaceIds: string[] = []
-		for (const space of plan.spaceIds) {
-			const geo = await deps.geoSpaceOf(space)
-			if (!geo) return decline("unmapped_space")
-			geoSpaceIds.push(geo)
-		}
-		const scanned = await readTypeScan({
-			geoSpaceIds: [...new Set(geoSpaceIds)],
-			typeIds: [...new Set(plan.typeIds.map((id) => conformingId("entity", id)))],
-			first: ask,
-		})
-		if (signal.aborted) return decline("timeout")
-		// The scan was cut at its window: legacy entities past it are unseen, so the order is not PostGraphile's.
-		if (scanned.length >= ask) return decline("truncated")
-		const gaia = await gaiaIdsOf(scanned)
-		if (signal.aborted) return decline("timeout")
-		const ids: string[] = []
-		for (const id of scanned) {
-			const mapped = gaia.get(id)
-			if (!mapped) return decline("legacy_id")
-			ids.push(mapped)
-		}
-		// PostGraphile's order with no orderBy is the primary key, the id's bytes: undashed lowercase hex sorts the same.
-		ids.sort()
+		const ids = await readScannedIds(deps, plan, signal)
+		if (!Array.isArray(ids)) return ids
 		const page = typeScanWindow(ids, plan)
 		return {
 			ok: true,

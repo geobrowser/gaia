@@ -312,7 +312,7 @@ spec:
             # Runtime per-field read-source switch watched from ConfigMap geodb-read-source (create-once in
             # api/k8s/v2/geodb-read-source-configmap.yaml, all fields shipped shadow; optional volume so pods
             # without it use the startup env defaults). Auto-revert thresholds match GatewayServeFallbackHigh
-            # and GatewayServeLatencyHigh (15m, min 20 ops, >10% failure-class fallbacks, served p99 > 250 ms).
+            # and GatewayServeLatencyHigh (15m, min 100 ops per pod, >10% failure-class fallbacks, served p99 > 250 ms).
             - name: GEODB_READ_SOURCE_PATH
               value: /etc/geodb/read-source/read-source.json
             - name: GEODB_READ_SOURCE_CONFIGMAP
@@ -320,7 +320,7 @@ spec:
             - name: GEODB_READ_SOURCE_WINDOW_MS
               value: "900000"
             - name: GEODB_READ_SOURCE_MIN_SAMPLES
-              value: "20"
+              value: "100"
             - name: GEODB_READ_SOURCE_MAX_ERROR_RATE
               value: "0.1"
             - name: GEODB_READ_SOURCE_MAX_LATENCY_MS

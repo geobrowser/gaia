@@ -4,7 +4,7 @@ import {CREATED_AT_PROPERTY, UPDATED_AT_PROPERTY} from "../card"
 import {GeoDbError} from "../client"
 import type {GeoDbCardConfig} from "../config"
 import {createGeoDbRouter} from "../router"
-import {type CardDeps, resolveCard} from "../service"
+import {askGeoDb, askGeoDbCards, type CardDeps, resolveCard} from "../service"
 
 const ENTITY = "073ff16be7fe4591a984c325d629d92d"
 const SPACE = "11111111111141118111111111111111"
@@ -213,5 +213,23 @@ describe("GET /geodb/entities/:entityId/card", () => {
 		const {app} = setup()
 		expect((await app.request(`/geodb/entities/nope/card?spaceId=${SPACE}`)).status).toBe(400)
 		expect((await app.request(`/geodb/entities/${ENTITY}/card`)).status).toBe(400)
+	})
+})
+
+describe("datatypes passthrough", () => {
+	const SPACE = "22222222222242228222222222222222"
+	const ENTITY = "11111111111141118111111111111111"
+
+	it("asks the client for datatypes only when the caller does", async () => {
+		const readCard = vi.fn(async (_args: {datatypes?: boolean}) => [])
+		const readCards = vi.fn(async (_args: {datatypes?: boolean}) => [])
+		const geoDb = {readCard, readCards}
+		const deps = {geoDb, geoSpaceOf: async (s: string) => s}
+		await askGeoDb(deps, ENTITY, SPACE)
+		await askGeoDb(deps, ENTITY, SPACE, {datatypes: true})
+		await askGeoDbCards(deps, [ENTITY], [SPACE])
+		await askGeoDbCards(deps, [ENTITY], [SPACE], {datatypes: true})
+		expect(readCard.mock.calls.map(([a]) => a.datatypes)).toEqual([undefined, true])
+		expect(readCards.mock.calls.map(([a]) => a.datatypes)).toEqual([undefined, true])
 	})
 })

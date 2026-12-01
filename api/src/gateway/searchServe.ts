@@ -13,7 +13,7 @@ import {
 import type {CardDeps} from "../geodb/service"
 import {argsOf, fieldsOf, isPlainField, parseOperation, responseKeyOf, Unsupported, uuidArg} from "./entityShadow"
 import type {FieldResolver, ResolveResult} from "./gateway"
-import {queryTokens, SEARCH_FIELD, type SearchField, withoutExcludedTypes} from "./searchShadow"
+import {rankAsServed, SEARCH_FIELD, type SearchField, withoutExcludedTypes} from "./searchShadow"
 
 /**
  * The geo-db resolver for the `search` and `searchConnection` root fields (GRAPHQL_GATEWAY_FIELDS `search=on`,
@@ -38,6 +38,7 @@ import {queryTokens, SEARCH_FIELD, type SearchField, withoutExcludedTypes} from 
  *   - selection: anything beside `id` and `__typename` (a card needs a read this resolver does not make), or on a
  *     connection anything beside `nodes`.
  *   - not_enabled: GEODB_SEARCH_SERVE is off, or the card read that applies the type exclusion is missing.
+ *   - every_space: the search names no Space and GEODB_SEARCH_SERVE_EVERY_SPACE is not on (see SearchServeDeps.everySpaceServe).
  *   - no_space, many_spaces, unmapped_space: the space map names no Space, more than geo-db searches in one request,
  *     or not the named one.
  *   - empty: geo-db found nothing; PostgreSQL's similarity search may still.
@@ -61,6 +62,12 @@ export type SearchServeDeps = Pick<CardDeps, "geoSpaceOf"> & {
 	gaiaIdsOf?: GaiaIdsOf
 	/** GEODB_SEARCH_SERVE=on, or a dynamic check (e.g. runtime readSourceSwitch mode). */
 	enabled: boolean | (() => boolean)
+	/**
+	 * GEODB_SEARCH_SERVE_EVERY_SPACE=on: also serve a search that names no Space. Absent or false: such a search declines
+	 * `every_space` before any geo-db call. An every-Space lexical read costs 0.1 to 1 s on geo-db (bm25 0.4 to 1 s), far past
+	 * the 250 ms serve timeout and auto-revert latency bar, while a one-Space read answers in about 10 ms.
+	 */
+	everySpaceServe?: boolean | (() => boolean)
 }
 
 type SearchPlan = {
@@ -78,8 +85,6 @@ type SearchPlan = {
 const MAX_FIRST = 100
 const MIN_QUERY_LENGTH = 2
 const MAX_QUERY_LENGTH = 250
-const MIN_ASK = 30
-const BM25: GeoDbSearchMode = "bm25"
 const given = (value: unknown) => value !== undefined && value !== null
 const decline = (reason: string): ResolveResult => ({ok: false, reason})
 
@@ -142,13 +147,6 @@ export function planSearchServe(
 	return {field, key: responseKeyOf(root), nodesKey, fields, query, spaceId, first}
 }
 
-/** The query's last word, when it can be searched alone. */
-const finalToken = (text: string): string | null => {
-	const words = text.split(/[\s,;|]+/u).filter((w) => w.length > 0)
-	const last = words[words.length - 1]
-	return last !== undefined && queryTokens(last).length === 1 ? last : null
-}
-
 export function createSearchResolver(field: SearchField, deps: SearchServeDeps): FieldResolver {
 	return async ({params, document, signal}) => {
 		let plan: SearchPlan
@@ -164,6 +162,9 @@ export function createSearchResolver(field: SearchField, deps: SearchServeDeps):
 		if (!gaiaIdsOf) return decline("legacy_id")
 		let geoSpaceIds: string[]
 		if (plan.spaceId === null) {
+			const everySpaceServe =
+				typeof deps.everySpaceServe === "function" ? deps.everySpaceServe() : deps.everySpaceServe === true
+			if (!everySpaceServe) return decline("every_space")
 			geoSpaceIds = await deps.geoSpaceOf.all()
 			if (geoSpaceIds.length === 0) return decline("no_space")
 			if (geoSpaceIds.length > MAX_EVERY_SPACE_SEARCH) return decline("many_spaces")
@@ -173,34 +174,25 @@ export function createSearchResolver(field: SearchField, deps: SearchServeDeps):
 			geoSpaceIds = [geo]
 		}
 		const everySpace = plan.spaceId === null && geoSpaceIds.length > MAX_LISTED_SPACES
-		const ask = Math.min(MAX_FIRST, Math.max(MIN_ASK, plan.first * 3))
-		const searchArgs = {geoSpaceIds, limit: ask, ...(everySpace ? {everySpace: true} : {})}
-		const runLexical = async (text: string, mode: GeoDbSearchMode): Promise<string[] | ResolveResult> => {
-			try {
-				return await deps.search.searchLexical({...searchArgs, text, mode})
-			} catch (error) {
-				if (lexicalDefiniteRefusal(error)) return decline("definite_refusal")
-				if (lexicalBusyRefusal(error)) return decline("refused_busy")
-				if (searchQueueFull(error)) return decline("queue_full")
-				if (searchQueueTimeout(error)) return decline("queue_timeout")
-				throw error
-			}
-		}
 		// Enough over-fetch that dropping the excluded types still leaves a page.
-		const bm25 = await runLexical(plan.query, BM25)
-		if (!Array.isArray(bm25)) return bm25
-		if (signal.aborted) return decline("timeout")
-		const hits = await withoutExcludedTypes(readCards, geoSpaceIds, bm25, plan.first)
-		const token = finalToken(plan.query)
-		if (hits.length < plan.first && token !== null) {
-			const typeahead = await runLexical(token, "typeahead")
-			if (!Array.isArray(typeahead)) return typeahead
-			if (signal.aborted) return decline("timeout")
-			const seen = new Set(bm25)
-			const fresh = typeahead.filter((id) => !seen.has(id))
-			const kept = await withoutExcludedTypes(readCards, geoSpaceIds, fresh, plan.first)
-			hits.push(...kept.slice(0, plan.first - hits.length))
+		let hits: string[] | null
+		try {
+			hits = await rankAsServed(
+				deps.search,
+				{geoSpaceIds, text: plan.query, first: plan.first, everySpace},
+				{
+					exclude: (found, limit) => withoutExcludedTypes(readCards, geoSpaceIds, found, limit),
+					aborted: () => signal.aborted,
+				},
+			)
+		} catch (error) {
+			if (lexicalDefiniteRefusal(error)) return decline("definite_refusal")
+			if (lexicalBusyRefusal(error)) return decline("refused_busy")
+			if (searchQueueFull(error)) return decline("queue_full")
+			if (searchQueueTimeout(error)) return decline("queue_timeout")
+			throw error
 		}
+		if (hits === null) return decline("timeout")
 		if (hits.length === 0) return decline("empty")
 		const gaia = await gaiaIdsOf(hits)
 		if (signal.aborted) return decline("timeout")
