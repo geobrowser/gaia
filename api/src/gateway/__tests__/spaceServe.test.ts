@@ -664,3 +664,121 @@ describe("membership and voting settings", () => {
 		})
 	})
 })
+
+describe("page and topic entities (GEODB_SPACES_PAGE_TOPIC_SERVE)", () => {
+	const SPACE_TYPE = conformingId("entity", "362c1dbd-dc64-44bb-a3c4-652f38a642d7")
+	const NAME = "a126ca530c8e48d5b88882c734c38935"
+	const DESCRIPTION = "9b1f76ff9711404c861e59dc3fa7d037"
+	const TOPIC_GEO = "70b1c0de70b1c0de70b1c0de70b1c0de"
+	const PAGE_GEO = "9a9e0de09a9e0de09a9e0de09a9e0de0"
+	const GAIA_PAGE = "4a4e4a4e4a4e44444a4e4a4e4a4e4a4e"
+	const OTHER = "geo-other"
+	const wide = (entity: string, rows: [string, string, string][]): GeoCardRow[] =>
+		rows.map(([space, prop, raw]) => ({space, entity, prop, raw}))
+	const make = (
+		opts: {topic?: string | null; scan?: string[]; cards?: GeoCardRow[]; flag?: boolean; readers?: boolean} = {},
+	) => {
+		const topic = opts.topic === undefined ? TOPIC_GEO : opts.topic
+		const records: Record<string, GeoCardRow[]> = {
+			[topicRecord]: [
+				{prop: SPACE_TOPIC_COLUMNS.space, raw: entityRef(A)},
+				...(topic === null ? [] : [{prop: SPACE_TOPIC_COLUMNS.topic, raw: topic}]),
+			],
+		}
+		const readCard = vi.fn(async ({geoSpaceId, entityId}: {geoSpaceId: string; entityId: string}) =>
+			geoSpaceId === GOV ? (records[entityId] ?? []) : card(DAO),
+		)
+		const readCards = vi.fn(async (_a: unknown) => opts.cards ?? [])
+		const readTypeScan = vi.fn(async (_a: unknown) => opts.scan ?? [PAGE_GEO])
+		const gaiaIdsOf = vi.fn(
+			async (ids: readonly string[]) =>
+				new Map(ids.map((i) => [i, i === TOPIC_GEO ? GAIA_TOPIC : i === PAGE_GEO ? GAIA_PAGE : i])),
+		)
+		return {
+			readCards,
+			readTypeScan,
+			deps: {
+				geoDb: {readCard, ...(opts.readers === false ? {} : {readCards, readTypeScan})} as never,
+				geoSpaceOf: async (s: string) => `geo-${s}`,
+				systemSpaceOf: async () => GOV,
+				gaiaIdsOf,
+				typeScan: true,
+				allGeoSpaces: async () => [`geo-${A}`, OTHER],
+				...(opts.flag === false ? {} : {pageTopic: true}),
+			},
+		}
+	}
+	const run = async (m: ReturnType<typeof make>, selection: string) => {
+		const out = await createSpaceResolver(m.deps, "space")(context(`{ space(id: "${A}") { id ${selection} } }`))
+		return out
+	}
+	const agree = wide(TOPIC_GEO, [
+		[`geo-${A}`, NAME, "Topic"],
+		[OTHER, NAME, "Topic"],
+		[`geo-${A}`, DESCRIPTION, "About"],
+	])
+
+	it("serves topic { id name description __typename } from an every-Space card", async () => {
+		const m = make({cards: agree})
+		expect(await run(m, "topic { id name description __typename }")).toEqual({
+			ok: true,
+			data: {space: {id: A, topic: {id: GAIA_TOPIC, name: "Topic", description: "About", __typename: "Entity"}}},
+		})
+		expect(m.readCards).toHaveBeenCalledWith(
+			expect.objectContaining({geoSpaceIds: [`geo-${A}`, OTHER], entityIds: [TOPIC_GEO]}),
+		)
+	})
+	it("serves topic: null for a Space whose record holds no topic, and an id-only topic without a card read", async () => {
+		expect(await run(make({topic: null}), "topic { id }")).toEqual({ok: true, data: {space: {id: A, topic: null}}})
+		const m = make()
+		expect(await run(m, "topic { id }")).toEqual({
+			ok: true,
+			data: {space: {id: A, topic: {id: GAIA_TOPIC}}},
+		})
+		expect(m.readCards).not.toHaveBeenCalled()
+	})
+	it("serves page from the one entity typed Space in the Space", async () => {
+		const m = make({cards: wide(PAGE_GEO, [[`geo-${A}`, NAME, "Home"]])})
+		expect(await run(m, "page { id name }")).toEqual({
+			ok: true,
+			data: {space: {id: A, page: {id: GAIA_PAGE, name: "Home"}}},
+		})
+		expect(m.readTypeScan).toHaveBeenCalledWith({geoSpaceIds: [`geo-${A}`], typeIds: [SPACE_TYPE], first: 2})
+	})
+	it("declines what it cannot match", async () => {
+		const reason = async (m: ReturnType<typeof make>, sel: string) => {
+			const out = await run(m, sel)
+			return out.ok ? "served" : out.reason
+		}
+		// two candidate pages: PostGraphile's LIMIT 1 has no ORDER BY
+		expect(await reason(make({scan: [PAGE_GEO, "bb".repeat(16)]}), "page { id }")).toBe("selection")
+		expect(await reason(make({scan: []}), "page { id }")).toBe("empty")
+		// the Spaces disagree on the name, or hold none
+		const split = wide(TOPIC_GEO, [
+			[`geo-${A}`, NAME, "A"],
+			[OTHER, NAME, "B"],
+		])
+		expect(await reason(make({cards: split}), "topic { name }")).toBe("selection")
+		expect(await reason(make({cards: wide(TOPIC_GEO, [[`geo-${A}`, DESCRIPTION, "x"]])}), "topic { name }")).toBe(
+			"selection",
+		)
+		expect(await reason(make({readers: false}), "topic { name }")).toBe("not_enabled")
+		// the app's FullEntity fragment selects more than a card holds (createdAtBlock, relation ids, positions)
+		for (const sel of [
+			"topic { id spaceIds }",
+			"topic { createdAtBlock }",
+			"topic { updatedAt }",
+			"topic { types { id name } }",
+			"topic { valuesList(first: 1000) { text } }",
+			"page { relationsList(first: 1000) { id position } }",
+		])
+			expect(["selection", "args"]).toContain(await reason(make({cards: agree}), sel))
+	})
+	it("declines an argument on page or topic as args", async () => {
+		const out = await run(make({cards: agree}), "page(x: 1) { id }")
+		expect(out).toEqual({ok: false, reason: "args"})
+	})
+	it("does not plan page or topic without the flag", async () => {
+		expect(await run(make({flag: false, cards: agree}), "topic { id }")).toEqual({ok: false, reason: "selection"})
+	})
+})

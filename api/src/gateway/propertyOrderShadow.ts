@@ -2,16 +2,25 @@
  * The order of an `entitiesOrderedByProperty` page, held to geo-db's own values.
  *
  * The card checks (lightShadow.ts) judge each returned entity on its own and leave the page's order uncompared
- * (`order_completeness`). For a page that names its Spaces and its data type (and no `includeWithoutValue`), the first
- * entities of the page are read from geo-db in one batch (`readCards`, the Spaces named) and every neighbouring pair is
- * checked against the sort the SQL function `entities_ordered_by_property` applies:
+ * (`order_completeness`). For a page that names its Spaces and its data type, the first entities of the page are read
+ * from geo-db in one batch (`readCards`, the Spaces named) and every neighbouring pair is checked against the sort the
+ * SQL function `entities_ordered_by_property` applies:
  *
  * - an entity's key is its least (ascending) or greatest (descending) value of the property among its rows in those
  *   Spaces; with `typeIds`, only the rows of a Space where the entity has one of the Types count (the function's
  *   `type_pred`: the TYPES relation in the same Space as the value);
+ * - when `includeWithoutValue` is true (with `typeIds`), a missing value is treated as `0` for numeric types
+ *   (`integer`, `float`, `decimal`) and sorts `NULLS LAST` in both directions for non-numeric types (`boolean`,
+ *   `datetime`, `date`, `text`), with ties broken by entity id ascending;
  * - entities are ordered by key in the direction asked, and entities with equal keys by entity id ascending
  *   (`ORDER BY sub.sort_value <dir>, e.id`). The id is gaia's uuid, compared as the normalized text (the same order as
  *   Postgres's byte order of a uuid), so a tie is broken exactly as the function breaks it.
+ *
+ * Remaining `order_completeness` cases that cannot be checked from cards alone:
+ * - `spaceIds` omitted (every-Space EOBP exceeds `MAX_LINE_SPACES = 1024`) or `dataType` omitted (sort column unknown);
+ * - `text` keys with distinct values: Postgres sorts `left(text, 1024)` under the database's collation, which geo-db
+ *   does not know (equal text ties and non-null vs missing under `includeWithoutValue` are still checked);
+ * - 1-entity pages (0 neighbouring pairs) and global completeness (cards cannot prove Postgres omitted no higher key).
  *
  * A pair is judged only when both keys are known and comparable. What cannot be placed is counted, not guessed:
  * - text keys: Postgres sorts `left(text, 1024)` under the database's collation, which geo-db does not know, so two text
@@ -50,19 +59,22 @@ export type PropertyOrderCheck =
 			detail: Record<string, unknown>
 	  }
 
-/** A sort key of the property's type, as geo-db prints it; null when the type is not one this check orders. */
+/** A sort key of the property's type, as geo-db prints it; `missing` is a value-less entity under `includeWithoutValue` (non-numeric, NULLS LAST). */
 type Key =
 	| {kind: "num"; raw: string}
 	| {kind: "bool"; value: boolean}
 	| {kind: "when"; nanos: bigint}
 	| {kind: "day"; day: [number, number, number]}
 	| {kind: "text"; text: string}
+	| {kind: "missing"}
 
 const DECIMAL = /^-?\d+(\.\d+)?$/
 const DAY = /^date:(-?\d+)-(\d{2})-(\d{2})$/
 
 /** The data types whose keys this check can order. */
 export const ORDERED_DATA_TYPES = new Set(["integer", "float", "decimal", "boolean", "datetime", "date", "text"])
+/** Numeric data types for which `includeWithoutValue: true` treats a missing value as `0`. */
+const NUMERIC_DATA_TYPES = new Set(["integer", "float", "decimal"])
 
 /** A geo-db value row of the property as a key of `dataType`, or null when it is not a usable value of that type (the function's `null_pred`). */
 export function keyOfRow(dataType: string, raw: string): Key | null {
@@ -168,14 +180,28 @@ export function judgePairs(ids: string[], keys: (Key | null)[], direction: "asc"
 	for (let i = 0; i + 1 < ids.length; i++) {
 		const a = keys[i] ?? null
 		const b = keys[i + 1] ?? null
-		const c = a && b ? compareKeys(a, b) : null
+		if (!a || !b) {
+			undecided++
+			continue
+		}
+		const idA = ids[i] as string
+		const idB = ids[i + 1] as string
+		// Non-numeric `includeWithoutValue: true` sorts NULLS LAST in both directions, breaking ties by id ASC.
+		if (a.kind === "missing" || b.kind === "missing") {
+			checked++
+			if (a.kind === "missing" && b.kind === "missing") {
+				if (!(idA < idB) && !firstBreak) firstBreak = {index: i, reason: "tie"}
+			} else if (a.kind === "missing" && !firstBreak) {
+				firstBreak = {index: i, reason: "key"}
+			}
+			continue
+		}
+		const c = compareKeys(a, b)
 		if (c === null) {
 			undecided++
 			continue
 		}
 		checked++
-		const idA = ids[i] as string
-		const idB = ids[i + 1] as string
 		const inOrder = c === 0 ? idA < idB : direction === "asc" ? c < 0 : c > 0
 		if (!inOrder && !firstBreak) firstBreak = {index: i, reason: c === 0 ? "tie" : "key"}
 	}
@@ -248,7 +274,12 @@ export function judgePage(
 	}
 	const keys = ids.map((id) => {
 		const held = keysOf.get(conformingId("entity", id))
-		return held ? pickKey(held, order.direction) : null
+		if (held) return pickKey(held, order.direction)
+		if (order.includeWithoutValue)
+			return NUMERIC_DATA_TYPES.has(order.dataType)
+				? ({kind: "num", raw: "0"} as const)
+				: ({kind: "missing"} as const)
+		return null
 	})
 	const verdict = judgePairs(ids, keys, order.direction)
 	// Nothing could be placed: the page says nothing either way.

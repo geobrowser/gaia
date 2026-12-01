@@ -84,12 +84,18 @@ describe("the card shadow's datatype form", () => {
 		expect(out.result).toBe("mismatch")
 	})
 
-	it("leaves an integer as datatype_unrendered: its datatype is known, its column is not compared", async () => {
+	it("compares an integer row with the integer column and matches", async () => {
 		const read = reads([{prop: PROP_A, raw: "42", datatype: "integer"}])
 		const out = await check(deps(read), [int(PROP_A, 42)])
 		expect(out.result).toBe("match")
-		expect(uncomparedOf(out)).toContain("datatype_unrendered")
+		expect(uncomparedOf(out)).not.toContain("datatype_unrendered")
 		expect(uncomparedOf(out)).not.toContain("datatype_unknown")
+	})
+
+	it("counts an integer PostGraphile holds as another number, or not as an integer, as a mismatch", async () => {
+		const read = reads([{prop: PROP_A, raw: "42", datatype: "integer"}])
+		expect((await check(deps(read), [int(PROP_A, 43)])).result).toBe("mismatch")
+		expect((await check(deps(read), [text(PROP_A, "42")])).result).toBe("mismatch")
 	})
 
 	it("leaves an instant and a point uncompared the same way", async () => {

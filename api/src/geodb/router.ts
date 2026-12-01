@@ -9,6 +9,9 @@ import type {NodePgDatabase} from "drizzle-orm/node-postgres"
 import {Hono} from "hono"
 import {describeRoute} from "hono-openapi"
 
+import {activateGatewayRequests} from "../gateway/metrics"
+import {ENTITY_CARDS_FIELD} from "../gateway/readSourceSwitch"
+import {activateServeMetrics} from "../gateway/serveMetrics"
 import {log} from "../services/telemetry"
 import {isValidUuid, normalizeUuid} from "../utils/uuid"
 import type {GeoDbCardClient} from "./client"
@@ -36,6 +39,9 @@ export function createGeoDbRouter(
 	}
 	const router = new Hono()
 	activateGeoDbMetrics()
+	// Also register entityCards in the gateway's serve/requests metric family at zero so serve share audits see it.
+	activateServeMetrics(ENTITY_CARDS_FIELD)
+	activateGatewayRequests(ENTITY_CARDS_FIELD)
 
 	router.get(
 		"/entities/:entityId/card",
