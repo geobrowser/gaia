@@ -23,7 +23,8 @@
  * What it cannot answer, and why (each is counted `unsupported{reason}`, the gap named in the queue as its own item):
  * - `as_of`: a historical diff whose base timestamp the route did not hand over.
  * - `unmapped_space`: the request's Space is not loaded in geo-db.
- * - `no_base`: the page holds no entity with a base-side change (all ADD), so there is nothing to compare.
+ * - `no_base`: the page holds no entity with a base-side change (all ADD), so there is nothing to compare. Checked before
+ *   the sample is drawn, so it does not consume the 1-in-N sample.
  * - `client`: a geo-db client without `readCards` (or, for a historical base, without `readVersionAt` and `readCardsAt`).
  * - `busy`: the pool or the in-flight bound.
  * The proposed (after) side is never compared; only the base side is. The proposal row and its actions have a geo-db
@@ -37,6 +38,7 @@
  * `gaia_api_proposal_diff_shadow_total{result}`: match, mismatch, unsupported or failed.
  * `..._mismatch_total{field}`: base_missing (a base statement the served diff claims is not in geo-db's card).
  * `..._statements_total{outcome}`: found or missing, the base statements compared.
+ * `..._failed_total{why}`: timeout, client_failed, bad_request or non_geodb, the reason a `failed` result failed.
  * `..._unsupported_total{reason}` and `..._skipped_total{reason}` (sample, rate) as in the versions shadow.
  * `..._base_total{resolved}`: how a historical base was found, edit_id, timestamp, edit_miss or edit_unsupported.
  */
@@ -71,6 +73,8 @@ export const RESULTS = ["match", "mismatch", "unsupported", "failed"] as const
 export const MISMATCH_FIELDS = ["base_missing"] as const
 export const OUTCOMES = ["found", "missing"] as const
 export const UNSUPPORTED_REASONS = ["as_of", "unmapped_space", "no_base", "client", "busy"] as const
+/** Why a read failed: a GeoDbError reason that is not counted elsewhere, or anything else thrown. */
+export const FAILED_WHY = ["timeout", "client_failed", "bad_request", "non_geodb"] as const
 export const SKIP_REASONS = ["sample", "rate"] as const
 /** How a historical base was resolved: by the id of the edit that made it, or by the timestamp (and why not the id). */
 export const BASE_RESOLVED = ["edit_id", "timestamp", "edit_miss", "edit_unsupported"] as const
@@ -78,6 +82,7 @@ type Result = (typeof RESULTS)[number]
 type MismatchField = (typeof MISMATCH_FIELDS)[number]
 type Outcome = (typeof OUTCOMES)[number]
 type UnsupportedReason = (typeof UNSUPPORTED_REASONS)[number]
+type FailedWhy = (typeof FAILED_WHY)[number]
 type SkipReason = (typeof SKIP_REASONS)[number]
 type BaseResolved = (typeof BASE_RESOLVED)[number]
 
@@ -90,6 +95,7 @@ const mismatches = new Map<MismatchField, number>()
 const outcomes = new Map<Outcome, number>()
 const unsupported = new Map<UnsupportedReason, number>()
 const skipped = new Map<SkipReason, number>()
+const failedWhy = new Map<FailedWhy, number>()
 const baseResolved = new Map<BaseResolved, number>()
 const bump = <K>(map: Map<K, number>, key: K, by = 1): void => {
 	map.set(key, (map.get(key) ?? 0) + by)
@@ -132,6 +138,12 @@ export function renderProposalDiffShadowMetrics(): string {
 	for (const k of SKIP_REASONS)
 		lines.push(`gaia_api_proposal_diff_shadow_skipped_total{reason="${k}"} ${skipped.get(k) ?? 0}`)
 	lines.push(
+		"# HELP gaia_api_proposal_diff_shadow_failed_total Proposal diff shadow comparisons whose geo-db read failed, by why: timeout, client_failed, bad_request or non_geodb (any error that is not a GeoDbError).",
+		"# TYPE gaia_api_proposal_diff_shadow_failed_total counter",
+	)
+	for (const w of FAILED_WHY)
+		lines.push(`gaia_api_proposal_diff_shadow_failed_total{why="${w}"} ${failedWhy.get(w) ?? 0}`)
+	lines.push(
 		"# HELP gaia_api_proposal_diff_shadow_base_total Historical bases resolved in geo-db, by how: edit_id (the version that edit sealed), timestamp (version-at the instant; no edit id known), edit_miss (the Space holds no version of that edit, so the timestamp) or edit_unsupported (the client or node cannot read it, so the timestamp).",
 		"# TYPE gaia_api_proposal_diff_shadow_base_total counter",
 	)
@@ -147,6 +159,7 @@ export function __resetProposalDiffShadowMetricsForTests(): void {
 	outcomes.clear()
 	unsupported.clear()
 	skipped.clear()
+	failedWhy.clear()
 	baseResolved.clear()
 }
 
@@ -320,6 +333,7 @@ export function createProposalDiffShadow(deps: {
 				return recordUnsupported("unmapped_space")
 			if (error instanceof GeoDbError && error.reason === "overloaded") return recordUnsupported("busy")
 			bump(results, "failed")
+			bump(failedWhy, error instanceof GeoDbError ? (error.reason as FailedWhy) : "non_geodb")
 			if (!(error instanceof GeoDbError)) log.warn("proposal diff shadow failed", {error: String(error)})
 		}
 	}
@@ -329,9 +343,11 @@ export function createProposalDiffShadow(deps: {
 			if (!config.enabled) return
 			try {
 				if (served.mode !== "active" && served.baseTimestamp === undefined) return recordUnsupported("as_of")
-				if (seen++ % config.sampleEvery !== 0) return bump(skipped, "sample")
+				// Look for a base first: the 1-in-N sample is drawn only from pages that have one, so a stream of
+				// add-only proposals (nothing on the base side) does not use up the samples.
 				const base = baseStatements(served)
 				if (base.length === 0) return recordUnsupported("no_base")
+				if (seen++ % config.sampleEvery !== 0) return bump(skipped, "sample")
 				const t = now()
 				if (t - windowStart >= 60_000) {
 					windowStart = t
