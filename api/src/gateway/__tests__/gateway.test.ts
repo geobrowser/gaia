@@ -270,7 +270,7 @@ describe("serving a field from geo-db", () => {
 		expect(metric("gaia_api_gateway_served_total", 'field="entity",source="postgres"')).toBe(5)
 	})
 
-	it("exports nothing and never calls a resolver while no field is on", async () => {
+	it("exports its series at zero and never calls a resolver while no field is on", async () => {
 		const delegate = vi.fn(async () => new Response("pg"))
 		const resolver = vi.fn(async () => ({ok: true as const, data: served}))
 		const gateway = createGateway({
@@ -280,7 +280,8 @@ describe("serving a field from geo-db", () => {
 		})
 		expect(await (await gateway(json(query), {})).text()).toBe("pg")
 		expect(resolver).not.toHaveBeenCalled()
-		expect(renderServeMetrics()).toBe("")
+		expect(metric("gaia_api_gateway_served_total", 'field="entity",source="geodb"')).toBe(0)
+		expect(metric("gaia_api_gateway_served_total", 'field="entity",source="postgres"')).toBe(0)
 	})
 })
 
