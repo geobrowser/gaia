@@ -172,6 +172,7 @@ const shapes = new Map<string, number>()
 const mismatchParts = new Map<string, number>()
 const requests = new Map<string, number>()
 const skipped = new Map<string, number>()
+const onWithoutResolver = new Map<string, number>()
 // gaia_api_gateway_requests_total: every operation the gateway routed to a field in mode shadow or on, whichever way it was answered.
 const fieldRequestFields = new Set<string>()
 const fieldRequests = new Map<string, number>()
@@ -251,6 +252,11 @@ export function recordGatewayShadowSkipped(field: string, reason: SkippedReason 
 	bump(skipped, `${field}\t${reason}`)
 }
 
+/** Counts an operation for a field set to "on" that has no serve resolver, so is answered by Postgres and shadowed. */
+export function recordGatewayOnWithoutResolver(field: string): void {
+	bump(onWithoutResolver, field)
+}
+
 /** Counts a shadowable operation for `field` as it arrives, before the sample decides whether to compare it. */
 export function recordGatewayRequest(field: string): void {
 	bump(requests, field)
@@ -311,8 +317,19 @@ export function recordGatewayUnsupportedShape(field: string, reason: Unsupported
 	bump(shapes, key)
 }
 
+function renderOnWithoutResolver(): string {
+	if (onWithoutResolver.size === 0) return ""
+	const lines = [
+		"# HELP gaia_api_gateway_on_without_resolver_total Operations for a field whose mode is on but that has no serve resolver: answered by Postgres and shadowed as if in shadow, by root field. Any value means a flip that serves nothing.",
+		"# TYPE gaia_api_gateway_on_without_resolver_total counter",
+	]
+	for (const [field, count] of onWithoutResolver)
+		lines.push(`gaia_api_gateway_on_without_resolver_total{field="${field}"} ${count}`)
+	return `${lines.join("\n")}\n`
+}
+
 export function renderGatewayMetrics(): string {
-	if (fields.size === 0) return `${renderFieldRequests()}${renderSearchMetrics()}`
+	if (fields.size === 0) return `${renderFieldRequests()}${renderSearchMetrics()}${renderOnWithoutResolver()}`
 	const build = geodbBuildLabel()
 	const lines = [
 		"# HELP gaia_api_gateway_shadow_total Gateway shadow comparisons by root field and result: match, mismatch, unsupported_selection (geo-db cannot answer the selection), refused_busy (the serve refused the read at once because its share of the worker pool for it was taken; not a read failure) or failed (geo-db read failed). Carries geodb_build, the geo-db pin the pod runs against.",
@@ -437,7 +454,7 @@ export function renderGatewayMetrics(): string {
 			`gaia_api_gateway_shadow_unsupported_shape_total{field="${field}",reason="${reason}",shape="${shape}"} ${count}`,
 		)
 	}
-	return `${lines.join("\n")}\n${renderFieldRequests()}${renderSearchMetrics()}`
+	return `${lines.join("\n")}\n${renderFieldRequests()}${renderSearchMetrics()}${renderOnWithoutResolver()}`
 }
 
 /** Reset accumulated state. Tests only. */
@@ -451,6 +468,7 @@ export function __resetGatewayMetricsForTests(): void {
 	mismatchParts.clear()
 	requests.clear()
 	skipped.clear()
+	onWithoutResolver.clear()
 	fieldRequestFields.clear()
 	fieldRequests.clear()
 	postgresLatency.clear()
