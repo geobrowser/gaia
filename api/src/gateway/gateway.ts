@@ -307,12 +307,14 @@ export function createGateway<Ctx>(deps: GatewayDeps<Ctx>): Delegate<Ctx> {
 	const resolvers: ReadonlyMap<string, FieldResolver> = deps.resolvers ?? new Map()
 	// Sampled shadow comparisons this gateway is running now (see GatewayConfig.shadowMaxInFlight).
 	const shadowsInFlight = {count: 0}
+	// With the gateway on, every field that has a serve resolver (wired at startup or pre-wired for a runtime flip)
+	// exports its served / fallback / requests series at zero from the first scrape, whatever its mode, so a served
+	// share is measurable before any field is flipped. Bounded: fields x SERVE_FALLBACK_REASONS.
 	if (deps.config.mode === "on")
-		for (const field of resolvers.keys())
-			if (fieldModeOf(deps.config, field) === "on") {
-				activateServeMetrics(field)
-				activateGatewayRequests(field)
-			}
+		for (const field of [...resolvers.keys(), ...(deps.runtimeResolvers?.keys() ?? [])]) {
+			activateServeMetrics(field)
+			activateGatewayRequests(field)
+		}
 	return async (request, context) => {
 		if (deps.config.mode === "off") return deps.delegate(request, context)
 		if (deps.readSourceSwitch) await deps.readSourceSwitch.refreshIfDue()
