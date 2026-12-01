@@ -866,6 +866,8 @@ if (sharedGeoDb) {
 			...sharedGeoDb,
 			// GEODB_ENTITY_NESTED_SERVE (off by default): also serve nested toEntity/fromEntity names and cross-space name/description.
 			nested: process.env.GEODB_ENTITY_NESTED_SERVE?.trim().toLowerCase() === "on",
+			// GEODB_ENTITY_LISTS_SERVE (off by default): also serve membership-only relationsList/valuesList and the filtered valuesList with property_info.
+			lists: process.env.GEODB_ENTITY_LISTS_SERVE?.trim().toLowerCase() === "on",
 			allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
 			// GEODB_ID_MAP_TWIN (off by default) also asks geo-db's legacy-id read about each Postgres answer, in the background.
 			gaiaIdsOf: withIdMapTwin(createGaiaIdMap(idMapQuery(db)), {

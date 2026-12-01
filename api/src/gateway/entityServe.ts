@@ -24,6 +24,7 @@ import {
 	uuidArg,
 } from "./entityShadow"
 import type {FieldResolver, ResolveResult} from "./gateway"
+import {MAX_PROPERTY_INFO_IDS, PROPERTY_INFO_FIELDS, type PropertyInfoField} from "./propertyInfo"
 
 /**
  * The geo-db resolver for the `entity` root field (GRAPHQL_GATEWAY_FIELDS `entity=on`).
@@ -53,6 +54,14 @@ import type {FieldResolver, ResolveResult} from "./gateway"
  *     (`allGeoSpaces`, `readCards`) finds exactly one distinct value; none or several decline `selection`. Without
  *     those reads: `not_enabled`. The list's relations still come from the filtered Space's rows alone.
  * Known gap: a Space PostGraphile holds that geo-db has not loaded could carry a different name.
+ *
+ * With `deps.lists` (GEODB_ENTITY_LISTS_SERVE=on, off by default) it also answers, from the same every-Space card read
+ * (with `.args.datatypes`): the membership-only lists `relationsList(first: N) { spaceId }` and
+ * `valuesList(first: N) { spaceId propertyId }` (no filter), and the Space-filtered `valuesList(first: N, filter)` over
+ * `spaceId propertyId text boolean` and `property { id name dataTypeId dataTypeName renderableTypeId renderableTypeName
+ * format isType }` (the Property's own card across every Space). A list is served only when every row prints the same
+ * (PostGraphile's row order is not known to geo-db: `order`), was not cut at `first` (`truncated`) and is not empty.
+ * language, unit, time and the numeric, date and point columns decline `selection`: a card row does not carry them.
  */
 
 export type EntityServeDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
@@ -62,6 +71,12 @@ export type EntityServeDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	nested?: boolean
 	/** Every geo-db Space (gaia ids resolved to geo-db ids), for the cross-space read. */
 	allGeoSpaces?: EntityShadowDeps["allGeoSpaces"]
+	/**
+	 * GEODB_ENTITY_LISTS_SERVE=on: also serve the membership-only lists (`relationsList(first)` / `valuesList(first)` with no
+	 * filter, selecting `spaceId` / `propertyId`) and the Space-filtered `valuesList` with `property { .. }` metadata. Needs
+	 * `allGeoSpaces` and `readCards` (it reads the card with `.args.datatypes`).
+	 */
+	lists?: boolean
 }
 
 /** PostGraphile's page cap: a list longer than this is not what PostGraphile would return. */
@@ -72,7 +87,10 @@ type Plan = {
 	entityKey: string
 	entityId: string
 	/** The entity's response keys in selection order; "relationsList" stands for the list. */
-	entityFields: {key: string; name: "id" | "__typename" | "relationsList" | "name" | "description"}[]
+	entityFields: {
+		key: string
+		name: "id" | "__typename" | "relationsList" | "name" | "description" | "allRelations" | "allValues" | "values"
+	}[]
 	relations: {
 		key: string
 		spaceId: string
@@ -83,7 +101,22 @@ type Plan = {
 	/** Some nested `toEntity` / `fromEntity` selects its `name`. */
 	needsToName: boolean
 	needsFromName: boolean
+	/** `relationsList(first)` with no filter: one `{spaceId}` per relation in every Space. */
+	allRelations: {key: string; first: number; fields: {key: string; name: "spaceId" | "__typename"}[]} | null
+	/** `valuesList(first)` with no filter, selecting `spaceId` / `propertyId`. */
+	allValues: {
+		key: string
+		first: number
+		fields: {key: string; name: "spaceId" | "propertyId" | "__typename"}[]
+	} | null
+	/** `valuesList(first, filter: {spaceId})`: the Space's value rows, by the columns a card row can fill. */
+	values: {key: string; first: number; spaceId: string; fields: ValueField[]} | null
 }
+
+type PropertyField = {key: string; name: "id" | "name" | PropertyInfoField}
+type ValueField =
+	| {key: string; name: "spaceId" | "propertyId" | "text" | "boolean" | "__typename"}
+	| {key: string; property: PropertyField[]}
 
 type RelationField =
 	| {key: string; name: "typeId" | "toEntityId" | "__typename"}
@@ -143,6 +176,7 @@ export function planEntityServe(
 	operationName: string | null,
 	variables: Record<string, unknown>,
 	nested = false,
+	lists = false,
 ): Plan {
 	const {fragments, variables: vars, roots} = parseOperation(document, operationName, variables)
 	const [root] = roots
@@ -159,6 +193,9 @@ export function planEntityServe(
 		wide: false,
 		needsToName: false,
 		needsFromName: false,
+		allRelations: null,
+		allValues: null,
+		values: null,
 	}
 	for (const field of fieldsOf(root.selectionSet, fragments)) {
 		const name = field.name.value
@@ -167,6 +204,70 @@ export function planEntityServe(
 		} else if (nested && (name === "name" || name === "description") && isPlainField(field)) {
 			plan.entityFields.push({key: responseKeyOf(field), name})
 			plan.wide = true
+		} else if (
+			lists &&
+			name === "relationsList" &&
+			field.selectionSet &&
+			!hasArg(field, "filter") &&
+			!plan.allRelations
+		) {
+			const first = firstArg(field, vars)
+			const fields: NonNullable<Plan["allRelations"]>["fields"] = []
+			for (const sub of fieldsOf(field.selectionSet, fragments)) {
+				const subName = sub.name.value
+				if (!isPlainField(sub) || (subName !== "spaceId" && subName !== "__typename"))
+					throw new Unsupported("selection")
+				fields.push({key: responseKeyOf(sub), name: subName})
+			}
+			plan.allRelations = {key: responseKeyOf(field), first, fields}
+			plan.entityFields.push({key: plan.allRelations.key, name: "allRelations"})
+		} else if (
+			lists &&
+			name === "valuesList" &&
+			field.selectionSet &&
+			!hasArg(field, "filter") &&
+			!plan.allValues
+		) {
+			const first = firstArg(field, vars)
+			const fields: NonNullable<Plan["allValues"]>["fields"] = []
+			for (const sub of fieldsOf(field.selectionSet, fragments)) {
+				const subName = sub.name.value
+				if (
+					!isPlainField(sub) ||
+					(subName !== "spaceId" && subName !== "propertyId" && subName !== "__typename")
+				)
+					throw new Unsupported("selection")
+				fields.push({key: responseKeyOf(sub), name: subName})
+			}
+			plan.allValues = {key: responseKeyOf(field), first, fields}
+			plan.entityFields.push({key: plan.allValues.key, name: "allValues"})
+		} else if (lists && name === "valuesList" && field.selectionSet && !plan.values) {
+			const first = firstArg(field, vars)
+			const spaceId = filterSpace(argsOf(field, vars).filter)
+			const fields: ValueField[] = []
+			for (const sub of fieldsOf(field.selectionSet, fragments)) {
+				const subName = sub.name.value
+				if (subName === "property") {
+					if (sub.arguments?.length || sub.directives?.length || !sub.selectionSet)
+						throw new Unsupported("selection")
+					const inner: PropertyField[] = []
+					for (const leaf of fieldsOf(sub.selectionSet, fragments)) {
+						const leafName = leaf.name.value
+						if (!isPlainField(leaf) || !["id", "name", ...PROPERTY_INFO_FIELDS].includes(leafName))
+							throw new Unsupported("selection")
+						inner.push({key: responseKeyOf(leaf), name: leafName as "id"})
+					}
+					if (inner.length === 0) throw new Unsupported("selection")
+					fields.push({key: responseKeyOf(sub), property: inner})
+					continue
+				}
+				// language, unit, time and the numeric, date and point columns are not in a card row.
+				if (!isPlainField(sub) || !["spaceId", "propertyId", "text", "boolean", "__typename"].includes(subName))
+					throw new Unsupported("selection")
+				fields.push({key: responseKeyOf(sub), name: subName as "text"})
+			}
+			plan.values = {key: responseKeyOf(field), first, spaceId, fields}
+			plan.entityFields.push({key: plan.values.key, name: "values"})
 		} else if (name === "relationsList" && field.selectionSet && plan.relations === null) {
 			const spaceId = onlyFilterSpace(field, vars)
 			const fields: RelationField[] = []
@@ -201,10 +302,34 @@ export function planEntityServe(
 			throw new Unsupported("selection")
 		}
 	}
+	if (plan.relations && plan.values && plan.relations.spaceId !== plan.values.spaceId) throw new Unsupported("filter")
 	// Without a space, existence cannot be told from geo-db (no "which spaces hold this entity" read yet); the
 	// cross-space read of `name` / `description` is that read.
-	if (!plan.relations && !plan.wide) throw new Unsupported("no_space")
+	if (!plan.relations && !plan.wide && !plan.values && !plan.allRelations && !plan.allValues)
+		throw new Unsupported("no_space")
 	return plan
+}
+
+const hasArg = (field: FieldNode, name: string) => (field.arguments ?? []).some((a) => a.name.value === name)
+
+/** `first: N` (1 to PostGraphile's cap) and no other argument but a filter: the list the page reads in full. */
+function firstArg(field: FieldNode, variables: Record<string, unknown>): number {
+	const args = argsOf(field, variables)
+	if (Object.keys(args).some((k) => k !== "first" && k !== "filter")) throw new Unsupported("args")
+	const first = args.first
+	if (typeof first !== "number" || !Number.isInteger(first) || first < 1 || first > PAGE_CAP)
+		throw new Unsupported("args")
+	return first
+}
+
+/** The Space of a `{spaceId: {is: <uuid>}}` filter, and nothing else. */
+function filterSpace(filter: unknown): string {
+	if (!filter || typeof filter !== "object" || Object.keys(filter).length !== 1) throw new Unsupported("filter")
+	const clause = (filter as {spaceId?: {is?: unknown}}).spaceId
+	if (!clause || typeof clause !== "object" || Object.keys(clause).length !== 1 || !("is" in clause))
+		throw new Unsupported("filter")
+	if (clause.is === null || clause.is === undefined) throw new Unsupported("no_space")
+	return uuidArg(clause.is)
 }
 
 /** The distinct values of a property across rows, or null when there is not exactly one non-empty value. */
@@ -218,7 +343,13 @@ export function createEntityResolver(deps: EntityServeDeps): FieldResolver {
 	return async ({params, document, signal}) => {
 		let plan: Plan
 		try {
-			plan = planEntityServe(document, params.operationName, params.variables ?? {}, deps.nested === true)
+			plan = planEntityServe(
+				document,
+				params.operationName,
+				params.variables ?? {},
+				deps.nested === true,
+				deps.lists === true,
+			)
 		} catch (error) {
 			if (error instanceof Unsupported) return decline(error.reason)
 			throw error
@@ -228,14 +359,16 @@ export function createEntityResolver(deps: EntityServeDeps): FieldResolver {
 		const relations = plan.relations
 		const geoEntity = conformingId("entity", plan.entityId)
 		const names = plan.needsToName || plan.needsFromName
+		const listSpace = relations?.spaceId ?? plan.values?.spaceId
+		const wide = plan.wide || plan.allRelations !== null || plan.allValues !== null || plan.values !== null
 		let rows: GeoCardRow[]
 		let wideRows: GeoCardRow[] = []
-		if (plan.wide) {
+		if (wide) {
 			const readCards = deps.geoDb.readCards?.bind(deps.geoDb)
 			if (!deps.allGeoSpaces || !readCards) return decline("not_enabled")
 			const loaded = await deps.allGeoSpaces()
-			const geoSpace = relations ? await deps.geoSpaceOf(relations.spaceId) : null
-			if (relations && (!geoSpace || !loaded.includes(geoSpace))) return decline("unmapped_space")
+			const geoSpace = listSpace ? await deps.geoSpaceOf(listSpace) : null
+			if (listSpace && (!geoSpace || !loaded.includes(geoSpace))) return decline("unmapped_space")
 			if (loaded.length === 0) return decline("empty")
 			const started = performance.now()
 			let read: GeoCardRow[]
@@ -244,6 +377,7 @@ export function createEntityResolver(deps: EntityServeDeps): FieldResolver {
 					geoSpaceIds: scopeOfSpaces(loaded),
 					entityIds: [geoEntity],
 					...(names ? {names} : {}),
+					...(deps.lists === true ? {datatypes: true} : {}),
 				})
 				observeGeoDbRead((performance.now() - started) / 1000, "ok")
 			} catch (error) {
@@ -258,7 +392,7 @@ export function createEntityResolver(deps: EntityServeDeps): FieldResolver {
 			if (signal.aborted) return decline("timeout")
 			if (wideRows.length === 0) return decline("empty")
 			rows = geoSpace ? wideRows.filter((row) => row.space === geoSpace) : []
-			if (relations && rows.length === 0) return decline("empty")
+			if (listSpace && rows.length === 0) return decline("empty")
 		} else {
 			if (!relations) return decline("no_space")
 			rows = await askGeoDb(deps, geoEntity, relations.spaceId, names ? {names: true} : {})
@@ -286,7 +420,7 @@ export function createEntityResolver(deps: EntityServeDeps): FieldResolver {
 			if (fromName === null) return decline("selection")
 		}
 		const references: GeoCardRow[] = []
-		for (const row of rows) {
+		for (const row of relations ? rows : []) {
 			if (MEMBERSHIP_PROPERTIES.has(row.prop) || ENTITY_TIME_PROPERTIES.has(row.prop)) continue
 			if (DERIVED_PROPERTIES.has(row.prop)) return decline("selection")
 			// A row that names its datatype is a relation by that; one that does not, by its value looking like an id.
@@ -319,6 +453,12 @@ export function createEntityResolver(deps: EntityServeDeps): FieldResolver {
 			}
 			items.push(item)
 		}
+		const lists: Record<string, unknown> = {}
+		if (plan.allRelations || plan.allValues || plan.values) {
+			const served = await serveLists(deps, plan, wideRows, rows, gaiaIdsOf, signal)
+			if ("reason" in served) return decline(served.reason)
+			Object.assign(lists, served.lists)
+		}
 		const entity: Record<string, unknown> = {}
 		for (const f of plan.entityFields)
 			entity[f.key] =
@@ -328,7 +468,212 @@ export function createEntityResolver(deps: EntityServeDeps): FieldResolver {
 						? "Entity"
 						: f.name === "relationsList"
 							? items
-							: entityValues[f.name]
+							: f.name === "allRelations" || f.name === "allValues" || f.name === "values"
+								? lists[f.key]
+								: entityValues[f.name]
 		return {ok: true, data: {[plan.entityKey]: entity}}
 	}
+}
+
+const DATA_TYPE_RELATION = conformingId("entity", "6d29d578-49bb-4959-baf7-2cc696b1671a")
+const RENDERABLE_TYPE_RELATION = conformingId("entity", "2316bbe1-c76f-4635-83f2-3e03b4f1fe46")
+const FORMAT_PROPERTY = conformingId("entity", "396f8c72-dfd0-4b57-91ea-09c1b9321b2f")
+const IS_TYPE_PROPERTY = conformingId("entity", "d2c1a101-14e3-464a-8272-f4e75b0f1407")
+/** Datatypes whose statement is a `Value` row; `reference` is a relation, the rest a card row cannot render. */
+const VALUE_DATATYPES = new Set(["text", "boolean", "integer", "decimal", "instant", "date", "point"])
+
+type Served = {lists: Record<string, unknown>} | {reason: string}
+
+/** The one value of a property across rows: `none` for no row, `many` for several different ones. */
+function singleOf(rows: GeoCardRow[], prop: string): {row: GeoCardRow} | "none" | "many" {
+	const found = rows.filter((row) => row.prop === prop && row.raw !== "")
+	const [first] = found
+	if (!first) return "none"
+	return found.every((row) => row.raw === first.raw) ? {row: first} : "many"
+}
+
+/**
+ * The membership-only lists and the Space-filtered values (GEODB_ENTITY_LISTS_SERVE), from the cards already read across
+ * every Space. A list is served only when PostGraphile's row order cannot matter (every row prints the same) and the list
+ * was not cut at `first`. Relations PostGraphile derives (rank positions) are in Postgres alone, as for `relationsList`.
+ */
+async function serveLists(
+	deps: EntityServeDeps,
+	plan: Plan,
+	wideRows: GeoCardRow[],
+	spaceRows: GeoCardRow[],
+	gaiaIdsOf: GaiaIdsOf,
+	signal: AbortSignal,
+): Promise<Served> {
+	const relationRows: GeoCardRow[] = []
+	const valueRows: GeoCardRow[] = []
+	for (const row of wideRows) {
+		if (MEMBERSHIP_PROPERTIES.has(row.prop) || ENTITY_TIME_PROPERTIES.has(row.prop)) continue
+		if (DERIVED_PROPERTIES.has(row.prop)) return {reason: "selection"}
+		if (row.datatype === "reference") relationRows.push(row)
+		else if (row.datatype !== undefined && VALUE_DATATYPES.has(row.datatype)) valueRows.push(row)
+		else return {reason: "selection"}
+	}
+	// A Space geo-db names is the gaia Space only when it is its own conformed id (a legacy Space's is a one-way hash).
+	const gaiaSpaces = new Map<string, string>()
+	const spaceOf = async (geo: string | undefined): Promise<string | null> => {
+		if (geo === undefined) return null
+		if (!gaiaSpaces.has(geo)) gaiaSpaces.set(geo, (await deps.geoSpaceOf(geo)) === geo ? geo : "")
+		return gaiaSpaces.get(geo) || null
+	}
+	const lists: Record<string, unknown> = {}
+	const uniform = (key: string, items: Record<string, unknown>[], first: number): string | null => {
+		if (items.length === 0) return "empty"
+		if (items.length >= first) return "truncated"
+		if (new Set(items.map((item) => JSON.stringify(item))).size > 1) return "order"
+		lists[key] = items
+		return null
+	}
+	if (plan.allRelations) {
+		const items: Record<string, unknown>[] = []
+		for (const row of relationRows) {
+			const space = await spaceOf(row.space)
+			if (space === null) return {reason: "legacy_id"}
+			items.push(
+				Object.fromEntries(
+					plan.allRelations.fields.map((f) => [f.key, f.name === "__typename" ? "Relation" : space]),
+				),
+			)
+		}
+		const reason = uniform(plan.allRelations.key, items, plan.allRelations.first)
+		if (reason) return {reason}
+	}
+	const properties = new Set<string>()
+	for (const row of valueRows) properties.add(row.prop)
+	const spaceValueRows = plan.values ? valueRows.filter((row) => spaceRows.includes(row)) : []
+	if (plan.values) for (const row of spaceValueRows) properties.add(row.prop)
+	const info = new Map<string, Record<string, unknown>>()
+	const wantsInfo = plan.values?.fields.some((f) => "property" in f) === true
+	let gaia: ReadonlyMap<string, string> = new Map()
+	if (plan.allValues || plan.values) {
+		const ids = [...properties]
+		if (wantsInfo) {
+			if (new Set(spaceValueRows.map((r) => r.prop)).size > MAX_PROPERTY_INFO_IDS) return {reason: "truncated"}
+			const loaded = deps.allGeoSpaces ? await deps.allGeoSpaces() : []
+			const readCards = deps.geoDb.readCards?.bind(deps.geoDb)
+			if (!readCards || loaded.length === 0) return {reason: "not_enabled"}
+			const propIds = [...new Set(spaceValueRows.map((r) => r.prop))]
+			const started = performance.now()
+			let cards: GeoCardRow[]
+			try {
+				cards = await readCards({
+					geoSpaceIds: scopeOfSpaces(loaded),
+					entityIds: propIds,
+					names: true,
+					datatypes: true,
+				})
+				observeGeoDbRead((performance.now() - started) / 1000, "ok")
+			} catch (error) {
+				observeGeoDbRead((performance.now() - started) / 1000, "error")
+				throw error
+			}
+			if (signal.aborted) return {reason: "timeout"}
+			const targets: string[] = []
+			const built = new Map<string, Record<string, string | boolean | null>>()
+			for (const prop of propIds) {
+				const card = cards.filter((row) => row.entity === prop)
+				if (card.length === 0) return {reason: "empty"}
+				const name = singleOf(card, NAME_PROPERTY)
+				if (name === "none" || name === "many") return {reason: "selection"}
+				const out: Record<string, string | boolean | null> = {name: name.row.raw}
+				for (const [field, relation] of [
+					["dataType", DATA_TYPE_RELATION],
+					["renderableType", RENDERABLE_TYPE_RELATION],
+				] as const) {
+					const refs = card.filter((row) => row.prop === relation)
+					const one = singleOf(refs, relation)
+					if (one === "many") return {reason: "selection"}
+					if (one === "none") {
+						out[`${field}Id`] = null
+						out[`${field}Name`] = null
+						continue
+					}
+					if (one.row.datatype !== "reference" || one.row.targetName == null) return {reason: "selection"}
+					out[`${field}Id`] = one.row.raw
+					out[`${field}Name`] = one.row.targetName
+					targets.push(one.row.raw)
+				}
+				const format = singleOf(card, FORMAT_PROPERTY)
+				if (format === "many") return {reason: "selection"}
+				out.format = format === "none" ? null : format.row.raw
+				const isType = singleOf(card, IS_TYPE_PROPERTY)
+				if (isType === "many") return {reason: "selection"}
+				if (isType !== "none" && isType.row.raw !== "true" && isType.row.raw !== "false")
+					return {reason: "selection"}
+				out.isType = isType === "none" ? null : isType.row.raw === "true"
+				built.set(prop, out)
+			}
+			gaia = await gaiaIdsOf([...ids, ...targets])
+			if (signal.aborted) return {reason: "timeout"}
+			for (const [prop, out] of built) {
+				for (const field of ["dataType", "renderableType"] as const) {
+					const target = out[`${field}Id`]
+					if (typeof target === "string") {
+						const mapped = gaia.get(target)
+						if (!mapped) return {reason: "legacy_id"}
+						out[`${field}Id`] = mapped
+					}
+				}
+				info.set(prop, out)
+			}
+		} else gaia = await gaiaIdsOf(ids)
+		if (signal.aborted) return {reason: "timeout"}
+	}
+	if (plan.allValues) {
+		const items: Record<string, unknown>[] = []
+		for (const row of valueRows) {
+			const space = await spaceOf(row.space)
+			const property = gaia.get(row.prop)
+			if (space === null || !property) return {reason: "legacy_id"}
+			items.push(
+				Object.fromEntries(
+					plan.allValues.fields.map((f) => [
+						f.key,
+						f.name === "__typename" ? "Value" : f.name === "spaceId" ? space : property,
+					]),
+				),
+			)
+		}
+		const reason = uniform(plan.allValues.key, items, plan.allValues.first)
+		if (reason) return {reason}
+	}
+	if (plan.values) {
+		const items: Record<string, unknown>[] = []
+		for (const row of spaceValueRows) {
+			const property = gaia.get(row.prop)
+			if (!property) return {reason: "legacy_id"}
+			const text = row.datatype === "text" ? row.raw : null
+			if (row.datatype === "boolean" && row.raw !== "true" && row.raw !== "false") return {reason: "selection"}
+			const bool = row.datatype === "boolean" ? row.raw === "true" : null
+			const item: Record<string, unknown> = {}
+			for (const f of plan.values.fields) {
+				if ("property" in f) {
+					const built = info.get(row.prop)
+					if (!built) return {reason: "empty"}
+					item[f.key] = Object.fromEntries(
+						f.property.map((g) => [g.key, g.name === "id" ? property : (built[g.name] ?? null)]),
+					)
+				} else
+					item[f.key] =
+						f.name === "__typename"
+							? "Value"
+							: f.name === "spaceId"
+								? plan.values.spaceId
+								: f.name === "propertyId"
+									? property
+									: f.name === "text"
+										? text
+										: bool
+			}
+			items.push(item)
+		}
+		const reason = uniform(plan.values.key, items, plan.values.first)
+		if (reason) return {reason}
+	}
+	return {lists}
 }

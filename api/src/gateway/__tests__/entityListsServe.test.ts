@@ -134,7 +134,7 @@ describe("membership-only lists (allRelationsList / allValuesList)", () => {
 
 	it("is off without GEODB_ENTITY_LISTS_SERVE", async () => {
 		const {d, readCards} = make([row(SPACE, TYPE, TARGET, "reference")], [], {lists: false})
-		expect(outcome(await run(d, page(ALL_RELATIONS)))).toBe("selection")
+		expect(outcome(await run(d, page(ALL_RELATIONS)))).toBe("args")
 		expect(readCards).not.toHaveBeenCalled()
 	})
 })
@@ -237,17 +237,25 @@ describe("composed live entity shapes with #1843 + #1854 + this flag", () => {
 		row(SPACE, DESCRIPTION, "About", "text"),
 		row(SPACE, TYPE, TARGET, "reference", {targetName: "Target"}),
 	]
-	// [label, selection, expected]
-	const shapes: [string, string, string][] = [
+	const single = [row(SPACE, PROP, "1999", "text"), row(SPACE, TYPE, TARGET, "reference", {targetName: "Target"})]
+	// [label, selection, expected, rows]: a typical entity (name, description, one relation) unless rows are given
+	const shapes: [string, string, string, GeoCardRow[]?][] = [
 		["relationsList typeId/toEntityId (the #1843 form)", `id __typename ${RELS}`, "served"],
 		["relationsList nested toEntity/fromEntity names (#1854)", `id ${NESTED}`, "served"],
 		["entity name + description, any Space (#1854)", "id name description", "served"],
 		["membership: allRelationsList{spaceId}", `id ${ALL_RELATIONS}`, "served"],
-		["membership: allValuesList{spaceId propertyId}", `id ${ALL_VALUES}`, "served"],
+		["membership: allValuesList on an entity with a name and a description", `id ${ALL_VALUES}`, "order"],
+		["membership: allValuesList on an entity with one value", `id ${ALL_VALUES}`, "served", single],
 		[
-			"values with property_info, text/boolean columns",
+			"values with property_info on an entity with a name and a description",
+			`id ${VALUES(`spaceId ${PROPERTY} text boolean`)}`,
+			"order",
+		],
+		[
+			"values with property_info on an entity with one value",
 			`id ${VALUES(`spaceId ${PROPERTY} text boolean`)}`,
 			"served",
+			single,
 		],
 		[
 			"values with every column of the page fragment",
@@ -269,9 +277,10 @@ describe("composed live entity shapes with #1843 + #1854 + this flag", () => {
 		],
 		["id alone, no Space", "id", "no_space"],
 	]
-	for (const [label, selection, expected] of shapes)
+	for (const [label, selection, expected, own] of shapes)
 		it(`${label}: ${expected}`, async () => {
-			const {d} = make(rows, propertyCard(PROP).concat([]))
+			const cards = [...propertyCard(PROP), ...propertyCard(NAME), ...propertyCard(DESCRIPTION)]
+			const {d} = make(own ?? rows, cards)
 			expect(outcome(await run(d, page(selection)))).toBe(expected)
 		})
 

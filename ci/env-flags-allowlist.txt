@@ -90,3 +90,4 @@ REPLAY_PAIR_SOURCE  selector with a safe default (postgres), set only on the rep
 SEARCH_INDEXER_GEODB_SERVE  serve flags default off by design (unset = Postgres/current source)
 GEODB_SEARCH_SERVE_EVERY_SPACE default off: unscoped search declines to Postgres until every-Space lexical latency is under the serve timeout
 GEODB_ENTITY_NESTED_SERVE default off: the entity resolver declines nested toEntity/fromEntity names and cross-space name/description to Postgres until set to on
+GEODB_ENTITY_LISTS_SERVE default off: the entity resolver declines membership-only relationsList/valuesList and the filtered valuesList with property_info to Postgres until set to on
