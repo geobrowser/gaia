@@ -259,6 +259,95 @@ impl Storage {
         Ok(())
     }
 
+    /// One keyset page of `votes_count` rows after `after`, in primary-key order, for the shadow sweep. A
+    /// plain read outside any vote transaction (no row locks). Rows changed in the last
+    /// [`crate::geodb_reads_shadow::SWEEP_QUIET_SECS`] seconds are left out: the mirror may not have
+    /// delivered them.
+    pub async fn votes_count_sweep_page(
+        pool: &PgPool,
+        after: Option<VoteCountCriteria>,
+        limit: i64,
+    ) -> Result<Vec<VotesCountItem>, StorageError> {
+        let (object_id, space_id, object_type, kind) = match after {
+            Some((o, s, t, k)) => (o, s, i16::from(t), i16::from(k)),
+            None => (Uuid::nil(), Uuid::nil(), 0, 0),
+        };
+        let rows = sqlx::query(
+            r#"
+            SELECT object_id, object_type, space_id, vote_kind, positive, negative
+            FROM votes_count
+            WHERE ($1 OR (object_id, object_type, space_id, vote_kind) > ($2, $3, $4, $5))
+              AND updated_at < clock_timestamp() - make_interval(secs => $6)
+            ORDER BY object_id, object_type, space_id, vote_kind
+            LIMIT $7
+            "#,
+        )
+        .bind(after.is_none())
+        .bind(object_id)
+        .bind(object_type)
+        .bind(space_id)
+        .bind(kind)
+        .bind(crate::geodb_reads_shadow::SWEEP_QUIET_SECS as f64)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let object_type: i16 = row.get("object_type");
+                let vote_kind: i16 = row.get("vote_kind");
+                VotesCountItem {
+                    object_id: row.get("object_id"),
+                    object_type: object_type.into(),
+                    space_id: row.get("space_id"),
+                    kind: vote_kind.into(),
+                    positive: row.get("positive"),
+                    negative: row.get("negative"),
+                }
+            })
+            .collect())
+    }
+
+    /// Starts the background `votes_count` sweep when the shadow is on and its sweep var is set; a no-op
+    /// otherwise (the default). One page per interval, resuming where the last stopped and starting
+    /// over at the table end. Counts only; nothing here changes a read or a write.
+    pub fn start_votes_count_sweep(&self) {
+        let Some(shadow) = self.reads_shadow.clone() else {
+            return;
+        };
+        let Some(every) = shadow.sweep_interval() else {
+            return;
+        };
+        let pool = self.pool.clone();
+        tokio::spawn(async move {
+            let mut cursor = None;
+            let mut tick = tokio::time::interval(every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                match Self::votes_count_sweep_page(
+                    &pool,
+                    cursor,
+                    crate::geodb_reads_shadow::SWEEP_PAGE as i64,
+                )
+                .await
+                {
+                    Ok(page) => {
+                        shadow.observe_votes_count_sweep(&page).await;
+                        cursor = crate::geodb_reads_shadow::next_sweep_cursor(&page);
+                    }
+                    Err(e) => {
+                        tracing::warn!(event = "geodb_reads_shadow.sweep_page_failed", error = %e, "sweep page read failed");
+                        crate::geodb_reads_shadow::failed(
+                            crate::geodb_reads_shadow::VOTES_COUNT_SWEEP,
+                            "read_failed",
+                        );
+                    }
+                }
+            }
+        });
+    }
+
     pub fn has_reads_shadow(&self) -> bool {
         self.reads_shadow.is_some()
     }

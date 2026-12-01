@@ -103,6 +103,7 @@ async fn async_main() -> Result<(), IndexerError> {
     let storage = Storage::connect(&database_url).await?;
     info!("Connected to database");
     storage.mirror_votes_counts_snapshot().await;
+    storage.start_votes_count_sweep();
 
     // Initialize Kafka consumer
     let consumer = KafkaConsumer::new(&kafka_broker, &kafka_group_id)?;
