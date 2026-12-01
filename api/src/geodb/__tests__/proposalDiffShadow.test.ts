@@ -263,6 +263,22 @@ describe("createProposalDiffShadow", () => {
 		expect(result("failed")).toBe(1)
 	})
 
+	it("counts a base older than the Space's first version as no_base, not failed", async () => {
+		const readCardsAt = vi.fn(async () => geoRows())
+		const {shadow} = make({
+			readVersionAt: async () => {
+				throw new GeoDbError("client_failed", "refused: DefiniteRefusal NotFoundOrRestricted VersionNotFound")
+			},
+			readCardsAt,
+		})
+		shadow.diff(served({mode: "historical", baseTimestamp: 5n}))
+		await settle()
+		expect(readCardsAt).not.toHaveBeenCalled()
+		expect(unsupported("no_base")).toBe(1)
+		expect(result("unsupported")).toBe(1)
+		expect(result("failed")).toBe(0)
+	})
+
 	it("leaves a historical diff with no base timestamp, or a client with no at-version read, unsupported", async () => {
 		const readCards = vi.fn(async () => geoRows())
 		const {shadow} = make({readCards})
