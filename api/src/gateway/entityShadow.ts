@@ -64,6 +64,7 @@ import {
 	relationFacetsOf,
 	statementsFromPostgres,
 	type ValueRow,
+	valueKey,
 } from "../geodb/card"
 import {GeoDbError, type GeoSpaceScope, isHoldersUnknownArgument, MAX_LINE_SPACES} from "../geodb/client"
 import {observeGeoDbRead} from "../geodb/metrics"
@@ -1350,6 +1351,11 @@ export function compareDerived(
 		else {
 			// This space's property ids must each be found among the card's rows (derived properties are not in geo-db).
 			const pool = geo.map((row) => row.prop)
+			// Rows no statement can carry (a Schedule, bytes) are skipped by the statement diff, so geo-db lacking one is
+			// not a missing property; each such row excuses one property id, and the check is partial.
+			const unmappable = card.values
+				.filter((v) => valueKey(v) === null)
+				.map((v) => conformingId("entity", v.property_id))
 			let missing = false
 			for (const row of rows) {
 				if (!inSpaces(row.spaceId, spaces)) continue
@@ -1357,8 +1363,16 @@ export function compareDerived(
 				const prop = conformingId("entity", row.propertyId)
 				if (DERIVED_PROPERTIES.has(prop)) continue
 				const at = pool.indexOf(prop)
-				if (at < 0) missing = true
-				else pool.splice(at, 1)
+				if (at >= 0) {
+					pool.splice(at, 1)
+					continue
+				}
+				const excused = unmappable.indexOf(prop)
+				if (excused < 0) missing = true
+				else {
+					unmappable.splice(excused, 1)
+					uncompared.add("partial_values")
+				}
 			}
 			checks.allValuesList = missing ? "mismatch" : "ok"
 			if (rows.some((row) => !inSpaces(row.spaceId, spaces))) uncompared.add("cross_space")

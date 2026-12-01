@@ -516,6 +516,32 @@ describe("derived field checks", () => {
 		expect(compareDerived(plan, {...pg, allValues: {rows, truncated: false}}, geo).checks.allValuesList).toBe("ok")
 	})
 
+	it("allValuesList: a value no statement can carry (Schedule) is not a missing property; it is partial_values", () => {
+		const {plan, pg, geo} = base()
+		const schedule = "3ae3d1efebfc433da4bdebaa823348c9"
+		const unmappable = {
+			property_id: schedule,
+			text: null,
+			integer: null,
+			float: null,
+			decimal: null,
+			boolean: null,
+			datetime: null,
+			date: null,
+		}
+		const rows = [...(pg.allValues?.rows ?? []), {spaceId: SPACE_A, propertyId: schedule}]
+		const out = compareDerived(
+			plan,
+			{...pg, values: [...pg.values, unmappable], allValues: {rows, truncated: false}},
+			geo,
+		)
+		expect(out.checks.allValuesList).toBe("ok")
+		expect(out.uncompared).toContain("partial_values")
+		// without the unmappable PostGraphile row the same property is still a mismatch
+		const bad = compareDerived(plan, {...pg, allValues: {rows, truncated: false}}, geo)
+		expect(bad.checks.allValuesList).toBe("mismatch")
+	})
+
 	it("a full unfiltered list is uncompared (truncated), not compared", () => {
 		const {plan, pg, geo} = base()
 		const result = compareDerived(plan, {...pg, allValues: {rows: [], truncated: true}}, geo)
