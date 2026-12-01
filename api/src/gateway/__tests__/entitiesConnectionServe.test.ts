@@ -86,7 +86,7 @@ describe("planEntitiesConnectionServe", () => {
 			),
 		).toBe("selection")
 		expect(
-			reason(`{ entitiesConnection(spaceId: "${SPACE}", typeId: "${TYPE}", first: 10) { nodes { id name } } }`),
+			reason(`{ entitiesConnection(spaceId: "${SPACE}", typeId: "${TYPE}", first: 10) { nodes { id votes } } }`),
 		).toBe("selection")
 		expect(
 			reason(
@@ -517,6 +517,35 @@ describe("node spacesIn and relationsList { spaceId }", () => {
 		})
 	})
 
+	it("serves a multi-Space relationsList in Space id order when relationSpacesUnordered is set (Postgres orders rows by relation id)", async () => {
+		const rel = conformingId("entity", REL)
+		const related = [
+			{entity: A, space: GEO_B},
+			{entity: A, space: GEO_A},
+			{entity: B, space: GEO_A},
+		]
+		const cards = [row(A, GEO_B, rel), row(A, GEO_A, rel), row(B, GEO_A, rel)]
+		const expected = {
+			ok: true,
+			data: {
+				entitiesConnection: {
+					nodes: [
+						{id: A, m: [{spaceId: GAIA_A}, {spaceId: GAIA_B}]},
+						{id: B, m: [{spaceId: GAIA_A}]},
+					],
+				},
+			},
+		}
+		const on = build({related, cards})
+		on.deps.relationSpacesUnordered = true
+		expect(await createEntitiesConnectionResolver(on.deps)(context(REL_LIST))).toEqual(expected)
+		const off = build({related, cards})
+		expect(await createEntitiesConnectionResolver(off.deps)(context(REL_LIST))).toEqual({
+			ok: false,
+			reason: "order",
+		})
+	})
+
 	it("declines relationsList it cannot order or count exactly (several Spaces, several statements, a refusal)", async () => {
 		const two = build({
 			related: [
@@ -525,6 +554,23 @@ describe("node spacesIn and relationsList { spaceId }", () => {
 			],
 		})
 		expect(await createEntitiesConnectionResolver(two.deps)(context(REL_LIST))).toEqual({
+			ok: false,
+			reason: "order",
+		})
+		// Even with the flag on, a Space with two statements is a count geo-db's distinct Spaces cannot say.
+		const dup = build({
+			related: [
+				{entity: A, space: GEO_A},
+				{entity: A, space: GEO_B},
+			],
+			cards: [
+				row(A, GEO_A, conformingId("entity", REL)),
+				row(A, GEO_A, conformingId("entity", REL)),
+				row(A, GEO_B, conformingId("entity", REL)),
+			],
+		})
+		dup.deps.relationSpacesUnordered = true
+		expect(await createEntitiesConnectionResolver(dup.deps)(context(REL_LIST))).toEqual({
 			ok: false,
 			reason: "order",
 		})

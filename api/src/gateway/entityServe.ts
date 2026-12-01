@@ -54,17 +54,30 @@ type Plan = {
 
 /** One card row as PostGraphile would hold it: a value (its `valuesList` columns), a relation, or a decline. */
 export type RowStatement =
-	| {kind: "value"; columns: {text: string} | {boolean: boolean}}
+	| {kind: "value"; columns: {text: string} | {boolean: boolean} | {integer: string}}
 	| {kind: "relation"; target: string}
 	| {kind: "decline"; reason: string}
+
+const INT64_MIN = -(2n ** 63n)
+const INT64_MAX = 2n ** 63n - 1n
+const INTEGER = /^-?\d+$/
 
 /**
  * The statement a card row stands for, by the datatype geo-db named for its value (a read with `.args.datatypes = true`).
  * Only what renders identically is rendered: `text` fills the text column (32 hex digits or not), `boolean` the boolean
- * column, `reference` is a relation. Everything else declines to Postgres, never errors: integer and decimal (Postgres
- * keeps integer, float and decimal columns and geo-db's decimal does not say which), instant and date (Postgres holds
- * the text as written, in forms geo-db's canonical instant does not reproduce), point (coordinate order and rounding),
- * and the types the card does not carry as values (bytes, content, embedding, extension, none).
+ * column, `integer` the integer column (a digit string, as PostGraphile's bigint prints), `reference` is a relation.
+ * Everything else declines to Postgres, never errors, each with its own reason (see docs below):
+ *
+ * - `decimal` (`decimal_column_unknown`): geo-db's decimal comes from a Postgres float, a decimal, or a decimal whose
+ *   trailing zeros the feeder stripped (`normDecimal`); Postgres keeps three columns (float prints as a JS number, a
+ *   decimal as `12.3400`), and the card does not say which.
+ * - `point` (`point_rounded`): geo-db keeps 9 fractional digits of a degree and 6 of a metre, the kg-indexer the f64 as
+ *   written (`lat,lon[,alt]`); a value that was rounded cannot be told from one that was not.
+ * - `instant` (`instant_text_lost`) and `date` (`date_text_lost`): Postgres holds the datetime and date text as the edit
+ *   wrote it (offset, fraction digits, a trailing `Z`, zero padding); geo-db keeps an instant and a precision.
+ * - bytes, content, embedding, extension, none (`datatype_not_carried`): not a Postgres value column the card shows.
+ * - time and schedule have no geo-db datatype at all: the feeder skips them (`value-time`, `value-schedule`), so a card
+ *   has no row for one, and a list served from it would silently omit it. A `time`/`schedule` column is always null here.
  */
 export function statementOfRow(row: GeoCardRow): RowStatement {
 	switch (row.datatype) {
@@ -76,13 +89,75 @@ export function statementOfRow(row: GeoCardRow): RowStatement {
 			return row.raw === "true" || row.raw === "false"
 				? {kind: "value", columns: {boolean: row.raw === "true"}}
 				: {kind: "decline", reason: "datatype_value"}
+		case "integer": {
+			if (!INTEGER.test(row.raw)) return {kind: "decline", reason: "datatype_value"}
+			const n = BigInt(row.raw)
+			return n >= INT64_MIN && n <= INT64_MAX
+				? {kind: "value", columns: {integer: n.toString()}}
+				: {kind: "decline", reason: "datatype_value"}
+		}
 		case "reference":
 			return REFERENCE.test(row.raw)
 				? {kind: "relation", target: row.raw}
 				: {kind: "decline", reason: "datatype_value"}
+		case "decimal":
+			return {kind: "decline", reason: "decimal_column_unknown"}
+		case "point":
+			return {kind: "decline", reason: "point_rounded"}
+		case "instant":
+			return {kind: "decline", reason: "instant_text_lost"}
+		case "date":
+			return {kind: "decline", reason: "date_text_lost"}
+		case "bytes":
+		case "content":
+		case "embedding":
+		case "extension":
+		case "none":
+			return {kind: "decline", reason: "datatype_not_carried"}
 		default:
 			return {kind: "decline", reason: "datatype_unsupported"}
 	}
+}
+
+/** The columns of a PostGraphile `Value` the live `EntityValueFields` fragment selects. */
+export const VALUE_COLUMN_NAMES = [
+	"text",
+	"integer",
+	"float",
+	"point",
+	"boolean",
+	"time",
+	"language",
+	"unit",
+	"datetime",
+	"date",
+	"decimal",
+	"schedule",
+] as const
+export type ValueColumnName = (typeof VALUE_COLUMN_NAMES)[number]
+
+export type RenderedValue =
+	| {ok: true; columns: Partial<Record<ValueColumnName, string | boolean | null>>}
+	| {ok: false; reason: string}
+
+/**
+ * One card row as the `selected` columns of a `valuesList` row, every column the row does not fill null (a Postgres
+ * value row fills one). Two columns are not in geo-db's card row, so a row that could carry them declines when they are
+ * selected: `language` of a text (geo-db keeps a text's language as a statement tag the card prints no cell for, and
+ * drops one it has no tag for) and `unit` of an integer (the feeder drops units). Both are null in Postgres only when
+ * the edit set none, which the card cannot say. The live fragment selects both, so it declines on every text and integer
+ * row until geo-db's card prints them.
+ */
+export function renderValueColumns(row: GeoCardRow, selected: readonly ValueColumnName[]): RenderedValue {
+	const statement = statementOfRow(row)
+	if (statement.kind === "decline") return {ok: false, reason: statement.reason}
+	if (statement.kind === "relation") return {ok: false, reason: "not_a_value"}
+	const filled = statement.columns as Partial<Record<ValueColumnName, string | boolean>>
+	if ("text" in filled && selected.includes("language")) return {ok: false, reason: "language_unknown"}
+	if ("integer" in filled && selected.includes("unit")) return {ok: false, reason: "unit_unknown"}
+	const columns: Partial<Record<ValueColumnName, string | boolean | null>> = {}
+	for (const name of selected) columns[name] = filled[name] ?? null
+	return {ok: true, columns}
 }
 
 const decline = (reason: string): ResolveResult => ({ok: false, reason})

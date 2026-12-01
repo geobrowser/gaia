@@ -27,8 +27,10 @@
  *     to 250 code points, nor one that folds under 2). The warn line carries `queryLength` in code points, never the text.
  *   - not_single_root: the field appears twice (aliases) or beside another root field.
  *
- * geo-db's `typeahead` mode (name, alias and description-prefix grams, typo tolerant) is the closest match to
- * gaia's name-similarity search and is the default; `bm25` is available through `GEODB_SEARCH_MODE`.
+ * By default the shadow ranks as the serve resolver does (`serve`: bm25, then a typeahead search of the final token
+ * when that leaves the window short), so the verdicts measure the ranking that would be served. Until 12-01 it asked
+ * `typeahead` alone, a prefix matcher, against PostGraphile's OpenSearch-ranked lists (graphqlSearchOpenSearchPlugin.ts),
+ * and top1 matched in 44% with no top-ten overlap in 38%. `GEODB_SEARCH_MODE=typeahead|bm25` pins one mode.
  * A multi-word query that finds fewer hits than the window is also searched word by word  * unless `wordLeg: "engine"` (GEODB_SEARCH_WORD_LEG=engine): geo-db's typeahead then runs that word leg itself inside
  * the one call (plan 10.19), so the shadow spawns one process, not up to five.
  * Other PostGraphile rules the comparison does not reproduce (the OpenSearch candidate ids, Claim and block
@@ -94,11 +96,67 @@ export const MAX_QUERY_TOKENS = 4
  */
 export const DEFAULT_EVERY_SPACE_TYPEAHEAD_MAX_CONCURRENT = 1
 
+export type ShadowSearchMode = GeoDbSearchMode | "serve"
+
+/** Fewest hits the serve asks geo-db for. */
+export const SERVE_MIN_ASK = 30
+/** Most hits one geo-db search returns. */
+export const SERVE_MAX_ASK = 100
+
+/** The query's last word, when it can be searched alone. */
+export const finalToken = (text: string): string | null => {
+	const words = text.split(/[\s,;|]+/u).filter((w) => w.length > 0)
+	const last = words[words.length - 1]
+	return last !== undefined && queryTokens(last).length === 1 ? last : null
+}
+
+/**
+ * The ranking the geo-db serve answers a search with, shared by the resolver and the shadow so the shadow measures
+ * what would be served: bm25 over the Spaces, minus the excluded types; when that leaves fewer than `first`, a
+ * typeahead search on the query's FINAL token appended below, each entity once (ISS-565-842 point 5, option b).
+ * `exclude` drops Postgres's excluded types (identity when absent). `aborted` is checked after each search; a true
+ * answer returns null. `typeaheadLeg` wraps the second search (the shadow caps its every-Space concurrency there).
+ */
+export async function rankAsServed(
+	search: GeoDbSearchClient,
+	args: {geoSpaceIds: string[]; text: string; first: number; everySpace?: boolean},
+	hooks: {
+		exclude?: (hits: string[], limit: number) => Promise<string[]>
+		aborted?: () => boolean
+		typeaheadLeg?: <T>(run: () => Promise<T>) => Promise<T>
+	} = {},
+): Promise<string[] | null> {
+	const {geoSpaceIds, text, first} = args
+	const ask = Math.min(SERVE_MAX_ASK, Math.max(SERVE_MIN_ASK, first * 3))
+	const base = {geoSpaceIds, limit: ask, ...(args.everySpace ? {everySpace: true} : {})}
+	const keep = hooks.exclude ?? (async (hits: string[], limit: number) => hits.slice(0, limit))
+	const bm25 = await search.searchLexical({...base, text, mode: "bm25"})
+	if (hooks.aborted?.()) return null
+	const hits = await keep(bm25, first)
+	const token = finalToken(text)
+	if (hits.length < first && token !== null) {
+		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())
+		const typeahead = await leg(() => search.searchLexical({...base, text: token, mode: "typeahead"}))
+		if (hooks.aborted?.()) return null
+		const seen = new Set(bm25)
+		const kept = await keep(
+			typeahead.filter((id) => !seen.has(id)),
+			first,
+		)
+		hits.push(...kept.slice(0, first - hits.length))
+	}
+	return hits
+}
+
 export type SearchShadowDeps = Pick<EntityShadowDeps, "geoSpaceOf" | "log"> & {
 	/** Every geo-db Space id (32 hex digits) in the space map, for a search without `spaceId`. */
 	allGeoSpaces: () => Promise<string[]>
 	search: GeoDbSearchClient
-	mode?: GeoDbSearchMode
+	/**
+	 * `serve` (the default) ranks as the serve resolver does (searchServe.ts): bm25, then a typeahead search of the
+	 * query's final token when that leaves the window short. `typeahead` and `bm25` ask geo-db for that one mode.
+	 */
+	mode?: ShadowSearchMode
 	/**
 	 * Who widens a multi-word query that finds too little. `client` (the default) searches each word with its own
 	 * spawn after the whole query. `engine` trusts geo-db's own typeahead word leg (a serve built from plan 10.19,
@@ -120,6 +178,17 @@ export type SearchShadowDeps = Pick<EntityShadowDeps, "geoSpaceOf" | "log"> & {
 	 * geo-db and counted under `gaia_api_gateway_shadow_skipped_total{reason="every_space_typeahead_cap"}`.
 	 */
 	maxEverySpaceTypeaheadInFlight?: number
+}
+
+/** Control flow inside the shadow's read: the typeahead leg was shed by the every-Space cap, nothing to record. */
+class ShadowShed extends Error {}
+/** A type-filter card read inside rankAsServed failed; the shadow counts it as its own result, not a failed read. */
+class TypeFilterFailed extends Error {
+	override readonly cause: unknown
+	constructor(cause: unknown) {
+		super("type filter read failed")
+		this.cause = cause
+	}
 }
 
 /** Type ids Postgres's search leaves out, in geo-db's id space. */
@@ -302,7 +371,7 @@ function createSearchShadow(
 	activateSearchMetrics(field)
 	activateGatewayShadowStages(field)
 	const label = `gateway ${field} shadow`
-	const mode = deps.mode ?? "typeahead"
+	const mode = deps.mode ?? "serve"
 	return async ({params, document, classification, response}) => {
 		// Split the run's time: `read` is every wait on geo-db, `compare` is the api's own parsing and comparison.
 		let readMs = 0
@@ -344,6 +413,7 @@ function createSearchShadow(
 			let geodb: string[]
 			let searched: string[] = []
 			let spaces = 1
+			let served = false
 			try {
 				let geoSpaceIds: string[]
 				if (plan.spaceId === null) {
@@ -382,23 +452,89 @@ function createSearchShadow(
 				}
 				if (capped) everySpaceTypeaheadInFlight.count += 1
 				try {
-					geodb = await timedRead(() =>
-						searchWithWordFallback(
-							deps.search,
-							{
-								geoSpaceIds,
-								text: plan.query,
-								mode,
-								limit: typeFilter ? GEODB_OVERFETCH : GEODB_LIMIT,
-								...(everySpace ? {everySpace: true} : {}),
-							},
-							deps.wordLeg,
-						),
-					)
+					if (mode === "serve") {
+						const readCardsNow = deps.readCards
+						const exclude =
+							typeFilter && readCardsNow
+								? async (hits: string[], limit: number) => {
+										try {
+											return await withoutExcludedTypes(
+												readCardsNow,
+												geoSpaceIds,
+												hits,
+												limit,
+												deps.everySpaceTimeoutMs,
+											)
+										} catch (error) {
+											throw new TypeFilterFailed(error)
+										}
+									}
+								: undefined
+						const ranked = await timedRead(() =>
+							rankAsServed(
+								deps.search,
+								{geoSpaceIds, text: plan.query, first: GEODB_LIMIT, everySpace},
+								{
+									...(exclude ? {exclude} : {}),
+									typeaheadLeg: async (run) => {
+										if (!everySpace) return run()
+										if (everySpaceTypeaheadInFlight.count >= maxEverySpaceTypeaheadInFlight) {
+											recordGatewayShadowSkipped(field, "every_space_typeahead_cap")
+											deps.log.info(
+												`${label} skipped: every-Space typeahead concurrency cap reached`,
+												{
+													spaceId: plan.spaceId,
+													spaces,
+													reason: "every_space_typeahead_cap",
+													inFlight: everySpaceTypeaheadInFlight.count,
+													cap: maxEverySpaceTypeaheadInFlight,
+												},
+											)
+											throw new ShadowShed()
+										}
+										everySpaceTypeaheadInFlight.count += 1
+										try {
+											return await run()
+										} finally {
+											everySpaceTypeaheadInFlight.count -= 1
+										}
+									},
+								},
+							),
+						)
+						geodb = ranked ?? []
+						if (exclude) recordTypeFilter(field, "applied")
+						else if (deps.excludeTypes === true) recordTypeFilter(field, "unavailable")
+						served = true
+					} else
+						geodb = await timedRead(() =>
+							searchWithWordFallback(
+								deps.search,
+								{
+									geoSpaceIds,
+									text: plan.query,
+									mode,
+									limit: typeFilter ? GEODB_OVERFETCH : GEODB_LIMIT,
+									...(everySpace ? {everySpace: true} : {}),
+								},
+								deps.wordLeg,
+							),
+						)
 				} finally {
 					if (capped) everySpaceTypeaheadInFlight.count -= 1
 				}
 			} catch (error) {
+				if (error instanceof ShadowShed) return
+				if (error instanceof TypeFilterFailed) {
+					const cause = error.cause
+					const unavailable = cause instanceof GeoDbError && cause.reason === "bad_request"
+					recordTypeFilter(field, unavailable ? "unavailable" : "error")
+					deps.log.warn(`${label} type filter read failed`, {
+						reason: cause instanceof GeoDbError ? cause.reason : "error",
+						error: String(cause),
+					})
+					return
+				}
 				if (lexicalDefiniteRefusal(error)) {
 					recordGatewayShadow(field, "unsupported_selection")
 					recordGatewayUnsupported(field, "definite_refusal")
@@ -431,7 +567,9 @@ function createSearchShadow(
 				return
 			}
 			const readCards = deps.readCards
-			if (typeFilter && readCards) {
+			if (served) {
+				// ranked and filtered by rankAsServed
+			} else if (typeFilter && readCards) {
 				try {
 					const hits = geodb
 					geodb = await timedRead(() =>
@@ -457,7 +595,7 @@ function createSearchShadow(
 				spaceId: plan.spaceId,
 				spaces,
 				everySpace: plan.spaceId === null && spaces > MAX_LISTED_SPACES,
-				mode: deps.mode ?? "typeahead",
+				mode,
 				queryLength: plan.query.length,
 				outcome: verdict.outcome,
 				top10Overlap: verdict.top10Overlap,
