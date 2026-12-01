@@ -936,6 +936,7 @@ if (sharedGeoDb) {
 			typeScan: geoDbCardConfig.typeScan === true,
 			multiSpace: geoDbCardConfig.multiSpaceReads === true,
 			countOnly: geoDbCardConfig.countOnly === true,
+			relationSpacesUnordered: geoDbCardConfig.relationSpacesUnordered === true,
 			allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
 			spacesOf: createSpacesOf(sharedGeoDb.geoSpaceOf.reverse, spaceTypeQuery(db)),
 		})
