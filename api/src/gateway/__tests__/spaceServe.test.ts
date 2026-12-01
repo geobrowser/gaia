@@ -14,8 +14,11 @@ import {
 	SPACE_ADDRESS_KIND,
 	SPACE_BY_ADDRESS_COLUMNS,
 	SPACE_BY_ADDRESS_KIND,
+	SPACE_MEMBERSHIP_PROPERTIES,
 	SPACE_TOPIC_COLUMNS,
 	SPACE_TOPIC_KIND,
+	SPACE_VOTING_COLUMNS,
+	SPACE_VOTING_KIND,
 	spaceTypeOf,
 } from "../spaceServe"
 
@@ -71,7 +74,10 @@ describe("planSpaceServe", () => {
 	it("names the gap for everything else", () => {
 		expect(reason(`{ space(id: "${A}") { id slug } }`)).toBe("selection")
 		expect(reason(`{ space(id: "${A}") { id page { id } } }`)).toBe("selection")
-		expect(reason(`{ space(id: "${A}") { id membersList { memberSpaceId } } }`)).toBe("selection")
+		expect(reason(`{ space(id: "${A}") { id membersList(first: 1) { memberSpaceId } } }`)).toBe("args")
+		expect(reason(`{ space(id: "${A}") { id members { nodes { spaceId } } } }`)).toBe("selection")
+		expect(reason(`{ space(id: "${A}") { id spaceVotingSetting { updatedAt } } }`)).toBe("selection")
+		expect(reason(`{ space(id: "${A}") { id spaceVotingSetting { id } } }`)).toBe("selection")
 		expect(reason(`{ space { id } }`)).toBe("args")
 		expect(reason(`{ space(id: "nope") { id } }`)).toBe("args")
 		expect(reason(`{ space(id: "${A}") @skip(if: false) { id } }`)).toBe("directives")
@@ -475,5 +481,186 @@ describe("spaces filtered by address: the reverse index and its forward check", 
 			reason: "not_enabled",
 		})
 		expect(await run(make(full(), {gaiaIdsOf: undefined}).deps, q(ADDR))).toEqual({ok: false, reason: "legacy_id"})
+	})
+})
+
+const votingRecord = recordEntityId(SPACE_VOTING_KIND, [idPart(A)])
+const M1 = "11111111111141118111111111111111"
+const M2 = "22222222222242228222222222222222"
+const M3 = "00000000000040008000000000000003"
+const geoOf = (gaia: string) => `geo${gaia.slice(3)}`
+const ownCard = (type: "PERSONAL" | "DAO", extra: GeoCardRow[] = []): GeoCardRow[] => [
+	...card(type === "DAO" ? DAO : EOA),
+	...extra,
+]
+const role = (prop: string, gaia: string): GeoCardRow => ({prop, raw: geoOf(gaia)})
+
+describe("membership and voting settings", () => {
+	const settingsRows = (over: Partial<Record<keyof typeof SPACE_VOTING_COLUMNS, string>> = {}): GeoCardRow[] => {
+		const v: Record<string, string> = {
+			partial: "50",
+			universal: "60",
+			flat: "3",
+			quorum: "2",
+			duration: "86400.0",
+			disableFastPath: "false",
+			grace: "7",
+			...over,
+		}
+		return [
+			{prop: SPACE_VOTING_COLUMNS.space, raw: entityRef(A)},
+			...Object.entries(v).map(([k, raw]) => ({
+				prop: SPACE_VOTING_COLUMNS[k as keyof typeof SPACE_VOTING_COLUMNS],
+				raw,
+			})),
+		]
+	}
+	const make = (own: GeoCardRow[], records: Record<string, GeoCardRow[]> = {}) => {
+		const readCard = vi.fn(async ({geoSpaceId, entityId}: {geoSpaceId: string; entityId: string}) =>
+			geoSpaceId === GOV ? (records[entityId] ?? []) : own,
+		)
+		const gaiaIdsOf = vi.fn(async (ids: readonly string[]) => {
+			const out = new Map<string, string>()
+			for (const i of ids) for (const g of [M1, M2, M3]) if (geoOf(g) === i) out.set(i, g)
+			return out
+		})
+		return {
+			readCard,
+			deps: {
+				geoDb: {readCard},
+				geoSpaceOf: async (s: string) => `geo-${s}`,
+				systemSpaceOf: async () => GOV,
+				gaiaIdsOf,
+			},
+		}
+	}
+	const run = (m: ReturnType<typeof make>, query: string) => createSpaceResolver(m.deps, "space")(context(query))
+	const [MEMBER, EDITOR] = SPACE_MEMBERSHIP_PROPERTIES
+
+	it("pins the role properties and voting record to the feeder", () => {
+		const feeder = readFileSync(join(__dirname, "../../../../geodb-feeder/src/recordKinds.ts"), "utf8")
+		for (const id of [SPACE_VOTING_KIND, ...Object.values(SPACE_VOTING_COLUMNS)]) expect(feeder).toContain(id)
+		expect(SPACE_MEMBERSHIP_PROPERTIES).toEqual([
+			"dbe3bdf637a5458d9206d737fb104793",
+			"79c3a498486641bc930f3b973de4b4d3",
+		])
+	})
+	it("serves counts and lists of members and editors from the Space's own card, in PostGraphile's primary-key order", async () => {
+		const m = make(ownCard("DAO", [role(MEMBER, M2), role(MEMBER, M1), role(EDITOR, M3), role(MEMBER, M2)]))
+		const out = await run(
+			m,
+			`{ space(id: "${A}") { id members { totalCount } editors { totalCount } membersList { memberSpaceId } editorsList { memberSpaceId spaceId } } }`,
+		)
+		expect(out).toEqual({
+			ok: true,
+			data: {
+				space: {
+					id: A,
+					members: {totalCount: 2},
+					editors: {totalCount: 1},
+					membersList: [{memberSpaceId: M1}, {memberSpaceId: M2}],
+					editorsList: [{memberSpaceId: M3, spaceId: A}],
+				},
+			},
+		})
+		expect(m.readCard).toHaveBeenCalledTimes(1)
+	})
+	it("honours aliases on the connection and its fields", async () => {
+		const m = make(ownCard("DAO", [role(MEMBER, M1), role(EDITOR, M3)]))
+		const out = await run(
+			m,
+			`{ space(id: "${A}") { m: members { n: totalCount } l: membersList { who: memberSpaceId } } }`,
+		)
+		expect(out).toEqual({ok: true, data: {space: {m: {n: 1}, l: [{who: M1}]}}})
+		// The generated type names of the connection and its rows are not asserted here: decline.
+		for (const q of [`members { __typename }`, `membersList { __typename }`])
+			expect(await run(m, `{ space(id: "${A}") { ${q} } }`)).toEqual({ok: false, reason: "selection"})
+	})
+	it("declines when no member or editor is held (the feeder may not have reached the Space) or an id has no gaia name", async () => {
+		const q = `{ space(id: "${A}") { membersList { memberSpaceId } } }`
+		expect(await run(make(ownCard("DAO")), q)).toEqual({ok: false, reason: "empty"})
+		expect(await run(make(ownCard("DAO", [role(MEMBER, M1), {prop: MEMBER, raw: "ff".repeat(16)}])), q)).toEqual({
+			ok: false,
+			reason: "legacy_id",
+		})
+	})
+	it("serves a DAO's voting settings as BigInt strings, the record's columns only", async () => {
+		const m = make(ownCard("DAO"), {[votingRecord]: settingsRows()})
+		const out = await run(
+			m,
+			`{ space(id: "${A}") { spaceVotingSetting { flatSupportThreshold quorum duration disableFastPathAccessForNewMembers executionGracePeriod partialPercentageSupportThreshold universalPercentageSupportThreshold spaceId __typename } } }`,
+		)
+		expect(out).toEqual({
+			ok: true,
+			data: {
+				space: {
+					spaceVotingSetting: {
+						flatSupportThreshold: "3",
+						quorum: "2",
+						duration: "86400",
+						disableFastPathAccessForNewMembers: false,
+						executionGracePeriod: "7",
+						partialPercentageSupportThreshold: "50",
+						universalPercentageSupportThreshold: "60",
+						spaceId: A,
+						__typename: "SpaceVotingSetting",
+					},
+				},
+			},
+		})
+		expect(m.readCard).toHaveBeenCalledWith({geoSpaceId: GOV, entityId: votingRecord})
+	})
+	it("answers null for a Personal Space with no record, and declines for a DAO with none", async () => {
+		const q = `{ space(id: "${A}") { spaceVotingSetting { flatSupportThreshold } } }`
+		expect(await run(make(ownCard("PERSONAL")), q)).toEqual({ok: true, data: {space: {spaceVotingSetting: null}}})
+		expect(await run(make(ownCard("DAO")), q)).toEqual({ok: false, reason: "empty"})
+	})
+	it("declines a record that is another Space's, lacks a column, or holds a number it cannot read exactly", async () => {
+		const q = `{ space(id: "${A}") { spaceVotingSetting { flatSupportThreshold } } }`
+		const other = settingsRows().map((r) => (r.prop === SPACE_VOTING_COLUMNS.space ? {...r, raw: entityRef(B)} : r))
+		expect(await run(make(ownCard("DAO"), {[votingRecord]: other}), q)).toEqual({ok: false, reason: "empty"})
+		const missing = settingsRows().filter((r) => r.prop !== SPACE_VOTING_COLUMNS.flat)
+		expect(await run(make(ownCard("DAO"), {[votingRecord]: missing}), q)).toEqual({ok: false, reason: "empty"})
+		for (const bad of ["1e21", "3.5", "x"])
+			expect(await run(make(ownCard("DAO"), {[votingRecord]: settingsRows({flat: bad})}), q)).toEqual({
+				ok: false,
+				reason: "empty",
+			})
+		const two = [...settingsRows(), {prop: SPACE_VOTING_COLUMNS.flat, raw: "4"}]
+		expect(await run(make(ownCard("DAO"), {[votingRecord]: two}), q)).toEqual({ok: false, reason: "empty"})
+	})
+	it("declines the voting setting when the governance Space is not founded", async () => {
+		const m = make(ownCard("DAO"), {[votingRecord]: settingsRows()})
+		const d = {...m.deps, systemSpaceOf: async () => null}
+		const out = await createSpaceResolver(
+			d,
+			"space",
+		)(context(`{ space(id: "${A}") { spaceVotingSetting { flatSupportThreshold } } }`))
+		expect(out).toEqual({ok: false, reason: "not_enabled"})
+	})
+	it("serves the Space page shape (settings, members, editors) over a page of Spaces", async () => {
+		const m = make(ownCard("DAO", [role(MEMBER, M1), role(EDITOR, M2)]), {[votingRecord]: settingsRows()})
+		const out = await createSpaceResolver(
+			m.deps,
+			"spaces",
+		)(
+			context(
+				`{ spaces(filter: {id: {in: ["${A}"]}}) { id type members { totalCount } editorsList { memberSpaceId } spaceVotingSetting { flatSupportThreshold } } }`,
+			),
+		)
+		expect(out).toEqual({
+			ok: true,
+			data: {
+				spaces: [
+					{
+						id: A,
+						type: "DAO",
+						members: {totalCount: 1},
+						editorsList: [{memberSpaceId: M2}],
+						spaceVotingSetting: {flatSupportThreshold: "3"},
+					},
+				],
+			},
+		})
 	})
 })

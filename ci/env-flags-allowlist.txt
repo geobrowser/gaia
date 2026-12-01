@@ -91,3 +91,4 @@ SEARCH_INDEXER_GEODB_SERVE  serve flags default off by design (unset = Postgres/
 GEODB_SEARCH_SERVE_EVERY_SPACE default off: unscoped search declines to Postgres until every-Space lexical latency is under the serve timeout
 GEODB_CREATED_AT_PAGE_SHADOW  serve flags default off by design (unset = Postgres/current source)
 GEODB_DATATYPE_SHADOW  serve flags default off by design (unset = Postgres/current source)
+GEODB_ENTITIES_CARDS_SERVE  serve flags default off by design (unset = Postgres/current source)

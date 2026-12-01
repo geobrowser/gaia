@@ -11,6 +11,7 @@ import {
 import {createFeedExperimentShadow, readFeedExperimentShadowConfig} from "./src/forYou/feedExperimentShadow"
 import {MIN_INTERNAL_TOKEN_LENGTH, mountInternalRoutes} from "./src/forYou/router"
 import {readGatewayConfig} from "./src/gateway/config"
+import {cardsFirst, createEntitiesCardsResolver} from "./src/gateway/entitiesCardsServe"
 import {createEntitiesConnectionResolver} from "./src/gateway/entitiesConnectionServe"
 import {
 	createEntitiesConnectionShadow,
@@ -115,6 +116,7 @@ import {createScoresShadow, readScoresShadowConfig} from "./src/geodb/scoresShad
 import {createCliGeoDbSearchClient, readGeoDbSearchConfig} from "./src/geodb/search"
 import {createSearchRelationShadow, readSearchRelationShadowConfig} from "./src/geodb/searchRelationShadow"
 import {readServeGateConfig} from "./src/geodb/serveGate"
+import {createSpacesOf, spaceTypeQuery} from "./src/geodb/spaceInfo"
 import {
 	createPostgresTypeCountsSource,
 	createTypeCountsShadow,
@@ -890,8 +892,22 @@ if (sharedGeoDb) {
 			typeScan: geoDbCardConfig.typeScan === true,
 			multiSpace: geoDbCardConfig.multiSpaceReads === true,
 		})
-		if (gatewayServeEntities) gatewayResolvers.set("entities", entitiesResolver)
-		else runtimeGatewayResolvers.set("entities", entitiesResolver)
+		// GEODB_ENTITIES_CARDS_SERVE (default off): pages that select name/description/types go to the card resolver first.
+		const resolvedEntities =
+			geoDbCardConfig.entitiesCards === true
+				? cardsFirst(
+						createEntitiesCardsResolver({
+							...sharedGeoDb,
+							gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+							typeScan: geoDbCardConfig.typeScan === true,
+							multiSpace: geoDbCardConfig.multiSpaceReads === true,
+							allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
+						}),
+						entitiesResolver,
+					)
+				: entitiesResolver
+		if (gatewayServeEntities) gatewayResolvers.set("entities", resolvedEntities)
+		else runtimeGatewayResolvers.set("entities", resolvedEntities)
 	}
 	if (gatewayServeEntitiesOrderedByProperty || wireForRuntime) {
 		const entitiesOrderedByPropertyResolver = createEntitiesOrderedByPropertyResolver({
@@ -921,6 +937,7 @@ if (sharedGeoDb) {
 			multiSpace: geoDbCardConfig.multiSpaceReads === true,
 			countOnly: geoDbCardConfig.countOnly === true,
 			allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
+			spacesOf: createSpacesOf(sharedGeoDb.geoSpaceOf.reverse, spaceTypeQuery(db)),
 		})
 		if (gatewayServeEntitiesConnection) gatewayResolvers.set(ENTITIES_CONNECTION_FIELD, entitiesConnectionResolver)
 		else runtimeGatewayResolvers.set(ENTITIES_CONNECTION_FIELD, entitiesConnectionResolver)
