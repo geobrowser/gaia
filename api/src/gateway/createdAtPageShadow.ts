@@ -1,0 +1,134 @@
+/**
+ * The createdAt page of the `entitiesConnection` shadow: `entitiesConnection(typeId: T, first: n, filter: {createdAt: {..}},
+ * orderBy: [CREATED_AT_DESC (, ID_ASC)]) { nodes { id createdAt } pageInfo { endCursor hasNextPage } }` (the RecentDebateAgendas
+ * read and the explore feed's index pages).
+ *
+ * The light checks judge a node on its own card and leave the page's members and order uncompared. With
+ * `GEODB_CREATED_AT_PAGE_SHADOW` on, a page of exactly the shape `entitiesConnectionCreatedAtServe.ts` can answer is also read
+ * from geo-db by that same plan and read (so the shadow measures what a serve would send), and the two answers are compared
+ * field by field:
+ * - the node ids, in order, are `ordered_page`; a node's `createdAt` is `created_at`;
+ * - `pageInfo.hasNextPage` is `page_info`, `pageInfo.endCursor` (PostGraphile's cursor bytes) is `page_cursor`;
+ * - nothing the page selects is left uncompared: the plan declines every other selection.
+ * A page the serve plan declines (another filter, a node field beyond id/createdAt, `totalCount`, `edges`) is not this form and
+ * runs the existing light shadow unchanged. A page the plan accepts and the read declines is `unsupported_selection` with the
+ * serve's reason (`truncated`, `no_space`, `many_spaces`, `unmapped_space`, `created_at_legacy_id`, `created_at_refused`,
+ * `throttled`); a read that fails any other way is `failed`.
+ *
+ * geo-db's createdAt is the Space-by-Space time the feeder wrote and a subset of Postgres's until the history is backfilled, so
+ * a mismatch can be a missing time, not a wrong order. It never changes a response.
+ */
+
+import {observeGeoDbRead} from "../geodb/metrics"
+import {type CreatedAtPlan, planCreatedAtServe, serveCreatedAt} from "./entitiesConnectionCreatedAtServe"
+import type {EntityShadowDeps} from "./entityShadow"
+import type {LightOutcome} from "./lightShadow"
+import type {MismatchPart, UnsupportedReason} from "./metrics"
+
+type Json = Record<string, unknown>
+const record = (v: unknown): Json | null => (v && typeof v === "object" && !Array.isArray(v) ? (v as Json) : null)
+const compact = (id: unknown) => (typeof id === "string" ? id.replaceAll("-", "").toLowerCase() : id)
+
+/** The plan of a createdAt page the shadow compares, or null when the document is not that form (or flag off). */
+export function createdAtPageShadowPlan(
+	deps: Pick<EntityShadowDeps, "createdAtPage">,
+	document: Parameters<typeof planCreatedAtServe>[0],
+	operationName: string | null,
+	variables: Record<string, unknown>,
+): CreatedAtPlan | null {
+	if (deps.createdAtPage !== true) return null
+	try {
+		return planCreatedAtServe(document, operationName, variables)
+	} catch {
+		// Another form (or one the plan cannot answer exactly): the existing light shadow takes it.
+		return null
+	}
+}
+
+/** The serve's decline reasons that are a labelled unsupported reason; every other decline is a failed read. */
+const UNSUPPORTED_OF: Readonly<Record<string, UnsupportedReason>> = {
+	client_failed: "created_at_refused",
+	legacy_id: "created_at_legacy_id",
+	truncated: "truncated",
+	no_space: "no_space",
+	many_spaces: "many_spaces",
+	unmapped_space: "unmapped_space",
+	filter: "filter",
+}
+
+/** Compares one planned page of PostGraphile's answer with geo-db's. Never throws. */
+export async function checkCreatedAtPage(
+	deps: EntityShadowDeps,
+	plan: CreatedAtPlan,
+	body: unknown,
+	label: string,
+): Promise<LightOutcome> {
+	const root = record(body)
+	if (!root || root.errors !== undefined) return {result: "skip"}
+	const pg = record(record(root.data)?.[plan.key])
+	if (!pg) return {result: "skip"}
+	if (deps.budget && !deps.budget.tryAcquire(1)) return {result: "unsupported", reason: "throttled"}
+	const started = performance.now()
+	const served = await serveCreatedAt(
+		{
+			geoDb: deps.geoDb,
+			geoSpaceOf: deps.geoSpaceOf,
+			...(deps.gaiaIdsOf ? {gaiaIdsOf: deps.gaiaIdsOf} : {}),
+			typeScan: deps.typeScan === true,
+			multiSpace: deps.multiSpace === true,
+			...(deps.allGeoSpaces ? {allGeoSpaces: deps.allGeoSpaces} : {}),
+		},
+		plan,
+		AbortSignal.timeout(deps.everySpaceTimeoutMs ?? 10_000),
+	)
+	observeGeoDbRead((performance.now() - started) / 1000, served.ok ? "ok" : "error")
+	if (!served.ok) {
+		if (served.reason === "not_enabled") return {result: "skip"}
+		const reason = UNSUPPORTED_OF[served.reason]
+		if (reason) return {result: "unsupported", reason}
+		deps.log.warn(`${label} createdAt page read failed`, {reason: served.reason})
+		return {result: "failed"}
+	}
+	const geo = record(served.data[plan.key]) ?? {}
+	const parts = new Set<MismatchPart>()
+	const detail: Json = {createdAtPage: true, first: plan.first, offset: plan.offset}
+	for (const field of plan.connectionFields) {
+		if (field.name === "nodes") {
+			const want = Array.isArray(pg[field.key]) ? (pg[field.key] as unknown[]) : null
+			const got = (geo[field.key] as unknown[]) ?? []
+			if (!want) {
+				parts.add("ordered_page")
+				continue
+			}
+			detail.postgres = want.length
+			detail.geoDb = got.length
+			for (const leaf of plan.nodeFields) {
+				if (leaf.name === "__typename") continue
+				const wanted = want.map((n) => record(n)?.[leaf.key])
+				const have = got.map((n) => record(n)?.[leaf.key])
+				const same =
+					wanted.length === have.length &&
+					wanted.every((v, i) =>
+						leaf.name === "id" ? compact(v) === compact(have[i]) : String(v) === String(have[i]),
+					)
+				if (same) continue
+				// A count or id that differs is the page's members or order; a createdAt on the same ids is the value.
+				parts.add(leaf.name === "id" ? "ordered_page" : "created_at")
+				const at = wanted.findIndex((v, i) => String(compact(v)) !== String(compact(have[i])))
+				detail[`${leaf.name}At`] = {index: at < 0 ? Math.min(wanted.length, have.length) : at}
+			}
+			// Equal ids with a differing length cannot happen; a length difference with no id selected is still the page.
+			if (want.length !== got.length) parts.add("ordered_page")
+		} else if (field.name === "pageInfo") {
+			const wantInfo = record(pg[field.key]) ?? {}
+			const gotInfo = record(geo[field.key]) ?? {}
+			for (const leaf of plan.pageInfoFields) {
+				if (leaf.name === "__typename") continue
+				if (wantInfo[leaf.key] === gotInfo[leaf.key]) continue
+				parts.add(leaf.name === "hasNextPage" ? "page_info" : "page_cursor")
+			}
+		}
+	}
+	if (parts.size === 0) return {result: "match", uncompared: [], detail}
+	return {result: "mismatch", uncompared: [], detail: {...detail, parts: [...parts]}}
+}

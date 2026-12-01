@@ -231,9 +231,38 @@ export function shapeOfRoot(
 		// The metric label holds 200 characters (SHAPE_PATTERN): the fields are dropped when they would not fit.
 		const shape = selects && base.length + selects.length + 5 <= 200 ? `${base};sel=${selects}` : base
 		return shape.length > 300 ? "long" : shape
-	} catch {
-		return "unparsed"
+	} catch (error) {
+		return unparsedShape(document, error)
 	}
+}
+
+/** A fragment spread (anywhere in the document) whose definition the document does not hold. */
+function hasUndefinedFragment(document: DocumentNode): boolean {
+	const defined = new Set<string>()
+	const spread = new Set<string>()
+	visit(document, {
+		FragmentDefinition: (node) => {
+			defined.add(node.name.value)
+		},
+		FragmentSpread: (node) => {
+			spread.add(node.name.value)
+		},
+	})
+	return [...spread].some((name) => !defined.has(name))
+}
+
+/**
+ * The label of a document `shapeOfRoot` could not read, with why: `unparsed;unknown_fragment`, `unparsed;fragment_depth`
+ * (a spread chain deeper than the planner follows), `unparsed;directives` (an `@include`/`@skip` it cannot evaluate),
+ * `unparsed;not_single_root` (several operations and no operation name) or bare `unparsed` for any other error. Before
+ * this a refused document of any of these kinds was the one label `unparsed`, which named nothing to act on (12-01:
+ * 129 entitiesConnection ops in 6h were root-level `@skip` documents, read as `directives` by this very parse).
+ */
+function unparsedShape(document: DocumentNode, error: unknown): string {
+	if (!(error instanceof Unsupported)) return "unparsed"
+	if (error.reason === "selection")
+		return hasUndefinedFragment(document) ? "unparsed;unknown_fragment" : "unparsed;fragment_depth"
+	return `unparsed;${error.reason}`
 }
 
 const MAX_QUERY_LOGGED = 4000
@@ -1304,9 +1333,21 @@ const COUNT_ONLY_VOTED_BY_ARGS = new Set(["votedBy", "votedByKinds", "votedByTyp
  * `filter: {and: [{typeIds: {overlaps: [T]}}, {relations: {some: {typeId: {is: R}, toEntityId: {is|in: [..]}}}}]}` becomes the
  * members of type T whose statements of the Reference property R name one of the targets. A root the form cannot state
  * leaves the whole operation unlowered, split into bounded subreasons when a root breaks a specific constraint
- * (`count_only_multi_type`, `count_only_targets_over_4`, `count_only_voted_by`) and `count_only` otherwise. `first`,
+ * (`count_only_multi_type`, `count_only_targets_over_4`, `count_only_voted_by`, `count_only_edge_space`) and `count_only` otherwise. `first`,
  * `offset`, `after` and `orderBy` do not change a `totalCount`, so they are ignored.
  */
+/**
+ * A `relations: {some: {..}}` clause (at the top of the filter or inside its `and`) that names the Space of the relation
+ * (`spaceId`) as well as its type and target: geo-db's count form holds the relation's type and targets but no Space of the
+ * relation itself.
+ */
+function edgeNamesSpace(filter: unknown, depth = 0): boolean {
+	const object = asRecord(filter)
+	if (!object || depth > 4) return false
+	if (Array.isArray(object.and) && object.and.some((inner) => edgeNamesSpace(inner, depth + 1))) return true
+	return asRecord(asRecord(asRecord(object.relations)?.some))?.spaceId !== undefined
+}
+
 export function analyzeCountOnly(
 	document: DocumentNode,
 	operationName: string | null,
@@ -1331,6 +1372,7 @@ export function analyzeCountOnly(
 			if (args.systemTypeId != null || args.systemTypeIds != null) return notLowerable
 			const sink = new Set<UncomparedReason>()
 			const {claims, ids, exact} = readFilter(args.filter, sink)
+			if (!exact && edgeNamesSpace(args.filter)) return {ok: false, reason: "count_only_edge_space"}
 			if (ids !== null || !exact) return notLowerable
 			const spaceIds = readRootArgs(args, claims, sink)
 			const types = claims.filter((c): c is Extract<FilterClaim, {kind: "type"}> => c.kind === "type")

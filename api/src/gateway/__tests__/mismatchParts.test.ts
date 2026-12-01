@@ -60,6 +60,14 @@ describe("mismatchPartsOf", () => {
 		])
 	})
 
+	it("reads the space member, editor and voting parts", () => {
+		expect(mismatchPartsOf({parts: ["space_members", "space_editors", "space_voting"]})).toEqual([
+			"space_members",
+			"space_editors",
+			"space_voting",
+		])
+	})
+
 	it("reads an operation's own parts and its first entity's detail", () => {
 		expect(mismatchPartsOf({parts: ["ordered_page", "type_scan", "bogus"]})).toEqual(["ordered_page", "type_scan"])
 		expect(mismatchPartsOf({filterBreach: {strayIds: ["x"]}, first: {derivedMismatches: ["createdAt"]}})).toEqual([

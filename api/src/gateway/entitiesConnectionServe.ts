@@ -26,8 +26,9 @@ import {typeScanAsk, typeScanWindow} from "./typeScanShadow"
  * type joined from gaia's Space table through `spacesOf`) and `relationsList(filter: {typeId: {is: R}, toEntityId: {is: T}})
  * { spaceId }` (geo-db's `relation_spaces`). PostGraphile lists `spacesIn` once a Space, in Space id order; a Space holding only
  * the reserved createdAt/updatedAt statements is dropped (Postgres holds no value there), read from the entities' cards.
- * `relationsList` has one row a relation in relation id order, which geo-db's distinct Spaces cannot say: it is answered only
- * when each entity has no Space, or exactly one with one statement of the relation's property, else it declines `order`.
+ * `relationsList` has one row a relation in relation id order (PostGraphile's primary-key default), which geo-db's distinct Spaces
+ * cannot say: it is answered only when each entity has no Space, or one with one statement of the relation's property, else it
+ * declines `order`. With `relationSpacesUnordered` an entity in several Spaces (one statement each) is answered in Space id order.
  * Any refusal, truncation or unmapped Space declines to PostGraphile.
  *
  * `totalCount`, `pageInfo`, `edges`, and any other connection or node field decline `selection` until a
@@ -178,6 +179,12 @@ export function planEntitiesConnectionServe(
 export type EntitiesConnectionServeDeps = EntitiesServeDeps &
 	Pick<NodeValuesDeps, "nodeValues"> &
 	Pick<NodeCardsDeps, "nodeCards"> & {
+		/**
+		 * Serve `relationsList { spaceId }` for a node in several Spaces, rows in Space id order. PostgreSQL's order is relation id
+		 * (a uuid with no tie to the Space), so this order can differ from it; the shadow compares the list as a set of Spaces
+		 * (GEODB_RELATIONS_LIST_SPACE_ORDER_SERVE=on). Off by default: such a node declines `order`.
+		 */
+		relationSpacesUnordered?: boolean
 		/** The `totalCount`-only form is served from geo-db's count read (GEODB_COUNT_ONLY_SHADOW=on, the same store feature). */
 		countOnly?: boolean
 		/** Every geo-db Space, for a count with no Space argument (GEODB_EVERY_SPACE_READS) and a node's card reads. Absent: those decline. */
@@ -319,9 +326,12 @@ async function nestedSpaces(
 					}),
 				)
 				if (signal.aborted) return {reason: "timeout"}
-				// One row a relation in relation id order: only an entity with one Space and one statement of the property is exact.
+				// One row a relation, Postgres ordering them by relation id (the primary key, PostGraphile's default), which geo-db's
+				// Spaces cannot say: several Spaces are served in Space id order only with `relationSpacesUnordered`. A Space with
+				// other than one statement is a row count geo-db's distinct Spaces cannot say, and always declines.
 				const union = [...new Set([...found.values()].flat())]
-				if ([...found.values()].some((spaces) => spaces.length > 1)) return {reason: "order"}
+				if (!deps.relationSpacesUnordered && [...found.values()].some((spaces) => spaces.length > 1))
+					return {reason: "order"}
 				if (union.length > MAX_LINE_SPACES) return {reason: "many_spaces"}
 				if (union.length > 0) {
 					const cards = await readCards({geoSpaceIds: union, entityIds: [...found.keys()], property: type})

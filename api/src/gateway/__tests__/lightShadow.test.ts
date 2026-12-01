@@ -20,7 +20,13 @@ import {
 } from "../entitiesConnectionShadow"
 import {createEntityShadow, createHoldersGate, type HoldersGate, isEmptyFilter} from "../entityShadow"
 import {createGateway, createShadowTracker} from "../gateway"
-import {analyzeLightEntities, analyzeLightEntity, reverseCheck, shapeOfRoot} from "../lightShadow"
+import {
+	analyzeLightEntities,
+	analyzeLightEntitiesConnection,
+	analyzeLightEntity,
+	reverseCheck,
+	shapeOfRoot,
+} from "../lightShadow"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
 import {createPointReadShadows} from "../pointReadShadows"
 import {createReadBudget} from "../readBudget"
@@ -3469,5 +3475,66 @@ describe("shapeOfRoot", () => {
 			entitiesConnection(first: $first) @skip(if: $skip) { nodes { id } }
 		}`)
 		expect(shapeOfRoot(document, "Q", {skip: false, first: 5}, "entitiesConnection")).toBe("args=first;sel=nodes")
+	})
+
+	it("says why a document did not parse instead of the bare label `unparsed`", () => {
+		const shape = (query: string, name: string | null = null, variables = {}) =>
+			shapeOfRoot(parse(query), name, variables, "entitiesConnection")
+		expect(shape("query { ...Missing entitiesConnection(first: 1) { nodes { id } } }")).toBe(
+			"unparsed;unknown_fragment",
+		)
+		expect(shape("query A { entitiesConnection(first: 1) { nodes { id } } } query B { metas { id } }")).toBe(
+			"unparsed;not_single_root",
+		)
+		expect(shape("query($s: Boolean!) { entitiesConnection(first: 1) @include(if: $s) { nodes { id } } }")).toBe(
+			"unparsed;directives",
+		)
+		expect(shape("query { entitiesConnection(first: 1) { nodes { id } } }")).toBe("args=first;sel=nodes")
+	})
+})
+
+describe("the claim record documents (root @skip/@include, filtered relationsList projection)", () => {
+	// ClaimRecordClaims / ClaimRecordDebates of the web app: 129 entitiesConnection ops in 6h on 12-01 were refused
+	// `selection` (the filtered `matchingRelations: relationsList(filter) { spaceId }` projection, before #1830) and
+	// labelled `unparsed` (root-level @skip, before #1829).
+	const T = "e550fe51-7e90-4b2c-8fff-df13408f5634"
+	const S = "01234567-89ab-4bcd-8ef0-123456789abc"
+	const document =
+		parse(`query ClaimRecordDebates($t: UUID!, $spaceIds: [UUID!]!, $filter: EntityFilter!, $mf: RelationFilter!, $orderBy: [EntitiesOrderBy!]!, $first: Int!, $after: Cursor, $isTop: Boolean!) {
+		debates: entitiesConnection(first: $first, after: $after, typeId: $t, filter: $filter, orderBy: $orderBy) @skip(if: $isTop) {
+			pageInfo { hasNextPage endCursor }
+			nodes { rankingScore updatedAt matchingRelations: relationsList(filter: $mf) { spaceId } id name description spaceIds createdAt }
+		}
+		debatesTop: entitiesOrderedByPropertyConnection(first: $first, propertyId: "${T}", dataType: "integer", sortDirection: DESC, spaceIds: $spaceIds, typeIds: [$t]) @include(if: $isTop) {
+			pageInfo { hasNextPage endCursor }
+			nodes { id }
+		}
+	}`)
+	const variables = (isTop: boolean) => ({
+		t: T,
+		spaceIds: [S],
+		filter: {typeIds: {overlaps: [T]}, spaceIds: {overlaps: [S]}},
+		mf: {typeId: {is: T}, spaceId: {is: S}},
+		orderBy: ["RANKING_SCORE_DESC"],
+		first: 5,
+		after: null,
+		isTop,
+	})
+	const options = {entitiesBatch: true, relationsTypeFilter: true, derivedFields: true}
+
+	it("plans the entitiesConnection root that survives the directives", () => {
+		const analysis = analyzeLightEntitiesConnection(document, "ClaimRecordDebates", variables(false), options)
+		expect(analysis.ok).toBe(true)
+		expect(shapeOfRoot(document, "ClaimRecordDebates", variables(false), "entitiesConnection")).toBe(
+			"args=after,filter,first,orderBy,typeId;filter=spaceIds(overlaps),typeIds(overlaps);sel=nodes,pageInfo",
+		)
+	})
+
+	it("has nothing to plan when @skip drops the root, and names the remaining root", () => {
+		const analysis = analyzeLightEntitiesConnection(document, "ClaimRecordDebates", variables(true), options)
+		expect(analysis).toEqual({ok: true, plan: {plans: [], uncompared: []}})
+		expect(shapeOfRoot(document, "ClaimRecordDebates", variables(true), "entitiesConnection")).toBe(
+			"roots=entitiesOrderedByPropertyConnection",
+		)
 	})
 })
