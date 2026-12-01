@@ -116,6 +116,20 @@ describe("analyzeCountOnly", () => {
 		})
 	})
 
+	it("names a relation filter that also pins the Space of the relation (count_only_edge_space)", () => {
+		// The live shape: `relations(some(spaceId(in), toEntityId(is), typeId(is))), spaceIds(overlaps), typeIds(overlaps)`.
+		expect(
+			plan(
+				`n: entitiesConnection(filter: {relations: {some: {spaceId: {in: ["${SPACE}"]}, toEntityId: {is: "${T1}"}, typeId: {is: "${EDGE}"}}}, spaceIds: {overlaps: ["${SPACE}"]}, typeIds: {overlaps: ["${TYPE}"]}}) { totalCount }`,
+			),
+		).toEqual({ok: false, reason: "count_only_edge_space"})
+		expect(
+			plan(
+				`n: entitiesConnection(filter: {and: [{relations: {some: {spaceId: {is: "${SPACE}"}, typeId: {is: "${EDGE}"}, toEntityId: {is: "${T1}"}}}}, {typeIds: {overlaps: ["${TYPE}"]}}]}) { totalCount }`,
+			),
+		).toEqual({ok: false, reason: "count_only_edge_space"})
+	})
+
 	it("keeps other unlowerable count-only shapes under count_only", () => {
 		const refused = {ok: false, reason: "count_only"}
 		// two relation types
