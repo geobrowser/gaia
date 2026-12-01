@@ -101,6 +101,62 @@ describe("createRelationsResolver", () => {
 		expect(readCard).toHaveBeenCalledWith(expect.objectContaining({entityId: conformingId("entity", FROM)}))
 	})
 
+	describe("nested names", () => {
+		const NAME = "a126ca530c8e48d5b88882c734c38935"
+		const named: GeoCardRow[] = [
+			{prop: NAME, raw: "Source", propName: "Name", targetName: null},
+			{prop: TYPE, raw: T1, propName: "Rel", targetName: "One"},
+			{prop: TYPE_2, raw: T2, propName: "Rel", targetName: "Two"},
+		]
+		const N = (sel: string) => Q.replace(SEL, sel)
+		const run = async (query: string, rows: GeoCardRow[]) =>
+			createRelationsResolver(make(rows).deps)(context(query))
+		it("serves toEntity{id name} and fromEntity{name} on the plain list, asking geo-db for names", async () => {
+			const {deps, readCard} = make(named)
+			const out = await createRelationsResolver(deps)(
+				context(N("toEntityId toEntity { id name __typename } fromEntity { name }")),
+			)
+			expect(out).toEqual({
+				ok: true,
+				data: {
+					relations: [
+						{
+							toEntityId: T1,
+							toEntity: {id: T1, name: "One", __typename: "Entity"},
+							fromEntity: {name: "Source"},
+						},
+						{
+							toEntityId: T2,
+							toEntity: {id: T2, name: "Two", __typename: "Entity"},
+							fromEntity: {name: "Source"},
+						},
+					],
+				},
+			})
+			expect(readCard.mock.calls[0]?.[0]).toMatchObject({names: true})
+		})
+		it("does not ask for names when only ids are selected", async () => {
+			const {deps, readCard} = make(named)
+			await createRelationsResolver(deps)(context(N("toEntity { id }")))
+			expect(readCard.mock.calls[0]?.[0]).not.toHaveProperty("names")
+		})
+		it("declines what it cannot match", async () => {
+			const reason = async (query: string, rows: GeoCardRow[]) => {
+				const out = await run(query, rows)
+				return out.ok ? "served" : out.reason
+			}
+			expect(
+				await reason(N("toEntity { name }"), [
+					named[0] as GeoCardRow,
+					{...(named[1] as GeoCardRow), targetName: null},
+				]),
+			).toBe("selection")
+			expect(await reason(N("fromEntity { name }"), named.slice(1))).toBe("selection")
+			expect(await reason(N("toEntity { description }"), named)).toBe("selection")
+			expect(await reason(N("toEntity(x: 1) { name }"), named)).toBe("selection")
+		})
+	})
+
 	it("serves an entity that holds none of the types as an empty list only when the card is not empty", async () => {
 		expect(await createRelationsResolver(make([{prop: MEMBER, raw: T1}]).deps)(context(Q))).toEqual({
 			ok: true,
