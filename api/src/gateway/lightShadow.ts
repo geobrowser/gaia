@@ -114,6 +114,12 @@ type LightList = {
 	 */
 	projection?: boolean
 	/**
+	 * A FILTERED relations list that selects `spaceId` and no edge (`relationsList(filter: $f) { spaceId }`): the
+	 * filter narrows the rows, so its Spaces are a SUBSET of the Spaces geo-db holds the entity's relations in
+	 * (`membership_only`, `filter_completeness`). A Space geo-db does not hold is a mismatch; geo-db holding more is not.
+	 */
+	filteredProjection?: boolean
+	/**
 	 * A relations list filtered by `typeId` (`is` or `in`) that selects no type: the filter's Types, one of which each
 	 * row has. Its rows are checked as "held under one of these Types" (`typeless`), not as exact statements. When the
 	 * rows select the target id and its `valuesList`, `target` holds those values to geo-db's card of the target.
@@ -201,7 +207,9 @@ export function shapeOfRoot(
 	field: string,
 ): string {
 	try {
-		const {variables: resolved, roots} = parseOperation(document, operationName, variables)
+		const {variables: resolved, roots} = parseOperation(document, operationName, variables, {
+			evaluateDirectives: true,
+		})
 		const root = roots.find((r) => r.name.value === field)
 		if (!root) return `roots=${[...new Set(roots.map((r) => r.name.value))].sort().join(",")}`
 		const args = argsOf(root, resolved)
@@ -252,6 +260,7 @@ export function noteUnsupported(
 	document: DocumentNode,
 	operationName: string | null,
 	variables: Record<string, unknown> = {},
+	cause?: string,
 ): void {
 	try {
 		let shape = shapeOfRoot(document, operationName, variables, field)
@@ -288,6 +297,7 @@ export function noteUnsupported(
 			reason,
 			operationName,
 			shape,
+			...(cause ? {cause} : {}),
 			roots,
 			query: redactedQuery(operation),
 		})
@@ -361,7 +371,13 @@ export type PropertyOrder = {
 
 export type EntitiesOrder = {property: "createdAt" | "updatedAt"; direction: "asc" | "desc"}
 
-export type LightAnalysis<P> = {ok: true; plan: P} | {ok: false; reason: UnsupportedReason}
+export type LightAnalysis<P> = {ok: true; plan: P} | {ok: false; reason: UnsupportedReason; cause?: string}
+
+/** A non-Unsupported error mapped to `selection`: keeps its class so the log says what threw. */
+const selectionFailure = (error: unknown): {ok: false; reason: UnsupportedReason; cause?: string} =>
+	error instanceof Unsupported
+		? {ok: false, reason: error.reason}
+		: {ok: false, reason: "selection", cause: error instanceof Error ? error.constructor.name : typeof error}
 
 // Built on use, not at load: entityShadow.ts imports this file and this file imports entityShadow.ts.
 const valueSpec = () => ({
@@ -559,10 +575,23 @@ function planLightList(
 		// answer says neither which Space a row is in nor which statement it is, and the names come from any Space, so
 		// no row can be held to a statement. The list is counted uncompared; the rest of the entity is compared.
 		const namesOnly = !rows.columns.spaceId && (rows.names.type !== undefined || rows.names.toEntity !== undefined)
-		if (!(options.projections && unfiltered && !connection && !has("typeId") && !has("toEntityId")))
-			refuse("selection")
+		if (!(options.projections && !connection && !has("typeId") && !has("toEntityId"))) refuse("selection")
 		if (!rows.columns.spaceId && !namesOnly) refuse("selection")
+		// A filtered list of names only says nothing a Space check could hold it to.
+		if (!unfiltered && namesOnly) refuse("selection")
 		uncompared.add(namesOnly ? "relation_names" : "membership_only")
+		if (!unfiltered) {
+			uncompared.add("filter_completeness")
+			return {
+				kind,
+				key: responseKeyOf(field),
+				nodesKey: null,
+				rows: {key: responseKeyOf(field), first, ...rows, nodesKey: null, hasNext: null},
+				spaceKey: rows.columns.spaceId ?? null,
+				projection: true,
+				filteredProjection: true,
+			}
+		}
 		return {
 			kind,
 			key: responseKeyOf(field),
@@ -761,7 +790,7 @@ export function analyzeLightEntity(
 		}
 		return planLightEntityRoot(root, fragments, resolved, uncompared, options)
 	} catch (error) {
-		return {ok: false, reason: error instanceof Unsupported ? error.reason : "selection"}
+		return selectionFailure(error)
 	}
 }
 
@@ -792,7 +821,7 @@ export function analyzeLightEntityMulti(
 		}
 		return {ok: true, plan: {plans, uncompared: [...extraUncompared]}}
 	} catch (error) {
-		return {ok: false, reason: error instanceof Unsupported ? error.reason : "selection"}
+		return selectionFailure(error)
 	}
 }
 
@@ -1187,7 +1216,7 @@ export function analyzeLightEntitiesConnection(
 		if (plans.length === 0) return {ok: false, reason: "count_only"}
 		return {ok: true, plan: {plans, uncompared: [...extraUncompared]}}
 	} catch (error) {
-		return {ok: false, reason: error instanceof Unsupported ? error.reason : "selection"}
+		return selectionFailure(error)
 	}
 }
 
@@ -1231,7 +1260,7 @@ export function analyzeLightEntities(
 		if (roots.length !== 1 || !root || root.name.value !== rootName) return {ok: false, reason: "not_single_root"}
 		return planEntitiesRoot(root, fragments, resolved, sentinel, options)
 	} catch (error) {
-		return {ok: false, reason: error instanceof Unsupported ? error.reason : "selection"}
+		return selectionFailure(error)
 	}
 }
 
@@ -1252,14 +1281,17 @@ export type CountOnlyPlan = {roots: CountOnlyRoot[]}
 export const MAX_COUNT_ONLY_TARGETS = 4
 /** Most aliased roots one operation lowers (each is one geo-db read). */
 export const MAX_COUNT_ONLY_ROOTS = 8
+/** Vote-filter arguments that have no geo-db count form. */
+const COUNT_ONLY_VOTED_BY_ARGS = new Set(["votedBy", "votedByKinds", "votedByTypes"])
 
 /**
  * The `entitiesConnection` roots that ask nothing but `totalCount` (alone, or several aliased: the topic page's counters),
  * lowered to geo-db's entities count form (`.args = .{ .type, .count = true, .where }`, docs/api/03 "The count form"):
  * `filter: {and: [{typeIds: {overlaps: [T]}}, {relations: {some: {typeId: {is: R}, toEntityId: {is|in: [..]}}}}]}` becomes the
  * members of type T whose statements of the Reference property R name one of the targets. A root the form cannot state
- * (a second type, several relation types, a filter clause that is neither, more than 4 targets, an id list) leaves the
- * whole operation `count_only`. `first`, `offset`, `after` and `orderBy` do not change a `totalCount`, so they are ignored.
+ * leaves the whole operation unlowered, split into bounded subreasons when a root breaks a specific constraint
+ * (`count_only_multi_type`, `count_only_targets_over_4`, `count_only_voted_by`) and `count_only` otherwise. `first`,
+ * `offset`, `after` and `orderBy` do not change a `totalCount`, so they are ignored.
  */
 export function analyzeCountOnly(
 	document: DocumentNode,
@@ -1276,8 +1308,12 @@ export function analyzeCountOnly(
 			if (root.name.value !== "entitiesConnection" || !isCountOnly(root, parsed.fragments, parsed.variables))
 				return notLowerable
 			const args = argsOf(root, parsed.variables)
-			for (const arg of Object.keys(args))
-				if (!ENTITIES_ARGS.includes(arg) && arg !== "after") return notLowerable
+			const unknownArgs = Object.keys(args).filter((arg) => !ENTITIES_ARGS.includes(arg) && arg !== "after")
+			if (unknownArgs.length > 0) {
+				if (unknownArgs.some((arg) => COUNT_ONLY_VOTED_BY_ARGS.has(arg)))
+					return {ok: false, reason: "count_only_voted_by"}
+				return notLowerable
+			}
 			if (args.systemTypeId != null || args.systemTypeIds != null) return notLowerable
 			const sink = new Set<UncomparedReason>()
 			const {claims, ids, exact} = readFilter(args.filter, sink)
@@ -1286,10 +1322,15 @@ export function analyzeCountOnly(
 			const types = claims.filter((c): c is Extract<FilterClaim, {kind: "type"}> => c.kind === "type")
 			const edges = claims.filter((c): c is Extract<FilterClaim, {kind: "edge"}> => c.kind === "edge")
 			const type = types[0]
-			if (types.length !== 1 || type?.typeIds.length !== 1 || edges.length > 1) return notLowerable
+			if (!type || type.typeIds.length === 0) return notLowerable
+			if (types.length > 1 || type.typeIds.length > 1) return {ok: false, reason: "count_only_multi_type"}
+			if (edges.length > 1) return notLowerable
 			const edge = edges[0]
-			if (edge && (edge.typeIds.length !== 1 || edge.toEntityIds.length > MAX_COUNT_ONLY_TARGETS))
-				return notLowerable
+			if (edge) {
+				if (edge.typeIds.length !== 1) return notLowerable
+				if (edge.toEntityIds.length > MAX_COUNT_ONLY_TARGETS)
+					return {ok: false, reason: "count_only_targets_over_4"}
+			}
 			lowered.push({
 				key: responseKeyOf(root),
 				spaceIds,
@@ -1319,6 +1360,10 @@ type LightCard = {
 	projectionCut: boolean
 	/** The answer holds an unfiltered `allRelationsList { spaceId }` projection (possibly empty). */
 	hasProjection: boolean
+	/** The row spaces of the FILTERED `relationsList(filter) { spaceId }` projections (a subset of geo-db's). */
+	filteredSpaces: (string | null)[]
+	/** The answer holds a filtered projection (possibly empty). */
+	hasFilteredProjection: boolean
 	/** The property_info objects of the values rows, when a list selected any (`GEODB_PROPERTY_INFO_SHADOW`). */
 	propertyInfo?: PropertyInfos
 	/** Rows of a `typeId`-filtered relations list that selects no type: the Types the filter allowed, the target, the row space. */
@@ -1387,6 +1432,8 @@ export function lightCardFromEntity(entity: unknown, plan: LightPlan): LightCard
 	const projectionSpaces: (string | null)[] = []
 	let projectionCut = false
 	let hasProjection = false
+	const filteredSpaces: (string | null)[] = []
+	let hasFilteredProjection = false
 	const propertyInfo: PropertyInfos = {items: [], incomplete: false}
 	let planned = false
 	const typeless: LightCard["typeless"] = []
@@ -1397,6 +1444,14 @@ export function lightCardFromEntity(entity: unknown, plan: LightPlan): LightCard
 	const reverse: LightCard["reverse"] = []
 	const nested: NonNullable<NonNullable<PostgresCard>["nested"]> = {}
 	for (const list of plan.lists) {
+		if (list.projection && list.filteredProjection) {
+			hasFilteredProjection = true
+			const nodes = object[list.key]
+			// A cut filtered list is still a subset, so its rows are checked as they stand.
+			if (Array.isArray(nodes))
+				for (const raw of nodes) filteredSpaces.push(spaceOf(asRecord(raw) ?? {}, list.spaceKey))
+			continue
+		}
 		if (list.projection) {
 			hasProjection = true
 			const nodes = object[list.key]
@@ -1556,6 +1611,8 @@ export function lightCardFromEntity(entity: unknown, plan: LightPlan): LightCard
 		projectionSpaces,
 		projectionCut,
 		hasProjection,
+		filteredSpaces,
+		hasFilteredProjection,
 		...(planned ? {propertyInfo} : {}),
 		typeless,
 		typeOnly,
@@ -1943,6 +2000,21 @@ export async function checkLight(
 			label,
 		)
 		if (membership.read) settles.push("membership_only")
+	}
+	if (deps.relationsMembership === true && light.hasFilteredProjection) {
+		const subset = await checkRelationsMembership(
+			deps,
+			entityId,
+			{spaces: light.filteredSpaces, cut: false, subset: true},
+			read.scope.populated,
+			every,
+			async (space) => (every ? ((await deps.geoSpaceOf(space)) ?? null) : space),
+			label,
+		)
+		if (subset.read) {
+			settles.push("membership_only", "filter_completeness")
+			if (!membership.read || subset.mismatch) membership = subset
+		}
 	}
 	const badRelations = membership.read && membership.mismatch
 	const badInfo = propertyInfoMismatches !== undefined

@@ -1,0 +1,158 @@
+import {parse} from "graphql"
+import {beforeEach, describe, expect, it, vi} from "vitest"
+import {CREATED_AT_PROPERTY} from "../../geodb/card"
+import {GeoDbError} from "../../geodb/client"
+import {createdAtCursor} from "../entitiesConnectionCreatedAtServe"
+import {createEntitiesConnectionShadow} from "../entitiesConnectionShadow"
+import type {EntityShadowDeps} from "../entityShadow"
+import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
+
+const SPACE = "25a8a6b8c33b4b6ab8f3c2e0a2b1c0d9"
+const TYPE = "8f151ba4de204e3c9cb499ddf96f48f1"
+const hex = (n: number) => n.toString(16).padStart(32, "0")
+const T0 = 1_700_000_000
+
+type Member = {id: string; seconds: number}
+const members: Member[] = [
+	{id: hex(1), seconds: T0 + 10},
+	{id: hex(2), seconds: T0 + 20},
+	{id: hex(3), seconds: T0 + 30},
+	{id: hex(4), seconds: T0 + 40},
+]
+const geoOf = (id: string) => [...id].reverse().join("")
+const gaiaOf = new Map(members.map((m) => [geoOf(m.id), m.id]))
+
+const QUERY = `query Recent { entitiesConnection(first: 2, typeId: "${TYPE}", spaceId: "${SPACE}", filter: {createdAt: {greaterThanOrEqualTo: "${T0}"}}, orderBy: [CREATED_AT_DESC]) { nodes { id createdAt } pageInfo { endCursor hasNextPage } } }`
+
+const read = (rows: Member[] = members) =>
+	vi.fn(async () =>
+		[...rows]
+			.sort((a, b) => b.seconds - a.seconds)
+			.map((m) => ({entity: geoOf(m.id), prop: CREATED_AT_PROPERTY, raw: `instant:${m.seconds}.000000000`})),
+	)
+
+const deps = (readTypeCreatedAt: ReturnType<typeof vi.fn>, extra: Partial<EntityShadowDeps> = {}) =>
+	({
+		createdAtPage: true,
+		multiSpace: true,
+		geoDb: {readTypeCreatedAt},
+		geoSpaceOf: async (space: string) => `geo${space}`,
+		gaiaIdsOf: async (ids: readonly string[]) => new Map(ids.map((id) => [id, gaiaOf.get(id) as string])),
+		log: {info: vi.fn(), warn: vi.fn()},
+		...extra,
+	}) as unknown as EntityShadowDeps
+
+/** PostGraphile's page for the query: the newest two, with a next page. */
+const answer = (override: {nodes?: unknown[]; hasNextPage?: boolean; endCursor?: string | null} = {}) => ({
+	data: {
+		entitiesConnection: {
+			nodes: override.nodes ?? [
+				{id: hex(4), createdAt: String(T0 + 40)},
+				{id: hex(3), createdAt: String(T0 + 30)},
+			],
+			pageInfo: {
+				endCursor: override.endCursor ?? createdAtCursor(["created_at_desc"], T0 + 30, hex(3)),
+				hasNextPage: override.hasNextPage ?? true,
+			},
+		},
+	},
+})
+
+const series = (prefix: string, label: "result" | "reason" | "part") =>
+	Object.fromEntries(
+		renderGatewayMetrics()
+			.split("\n")
+			.filter((l) => l.startsWith(`${prefix}{`) && l.includes('field="entitiesConnection"') && !l.endsWith(" 0"))
+			.map((l) => [l.match(new RegExp(`${label}="(\\w+)"`))?.[1], Number(l.split(" ").pop())]),
+	)
+
+const run = (shadowDeps: EntityShadowDeps, payload: unknown, query = QUERY) =>
+	createEntitiesConnectionShadow(shadowDeps)({
+		classification: {operationName: null, operationType: "query", rootFields: []},
+		params: {query, operationName: null, variables: {}},
+		document: parse(query),
+		response: Response.json(payload),
+	} as never)
+
+describe("the entitiesConnection shadow with a createdAt range and order page", () => {
+	beforeEach(() => __resetGatewayMetricsForTests())
+
+	it("compares the page against geo-db and counts a match with nothing uncompared", async () => {
+		const r = read()
+		await run(deps(r), answer())
+		expect(series("gaia_api_gateway_shadow_total", "result")).toEqual({match: 1})
+		expect(series("gaia_api_gateway_shadow_uncompared_total", "reason")).toEqual({})
+		expect(r).toHaveBeenCalledTimes(1)
+	})
+
+	it("counts a different member or order as ordered_page", async () => {
+		await run(
+			deps(read()),
+			answer({
+				nodes: [
+					{id: hex(3), createdAt: String(T0 + 30)},
+					{id: hex(4), createdAt: String(T0 + 40)},
+				],
+			}),
+		)
+		expect(series("gaia_api_gateway_shadow_total", "result")).toEqual({mismatch: 1})
+		expect(series("gaia_api_gateway_shadow_mismatch_total", "part")).toMatchObject({ordered_page: 1})
+	})
+
+	it("counts a differing createdAt value as created_at", async () => {
+		await run(
+			deps(read()),
+			answer({
+				nodes: [
+					{id: hex(4), createdAt: String(T0 + 41)},
+					{id: hex(3), createdAt: String(T0 + 30)},
+				],
+			}),
+		)
+		expect(series("gaia_api_gateway_shadow_mismatch_total", "part")).toEqual({created_at: 1})
+	})
+
+	it("counts a differing hasNextPage as page_info and a differing endCursor as page_cursor", async () => {
+		await run(deps(read()), answer({hasNextPage: false}))
+		await run(deps(read()), answer({endCursor: "bm9wZQ=="}))
+		expect(series("gaia_api_gateway_shadow_total", "result")).toEqual({mismatch: 2})
+		expect(series("gaia_api_gateway_shadow_mismatch_total", "part")).toEqual({page_info: 1, page_cursor: 1})
+	})
+
+	it("reads nothing and leaves the existing path alone with the flag off", async () => {
+		const r = read()
+		await run(deps(r, {createdAtPage: false}), answer())
+		expect(r).not.toHaveBeenCalled()
+		expect(series("gaia_api_gateway_shadow_total", "result")).not.toHaveProperty("match")
+	})
+
+	it("counts a store that refuses the form as unsupported created_at_refused", async () => {
+		const refused = vi.fn(async () => {
+			throw new GeoDbError("client_failed", "geodb-client: MalformedRequest")
+		})
+		await run(deps(refused), answer())
+		expect(series("gaia_api_gateway_shadow_total", "result")).toEqual({unsupported_selection: 1})
+		expect(series("gaia_api_gateway_shadow_unsupported_total", "reason")).toEqual({created_at_refused: 1})
+	})
+
+	it("counts an id geo-db has no gaia id for as created_at_legacy_id", async () => {
+		await run(deps(read(), {gaiaIdsOf: async () => new Map()}), answer())
+		expect(series("gaia_api_gateway_shadow_unsupported_total", "reason")).toEqual({created_at_legacy_id: 1})
+	})
+
+	it("counts a throttled read unsupported and a timed out one failed", async () => {
+		await run(deps(read(), {budget: {tryAcquire: () => false}} as never), answer())
+		expect(series("gaia_api_gateway_shadow_unsupported_total", "reason")).toEqual({throttled: 1})
+		const slow = vi.fn(async () => {
+			throw new GeoDbError("timeout", "slow")
+		})
+		await run(deps(slow), answer())
+		expect(series("gaia_api_gateway_shadow_total", "result")).toMatchObject({failed: 1})
+	})
+
+	it("skips a PostGraphile answer holding errors", async () => {
+		const r = read()
+		await run(deps(r), {errors: [{message: "x"}]})
+		expect(series("gaia_api_gateway_shadow_total", "result")).toEqual({})
+	})
+})
