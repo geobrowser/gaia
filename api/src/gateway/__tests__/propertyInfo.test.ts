@@ -207,3 +207,57 @@ describe("checkRelationsMembership", () => {
 		expect(v).toEqual({read: false})
 	})
 })
+
+describe("checkRelationsMembership, a filtered list (subset)", () => {
+	it("matches when geo-db holds more Spaces than the filtered list names", async () => {
+		const {deps} = membershipDeps([rel(S1), rel(S2)])
+		const v = await checkRelationsMembership(
+			deps,
+			ENTITY,
+			{spaces: [S1], cut: false, subset: true},
+			[S1, S2],
+			false,
+			identity,
+			"t",
+		)
+		expect(v).toMatchObject({read: true, mismatch: false})
+	})
+
+	it("flags a listed Space geo-db holds no relation in", async () => {
+		const {deps} = membershipDeps([rel(S1)])
+		const v = await checkRelationsMembership(
+			deps,
+			ENTITY,
+			{spaces: [S1, S2], cut: false, subset: true},
+			[S1, S2],
+			false,
+			identity,
+			"t",
+		)
+		expect(v).toMatchObject({read: true, mismatch: true, detail: {excessSpaces: [S2]}})
+	})
+
+	it("flags a listed Space when geo-db holds the entity nowhere, and matches an empty list", async () => {
+		const {deps} = membershipDeps([])
+		const bad = await checkRelationsMembership(
+			deps,
+			ENTITY,
+			{spaces: [S1], cut: false, subset: true},
+			[],
+			false,
+			identity,
+			"t",
+		)
+		expect(bad).toMatchObject({read: true, mismatch: true})
+		const ok = await checkRelationsMembership(
+			deps,
+			ENTITY,
+			{spaces: [], cut: false, subset: true},
+			[],
+			false,
+			identity,
+			"t",
+		)
+		expect(ok).toMatchObject({read: true, mismatch: false})
+	})
+})
