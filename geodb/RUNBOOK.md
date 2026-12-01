@@ -527,7 +527,7 @@ $K rollout status deployment/geodb-feeder
 only run on the node the feeder pod is on (seen 11-12: both on the same node). Consequences:
 
 - The dry run needs no stopped feeder, but it does need room on the feeder's node. If that node has no free CPU or memory
-  for the Job's requests (the main container asks 512Mi and 200m, limit 3Gi; the init container 16Mi and 10m), the pod stays
+  for the Job's requests (the main container asks 3Gi and 200m, limit 7Gi, heap 6144 MB like the feeder; the init container 16Mi and 10m), the pod stays
   `Pending`. Check with `$K get pod -l app=geodb-feeder -o wide` and `$K get pod -l app=<job name> -o wide` (same NODE
   column), and `$K describe pod -l app=<job name>` (Events: `didn't match`/`Insufficient`; a `Multi-Attach` or
   `volume node affinity conflict` event means it landed elsewhere). Compare the requests with the node's free capacity
