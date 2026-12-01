@@ -191,6 +191,8 @@ export type CardOutputOptions = {
 	claimCells?: boolean
 	/** The read named several Spaces: the statement cell is `<space>:<statement>`, and each row carries its `space`. */
 	spaces?: boolean
+	/** Keep each row's statement (the third cell's trailing 32 hex) without a claims read: a backlink page's relation id. */
+	statementCells?: boolean
 }
 
 /** The entity cell of a row about a statement (`statement:` and the statement's 32 hex digits). */
@@ -234,6 +236,8 @@ export function rowsFromGeoDbOutput(
 				if (!space) throw new Error(`a multi-space row has no space prefix: ${(cells[2] ?? "").slice(0, 40)}`)
 				row.space = space
 			}
+			if (options.statementCells && !options.claims)
+				row.statement = /([0-9a-f]{32})$/.exec(cells[2] ?? "")?.[1] ?? ""
 			if (options.claims && options.claimCells) {
 				row.statement = /([0-9a-f]{32})$/.exec(cells[2] ?? "")?.[1] ?? ""
 				// geodb-client prints `-` in both claim cells of a statement with no claim.
