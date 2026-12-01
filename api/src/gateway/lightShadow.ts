@@ -201,7 +201,7 @@ export function shapeOfRoot(
 	field: string,
 ): string {
 	try {
-		const {variables: resolved, roots} = parseOperation(document, operationName, variables)
+		const {variables: resolved, roots} = parseOperation(document, operationName, variables, {evaluateDirectives: true})
 		const root = roots.find((r) => r.name.value === field)
 		if (!root) return `roots=${[...new Set(roots.map((r) => r.name.value))].sort().join(",")}`
 		const args = argsOf(root, resolved)
@@ -252,6 +252,7 @@ export function noteUnsupported(
 	document: DocumentNode,
 	operationName: string | null,
 	variables: Record<string, unknown> = {},
+	cause?: string,
 ): void {
 	try {
 		let shape = shapeOfRoot(document, operationName, variables, field)
@@ -288,6 +289,7 @@ export function noteUnsupported(
 			reason,
 			operationName,
 			shape,
+			...(cause ? {cause} : {}),
 			roots,
 			query: redactedQuery(operation),
 		})
@@ -361,7 +363,13 @@ export type PropertyOrder = {
 
 export type EntitiesOrder = {property: "createdAt" | "updatedAt"; direction: "asc" | "desc"}
 
-export type LightAnalysis<P> = {ok: true; plan: P} | {ok: false; reason: UnsupportedReason}
+export type LightAnalysis<P> = {ok: true; plan: P} | {ok: false; reason: UnsupportedReason; cause?: string}
+
+/** A non-Unsupported error mapped to `selection`: keeps its class so the log says what threw. */
+const selectionFailure = (error: unknown): {ok: false; reason: UnsupportedReason; cause?: string} =>
+	error instanceof Unsupported
+		? {ok: false, reason: error.reason}
+		: {ok: false, reason: "selection", cause: error instanceof Error ? error.constructor.name : typeof error}
 
 // Built on use, not at load: entityShadow.ts imports this file and this file imports entityShadow.ts.
 const valueSpec = () => ({
@@ -759,7 +767,7 @@ export function analyzeLightEntity(
 		}
 		return planLightEntityRoot(root, fragments, resolved, uncompared, options)
 	} catch (error) {
-		return {ok: false, reason: error instanceof Unsupported ? error.reason : "selection"}
+		return selectionFailure(error)
 	}
 }
 
@@ -790,7 +798,7 @@ export function analyzeLightEntityMulti(
 		}
 		return {ok: true, plan: {plans, uncompared: [...extraUncompared]}}
 	} catch (error) {
-		return {ok: false, reason: error instanceof Unsupported ? error.reason : "selection"}
+		return selectionFailure(error)
 	}
 }
 
@@ -1185,7 +1193,7 @@ export function analyzeLightEntitiesConnection(
 		if (plans.length === 0) return {ok: false, reason: "count_only"}
 		return {ok: true, plan: {plans, uncompared: [...extraUncompared]}}
 	} catch (error) {
-		return {ok: false, reason: error instanceof Unsupported ? error.reason : "selection"}
+		return selectionFailure(error)
 	}
 }
 
@@ -1229,7 +1237,7 @@ export function analyzeLightEntities(
 		if (roots.length !== 1 || !root || root.name.value !== rootName) return {ok: false, reason: "not_single_root"}
 		return planEntitiesRoot(root, fragments, resolved, sentinel, options)
 	} catch (error) {
-		return {ok: false, reason: error instanceof Unsupported ? error.reason : "selection"}
+		return selectionFailure(error)
 	}
 }
 

@@ -93,7 +93,15 @@ function createLightListShadow(
 			if (!analysis.ok) {
 				recordGatewayShadow(field, "unsupported_selection")
 				recordGatewayUnsupported(field, analysis.reason)
-				noteUnsupported(deps, field, analysis.reason, document, classification.operationName, params.variables)
+				noteUnsupported(
+					deps,
+					field,
+					analysis.reason,
+					document,
+					classification.operationName,
+					params.variables,
+					analysis.cause,
+				)
 				return
 			}
 			let body: unknown
