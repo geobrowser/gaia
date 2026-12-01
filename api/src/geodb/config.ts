@@ -99,6 +99,11 @@ export type GeoDbCardConfig = {
 	 */
 	countOnly?: boolean
 	/**
+	 * Serve a node's `relationsList { spaceId }` in several Spaces from geo-db in Space id order, though PostgreSQL orders the rows by
+	 * relation id (the shadow compares the list as a set of Spaces). Off by default. GEODB_RELATIONS_LIST_SPACE_ORDER_SERVE=on.
+	 */
+	relationSpacesUnordered?: boolean
+	/**
 	 * Let the `relationsConnection` shadow compare an operation that asks only `totalCount` by two caller-side routes: a
 	 * `typeId` + `toEntityId` target set is one geo-db relations count read a target (`.args = .{ .type, .to, .count = true }`, at most
 	 * 20 targets), the `scanned` statements summed and compared with `totalCount` (a row count, so never `members`, the distinct
@@ -218,6 +223,7 @@ export function readGeoDbCardConfig(env: Record<string, string | undefined>): Ge
 		orderPick: env.GEODB_ORDER_PICK_SHADOW?.trim().toLowerCase() === "on",
 		typeScan: env.GEODB_TYPE_SCAN_SHADOW?.trim().toLowerCase() === "on",
 		countOnly: env.GEODB_COUNT_ONLY_SHADOW?.trim().toLowerCase() === "on",
+		relationSpacesUnordered: env.GEODB_RELATIONS_LIST_SPACE_ORDER_SERVE?.trim().toLowerCase() === "on",
 		relationsCount: env.GEODB_RELATIONS_COUNT_SHADOW?.trim().toLowerCase() === "on",
 		relationsTypeFilter: env.GEODB_RELATIONS_TYPE_FILTER_SHADOW?.trim().toLowerCase() === "on",
 		relationFacets: env.GEODB_RELATION_FACETS_SHADOW?.trim().toLowerCase() === "on",
