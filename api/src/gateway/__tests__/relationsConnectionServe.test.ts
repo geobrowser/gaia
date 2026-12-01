@@ -91,6 +91,73 @@ describe("createRelationsConnectionResolver", () => {
 		expect(await reason(q("nodes { toEntityId }", `filter: ${filter}, first: 2`))).toBe("truncated")
 		expect(await reason(Q, [])).toBe("empty")
 	})
+	describe("nested names", () => {
+		const NAME = "a126ca530c8e48d5b88882c734c38935"
+		const named: GeoCardRow[] = [
+			{prop: NAME, raw: "Source", propName: "Name", targetName: null},
+			{prop: TYPE, raw: T1, propName: "Rel", targetName: "One"},
+			{prop: TYPE, raw: T2, propName: "Rel", targetName: "Two"},
+		]
+		const N = q("nodes { toEntityId toEntity { id name } fromEntity { name __typename } } totalCount")
+		it("serves toEntity{name} from the card's target names and fromEntity{name} from its Name row", async () => {
+			const {deps, readCard} = make(named)
+			const out = await createRelationsConnectionResolver(deps)(context(N))
+			expect(out).toEqual({
+				ok: true,
+				data: {
+					relationsConnection: {
+						nodes: [
+							{
+								toEntityId: T1,
+								toEntity: {id: T1, name: "One"},
+								fromEntity: {name: "Source", __typename: "Entity"},
+							},
+							{
+								toEntityId: T2,
+								toEntity: {id: T2, name: "Two"},
+								fromEntity: {name: "Source", __typename: "Entity"},
+							},
+						],
+						totalCount: 2,
+					},
+				},
+			})
+			expect(readCard.mock.calls[0]?.[0]).toMatchObject({names: true})
+		})
+		it("does not ask for names when none are selected", async () => {
+			const {deps, readCard} = make(rows)
+			await createRelationsConnectionResolver(deps)(context(Q))
+			expect(readCard.mock.calls[0]?.[0]).not.toHaveProperty("names")
+		})
+		it("declines a name geo-db cannot place, and any other nested field", async () => {
+			const reason = async (query: string, r: GeoCardRow[]) => {
+				const out = await run(query, r)
+				return out.ok ? "served" : out.reason
+			}
+			// a target outside the Space (or nameless) prints `-`: Postgres may still hold a name
+			const noTarget = [named[0] as GeoCardRow, {...(named[1] as GeoCardRow), targetName: null}]
+			expect(await reason(q("nodes { toEntity { name } }"), noTarget)).toBe("selection")
+			// no Name row, or two: the from entity's name is not one value
+			expect(await reason(q("nodes { fromEntity { name } }"), named.slice(1))).toBe("selection")
+			const two = [...named, {prop: NAME, raw: "Other", propName: "Name", targetName: null}]
+			expect(await reason(q("nodes { fromEntity { name } }"), two)).toBe("selection")
+			expect(await reason(q("nodes { toEntity { description } }"), named)).toBe("selection")
+			expect(await reason(q("nodes { toEntity(x: 1) { name } }"), named)).toBe("selection")
+		})
+	})
+	it("declines every cursor: card rows carry no relation id to mint one from", async () => {
+		const reason = async (query: string) => {
+			const out = await run(query)
+			return out.ok ? "served" : out.reason
+		}
+		expect(await reason(q("nodes { toEntityId } pageInfo { startCursor }"))).toBe("selection")
+		expect(await reason(q("edges { cursor node { toEntityId } }"))).toBe("selection")
+		expect(
+			await reason(
+				q("nodes { toEntityId }", `filter: ${filter}, first: 50, before: "WyJwcmltYXJ5X2tleV9hc2MiXQ=="`),
+			),
+		).toBe("args")
+	})
 	it("is registered for relationsConnection only: the relations root is not its shape", async () => {
 		const out = await createRelationsConnectionResolver(make(rows).deps)(
 			context(`{ relations(filter: ${filter}, first: 5) { toEntityId } }`),

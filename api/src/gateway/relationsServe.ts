@@ -23,6 +23,11 @@ import type {FieldResolver, ResolveResult} from "./gateway"
  * - a page that may have been cut short (as many rows as `first`): `truncated`.
  * - an id Postgres cannot place (reverse id map, geodb/idMap.ts): `legacy_id`; a failed map read: `id_map`.
  *
+ * `relationsConnection` also answers `toEntity { id name __typename }` and `fromEntity { ... }`: a target's name is the
+ * card's target name (`names: true`), the from entity's its one Name row; a missing or ambiguous name declines `selection`.
+ * It never serves a cursor: PostGraphile's are minted from the relation id, which a card row does not carry and the
+ * reverse id map (entities only) cannot recover from geo-db's statement id; `after`/`before` decline the same way.
+ *
  * `relationsConnection` is the same slice under `nodes`, with `totalCount` and `pageInfo {hasNextPage hasPreviousPage}`
  * answered from it (a page short of `first` is the whole slice: no next page, total = its length). A cursor
  * (`endCursor`, `startCursor`), an `after`, or no `nodes` (count-only) declines with `selection`/`args`.
@@ -37,9 +42,14 @@ export type RelationsServeDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	gaiaIdsOf?: GaiaIdsOf
 }
 
+const NAME_PROP = conformingId("entity", "a126ca53-0c8e-48d5-b888-82c734c38935")
 const REFERENCE = /^[0-9a-f]{32}$/
 const ARGS = new Set(["filter", "first"])
 const COLUMNS = ["typeId", "toEntityId", "fromEntityId", "spaceId"] as const
+
+type PlanField =
+	| {key: string; name: (typeof COLUMNS)[number] | "__typename"}
+	| {key: string; nested: "toEntity" | "fromEntity"; fields: {key: string; name: "id" | "name" | "__typename"}[]}
 
 type Plan = {
 	key: string
@@ -50,7 +60,9 @@ type Plan = {
 		pageInfo: {key: string; fields: {key: string; name: "hasNextPage" | "hasPreviousPage" | "__typename"}[]} | null
 		typenameKey: string | null
 	}
-	fields: {key: string; name: (typeof COLUMNS)[number] | "__typename"}[]
+	fields: PlanField[]
+	/** Some nested `toEntity`/`fromEntity` asks for a `name`, so the read asks geo-db for names. */
+	needsNames: boolean
 	fromEntityId: string
 	spaceId: string
 	typeIds: string[]
@@ -140,17 +152,35 @@ export function planRelationsServe(
 		rowSet = nodes
 	}
 	const fields: Plan["fields"] = []
+	let needsNames = false
 	for (const field of fieldsOf(rowSet, parsed.fragments)) {
 		const name = field.name.value
+		// `toEntity { id name }` / `fromEntity { name }`: the names come from the card read (`names: true`).
+		if (isConnection && (name === "toEntity" || name === "fromEntity")) {
+			if (field.arguments?.length || field.directives?.length || !field.selectionSet)
+				throw new Unsupported("selection")
+			const inner: {key: string; name: "id" | "name" | "__typename"}[] = []
+			for (const leaf of fieldsOf(field.selectionSet, parsed.fragments)) {
+				const leafName = leaf.name.value
+				if (!isPlainField(leaf) || !["id", "name", "__typename"].includes(leafName))
+					throw new Unsupported("selection")
+				if (leafName === "name") needsNames = true
+				inner.push({key: responseKeyOf(leaf), name: leafName as "id"})
+			}
+			if (inner.length === 0) throw new Unsupported("selection")
+			fields.push({key: responseKeyOf(field), nested: name, fields: inner})
+			continue
+		}
 		if (!isPlainField(field) || !(name === "__typename" || (COLUMNS as readonly string[]).includes(name)))
 			throw new Unsupported("selection")
-		fields.push({key: responseKeyOf(field), name: name as Plan["fields"][number]["name"]})
+		fields.push({key: responseKeyOf(field), name: name as (typeof COLUMNS)[number] | "__typename"})
 	}
 	if (fields.length === 0) throw new Unsupported("selection")
 	return {
 		key: responseKeyOf(root),
 		...(connection ? {connection} : {}),
 		fields,
+		needsNames,
 		fromEntityId,
 		spaceId,
 		typeIds,
@@ -178,7 +208,7 @@ export function createRelationsResolver(
 			if (DERIVED_PROPERTIES.has(type) || MEMBERSHIP_PROPERTIES.has(type) || ENTITY_TIME_PROPERTIES.has(type))
 				return decline("selection")
 		const geoFrom = conformingId("entity", plan.fromEntityId)
-		const rows = await askGeoDb(deps, geoFrom, plan.spaceId)
+		const rows = await askGeoDb(deps, geoFrom, plan.spaceId, plan.needsNames ? {names: true} : {})
 		if (signal.aborted) return decline("timeout")
 		if (rows.length === 0) return decline("empty")
 		const edges = rows.filter((row) => types.has(row.prop) && REFERENCE.test(row.raw))
@@ -188,15 +218,39 @@ export function createRelationsResolver(
 		if (signal.aborted) return decline("timeout")
 		// The asked id must come back as itself: a v4 id that is some legacy entity's conformed id is not that entity.
 		if (gaia.get(geoFrom) !== plan.fromEntityId) return decline("legacy_id")
+		// The from entity's name is its one Name row here. None, or several, and Postgres' answer is not decidable.
+		let fromName: string | null = null
+		if (plan.needsNames) {
+			const names = rows.filter((row) => row.prop === NAME_PROP)
+			if (names.length !== 1) return decline("selection")
+			fromName = names[0]?.raw ?? null
+		}
 		const items: Record<string, unknown>[] = []
 		for (const row of edges) {
 			const typeId = gaia.get(row.prop)
 			const toEntityId = gaia.get(row.raw)
 			if (!typeId || !toEntityId) return decline("legacy_id")
+			// A target with no name here prints `-`: outside the Space or nameless, and Postgres may still hold one.
+			if (plan.needsNames && row.targetName == null) return decline("selection")
 			const values = {typeId, toEntityId, fromEntityId: plan.fromEntityId, spaceId: plan.spaceId}
+			const entities = {
+				toEntity: {id: toEntityId, name: row.targetName},
+				fromEntity: {id: plan.fromEntityId, name: fromName},
+			}
 			items.push(
 				Object.fromEntries(
-					plan.fields.map((f) => [f.key, f.name === "__typename" ? "Relation" : values[f.name]]),
+					plan.fields.map((f) => {
+						if ("nested" in f) {
+							const entity = entities[f.nested]
+							return [
+								f.key,
+								Object.fromEntries(
+									f.fields.map((g) => [g.key, g.name === "__typename" ? "Entity" : entity[g.name]]),
+								),
+							]
+						}
+						return [f.key, f.name === "__typename" ? "Relation" : values[f.name]]
+					}),
 				),
 			)
 		}
