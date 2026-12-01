@@ -39,6 +39,11 @@ export const SERVE_FALLBACK_REASONS = [
 	"not_enabled",
 	// The reverse id map (geodb/idMap.ts) could not be read.
 	"id_map",
+	// A card page (entities name/description/types) whose answer Postgres picks arbitrarily or by a form the card cannot tell apart: several names in several Spaces, several or repeated Types, a name that reads as a reference.
+	"cross_space",
+	"order",
+	"duplicate",
+	"name_form",
 	// A ranked read (geodb/rankedReadsServe.ts) went to Postgres; its own counters say why (gaia_api_ranked_read_serve_fallback_total).
 	"ranked_read_fallback",
 	// geo-db could not answer in time, or at all.
