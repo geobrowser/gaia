@@ -158,7 +158,12 @@ export type GeoDbCardClient = {
 	 * Spaces, one row a referring statement. At most `limit` rows come back, so `limit` rows means there may be
 	 * more. Absent on a client that cannot do it.
 	 */
-	readBacklinks?(args: {geoSpaceIds: GeoSpaceScope; entityId: string; limit: number}): Promise<GeoBacklinkRow[]>
+	readBacklinks?(args: {
+		geoSpaceIds: GeoSpaceScope
+		entityId: string
+		limit: number
+		timeoutMs?: number
+	}): Promise<GeoBacklinkRow[]>
 	/**
 	 * One page of the entities of a type ordered by a property (`entities` root, `.order` with `.pick` and `.ties = .entity`),
 	 * across the Spaces named: the rows of the order's property, the page's entities in order, `first` of them at most.
@@ -1249,7 +1254,7 @@ export function createPipeGeoDbClient(
 			)
 			return rows as unknown as GeoVersionRow[]
 		},
-		readBacklinks({geoSpaceIds, entityId, limit}) {
+		readBacklinks({geoSpaceIds, entityId, limit, timeoutMs}) {
 			const scope = scopeCell(geoSpaceIds)
 			if (!HEX32.test(entityId))
 				return Promise.reject(new GeoDbError("bad_request", "one entity id and 1 to 1024 space ids"))
@@ -1257,7 +1262,9 @@ export function createPipeGeoDbClient(
 			if (!Number.isInteger(limit) || limit < 1 || limit > MAX_BACKLINKS)
 				return Promise.reject(new GeoDbError("bad_request", `backlinks limit must be 1 to ${MAX_BACKLINKS}`))
 			const line = `${scope.cell}\t${cardDocument(entityId, {backlinks: limit})}\n`
-			return submit(line, entityId, false, scope.multi, true) as Promise<GeoBacklinkRow[]>
+			return submit(line, entityId, false, scope.multi, true, false, false, timeoutMs) as Promise<
+				GeoBacklinkRow[]
+			>
 		},
 		readEntitiesPage({geoSpaceIds, ...request}) {
 			const scope = scopeCell(geoSpaceIds)
