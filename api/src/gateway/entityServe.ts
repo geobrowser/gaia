@@ -207,8 +207,38 @@ export function planEntityServe(
 	return plan
 }
 
+/**
+ * One entity's card across every Space geo-db has loaded (one batch `readCards`), each row carrying its Space, or the decline
+ * reason: `not_enabled` without the readers, `empty` with no Space or no statements, `selection` for a row naming no Space.
+ */
+export async function readEverySpaceCard(
+	deps: Pick<EntityServeDeps, "geoDb" | "allGeoSpaces">,
+	geoEntity: string,
+	names: boolean,
+): Promise<GeoCardRow[] | string> {
+	const readCards = deps.geoDb.readCards?.bind(deps.geoDb)
+	if (!deps.allGeoSpaces || !readCards) return "not_enabled"
+	const loaded = await deps.allGeoSpaces()
+	if (loaded.length === 0) return "empty"
+	const started = performance.now()
+	let read: GeoCardRow[]
+	try {
+		read = await readCards({geoSpaceIds: scopeOfSpaces(loaded), entityIds: [geoEntity], ...(names ? {names} : {})})
+		observeGeoDbRead((performance.now() - started) / 1000, "ok")
+	} catch (error) {
+		observeGeoDbRead((performance.now() - started) / 1000, "error")
+		throw error
+	}
+	// A single-Space line prints bare statement ids, so its rows name no Space.
+	const rows = read
+		.filter((row) => row.entity === geoEntity)
+		.map((row) => ({...row, space: row.space ?? (loaded.length === 1 ? loaded[0] : undefined)}))
+	if (rows.some((row) => row.space === undefined)) return "selection"
+	return rows.length === 0 ? "empty" : rows
+}
+
 /** The distinct values of a property across rows, or null when there is not exactly one non-empty value. */
-function onlyValue(rows: GeoCardRow[], prop: string): string | null {
+export function onlyValue(rows: GeoCardRow[], prop: string): string | null {
 	const values = new Set(rows.filter((row) => row.prop === prop).map((row) => row.raw))
 	const [only] = values
 	return values.size === 1 && only !== undefined && only !== "" ? only : null
@@ -231,32 +261,14 @@ export function createEntityResolver(deps: EntityServeDeps): FieldResolver {
 		let rows: GeoCardRow[]
 		let wideRows: GeoCardRow[] = []
 		if (plan.wide) {
-			const readCards = deps.geoDb.readCards?.bind(deps.geoDb)
-			if (!deps.allGeoSpaces || !readCards) return decline("not_enabled")
+			if (!deps.allGeoSpaces || !deps.geoDb.readCards) return decline("not_enabled")
 			const loaded = await deps.allGeoSpaces()
 			const geoSpace = relations ? await deps.geoSpaceOf(relations.spaceId) : null
 			if (relations && (!geoSpace || !loaded.includes(geoSpace))) return decline("unmapped_space")
-			if (loaded.length === 0) return decline("empty")
-			const started = performance.now()
-			let read: GeoCardRow[]
-			try {
-				read = await readCards({
-					geoSpaceIds: scopeOfSpaces(loaded),
-					entityIds: [geoEntity],
-					...(names ? {names} : {}),
-				})
-				observeGeoDbRead((performance.now() - started) / 1000, "ok")
-			} catch (error) {
-				observeGeoDbRead((performance.now() - started) / 1000, "error")
-				throw error
-			}
-			// A single-Space line prints bare statement ids, so its rows name no Space.
+			const read = await readEverySpaceCard(deps, geoEntity, names)
+			if (typeof read === "string") return decline(read)
 			wideRows = read
-				.filter((row) => row.entity === geoEntity)
-				.map((row) => ({...row, space: row.space ?? (loaded.length === 1 ? loaded[0] : undefined)}))
-			if (wideRows.some((row) => row.space === undefined)) return decline("selection")
 			if (signal.aborted) return decline("timeout")
-			if (wideRows.length === 0) return decline("empty")
 			rows = geoSpace ? wideRows.filter((row) => row.space === geoSpace) : []
 			if (relations && rows.length === 0) return decline("empty")
 		} else {

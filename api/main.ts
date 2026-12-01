@@ -979,6 +979,15 @@ if (sharedGeoDb) {
 			...sharedGeoDb,
 			systemSpaceOf: createSystemSpaceLookup(geoDbCardConfig.spaceMapPath),
 			gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+			// GEODB_SPACES_PAGE_TOPIC_SERVE (off by default): also serve page/topic { id name description __typename }; reads
+			// every Space's card and scans for the page entity. Unset leaves the deps exactly as they were.
+			...(process.env.GEODB_SPACES_PAGE_TOPIC_SERVE?.trim().toLowerCase() === "on"
+				? {
+						pageTopic: true,
+						typeScan: geoDbCardConfig.typeScan === true,
+						allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
+					}
+				: {}),
 		}
 		if (gatewayServeSpace || wireForRuntime) {
 			const spaceResolver = createSpaceResolver(spaceDeps, SPACE_ROOT)
