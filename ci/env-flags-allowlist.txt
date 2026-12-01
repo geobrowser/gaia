@@ -93,3 +93,5 @@ GEODB_SEARCH_SERVE_EVERY_SPACE default off: unscoped search declines to Postgres
 GEODB_CREATED_AT_PAGE_SHADOW  serve flags default off by design (unset = Postgres/current source)
 GEODB_DATATYPE_SHADOW  serve flags default off by design (unset = Postgres/current source)
 GEODB_ENTITIES_CARDS_SERVE  serve flags default off by design (unset = Postgres/current source)
+GEODB_NODE_VALUES_SERVE  serve flags default off by design (unset = Postgres/current source)
+GEODB_NODE_CARDS_SERVE  serve flags default off by design (unset = Postgres/current source)

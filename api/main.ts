@@ -925,6 +925,9 @@ if (sharedGeoDb) {
 			...sharedGeoDb,
 			gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
 			orderPick: geoDbCardConfig.orderPick === true,
+			nodeValues: geoDbCardConfig.nodeValues === true,
+			nodeCards: geoDbCardConfig.nodeCards === true,
+			allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
 		})
 		if (gatewayServeEntitiesOrderedByPropertyConnection)
 			gatewayResolvers.set(ENTITIES_ORDERED_CONNECTION_FIELD, entitiesOrderedByPropertyConnectionResolver)
@@ -937,6 +940,8 @@ if (sharedGeoDb) {
 			typeScan: geoDbCardConfig.typeScan === true,
 			multiSpace: geoDbCardConfig.multiSpaceReads === true,
 			countOnly: geoDbCardConfig.countOnly === true,
+			nodeValues: geoDbCardConfig.nodeValues === true,
+			nodeCards: geoDbCardConfig.nodeCards === true,
 			relationSpacesUnordered: geoDbCardConfig.relationSpacesUnordered === true,
 			allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
 			spacesOf: createSpacesOf(sharedGeoDb.geoSpaceOf.reverse, spaceTypeQuery(db)),
