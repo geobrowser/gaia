@@ -1281,14 +1281,17 @@ export type CountOnlyPlan = {roots: CountOnlyRoot[]}
 export const MAX_COUNT_ONLY_TARGETS = 4
 /** Most aliased roots one operation lowers (each is one geo-db read). */
 export const MAX_COUNT_ONLY_ROOTS = 8
+/** Vote-filter arguments that have no geo-db count form. */
+const COUNT_ONLY_VOTED_BY_ARGS = new Set(["votedBy", "votedByKinds", "votedByTypes"])
 
 /**
  * The `entitiesConnection` roots that ask nothing but `totalCount` (alone, or several aliased: the topic page's counters),
  * lowered to geo-db's entities count form (`.args = .{ .type, .count = true, .where }`, docs/api/03 "The count form"):
  * `filter: {and: [{typeIds: {overlaps: [T]}}, {relations: {some: {typeId: {is: R}, toEntityId: {is|in: [..]}}}}]}` becomes the
  * members of type T whose statements of the Reference property R name one of the targets. A root the form cannot state
- * (a second type, several relation types, a filter clause that is neither, more than 4 targets, an id list) leaves the
- * whole operation `count_only`. `first`, `offset`, `after` and `orderBy` do not change a `totalCount`, so they are ignored.
+ * leaves the whole operation unlowered, split into bounded subreasons when a root breaks a specific constraint
+ * (`count_only_multi_type`, `count_only_targets_over_4`, `count_only_voted_by`) and `count_only` otherwise. `first`,
+ * `offset`, `after` and `orderBy` do not change a `totalCount`, so they are ignored.
  */
 export function analyzeCountOnly(
 	document: DocumentNode,
@@ -1305,8 +1308,12 @@ export function analyzeCountOnly(
 			if (root.name.value !== "entitiesConnection" || !isCountOnly(root, parsed.fragments, parsed.variables))
 				return notLowerable
 			const args = argsOf(root, parsed.variables)
-			for (const arg of Object.keys(args))
-				if (!ENTITIES_ARGS.includes(arg) && arg !== "after") return notLowerable
+			const unknownArgs = Object.keys(args).filter((arg) => !ENTITIES_ARGS.includes(arg) && arg !== "after")
+			if (unknownArgs.length > 0) {
+				if (unknownArgs.some((arg) => COUNT_ONLY_VOTED_BY_ARGS.has(arg)))
+					return {ok: false, reason: "count_only_voted_by"}
+				return notLowerable
+			}
 			if (args.systemTypeId != null || args.systemTypeIds != null) return notLowerable
 			const sink = new Set<UncomparedReason>()
 			const {claims, ids, exact} = readFilter(args.filter, sink)
@@ -1315,10 +1322,15 @@ export function analyzeCountOnly(
 			const types = claims.filter((c): c is Extract<FilterClaim, {kind: "type"}> => c.kind === "type")
 			const edges = claims.filter((c): c is Extract<FilterClaim, {kind: "edge"}> => c.kind === "edge")
 			const type = types[0]
-			if (types.length !== 1 || type?.typeIds.length !== 1 || edges.length > 1) return notLowerable
+			if (!type || type.typeIds.length === 0) return notLowerable
+			if (types.length > 1 || type.typeIds.length > 1) return {ok: false, reason: "count_only_multi_type"}
+			if (edges.length > 1) return notLowerable
 			const edge = edges[0]
-			if (edge && (edge.typeIds.length !== 1 || edge.toEntityIds.length > MAX_COUNT_ONLY_TARGETS))
-				return notLowerable
+			if (edge) {
+				if (edge.typeIds.length !== 1) return notLowerable
+				if (edge.toEntityIds.length > MAX_COUNT_ONLY_TARGETS)
+					return {ok: false, reason: "count_only_targets_over_4"}
+			}
 			lowered.push({
 				key: responseKeyOf(root),
 				spaceIds,

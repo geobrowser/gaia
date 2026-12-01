@@ -42,6 +42,12 @@ export const UNSUPPORTED_REASONS = [
 	"bad_layout",
 	/** `entitiesConnection` asking nothing but `totalCount` (alone or as several aliased roots): geo-db holds no count of a filtered set, and no card is returned to judge. */
 	"count_only",
+	/** A `totalCount`-only `entitiesConnection` root that names more than one Type (e.g. `typeIds: {overlaps: [A, B]}` or two type clauses): geo-db's count form takes one `.type`. */
+	"count_only_multi_type",
+	/** A `totalCount`-only `entitiesConnection` root whose relation filter names more than 4 target entities: geo-db's count `.where` `in` set holds at most 4. */
+	"count_only_targets_over_4",
+	/** A `totalCount`-only `entitiesConnection` root carrying a vote filter (`votedBy`, `votedByKinds`, `votedByTypes`): geo-db holds no count form over user votes. */
+	"count_only_voted_by",
 	/** A `totalCount`-only `entitiesConnection` lowered to geo-db's count form that the serve refused (`.args.count` with `.where` is geo-db DR-154 item 8 or later): the serve has not rolled yet. */
 	"count_refused",
 	/** A `totalCount`-only `entitiesConnection` lowered to the count form whose walk did not reach the end within the pages the tool fetched, so the sum is not the count. */
@@ -147,6 +153,7 @@ export const MISMATCH_PARTS = [
 	"relations_membership",
 	"relation_facets",
 	"relation_edge",
+	"relation_from_entity",
 	"backlink_rows",
 	"unmet_filter",
 	"not_in_space",
@@ -155,6 +162,9 @@ export const MISMATCH_PARTS = [
 	"type_scan",
 	"property_order",
 	"absent_in_postgres",
+	"space_type",
+	"space_address",
+	"space_topic_id",
 	"other",
 ] as const
 
