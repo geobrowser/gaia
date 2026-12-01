@@ -35,6 +35,7 @@ import {readFile, stat} from "node:fs/promises"
 import type {Readable, Writable} from "node:stream"
 import {
 	backlinkRowsFromGeoDbOutput,
+	CREATED_AT_PROPERTY,
 	entityVersionRowsFromGeoDbOutput,
 	type GeoBacklinkRow,
 	type GeoCardRow,
@@ -172,6 +173,14 @@ export type GeoDbCardClient = {
 	 */
 	readEntitiesPage?(args: EntitiesPageRequest): Promise<GeoPageRow[]>
 	/**
+	 * One page of the entities of a type whose createdAt falls in a range, in createdAt order (`entities` root, one `.type`,
+	 * `.where` instants, `.order` with `.ties = .entity`, the createdAt property selected; geo-db ISS W-ZAUL bea6d50c97):
+	 * each row names the entity and carries its createdAt (`instant:<seconds>.<nanos>`), `first` of them at most, equal
+	 * createdAts by geo-db's entity id. Needs a store that reads an instant operand in a `where` term, which an older one
+	 * refuses (`client_failed`, `MalformedRequest`). Absent on a client that cannot do it.
+	 */
+	readTypeCreatedAt?(args: CreatedAtPageRequest): Promise<GeoPageRow[]>
+	/**
 	 * The distinct entities typed by any of `typeIds` (`entities` root, `.args.types`, geo-db ISS-577-185) across the Spaces
 	 * named: their ids, each once, in entity-id order, `first` of them at most. Needs a store from geo-db c2f9d09cfa or later,
 	 * which an older one refuses (`client_failed`, `MalformedRequest`). Absent on a client that cannot do it.
@@ -290,6 +299,18 @@ export type EntitiesPageRequest = {
 
 /** Most objects one page read asks for. */
 export const MAX_PAGE = 100
+
+export type CreatedAtPageRequest = {
+	geoSpaceIds: GeoSpaceScope
+	typeId: string
+	direction: "asc" | "desc"
+	/** Keep members created at or after this instant, in microseconds since the epoch (digits). */
+	gteMicros?: string
+	/** Keep members created before this instant, in microseconds since the epoch (digits). */
+	ltMicros?: string
+	/** Objects on the page, 1 to `MAX_PAGE`. */
+	first: number
+}
 
 /** Most backlinks one read asks for: geo-db's `MAX_TOPK_LIMIT`. */
 export const MAX_BACKLINKS = 4096
@@ -418,6 +439,22 @@ export function relationDocument(relationId: string): string {
 export function entitiesPageDocument(request: Omit<EntitiesPageRequest, "geoSpaceIds">): string {
 	const order = `.{ .field = "${request.field}", .direction = .${request.direction}, .pick = .${request.pick}, .ties = .entity }`
 	return `.{ .version = 1, .select = .{ .p = .{ .field = "entities", .args = .{ .type = "${request.typeId}", .first = ${request.first}, .order = ${order} }, .select = .{ .k = .{ .field = "${request.field}" } } } } }`
+}
+
+/**
+ * The geoql document for a type's members created in a range, in createdAt order (`.where` of `gte`/`lt` instants on the
+ * createdAt property, `.order` with `.ties = .entity`, the property selected so each row carries it). Ids are 32 hex
+ * digits and the bounds are digits, so nothing needs escaping.
+ */
+export function createdAtPageDocument(request: Omit<CreatedAtPageRequest, "geoSpaceIds">): string {
+	const terms = [
+		...(request.gteMicros !== undefined ? [`.gte = .{ .instant = "${request.gteMicros}" }`] : []),
+		...(request.ltMicros !== undefined ? [`.lt = .{ .instant = "${request.ltMicros}" }`] : []),
+	].join(", ")
+	const field = CREATED_AT_PROPERTY
+	const where = terms ? `, .where = .{ .@"${field}" = .{ ${terms} } }` : ""
+	const order = `.{ .field = "${field}", .direction = .${request.direction}, .ties = .entity }`
+	return `.{ .version = 1, .select = .{ .e = .{ .field = "entities", .args = .{ .type = "${request.typeId}", .first = ${request.first}${where}, .order = ${order} }, .select = .{ .c = .{ .field = "${field}" } } } } }`
 }
 
 /** The geoql document for a type scan (`.args.types`). Ids are 32 hex digits, so nothing needs escaping. */
@@ -1274,6 +1311,19 @@ export function createPipeGeoDbClient(
 			if (!Number.isInteger(request.first) || request.first < 1 || request.first > MAX_PAGE)
 				return Promise.reject(new GeoDbError("bad_request", `a page asks for 1 to ${MAX_PAGE} entities`))
 			const line = `${scope.cell}\t${entitiesPageDocument(request)}\n`
+			return submit(line, NO_ENTITY, false, scope.multi, false, true) as unknown as Promise<GeoPageRow[]>
+		},
+		readTypeCreatedAt({geoSpaceIds, ...request}) {
+			const scope = scopeCell(geoSpaceIds)
+			if (scope instanceof GeoDbError) return Promise.reject(scope)
+			if (!HEX32.test(request.typeId))
+				return Promise.reject(new GeoDbError("bad_request", "the type id must be 32 hex digits"))
+			for (const bound of [request.gteMicros, request.ltMicros])
+				if (bound !== undefined && !/^\d{1,18}$/.test(bound))
+					return Promise.reject(new GeoDbError("bad_request", "a createdAt bound is digits of microseconds"))
+			if (!Number.isInteger(request.first) || request.first < 1 || request.first > MAX_PAGE)
+				return Promise.reject(new GeoDbError("bad_request", `a page asks for 1 to ${MAX_PAGE} entities`))
+			const line = `${scope.cell}\t${createdAtPageDocument(request)}\n`
 			return submit(line, NO_ENTITY, false, scope.multi, false, true) as unknown as Promise<GeoPageRow[]>
 		},
 		readTypeScan({geoSpaceIds, ...request}) {

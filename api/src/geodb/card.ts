@@ -589,6 +589,10 @@ export function pageRowsFromGeoDbOutput(output: string): GeoPageRow[] {
 		.filter((line) => line !== "")
 		.map((line) => {
 			const cells = line.split("\t")
+			// A page of one selected instant property (the createdAt range read) prints the entity and the value alone:
+			// `<entity>\t<instant>\t1`, where a property page prints a card's four cells.
+			if (/^[0-9a-f]{32}$/.test(cells[0] ?? "") && /^instant:/.test(cells[1] ?? "") && cells[3] === undefined)
+				return {entity: cells[0] as string, prop: CREATED_AT_PROPERTY, raw: cells[1] as string}
 			const entity = cells[3] ?? ""
 			// A claim matching the page's filter prints `statement:<hex>`: legal, and no object of the page.
 			if (STATEMENT_CELL.test(entity)) return null
