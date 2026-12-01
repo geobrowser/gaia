@@ -40,7 +40,7 @@ import {
 import {GeoDbError} from "../geodb/client"
 import {askGeoDbCards} from "../geodb/service"
 import {isValidUuid, normalizeUuid} from "../utils/uuid"
-import {type BacklinkRowsPlan, compareBacklinks, extractBacklinkRows} from "./backlinksShadow"
+import {type BacklinkRowsPlan, compareBacklinkCount, compareBacklinks, extractBacklinkRows} from "./backlinksShadow"
 import {
 	argsOf,
 	asRecord,
@@ -358,8 +358,8 @@ export type LightEntitiesPlan = LightPlan & {
  * What decides the order of an `entitiesOrderedByProperty` page, as the SQL function `entities_ordered_by_property` reads it:
  * an entity's key is its least (`asc`) or greatest (`desc`) value of the property among its rows in the Spaces (and, with
  * `typeIds`, among the rows of a Space where it has one of those Types); entities are ordered by key, equal keys by
- * entity id ascending. Present only when `spaceIds` and `dataType` are given and `includeWithoutValue` is not (the
- * function's value-less branch orders nulls its own way).
+ * entity id ascending. When `includeWithoutValue` is true (with `typeIds`), numeric properties treat a missing value as
+ * `0` and non-numeric properties sort missing values `NULLS LAST` in both directions.
  */
 export type PropertyOrder = {
 	propertyId: string
@@ -367,6 +367,7 @@ export type PropertyOrder = {
 	direction: "asc" | "desc"
 	spaceIds: string[]
 	typeIds: string[] | null
+	includeWithoutValue?: boolean
 }
 
 export type EntitiesOrder = {property: "createdAt" | "updatedAt"; direction: "asc" | "desc"}
@@ -1023,11 +1024,21 @@ function readOrderedArgs(
 	if (given("dataType") && typeof args.dataType !== "string") refuse("args")
 	for (const name of ["votedBy", "votedByKinds", "votedByTypes", "entityIds"])
 		if (given(name)) uncompared.add("filter_completeness")
-	const withoutValue = args.includeWithoutValue === true
+	// `includeWithoutValue: true` without `typeIds` falls back to scored-only in Postgres, so only set it with `typeIds`.
+	const withoutValue = args.includeWithoutValue === true && types !== null
 	if (given("includeWithoutValue")) uncompared.add("filter_completeness")
 	const dataType = typeof args.dataType === "string" ? args.dataType.toLowerCase() : null
 	const order =
-		spaces && dataType && !withoutValue ? {propertyId, dataType, direction, spaceIds: spaces, typeIds: types} : null
+		spaces && dataType
+			? {
+					propertyId,
+					dataType,
+					direction,
+					spaceIds: spaces,
+					typeIds: types,
+					...(withoutValue ? {includeWithoutValue: true} : {}),
+				}
+			: null
 	return {spaces, order}
 }
 
@@ -2197,6 +2208,22 @@ export async function runLight(
 				checks.push({id, check: outcome, backlink: true})
 			// A question geo-db cannot be asked (flag off, unloaded Space, no budget) leaves the rows uncompared.
 			else backlinkUncompared.add("backlink_rows")
+		}
+		for (const countPlan of plan.card.backlinkCounts ?? []) {
+			const rawCount = asRecord(asRecord(node)?.[countPlan.key])?.[countPlan.totalCountKey]
+			if (typeof rawCount !== "number" || !Number.isInteger(rawCount) || !countPlan.filter.types) {
+				backlinkUncompared.add("backlink_count")
+				continue
+			}
+			const outcome = await compareBacklinkCount(
+				deps,
+				{entityId: id, spaces: countPlan.filter.spaces, types: countPlan.filter.types, postgresCount: rawCount},
+				label,
+			)
+			if (outcome.result === "match") for (const r of outcome.uncompared) backlinkUncompared.add(r)
+			else if (outcome.result === "mismatch" || outcome.result === "failed")
+				checks.push({id, check: outcome, backlink: true})
+			else backlinkUncompared.add("backlink_count")
 		}
 	}
 	const mismatched = checks.filter((c) => c.check.result === "mismatch")

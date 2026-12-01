@@ -82,13 +82,16 @@ export const UNCOMPARED_REASONS = [
 	"property_info",
 	"membership_only",
 	"relation_names",
+	/** A list hit PostGraphile's `first` / `PAGE_CAP` (1000) cap or `offset > 0`, or geo-db's backlinks hit `BACKLINKS_LIMIT` (1024): the omitted tail cannot be checked for completeness without changing the client query. */
 	"truncated",
+	/** A co-root `relations` field beside `entity` that could not be planned, extracted, or read from geo-db (when checkable, `checkRelationsRoots` verifies it and drops this reason). */
 	"root_relations",
 	"relation_edge",
 	"created_at",
 	"relation_count",
+	/** `backlinks { totalCount }` without an exact non-derived `typeId` filter (unfiltered counts include derived relations and unloaded Spaces geo-db does not hold), or when backlinks reads are off / truncated. */
 	"backlink_count",
-	/** `backlinks { nodes }` / `backlinksList` rows: the relations pointing at the entity, which a card does not hold. */
+	/** `backlinks { nodes }` / `backlinksList` rows that omit `fromEntityId` / `fromEntity { id }`, or when backlinks reads are disabled/unmapped/throttled. */
 	"backlink_rows",
 	"partial_values",
 	"filter_completeness",
