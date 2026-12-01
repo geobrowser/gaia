@@ -175,6 +175,9 @@ export const MISMATCH_PARTS = [
 	"space_type",
 	"space_address",
 	"space_topic_id",
+	"space_members",
+	"space_editors",
+	"space_voting",
 	/** An `entitiesConnection` createdAt page: PostGraphile's `pageInfo.hasNextPage` differed from the page geo-db's rows make. */
 	"page_info",
 	/** An `entitiesConnection` createdAt page: PostGraphile's `pageInfo.endCursor` differed from the cursor of geo-db's last row. */
