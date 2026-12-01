@@ -470,8 +470,31 @@ describe("derived field checks", () => {
 		expect(multi.checks.types).toBe("inconclusive")
 		expect(multi.uncompared).toContain("cross_space")
 		expect(compareDerived(plan, single({types: extra}), geo).checks.types).toBe("mismatch")
-		// a duplicate (the SQL has no DISTINCT) is not a difference
-		expect(compareDerived(plan, withCard(ENTITY_A, {types: [PERSON, PERSON]}), geo).checks.types).toBe("ok")
+	})
+
+	it("types: compared as a multiset, so the order Postgres returned them in is no difference", () => {
+		const {plan} = base()
+		const other = "5e24fb52856c4189a9716af4387b1b89"
+		const geo = [
+			...geoRows(ENTITY_A).filter((r) => r.prop !== TYPES),
+			{prop: TYPES, raw: PERSON},
+			{prop: TYPES, raw: other},
+		]
+		for (const types of [
+			[PERSON, other],
+			[other, PERSON],
+		])
+			expect(compareDerived(plan, withCard(ENTITY_A, {types}), geo).checks.types).toBe("ok")
+	})
+
+	it("types: a Type repeated for another Space's relation is another space's (the SQL has no DISTINCT); one geo-db repeats is a mismatch", () => {
+		const {plan, geo} = base()
+		const doubled = compareDerived(plan, withCard(ENTITY_A, {types: [PERSON, PERSON]}), geo)
+		expect(doubled.checks.types).toBe("inconclusive")
+		expect(doubled.uncompared).toContain("cross_space")
+		const geoTwice = [...geo, {prop: TYPES, raw: PERSON}]
+		expect(compareDerived(plan, withCard(ENTITY_A, {types: [PERSON]}), geoTwice).checks.types).toBe("mismatch")
+		expect(compareDerived(plan, withCard(ENTITY_A, {types: [PERSON, PERSON]}), geoTwice).checks.types).toBe("ok")
 	})
 
 	it("spaceIds: the card's space must be listed when it has statements; other spaces are uncompared", () => {

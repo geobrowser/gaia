@@ -376,7 +376,7 @@ describe("readSourceSwitch", () => {
 	it("default minSamples is 100: 99 failures cannot trip auto-revert, the 100th can", async () => {
 		expect(readAutoRevertConfig({}).minSamples).toBe(100)
 		expect(readAutoRevertConfig({GEODB_READ_SOURCE_MIN_SAMPLES: "100"}).minSamples).toBe(100)
-		let now = 10_000
+		const now = 10_000
 		const warn = vi.fn()
 		writeConfig({fields: {entity: "on"}})
 		const sw = createReadSourceSwitch({
@@ -425,7 +425,7 @@ describe("readSourceSwitch", () => {
 	})
 
 	it("does not trip auto-revert or count client_failed on search lexicalBusyRefusal or lexicalDefiniteRefusal", async () => {
-		let now = 1_000
+		const now = 1_000
 		const warn = vi.fn()
 		writeConfig({fields: {search: "on"}})
 		const sw = createReadSourceSwitch({

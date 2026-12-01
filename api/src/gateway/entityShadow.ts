@@ -1261,16 +1261,29 @@ export function compareDerived(
 	textField("description", DESCRIPTION_PROPERTY)
 
 	if (card.types !== undefined) {
-		const postgres = new Set(card.types.map((id) => conformingId("entity", id)))
-		const geoTypes = new Set(geo.filter((row) => row.prop === TYPES_PROPERTY).map((row) => row.raw))
+		// `entities_types` has no ORDER BY and gives one row per relation, so its order is the planner's and a Type held
+		// in two Spaces (or by a doubled relation) appears twice: the lists are compared as multisets, order ignored.
+		const postgresCount = new Map<string, number>()
+		for (const id of card.types) {
+			const conforming = conformingId("entity", id)
+			postgresCount.set(conforming, (postgresCount.get(conforming) ?? 0) + 1)
+		}
+		const geoCount = new Map<string, number>()
+		for (const row of geo) if (row.prop === TYPES_PROPERTY) geoCount.set(row.raw, (geoCount.get(row.raw) ?? 0) + 1)
 		// A scoped list leaves out the Types that live in other Spaces, so geo-db holding more is no difference.
-		const missing = plan.types?.scoped !== true && [...geoTypes].some((id) => !postgres.has(id))
-		const extra = [...postgres].some((id) => !geoTypes.has(id))
+		const scoped = plan.types?.scoped === true
+		const missing = !scoped && [...geoCount.keys()].some((id) => !postgresCount.has(id))
+		const extra = [...postgresCount.keys()].some((id) => !geoCount.has(id))
+		// Both hold the Type, but Postgres has more rows for it than geo-db's Spaces do (the rest are in Spaces geo-db
+		// has not read); geo-db holding more rows than Postgres is a relation Postgres lacks.
+		const moreInGeo = !scoped && [...geoCount].some(([id, n]) => n > (postgresCount.get(id) ?? 0))
+		const moreInPostgres = [...postgresCount].some(([id, n]) => geoCount.has(id) && n > (geoCount.get(id) ?? 0))
 		// A scoped plan is only ever read across every Space, so a listed Type none of them holds is a difference,
 		// once geo-db holds anything at all for the entity.
-		const heldNowhere = plan.types?.scoped === true && populated.length > 0
-		if (missing || (extra && (onlyThisSpace || heldNowhere))) checks.types = "mismatch"
-		else if (extra) {
+		const heldNowhere = scoped && populated.length > 0
+		if (missing || moreInGeo || ((extra || moreInPostgres) && (onlyThisSpace || heldNowhere)))
+			checks.types = "mismatch"
+		else if (extra || moreInPostgres) {
 			checks.types = "inconclusive"
 			uncompared.add("cross_space")
 		} else checks.types = "ok"

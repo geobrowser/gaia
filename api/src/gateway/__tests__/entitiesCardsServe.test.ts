@@ -188,12 +188,17 @@ describe("createEntitiesCardsResolver", () => {
 		expect(readCards).toHaveBeenCalledTimes(1)
 	})
 
-	it("declines several Types (Postgres joins them in no stated order) and a repeated Type", async () => {
+	it("serves several Types in Type id order and a repeated Type once per relation", async () => {
 		const q = page("first: 10", "id types { id }")
-		const two = make([A], {[TYPES_PROPERTY]: [row(A, TYPES_PROPERTY, T1), row(A, TYPES_PROPERTY, T2)]})
-		expect(await createEntitiesCardsResolver(two.deps)(context(q))).toEqual({ok: false, reason: "order"})
-		const twice = make([A], {[TYPES_PROPERTY]: [row(A, TYPES_PROPERTY, T1), row(A, TYPES_PROPERTY, T1)]})
-		expect(await createEntitiesCardsResolver(twice.deps)(context(q))).toEqual({ok: false, reason: "duplicate"})
+		const typesOf = async (rows: GeoCardRow[]) => {
+			const out = await createEntitiesCardsResolver(make([A], {[TYPES_PROPERTY]: rows}).deps)(context(q))
+			if (!out.ok) throw new Error(`declined: ${out.reason}`)
+			return (out.data as {entities: {types: {id: string}[]}[]}).entities[0]?.types.map((t) => t.id)
+		}
+		const forward = [row(A, TYPES_PROPERTY, T1), row(A, TYPES_PROPERTY, T2)]
+		expect(await typesOf(forward)).toEqual([T1, T2])
+		expect(await typesOf([...forward].reverse())).toEqual([T1, T2])
+		expect(await typesOf([row(A, TYPES_PROPERTY, T1), row(A, TYPES_PROPERTY, T1)])).toEqual([T1, T1])
 	})
 
 	it("declines a Type the id map cannot place", async () => {
