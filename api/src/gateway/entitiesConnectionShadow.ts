@@ -10,10 +10,14 @@
  * node to judge: with `GEODB_COUNT_ONLY_SHADOW=on` it is lowered to geo-db's entities count form and the `totalCount`s are
  * compared (countOnlyShadow.ts); a shape the form cannot state, or the flag off, is `unsupported_selection{count_only}`.
  *
+ * A page narrowed by a createdAt range and ordered by createdAt (`nodes { id createdAt } pageInfo`) is, with `GEODB_CREATED_AT_PAGE_SHADOW=on`,
+ * compared whole against geo-db's createdAt page read (createdAtPageShadow.ts).
+ *
  * It only runs when GRAPHQL_GATEWAY_FIELDS names `entitiesConnection=shadow`; off by default. It never changes a response.
  */
 
 import {checkCountOnly} from "./countOnlyShadow"
+import {checkCreatedAtPage, createdAtPageShadowPlan} from "./createdAtPageShadow"
 import {countLight, type EntityShadowDeps} from "./entityShadow"
 import type {FieldShadow} from "./gateway"
 import {
@@ -71,6 +75,22 @@ function createLightListShadow(
 				entitiesBatch: deps.entitiesBatch === true,
 				relationsTypeFilter: deps.relationsTypeFilter === true,
 				derivedFields: deps.derivedFields === true,
+			}
+			// A createdAt range / order page (`GEODB_CREATED_AT_PAGE_SHADOW`) is compared whole against geo-db's page read.
+			const createdAt = isEntitiesConnection
+				? createdAtPageShadowPlan(deps, document, classification.operationName, params.variables)
+				: null
+			if (createdAt) {
+				let pageBody: unknown
+				try {
+					pageBody = await response.json()
+				} catch {
+					return
+				}
+				countLight(deps, field, await checkCreatedAtPage(deps, createdAt, pageBody, label), {
+					operationName: classification.operationName,
+				})
+				return
 			}
 			const analysis = isEntitiesConnection
 				? analyzeLightEntitiesConnection(document, classification.operationName, params.variables, opts)

@@ -90,6 +90,10 @@ export type GeoDbCardConfig = {
 	 * argument (counted `type_scan_refused`, never a failed request). Off by default. GEODB_TYPE_SCAN_SHADOW=on.
 	 */
 	typeScan?: boolean
+	/** Compare an `entitiesConnection` createdAt range / order page against geo-db's createdAt page read. Needs geo-db bea6d50c97. Off by default. GEODB_CREATED_AT_PAGE_SHADOW=on. */
+	createdAtPage?: boolean
+	/** Hold the single-Space card shadow's values to geo-db's datatypes (`.args.datatypes`). Needs geo-db 5f5ebe4736. Off by default. GEODB_DATATYPE_SHADOW=on. */
+	datatypes?: boolean
 	/**
 	 * Let the `entitiesConnection` shadow lower an operation that asks only `totalCount` (`filter: {typeIds, relations: {some}}`) to
 	 * geo-db's entities count form (`.args = .{ .type, .count = true, .where }`, DR-154 item 8) and compare the counts. Needs a serve
@@ -217,6 +221,8 @@ export function readGeoDbCardConfig(env: Record<string, string | undefined>): Ge
 		derivedFields: env.GEODB_DERIVED_FIELDS_SHADOW?.trim().toLowerCase() === "on",
 		orderPick: env.GEODB_ORDER_PICK_SHADOW?.trim().toLowerCase() === "on",
 		typeScan: env.GEODB_TYPE_SCAN_SHADOW?.trim().toLowerCase() === "on",
+		createdAtPage: env.GEODB_CREATED_AT_PAGE_SHADOW?.trim().toLowerCase() === "on",
+		datatypes: env.GEODB_DATATYPE_SHADOW?.trim().toLowerCase() === "on",
 		countOnly: env.GEODB_COUNT_ONLY_SHADOW?.trim().toLowerCase() === "on",
 		relationsCount: env.GEODB_RELATIONS_COUNT_SHADOW?.trim().toLowerCase() === "on",
 		relationsTypeFilter: env.GEODB_RELATIONS_TYPE_FILTER_SHADOW?.trim().toLowerCase() === "on",
