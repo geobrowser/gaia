@@ -939,6 +939,7 @@ if (sharedGeoDb) {
 			typeScan: geoDbCardConfig.typeScan === true,
 			multiSpace: geoDbCardConfig.multiSpaceReads === true,
 			countOnly: geoDbCardConfig.countOnly === true,
+			relationSpacesUnordered: geoDbCardConfig.relationSpacesUnordered === true,
 			allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
 			spacesOf: createSpacesOf(sharedGeoDb.geoSpaceOf.reverse, spaceTypeQuery(db)),
 		})
@@ -1066,6 +1067,7 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										budget: wideReadBudget,
 										multiSpace: geoDbCardConfig.multiSpaceReads === true,
 										backlinks: geoDbCardConfig.backlinkReads === true,
+										datatypes: geoDbCardConfig.datatypes === true,
 										derivedFields: geoDbCardConfig.derivedFields === true,
 										relationsTypeFilter: geoDbCardConfig.relationsTypeFilter === true,
 										relationFacets: geoDbCardConfig.relationFacets === true,
@@ -1138,6 +1140,9 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										relationsTypeFilter: geoDbCardConfig.relationsTypeFilter === true,
 										relationFacets: geoDbCardConfig.relationFacets === true,
 										countOnly: geoDbCardConfig.countOnly === true,
+										createdAtPage: geoDbCardConfig.createdAtPage === true,
+										datatypes: geoDbCardConfig.datatypes === true,
+										gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
 										...(geoDbCardConfig.everySpaceReads === true &&
 										geoDbCardConfig.everySpaceEntities === true
 											? {
@@ -1199,7 +1204,13 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							log,
 							// Unset keeps the defaults (3000 ms, 2 at once, bounded queue). A novel multi-word query is cold on geo-db and can take 2-5 s.
 							search: createCliGeoDbSearchClient(geoDbCardConfig, readGeoDbSearchConfig(process.env)),
-							mode: process.env.GEODB_SEARCH_MODE === "bm25" ? "bm25" : "typeahead",
+							// Unset ranks as the serve does (bm25, then a final-token typeahead leg); "typeahead" or "bm25" pins one mode.
+							mode:
+								process.env.GEODB_SEARCH_MODE === "bm25"
+									? "bm25"
+									: process.env.GEODB_SEARCH_MODE === "typeahead"
+										? "typeahead"
+										: "serve",
 							// GEODB_SEARCH_WORD_LEG=engine: one call, geo-db's own typeahead word leg widens it.
 							wordLeg:
 								process.env.GEODB_SEARCH_WORD_LEG?.trim().toLowerCase() === "engine"
