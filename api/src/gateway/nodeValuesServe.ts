@@ -82,6 +82,23 @@ function filterOf(field: FieldNode, variables: Record<string, unknown>): {spaceI
 	return {spaceId, propertyId: is("propertyId")}
 }
 
+/** Plans one filtered `valuesList` (`filter: {spaceId: {is}, propertyId?: {is}}`, plain leaves), or throws `Unsupported`. */
+export function planValuesList(
+	field: FieldNode,
+	fragments: Parameters<typeof fieldsOf>[1],
+	variables: Record<string, unknown>,
+): ValuesPlan {
+	if (!field.selectionSet || !hasNoClauses(field)) throw new Unsupported("selection")
+	const {spaceId, propertyId} = filterOf(field, variables)
+	const leaves: ValuesPlan["leaves"] = []
+	for (const leaf of fieldsOf(field.selectionSet, fragments)) {
+		if (!LEAVES.has(leaf.name.value) || !isPlainField(leaf)) throw new Unsupported("selection")
+		leaves.push({key: responseKeyOf(leaf), name: leaf.name.value})
+	}
+	if (leaves.length === 0) throw new Unsupported("selection")
+	return {key: responseKeyOf(field), spaceId, propertyId, leaves}
+}
+
 /** Plans a node's selection: `id`, `__typename` and filtered `valuesList`s, or throws `Unsupported`. */
 export function planNode(
 	selectionSet: SelectionSetNode | undefined,
@@ -95,15 +112,8 @@ export function planNode(
 		if (name === "id" || name === "__typename") {
 			if (!isPlainField(field)) throw new Unsupported("selection")
 			plan.fields.push({key: responseKeyOf(field), name})
-		} else if (name === "valuesList" && field.selectionSet && hasNoClauses(field)) {
-			const {spaceId, propertyId} = filterOf(field, variables)
-			const leaves: ValuesPlan["leaves"] = []
-			for (const leaf of fieldsOf(field.selectionSet, fragments)) {
-				if (!LEAVES.has(leaf.name.value) || !isPlainField(leaf)) throw new Unsupported("selection")
-				leaves.push({key: responseKeyOf(leaf), name: leaf.name.value})
-			}
-			if (leaves.length === 0) throw new Unsupported("selection")
-			const values: ValuesPlan = {key: responseKeyOf(field), spaceId, propertyId, leaves}
+		} else if (name === "valuesList") {
+			const values = planValuesList(field, fragments, variables)
 			plan.values.push(values)
 			plan.fields.push({key: values.key, name: "valuesList", values})
 		} else {

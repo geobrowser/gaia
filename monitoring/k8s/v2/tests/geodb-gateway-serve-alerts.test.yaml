@@ -13,6 +13,7 @@ tests:
       - {eval_time: 30m, alertname: GatewayServeLatencyHigh, exp_alerts: []}
       - {eval_time: 30m, alertname: GatewayReadSourceAutoReverted, exp_alerts: []}
       - {eval_time: 30m, alertname: GatewayShadowFailing, exp_alerts: []}
+      - {eval_time: 30m, alertname: GatewayOnWithoutResolver, exp_alerts: []}
 
   # Registered at zero when the field is switched on, before any traffic.
   - name: silent at zero
@@ -30,11 +31,14 @@ tests:
         values: '0x60'
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="mismatch"}'
         values: '0x60'
+      - series: 'gaia_api_gateway_on_without_resolver_total{namespace="gaia", job="api", field="metas"}'
+        values: '0x60'
     alert_rule_test:
       - {eval_time: 30m, alertname: GatewayServeFallbackHigh, exp_alerts: []}
       - {eval_time: 30m, alertname: GatewayServeLatencyHigh, exp_alerts: []}
       - {eval_time: 30m, alertname: GatewayReadSourceAutoReverted, exp_alerts: []}
       - {eval_time: 30m, alertname: GatewayShadowFailing, exp_alerts: []}
+      - {eval_time: 30m, alertname: GatewayOnWithoutResolver, exp_alerts: []}
 
   # search: 10 operations a minute, 3 of them fall back on a geo-db timeout, 7 are answered by geo-db.
   # entity: 10 a minute, 5 of them decline because the query is not one geo-db answers (args): not a failure.
@@ -385,3 +389,47 @@ tests:
                 sum by (result) (increase(gaia_api_gateway_shadow_total{field="entitiesConnection"}[1h])) and
                 sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="entitiesConnection"}[1h])).
                 RUNBOOK section 7.
+
+  # GatewayOnWithoutResolver: fires on any increase in gaia_api_gateway_on_without_resolver_total over 10m,
+  # per field, after 1m. Stays silent when flat (zero or non-zero) and clears once the 10m window is flat again.
+  # metas: zero for 0m..5m (0x5 = 6 samples), increases by 1/m from 6m..16m, then flat at 11 from 17m..42m
+  # (pending at 6m, fires at 7m, clears at 26m once [16m..26m] is flat at 11).
+  # relationsConnection: flat at 5 (no increase -> silent).
+  # entitiesOrderedByPropertyConnection: flat at 0 (silent).
+  - name: on-without-resolver fires on any increase in 10m, stays silent when flat, and clears after window
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_on_without_resolver_total{namespace="gaia", job="api", field="metas", pod="api-0"}'
+        values: '0x5 1+1x10 11x25'
+      - series: 'gaia_api_gateway_on_without_resolver_total{namespace="gaia", job="api", field="relationsConnection", pod="api-0"}'
+        values: '5x40'
+      - series: 'gaia_api_gateway_on_without_resolver_total{namespace="gaia", job="api", field="entitiesOrderedByPropertyConnection", pod="api-0"}'
+        values: '0x40'
+    alert_rule_test:
+      - {eval_time: 5m, alertname: GatewayOnWithoutResolver, exp_alerts: []}
+      - {eval_time: 6m, alertname: GatewayOnWithoutResolver, exp_alerts: []}
+      - eval_time: 7m
+        alertname: GatewayOnWithoutResolver
+        exp_alerts:
+          - exp_labels: {severity: warning, service: api, namespace: gaia, field: metas}
+            exp_annotations:
+              summary: Gateway field metas is set to on but has no serve resolver
+              description: >-
+                Operations for metas hit mode on without a registered serve resolver, so the
+                gateway answered from Postgres and kept shadowing instead of serving from geo-db. Set the
+                field back to shadow or off in ConfigMap geodb-read-source (or GRAPHQL_GATEWAY_FIELDS).
+                Check with sum by (field) (increase(gaia_api_gateway_on_without_resolver_total{field="metas"}[10m])).
+                RUNBOOK section 13.
+      - eval_time: 15m
+        alertname: GatewayOnWithoutResolver
+        exp_alerts:
+          - exp_labels: {severity: warning, service: api, namespace: gaia, field: metas}
+            exp_annotations:
+              summary: Gateway field metas is set to on but has no serve resolver
+              description: >-
+                Operations for metas hit mode on without a registered serve resolver, so the
+                gateway answered from Postgres and kept shadowing instead of serving from geo-db. Set the
+                field back to shadow or off in ConfigMap geodb-read-source (or GRAPHQL_GATEWAY_FIELDS).
+                Check with sum by (field) (increase(gaia_api_gateway_on_without_resolver_total{field="metas"}[10m])).
+                RUNBOOK section 13.
+      - {eval_time: 26m, alertname: GatewayOnWithoutResolver, exp_alerts: []}
