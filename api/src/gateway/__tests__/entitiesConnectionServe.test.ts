@@ -86,7 +86,7 @@ describe("planEntitiesConnectionServe", () => {
 			),
 		).toBe("selection")
 		expect(
-			reason(`{ entitiesConnection(spaceId: "${SPACE}", typeId: "${TYPE}", first: 10) { nodes { id name } } }`),
+			reason(`{ entitiesConnection(spaceId: "${SPACE}", typeId: "${TYPE}", first: 10) { nodes { id votes } } }`),
 		).toBe("selection")
 		expect(
 			reason(

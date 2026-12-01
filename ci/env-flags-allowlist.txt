@@ -90,3 +90,5 @@ REPLAY_PAIR_SOURCE  selector with a safe default (postgres), set only on the rep
 SEARCH_INDEXER_GEODB_SERVE  serve flags default off by design (unset = Postgres/current source)
 GEODB_SEARCH_SERVE_EVERY_SPACE default off: unscoped search declines to Postgres until every-Space lexical latency is under the serve timeout
 GEODB_ENTITIES_CARDS_SERVE  serve flags default off by design (unset = Postgres/current source)
+GEODB_NODE_VALUES_SERVE  serve flags default off by design (unset = Postgres/current source)
+GEODB_NODE_CARDS_SERVE  serve flags default off by design (unset = Postgres/current source)

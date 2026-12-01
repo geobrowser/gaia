@@ -92,6 +92,10 @@ export type GeoDbCardConfig = {
 	typeScan?: boolean
 	/** GEODB_ENTITIES_CARDS_SERVE=on: `entities` type-scan pages that select name/description/types are served (default off). */
 	entitiesCards?: boolean
+	/** GEODB_NODE_VALUES_SERVE=on: connection nodes' `valuesList` is served from datatype card rows (needs geo-db 5f5ebe4736). */
+	nodeValues?: boolean
+	/** GEODB_NODE_CARDS_SERVE=on: a connection node's `name`, `description` and `types` are served (every-Space card reads; default off). */
+	nodeCards?: boolean
 	/**
 	 * Let the `entitiesConnection` shadow lower an operation that asks only `totalCount` (`filter: {typeIds, relations: {some}}`) to
 	 * geo-db's entities count form (`.args = .{ .type, .count = true, .where }`, DR-154 item 8) and compare the counts. Needs a serve
@@ -220,6 +224,8 @@ export function readGeoDbCardConfig(env: Record<string, string | undefined>): Ge
 		orderPick: env.GEODB_ORDER_PICK_SHADOW?.trim().toLowerCase() === "on",
 		typeScan: env.GEODB_TYPE_SCAN_SHADOW?.trim().toLowerCase() === "on",
 		entitiesCards: env.GEODB_ENTITIES_CARDS_SERVE?.trim().toLowerCase() === "on",
+		nodeValues: env.GEODB_NODE_VALUES_SERVE?.trim().toLowerCase() === "on",
+		nodeCards: env.GEODB_NODE_CARDS_SERVE?.trim().toLowerCase() === "on",
 		countOnly: env.GEODB_COUNT_ONLY_SHADOW?.trim().toLowerCase() === "on",
 		relationsCount: env.GEODB_RELATIONS_COUNT_SHADOW?.trim().toLowerCase() === "on",
 		relationsTypeFilter: env.GEODB_RELATIONS_TYPE_FILTER_SHADOW?.trim().toLowerCase() === "on",
