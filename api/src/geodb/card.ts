@@ -700,6 +700,58 @@ export function relationGroupsFromGeoDbOutput(output: string): {target: string; 
 }
 
 /**
+ * geodb-client output for a `relation_page` read (`.args.relation_page` with `.args.relation_type`): one row a reference
+ * statement in the card's four columns (the property, the target entity, the statement as `<space>:<id>` or the bare id,
+ * the from-entity). A row that is not that (a target or from-entity that is not 32 hex digits, no statement id) is an
+ * error, never skipped, so a store that answered something else is not read as a relations page.
+ */
+export function relationRowsFromGeoDbOutput(output: string): {statement: string; from: string; to: string}[] {
+	return output
+		.split("\n")
+		.filter((line) => line !== "" && !line.startsWith("# plan") && !line.startsWith("partial:"))
+		.map((line) => {
+			const cells = line.split("\t")
+			const statement = /([0-9a-f]{32})$/.exec(cells[2] ?? "")?.[1]
+			if (!statement || !/^[0-9a-f]{32}$/.test(cells[1] ?? "") || !/^[0-9a-f]{32}$/.test(cells[3] ?? ""))
+				throw new Error(`a relation page row is not a statement, target and from-entity: ${line.slice(0, 60)}`)
+			return {statement, from: cells[3] as string, to: cells[1] as string}
+		})
+}
+
+/**
+ * geodb-client output for a `legacy_of` read over relation statement ids: a mapped statement answers its original id as
+ * the value (32 hex digits, a `Bytes` value) with the entity cell `statement:<id>`; a statement the map does not hold
+ * answers its own id as a plain entity cell, native. Returns the statement id -> relation id of the ids placed: a mapped one
+ * to its original, a native one to itself. A line that is neither is an error. An id answered two different originals
+ * (two Spaces map it differently) has no entry, never a guess.
+ */
+export function relationIdsFromGeoDbOutput(output: string): Map<string, string> {
+	const found = new Map<string, string | null>()
+	for (const line of output.split("\n")) {
+		if (line === "" || line.startsWith("# plan") || line.startsWith("partial:")) continue
+		const cells = line.split("\t")
+		const entity = cells[3] ?? ""
+		const mapped = /^statement:([0-9a-f]{32})$/.exec(entity)?.[1]
+		let statement: string
+		let real: string
+		if (mapped) {
+			if (!/^[0-9a-f]{32}$/.test(cells[1] ?? ""))
+				throw new Error(`a legacy relation row has no original id: ${line.slice(0, 60)}`)
+			statement = mapped
+			real = cells[1] as string
+		} else if (/^[0-9a-f]{32}$/.test(entity)) {
+			statement = entity
+			real = entity
+		} else throw new Error(`a legacy relation row is not a statement: ${line.slice(0, 60)}`)
+		const before = found.get(statement)
+		found.set(statement, before === undefined || before === real ? real : null)
+	}
+	const placed = new Map<string, string>()
+	for (const [statement, real] of found) if (real !== null) placed.set(statement, real)
+	return placed
+}
+
+/**
  * An instant row's value as nanoseconds since the epoch (`instant:<seconds>.<nanos>`), or null for any other text.
  */
 export function instantNanos(raw: string): bigint | null {
