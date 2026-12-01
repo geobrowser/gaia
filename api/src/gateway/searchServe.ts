@@ -13,7 +13,7 @@ import {
 import type {CardDeps} from "../geodb/service"
 import {argsOf, fieldsOf, isPlainField, parseOperation, responseKeyOf, Unsupported, uuidArg} from "./entityShadow"
 import type {FieldResolver, ResolveResult} from "./gateway"
-import {queryTokens, SEARCH_FIELD, type SearchField, withoutExcludedTypes} from "./searchShadow"
+import {rankAsServed, SEARCH_FIELD, type SearchField, withoutExcludedTypes} from "./searchShadow"
 
 /**
  * The geo-db resolver for the `search` and `searchConnection` root fields (GRAPHQL_GATEWAY_FIELDS `search=on`,
@@ -85,8 +85,6 @@ type SearchPlan = {
 const MAX_FIRST = 100
 const MIN_QUERY_LENGTH = 2
 const MAX_QUERY_LENGTH = 250
-const MIN_ASK = 30
-const BM25: GeoDbSearchMode = "bm25"
 const given = (value: unknown) => value !== undefined && value !== null
 const decline = (reason: string): ResolveResult => ({ok: false, reason})
 
@@ -149,13 +147,6 @@ export function planSearchServe(
 	return {field, key: responseKeyOf(root), nodesKey, fields, query, spaceId, first}
 }
 
-/** The query's last word, when it can be searched alone. */
-const finalToken = (text: string): string | null => {
-	const words = text.split(/[\s,;|]+/u).filter((w) => w.length > 0)
-	const last = words[words.length - 1]
-	return last !== undefined && queryTokens(last).length === 1 ? last : null
-}
-
 export function createSearchResolver(field: SearchField, deps: SearchServeDeps): FieldResolver {
 	return async ({params, document, signal}) => {
 		let plan: SearchPlan
@@ -183,34 +174,25 @@ export function createSearchResolver(field: SearchField, deps: SearchServeDeps):
 			geoSpaceIds = [geo]
 		}
 		const everySpace = plan.spaceId === null && geoSpaceIds.length > MAX_LISTED_SPACES
-		const ask = Math.min(MAX_FIRST, Math.max(MIN_ASK, plan.first * 3))
-		const searchArgs = {geoSpaceIds, limit: ask, ...(everySpace ? {everySpace: true} : {})}
-		const runLexical = async (text: string, mode: GeoDbSearchMode): Promise<string[] | ResolveResult> => {
-			try {
-				return await deps.search.searchLexical({...searchArgs, text, mode})
-			} catch (error) {
-				if (lexicalDefiniteRefusal(error)) return decline("definite_refusal")
-				if (lexicalBusyRefusal(error)) return decline("refused_busy")
-				if (searchQueueFull(error)) return decline("queue_full")
-				if (searchQueueTimeout(error)) return decline("queue_timeout")
-				throw error
-			}
-		}
 		// Enough over-fetch that dropping the excluded types still leaves a page.
-		const bm25 = await runLexical(plan.query, BM25)
-		if (!Array.isArray(bm25)) return bm25
-		if (signal.aborted) return decline("timeout")
-		const hits = await withoutExcludedTypes(readCards, geoSpaceIds, bm25, plan.first)
-		const token = finalToken(plan.query)
-		if (hits.length < plan.first && token !== null) {
-			const typeahead = await runLexical(token, "typeahead")
-			if (!Array.isArray(typeahead)) return typeahead
-			if (signal.aborted) return decline("timeout")
-			const seen = new Set(bm25)
-			const fresh = typeahead.filter((id) => !seen.has(id))
-			const kept = await withoutExcludedTypes(readCards, geoSpaceIds, fresh, plan.first)
-			hits.push(...kept.slice(0, plan.first - hits.length))
+		let hits: string[] | null
+		try {
+			hits = await rankAsServed(
+				deps.search,
+				{geoSpaceIds, text: plan.query, first: plan.first, everySpace},
+				{
+					exclude: (found, limit) => withoutExcludedTypes(readCards, geoSpaceIds, found, limit),
+					aborted: () => signal.aborted,
+				},
+			)
+		} catch (error) {
+			if (lexicalDefiniteRefusal(error)) return decline("definite_refusal")
+			if (lexicalBusyRefusal(error)) return decline("refused_busy")
+			if (searchQueueFull(error)) return decline("queue_full")
+			if (searchQueueTimeout(error)) return decline("queue_timeout")
+			throw error
 		}
+		if (hits === null) return decline("timeout")
 		if (hits.length === 0) return decline("empty")
 		const gaia = await gaiaIdsOf(hits)
 		if (signal.aborted) return decline("timeout")
