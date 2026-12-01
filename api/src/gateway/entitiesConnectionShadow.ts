@@ -75,6 +75,7 @@ function createLightListShadow(
 			const analysis = isEntitiesConnection
 				? analyzeLightEntitiesConnection(document, classification.operationName, params.variables, opts)
 				: analyzeLightEntities(document, classification.operationName, params.variables, opts)
+			let unsupportedReason = analysis.ok ? null : analysis.reason
 			if (!analysis.ok && analysis.reason === "count_only" && isEntitiesConnection && deps.countOnly === true) {
 				const counted = analyzeCountOnly(document, classification.operationName, params.variables)
 				if (counted.ok) {
@@ -89,11 +90,21 @@ function createLightListShadow(
 					})
 					return
 				}
+				unsupportedReason = counted.reason
 			}
 			if (!analysis.ok) {
+				const reason = unsupportedReason ?? analysis.reason
 				recordGatewayShadow(field, "unsupported_selection")
-				recordGatewayUnsupported(field, analysis.reason)
-				noteUnsupported(deps, field, analysis.reason, document, classification.operationName, params.variables)
+				recordGatewayUnsupported(field, reason)
+				noteUnsupported(
+					deps,
+					field,
+					reason,
+					document,
+					classification.operationName,
+					params.variables,
+					analysis.cause,
+				)
 				return
 			}
 			let body: unknown

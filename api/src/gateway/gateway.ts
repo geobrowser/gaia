@@ -7,6 +7,7 @@ import {
 	observeGatewayGeoDb,
 	observeGatewayPostgres,
 	recordGatewayFieldRequest,
+	recordGatewayOnWithoutResolver,
 	recordGatewayRequest,
 	recordGatewayShadowSkipped,
 } from "./metrics"
@@ -187,6 +188,22 @@ function servedResponse(data: Record<string, unknown>): Response {
  * fraction of them. Everything here is synchronous and cheap (a clone of the response); the comparison runs on
  * a later tick and its failures are swallowed, so the user's response is never delayed or failed by it.
  */
+function hasServeResolver<Ctx>(deps: GatewayDeps<Ctx>, field: string): boolean {
+	return deps.resolvers?.has(field) === true || deps.runtimeResolvers?.has(field) === true
+}
+
+const warnedOnWithoutResolver = new Set<string>()
+
+/** A field set to "on" that nothing can serve: count every read and log the first, so the no-op flip is visible. */
+function noteOnWithoutResolver(field: string): void {
+	recordGatewayOnWithoutResolver(field)
+	if (warnedOnWithoutResolver.has(field)) return
+	warnedOnWithoutResolver.add(field)
+	console.warn(
+		`gateway: field ${field} is set to "on" but has no serve resolver; it is still answered by Postgres and shadowed as if "shadow"`,
+	)
+}
+
 function scheduleShadow<Ctx>(
 	deps: GatewayDeps<Ctx>,
 	classified: {classification: Classification; params: GraphqlRequestParams | null; document: DocumentNode | null},
@@ -202,7 +219,10 @@ function scheduleShadow<Ctx>(
 		// The shadowed field is the first root field in mode "shadow" with a shadow that tolerates every other root field.
 		const field = classification.rootFields.find((name) => {
 			const candidate = shadows.get(name)
-			if (!candidate || fieldModeOf(deps.config, name, deps.readSourceSwitch) !== "shadow") return false
+			if (!candidate) return false
+			const mode = fieldModeOf(deps.config, name, deps.readSourceSwitch)
+			// "on" for a field with no serve resolver is served by nobody: keep shadowing it as if it were "shadow".
+			if (mode !== "shadow" && !(mode === "on" && !hasServeResolver(deps, name))) return false
 			const tolerated = candidate.tolerates
 			if (tolerated === "*") return true
 			const list = tolerated ?? []
@@ -210,6 +230,7 @@ function scheduleShadow<Ctx>(
 		})
 		const shadow = field === undefined ? undefined : shadows.get(field)
 		if (field === undefined || !shadow) return
+		if (fieldModeOf(deps.config, field, deps.readSourceSwitch) === "on") noteOnWithoutResolver(field)
 		recordGatewayRequest(field)
 		recordGatewayFieldRequest(field)
 		observeGatewayPostgres(field, postgresSeconds)
