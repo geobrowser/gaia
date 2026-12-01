@@ -11,7 +11,7 @@
  * With `GEODB_COUNT_ONLY_SHADOW=on` only; off by default. It never changes a response. Needs a serve whose store has the count
  * form with `where`: an older one refuses the document (`unsupported_selection{count_refused}`, never a failed request).
  * A root with no Space argument is counted across every Space (a `*` line, which needs `GEODB_EVERY_SPACE_READS`).
- * A count the walk did not finish is `count_incomplete`. Ids are never logged or labelled: a mismatch logs the counts.
+ * A count the walk did not finish is `count_incomplete`. Entity ids are never logged or labelled (a failed read logs the type and property ids and the target count): a mismatch logs the counts.
  */
 
 import {conformingId} from "../geodb/card"
@@ -101,6 +101,12 @@ async function readRoot(
 		deps.log.warn(`${label} count read failed`, {
 			reason: error instanceof GeoDbError ? error.reason : "error",
 			error: String(error),
+			// Schema ids and the shape only, so a refusal can be tied to one type/property (is its property declared a
+			// Reference?) without an entity id or a target: the refusal line on the serve names no property.
+			typeId: root.typeId,
+			property: root.edge?.typeId ?? null,
+			targets: root.edge?.targets.length ?? 0,
+			scope: geoSpaceIds === "every" ? "every" : geoSpaceIds.length,
 		})
 		return {ok: false, outcome: {result: "failed"}}
 	}

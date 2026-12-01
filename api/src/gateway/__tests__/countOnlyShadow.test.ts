@@ -193,6 +193,30 @@ describe("checkCountOnly", () => {
 		expect(read).not.toHaveBeenCalled()
 	})
 
+	it("names the refused count's schema ids and shape in the warning, never an entity id", async () => {
+		const refused = vi.fn(async () => {
+			throw new GeoDbError(
+				"client_failed",
+				"refused: ResourceExhausted ResourceExhausted requested 9951 limit 5096",
+			)
+		})
+		const d = deps(refused)
+		const open: CountOnlyPlan = {
+			roots: [{key: "n", spaceIds: null, typeId: TYPE, edge: {typeId: EDGE, targets: [T1, T2]}}],
+		}
+		expect(await checkCountOnly(d, open, body(1), "t")).toEqual({result: "failed"})
+		const fields = (d.log.warn as ReturnType<typeof vi.fn>).mock.calls[0]?.[1] as Record<string, unknown>
+		expect(fields).toMatchObject({
+			reason: "client_failed",
+			typeId: TYPE,
+			property: EDGE,
+			targets: 2,
+			scope: "every",
+		})
+		expect(JSON.stringify(fields)).not.toContain(T1)
+		expect(JSON.stringify(fields)).not.toContain(T2)
+	})
+
 	it("recognises only the malformed-request refusal", () => {
 		expect(isCountRefusal(new GeoDbError("client_failed", "x MalformedRequest"))).toBe(true)
 		expect(isCountRefusal(new GeoDbError("timeout", "MalformedRequest"))).toBe(false)
