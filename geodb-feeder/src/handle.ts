@@ -3,6 +3,7 @@ import type {AppliedBlockWriter} from "./appliedBlock.js"
 import {parseHermesEdit} from "./hermes.js"
 import {log} from "./log.js"
 import {deadLetterSpaceCap, ensureSpace, SpaceCapError, type SpaceDeps} from "./spaces.js"
+import {recordLiveEntities} from "./liveLoad.js"
 import {Overlay} from "./state.js"
 import {type GrcOp, translateOps} from "./translate.js"
 
@@ -47,7 +48,7 @@ export async function handleMessage(
 
 	let space: Awaited<ReturnType<typeof ensureSpace>>
 	try {
-		space = await ensureSpace(deps, spaceId)
+		space = await ensureSpace(deps, spaceId, {live: true})
 	} catch (e) {
 		if (!(e instanceof SpaceCapError)) throw e
 		deps.appliedBlock?.hold(partition, blockNumber)
@@ -80,8 +81,11 @@ export async function handleMessage(
 	// intents dead-lettered, `connect: Refused`, yet committed). The offset still advances and errors.jsonl is as written.
 	// The cost is that an edit's applied entities stay unjournalled: re-emitting a create or add is idempotent per intent.
 	// (`deadLettered` counts this attempt only; a crash-resumed message loses earlier attempts' dead letters.)
-	if (deadLettered === 0) overlay.commit()
-	else log("warn", "overlay not committed: edit has dead-lettered intents", {...meta, space: spaceId, edit: editId, deadLettered, intents: intents.length})
+	if (deadLettered === 0) {
+		// Before the commit: a crash between the two replays the edit, and the list already holds its entities.
+		recordLiveEntities(deps.store, spaceId, overlay.added())
+		overlay.commit()
+	} else log("warn", "overlay not committed: edit has dead-lettered intents", {...meta, space: spaceId, edit: editId, deadLettered, intents: intents.length})
 	for (const [k, v] of Object.entries(stats)) deps.metrics.opsDetail.inc({counter: k}, v)
 	// Every chunk of the edit is done (applied, or dead-lettered and held above): the applied-block row may now name
 	// its block, up to any hold (appliedBlock.ts; best effort).

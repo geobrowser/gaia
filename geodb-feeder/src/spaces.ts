@@ -47,10 +47,13 @@ export function deadLetterSpaceCap(
  * Crash-safe: the nonce is deterministic and founding is idempotent, so a retry after a crash founds nothing
  * new and answers the same id.
  *
+ * `live` is set by the live edits path only. A Space it founds, with no record of it before, is marked `fresh`:
+ * nothing precedes its founding but what the feeder itself sees, so liveLoad.ts can call it loaded without a backfill.
+ *
  * Throws `SpaceCapError` when geo-db refuses the founding as exhausted (its Space cap); the first refusal per
  * gaia Space is logged, and later calls throw without asking geo-db. Any other failure propagates for a retry.
  */
-export async function ensureSpace(deps: SpaceDeps, gaiaSpace: string): Promise<SpaceRecord & {geo: string}> {
+export async function ensureSpace(deps: SpaceDeps, gaiaSpace: string, opts: {live?: boolean} = {}): Promise<SpaceRecord & {geo: string}> {
 	const {store} = deps
 	const existing = store.spaces[gaiaSpace]
 	if (existing?.geo) return existing as SpaceRecord & {geo: string}
@@ -58,7 +61,7 @@ export async function ensureSpace(deps: SpaceDeps, gaiaSpace: string): Promise<S
 	const refused = refusedFor(store)
 	if (refused.has(gaiaSpace)) throw new SpaceCapError(gaiaSpace)
 
-	const record: SpaceRecord = existing ?? {geo: null, nonce: nonceOf(gaiaSpace), keyed: false}
+	const record: SpaceRecord = existing ?? {geo: null, nonce: nonceOf(gaiaSpace), keyed: false, ...(opts.live ? {fresh: true as const} : {})}
 	store.spaces[gaiaSpace] = record
 	store.saveSpaces()
 

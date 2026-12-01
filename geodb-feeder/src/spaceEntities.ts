@@ -18,6 +18,7 @@ import {existsSync, readFileSync} from "node:fs"
 import {type ApplyDeps, applyIntents} from "./apply.js"
 import {parseFields} from "./hermes.js"
 import {cid} from "./ids.js"
+import {log} from "./log.js"
 import {compactId, entityOps, type PgRelationRow, type PgValueRow} from "./pgAdapter.js"
 import {
 	CREATED_AT_BLOCK_PROPERTY_ID,
@@ -29,8 +30,9 @@ import {
 	hyphenated,
 	systemRelationId,
 } from "./proposals.js"
+import {armLiveLoad} from "./liveLoad.js"
 import {type SpaceDeps} from "./spaces.js"
-import {Overlay, writeFileDurable} from "./state.js"
+import {Overlay, backfilledSpaces, renderSpaceMap, writeFileDurable} from "./state.js"
 import {translateOps} from "./translate.js"
 
 export type SpaceEntityOutcome = "applied" | "noop" | "ignored" | "pending" | "dead_letter"
@@ -135,6 +137,14 @@ export class PendingSpaces {
 
 export type SpaceEntityDeps = ApplyDeps & SpaceDeps & {pending: PendingSpaces}
 
+/** The Space entity is in: a fresh Space is now loaded (liveLoad.ts), so say so in the map. */
+function armAndPublish(deps: SpaceEntityDeps, space: string): void {
+	if (armLiveLoad(deps.store, space)) {
+		deps.publish(renderSpaceMap(deps.store.spaces, backfilledSpaces(deps.store.dir)))
+		log("info", "space loaded from live edits (no history to backfill)", {space})
+	}
+}
+
 /** Apply one Space entity to geo-db. Safe to repeat: the journals say the entity is already held. */
 export async function applySpaceEntity(
 	deps: SpaceEntityDeps,
@@ -158,10 +168,12 @@ export async function applySpaceEntity(
 		// A refused intent was dead-lettered by applyIntents; leave the journal alone so a rerun plans it again.
 		if (r.deadLettered > 0) return "dead_letter"
 		overlay.commit()
+		armAndPublish(deps, ev.space)
 		deps.pending.remove(ev.space)
 		deps.metrics.spaceEntitiesPending.set({}, deps.pending.size)
 		return "applied"
 	}
+	armAndPublish(deps, ev.space)
 	deps.pending.remove(ev.space)
 	deps.metrics.spaceEntitiesPending.set({}, deps.pending.size)
 	return "noop"

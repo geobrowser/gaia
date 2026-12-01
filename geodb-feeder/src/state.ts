@@ -14,7 +14,11 @@
 import {appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, writeSync} from "node:fs"
 import type {RelationRecord, TranslateContext} from "./translate.js"
 
-export type SpaceRecord = {geo: string | null; nonce: string; keyed: boolean}
+/**
+ * `fresh`: a live edit founded this Space and no record of it existed before, so geo-db is taken to hold its whole
+ * history (see liveLoad.ts). Absent for every Space the backfill, the spaces list or a membership path founded.
+ */
+export type SpaceRecord = {geo: string | null; nonce: string; keyed: boolean; fresh?: true}
 export type Inflight = {offset: number; intentsDone: number}
 type OffsetsFile = {done: Record<string, number>; inflight: Record<string, Inflight>}
 
@@ -105,6 +109,13 @@ export class Store {
 	hasEntity = (space: string, entity: string) => this.entities.has(`${space}|${entity}`)
 	hasStatement = (statement: string) => this.statements.has(statement)
 	relationOf = (statement: string): RelationRecord | undefined => this.relations.get(statement)
+	/** Every entity the journal holds for `space`, in journal order. */
+	entitiesOf(space: string): string[] {
+		const prefix = `${space}|`
+		const out: string[] = []
+		for (const e of this.entities) if (e.startsWith(prefix)) out.push(e.slice(prefix.length))
+		return out
+	}
 	get entityCount(): number {
 		return this.entities.size
 	}
@@ -182,6 +193,11 @@ export class Overlay implements TranslateContext {
 	markStmt = (s: string) => void this.statements.add(s)
 	relation = (s: string) => this.relations.get(s) ?? this.store.relationOf(s)
 	markRelation = (s: string, r: RelationRecord) => void this.relations.set(s, r)
+
+	/** The entities this message has marked so far. */
+	added(): string[] {
+		return [...this.entities]
+	}
 
 	commit(): void {
 		this.store.commitMarks([...this.entities].map((e) => `${this.space}|${e}`), [...this.statements], this.relations)
