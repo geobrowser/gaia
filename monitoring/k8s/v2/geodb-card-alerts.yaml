@@ -1,5 +1,5 @@
 # DRAFT alerts for the opt-in geo-db entity-card route (GEODB_ENTITY_CARDS, api/src/geodb/).
-# Not applied anywhere. The series exist only on api pods running with the flag on or shadow;
+# Applied by .github/workflows/deploy-monitoring-rules.yml on merge to main. The series exist only on api pods running with the flag on or shadow;
 # every rule here is silent where the route is off.
 #
 #   ApiGeoDbCardFallbackRateHigh — mode on: more than 5% of card reads fell back to Postgres for
@@ -9,7 +9,6 @@
 #       small steady rate from known mapping gaps (see the PR); alert on a change, not on zero.
 #   ApiGeoDbCardShadowFailing    — mode shadow: geo-db could not be asked at all.
 #
-#   kubectl apply -f monitoring/k8s/v2/geodb-card-alerts.yaml
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -42,6 +41,25 @@ spec:
               sum by (reason) (rate(gaia_api_geodb_card_fallback_total[10m])): timeout means geo-db is slow,
               client_failed means it is down or refusing (check geodb-client, key, binding), unmapped_space
               means the space map is missing a Space. The p99 of gaia_api_geodb_read_seconds shows which.
+
+        - alert: ApiGeoDbCardReadLatencyHigh
+          expr: |
+            histogram_quantile(0.99, sum by (le) (rate(gaia_api_geodb_card_read_seconds_bucket{namespace="gaia", job="api", outcome="ok"}[10m]))) > 0.25
+            and
+            sum(increase(gaia_api_geodb_card_read_seconds_count{namespace="gaia", job="api", outcome="ok"}[10m])) >= 20
+          for: 10m
+          labels:
+            severity: warning
+            service: api
+            namespace: gaia
+          annotations:
+            summary: geo-db entity-card read p99 is over 250 ms
+            description: >-
+              A slow but successful geo-db card read raises no fallback, so nothing else pages it. The
+              histogram is the geo-db read of one card (route and shadow) and is recorded in modes on and
+              shadow; at least 20 reads in 10m are needed. Compare with
+              histogram_quantile(0.99, sum by (le) (rate(gaia_api_postgres_card_read_seconds_bucket[10m]))).
+              250 ms mirrors the gateway serve timeout; 12-01 p99 over 48 h peaked at 66 ms.
 
         - alert: ApiGeoDbCardShadowDiffs
           expr: |
