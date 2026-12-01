@@ -1,5 +1,5 @@
 import {parse} from "graphql"
-import {beforeEach, describe, expect, it, vi} from "vitest"
+import {afterEach, beforeEach, describe, expect, it, vi} from "vitest"
 import {typeCountFromGeoDbOutput} from "../../geodb/card"
 import {GeoDbError, typeCountDocument} from "../../geodb/client"
 import {checkCountOnly, isCountRefusal, totalCountsOf} from "../countOnlyShadow"
@@ -239,5 +239,142 @@ describe("the entitiesConnection shadow with the count-only shape", () => {
 		await run(deps(read, {countOnly: false}), body(3))
 		expect(series("gaia_api_gateway_shadow_unsupported_total")).toEqual({count_only: 1})
 		expect(read).not.toHaveBeenCalled()
+	})
+})
+
+describe("checkCountOnly client_failed lowered-document log", () => {
+	const documentLogs = (shadowDeps: EntityShadowDeps) =>
+		(shadowDeps.log.warn as ReturnType<typeof vi.fn>).mock.calls.filter(
+			([message]) => typeof message === "string" && message.includes("client_failed document"),
+		)
+
+	let nowMs = 1_700_000_000_000
+
+	beforeEach(() => {
+		vi.useFakeTimers()
+		nowMs += 120_000
+		vi.setSystemTime(nowMs)
+	})
+
+	afterEach(() => {
+		vi.useRealTimers()
+	})
+
+	it("logs the lowered eq document on client_failed with ids only and no user text", async () => {
+		const failed = vi.fn(async () => {
+			throw new GeoDbError("client_failed", "ResourceExhausted requested 9931 limit 5096 SECRET_USER_TEXT")
+		})
+		const shadowDeps = deps(failed)
+		const secretAliasPlan: CountOnlyPlan = {
+			roots: [{key: "secretAlias", spaceIds: [SPACE], typeId: TYPE, edge: {typeId: EDGE, targets: [T1]}}],
+		}
+		expect(await checkCountOnly(shadowDeps, secretAliasPlan, {data: {secretAlias: {totalCount: 1}}}, "t")).toEqual({
+			result: "failed",
+		})
+		const calls = documentLogs(shadowDeps)
+		expect(calls).toHaveLength(1)
+		const payload = calls[0]?.[1] as Record<string, unknown>
+		expect(payload).toEqual({
+			typeId: TYPE,
+			roots: 1,
+			propertyIds: [EDGE],
+			whereShape: "eq",
+			targetCount: 1,
+			scope: "spaces",
+			spaceCount: 1,
+			document: typeCountDocument({typeId: TYPE, where: {property: EDGE, targets: [T1]}}),
+			suppressed: 0,
+		})
+		expect(JSON.stringify(payload)).not.toContain("SECRET_USER_TEXT")
+		expect(JSON.stringify(payload)).not.toContain("secretAlias")
+	})
+
+	it("logs the lowered in document with root count and every-space scope", async () => {
+		const failed = vi.fn(async () => {
+			throw new GeoDbError("client_failed", "ResourceExhausted requested 9931 limit 5096")
+		})
+		const shadowDeps = deps(failed)
+		const multi: CountOnlyPlan = {
+			roots: [
+				{key: "a", spaceIds: null, typeId: TYPE, edge: {typeId: EDGE, targets: [T1, T2]}},
+				{key: "b", spaceIds: null, typeId: TYPE_B, edge: {typeId: EDGE, targets: [T3]}},
+			],
+		}
+		expect(await checkCountOnly(shadowDeps, multi, {data: {a: {totalCount: 2}, b: {totalCount: 3}}}, "t")).toEqual({
+			result: "failed",
+		})
+		const calls = documentLogs(shadowDeps)
+		// Two roots failed in the same op within the 1-minute window: only one line is emitted.
+		expect(calls).toHaveLength(1)
+		expect(calls[0]?.[1]).toEqual({
+			typeId: TYPE,
+			roots: 2,
+			propertyIds: [EDGE],
+			whereShape: "in",
+			targetCount: 2,
+			scope: "every",
+			spaceCount: 0,
+			document: typeCountDocument({typeId: TYPE, where: {property: EDGE, targets: [T1, T2]}}),
+			suppressed: 0,
+		})
+	})
+
+	it("logs whereShape none when the count has no where term", async () => {
+		const failed = vi.fn(async () => {
+			throw new GeoDbError("client_failed", "ResourceExhausted")
+		})
+		const shadowDeps = deps(failed)
+		const bare: CountOnlyPlan = {roots: [{key: "n", spaceIds: null, typeId: TYPE, edge: null}]}
+		expect(await checkCountOnly(shadowDeps, bare, body(4), "t")).toEqual({result: "failed"})
+		const calls = documentLogs(shadowDeps)
+		expect(calls).toHaveLength(1)
+		expect(calls[0]?.[1]).toMatchObject({
+			typeId: TYPE,
+			roots: 1,
+			propertyIds: [],
+			whereShape: "none",
+			targetCount: 0,
+			document: typeCountDocument({typeId: TYPE}),
+		})
+	})
+
+	it("rate-limits to at most one line per minute per pod and reports suppressed count", async () => {
+		const failed = vi.fn(async () => {
+			throw new GeoDbError("client_failed", "ResourceExhausted requested 9931 limit 5096")
+		})
+		const shadowDeps = deps(failed)
+
+		await checkCountOnly(shadowDeps, ONE, body(1), "t")
+		expect(documentLogs(shadowDeps)).toHaveLength(1)
+
+		// Within the same minute (even across separate operations): suppressed.
+		vi.advanceTimersByTime(30_000)
+		await checkCountOnly(shadowDeps, ONE, body(1), "t")
+		vi.advanceTimersByTime(29_999)
+		await checkCountOnly(shadowDeps, ONE, body(1), "t")
+		expect(documentLogs(shadowDeps)).toHaveLength(1)
+
+		// Once 60_000ms has elapsed since the last log: emits again with suppressed count.
+		vi.advanceTimersByTime(1)
+		await checkCountOnly(shadowDeps, ONE, body(1), "t")
+		const calls = documentLogs(shadowDeps)
+		expect(calls).toHaveLength(2)
+		expect(calls[1]?.[1]).toMatchObject({suppressed: 2})
+	})
+
+	it("does not emit the lowered-document log on MalformedRequest, timeout, or non-GeoDbError", async () => {
+		for (const err of [
+			new GeoDbError("client_failed", "geodb-client: MalformedRequest"),
+			new GeoDbError("timeout", "timed out"),
+			new Error("down"),
+		]) {
+			const shadowDeps = deps(
+				vi.fn(async () => {
+					throw err
+				}),
+			)
+			await checkCountOnly(shadowDeps, ONE, body(1), "t")
+			expect(documentLogs(shadowDeps)).toHaveLength(0)
+		}
 	})
 })
