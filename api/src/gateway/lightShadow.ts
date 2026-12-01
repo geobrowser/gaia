@@ -201,7 +201,9 @@ export function shapeOfRoot(
 	field: string,
 ): string {
 	try {
-		const {variables: resolved, roots} = parseOperation(document, operationName, variables, {evaluateDirectives: true})
+		const {variables: resolved, roots} = parseOperation(document, operationName, variables, {
+			evaluateDirectives: true,
+		})
 		const root = roots.find((r) => r.name.value === field)
 		if (!root) return `roots=${[...new Set(roots.map((r) => r.name.value))].sort().join(",")}`
 		const args = argsOf(root, resolved)
