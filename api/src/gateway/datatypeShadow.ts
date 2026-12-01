@@ -5,8 +5,9 @@
  * to that entity, or the text `true` and a boolean, look the same. With `GEODB_DATATYPE_SHADOW` on, a single-Space card
  * check reads the card again asking each value's datatype (`.args.datatypes = true`, geo-db 5f5ebe4736) and holds every row
  * to the statement `statementOfRow` (entityServe.ts, the serve's own rendering) says it stands for:
- * - `text` must be a text column of that property holding that text, `boolean` a boolean column, `integer` an integer
- *   column holding that number, `reference` a relation of that type to that target; one that is not is a mismatch (`datatype`);
+ * - `text` must be a text column of that property holding that text, `boolean` a boolean column, `reference` a relation of
+ *   that type to that target; one that is not is a mismatch (`datatype`);
+ * - `integer` must be an integer column of that property holding that digit string;
  * - decimal, instant, date, point and the types a card does not carry as values decline in the serve, so here they
  *   are `datatype_unrendered` (uncompared, with the datatype known);
  * - a store that refuses the argument, or a row with no datatype cell, is `datatype_unknown` (uncompared); the first read's
