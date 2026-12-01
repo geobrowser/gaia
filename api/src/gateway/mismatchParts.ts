@@ -61,6 +61,7 @@ export function mismatchPartsOf(detail: Record<string, unknown> | undefined): Mi
 		if (d.orderedPage !== undefined) out.add("ordered_page")
 		if (d.typeScan !== undefined) out.add("type_scan")
 		if (d.propertyOrder !== undefined) out.add("property_order")
+		if (isRecord(d.rootRelations)) read(d.rootRelations)
 		if (isRecord(d.first)) read(d.first)
 	}
 	if (detail) read(detail)

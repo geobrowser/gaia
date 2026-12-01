@@ -3260,14 +3260,21 @@ describe("entitiesOrderedByProperty with the light selection", () => {
 		if (a.ok) {
 			expect(a.plan.propertyOrder).toMatchObject({dataType: "integer", direction: "desc", spaceIds: [SPACE_A]})
 		}
-		const none = analyzeLightEntities(
+		const withWithout = analyzeLightEntities(
 			parse(ordered(`${base}, spaceIds: ["${SPACE_A}"], includeWithoutValue: true`)),
 			null,
 			{},
 			{ordered: true},
 		)
-		expect(none.ok && none.plan.propertyOrder).toBeFalsy()
-		expect(none.ok && none.plan.uncompared).toContain("order_completeness")
+		expect(withWithout.ok).toBe(true)
+		if (withWithout.ok) {
+			expect(withWithout.plan.propertyOrder).toMatchObject({
+				dataType: "integer",
+				direction: "desc",
+				spaceIds: [SPACE_A],
+			})
+			expect(withWithout.plan.uncompared).toContain("order_completeness")
+		}
 	})
 
 	it("holds the page order to geo-db's values and counts a wrong order a mismatch", async () => {

@@ -6,7 +6,9 @@
  *   is logged when the two differ. The shadow read never delays or fails the response.
  */
 
+import {recordGatewayFieldRequest} from "../gateway/metrics"
 import {ENTITY_CARDS_FIELD, isGeoDbErrorReason, type ReadSourceSwitch} from "../gateway/readSourceSwitch"
+import {activateServeMetrics, observeServe, recordServeFallback, recordServeSource} from "../gateway/serveMetrics"
 import type {CardStatement, GeoCardRow, RelationRow, ValueRow} from "./card"
 import {conformingId, diffCards, ENTITY_TIME_PROPERTIES, isEmptyDiff, statementsFromPostgres} from "./card"
 import type {GeoDbCardClient} from "./client"
@@ -269,8 +271,10 @@ export async function resolveCard(
 ): Promise<{card: EntityCard; shadow?: Promise<void>}> {
 	if (deps.readSourceSwitch) await deps.readSourceSwitch.refreshIfDue()
 	const mode = deps.readSourceSwitch ? deps.readSourceSwitch.effectiveMode(ENTITY_CARDS_FIELD) : deps.mode
+	recordGatewayFieldRequest(ENTITY_CARDS_FIELD)
 	const geoEntityId = conformingId("entity", entityId)
 	if (mode === "on") {
+		activateServeMetrics(ENTITY_CARDS_FIELD)
 		const started = performance.now()
 		try {
 			const rows = await askGeoDb(deps, geoEntityId, spaceId, {card: true})
@@ -278,19 +282,26 @@ export async function resolveCard(
 			const statements = rows
 				.filter((r) => !ENTITY_TIME_PROPERTIES.has(r.prop))
 				.map((r) => ({property: r.prop, value: r.raw}))
+			const latencyMs = performance.now() - started
 			recordServed("geodb")
+			observeServe(ENTITY_CARDS_FIELD, latencyMs / 1000, "served")
+			recordServeSource(ENTITY_CARDS_FIELD, "geodb")
 			deps.readSourceSwitch?.recordOutcome(ENTITY_CARDS_FIELD, {
 				kind: "served",
-				latencyMs: performance.now() - started,
+				latencyMs,
 			})
 			return {card: {entityId, spaceId, source: "geodb", statements}}
 		} catch (error) {
 			const reason = error instanceof GeoDbError ? error.reason : "error"
+			const latencyMs = performance.now() - started
 			recordFallback(reason)
 			recordServed("postgres")
+			observeServe(ENTITY_CARDS_FIELD, latencyMs / 1000, "fallback")
+			recordServeFallback(ENTITY_CARDS_FIELD, reason)
+			recordServeSource(ENTITY_CARDS_FIELD, "postgres")
 			deps.readSourceSwitch?.recordOutcome(ENTITY_CARDS_FIELD, {
 				kind: isGeoDbErrorReason(reason) ? "failure" : "declined",
-				latencyMs: performance.now() - started,
+				latencyMs,
 			})
 			deps.log.warn("geodb card read failed, falling back to postgres", {
 				entityId,
