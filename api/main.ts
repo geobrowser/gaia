@@ -46,7 +46,11 @@ import {
 	readAutoRevertConfig,
 } from "./src/gateway/readSourceSwitch"
 import {createRelationResolver} from "./src/gateway/relationServe"
-import {createRelationsConnectionResolver, createRelationsResolver} from "./src/gateway/relationsServe"
+import {
+	createRelationsConnectionResolver,
+	createRelationsResolver,
+	readRelationsIdKeysetEnabled,
+} from "./src/gateway/relationsServe"
 import {createSearchResolver} from "./src/gateway/searchServe"
 import {createSearchShadows, SEARCH_FIELDS} from "./src/gateway/searchShadow"
 import {createSpaceResolver, SPACE_ROOT, SPACES_ROOT} from "./src/gateway/spaceServe"
@@ -917,6 +921,8 @@ if (sharedGeoDb) {
 		const relationsResolver = createRelationsResolver({
 			...sharedGeoDb,
 			gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+			// GEODB_RELATIONS_ID_KEYSET_SERVE (off by default): the `id greaterThan` + `orderBy: ID_ASC` page.
+			idKeyset: readRelationsIdKeysetEnabled(process.env),
 		})
 		if (gatewayServeRelations) gatewayResolvers.set("relations", relationsResolver)
 		else runtimeGatewayResolvers.set("relations", relationsResolver)
