@@ -115,6 +115,7 @@ import {createScoresShadow, readScoresShadowConfig} from "./src/geodb/scoresShad
 import {createCliGeoDbSearchClient, readGeoDbSearchConfig} from "./src/geodb/search"
 import {createSearchRelationShadow, readSearchRelationShadowConfig} from "./src/geodb/searchRelationShadow"
 import {readServeGateConfig} from "./src/geodb/serveGate"
+import {createSpacesOf, spaceTypeQuery} from "./src/geodb/spaceInfo"
 import {
 	createPostgresTypeCountsSource,
 	createTypeCountsShadow,
@@ -921,6 +922,7 @@ if (sharedGeoDb) {
 			multiSpace: geoDbCardConfig.multiSpaceReads === true,
 			countOnly: geoDbCardConfig.countOnly === true,
 			allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
+			spacesOf: createSpacesOf(sharedGeoDb.geoSpaceOf.reverse, spaceTypeQuery(db)),
 		})
 		if (gatewayServeEntitiesConnection) gatewayResolvers.set(ENTITIES_CONNECTION_FIELD, entitiesConnectionResolver)
 		else runtimeGatewayResolvers.set(ENTITIES_CONNECTION_FIELD, entitiesConnectionResolver)
@@ -1126,13 +1128,33 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 									}),
 								] as const,
 						),
-					// spaces =shadow only: the Space list root, compared on held Spaces and their page / topic names.
+					// spaces =shadow only: the Space list root, compared on held Spaces, settings (`type`, `address`, `topicId`) and page / topic names.
 					...(gatewayShadowFields.has(SPACES_FIELD)
-						? [[SPACES_FIELD, createSpacesShadow({...sharedGeoDb, log})] as const]
+						? [
+								[
+									SPACES_FIELD,
+									createSpacesShadow({
+										...sharedGeoDb,
+										log,
+										systemSpaceOf: createSystemSpaceLookup(geoDbCardConfig.spaceMapPath),
+										gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+									}),
+								] as const,
+							]
 						: []),
 					// space =shadow: the single-Space root, the same comparison on one Space.
 					...(gatewayShadowFields.has(SPACE_FIELD)
-						? [[SPACE_FIELD, createSpaceShadow({...sharedGeoDb, log})] as const]
+						? [
+								[
+									SPACE_FIELD,
+									createSpaceShadow({
+										...sharedGeoDb,
+										log,
+										systemSpaceOf: createSystemSpaceLookup(geoDbCardConfig.spaceMapPath),
+										gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+									}),
+								] as const,
+							]
 						: []),
 					// metas =shadow: the indexer-cursor root, compared with derived collection 10 (`cursors`).
 					...(gatewayShadowFields.has(METAS_FIELD)

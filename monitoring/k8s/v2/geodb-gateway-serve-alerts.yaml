@@ -10,6 +10,7 @@
 #   GatewayServeLatencyHigh        served p99 over the 250 ms serve timeout, at least 20 served in 15m, per field
 #   GatewayReadSourceAutoReverted  runtime read-source switch latched a field back to Postgres (gaia_api_gateway_read_source_reverted == 1)
 #   GatewayShadowFailing           more than 10% of a field's compared shadow reads failed or mismatched over 1h, at least 30 compared, sustained 30m
+#   GatewayOnWithoutResolver       any increase in gaia_api_gateway_on_without_resolver_total over 10m, per field (mode on with no serve resolver)
 #
 # GatewayShadowFailing reads gaia_api_gateway_shadow_total{field,result}, the shadow path, not the served one.
 # It is a ratio: failed + mismatch over match + mismatch + failed in the last hour, per field. refused_busy (the
@@ -121,3 +122,20 @@ spec:
               sum by (result) (increase(gaia_api_gateway_shadow_total{field="{{ $labels.field }}"}[1h])) and
               sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="{{ $labels.field }}"}[1h])).
               RUNBOOK section 7.
+
+        - alert: GatewayOnWithoutResolver
+          expr: |
+            sum by (field) (increase(gaia_api_gateway_on_without_resolver_total{namespace="gaia", job="api"}[10m])) > 0
+          for: 1m
+          labels:
+            severity: warning
+            service: api
+            namespace: gaia
+          annotations:
+            summary: Gateway field {{ $labels.field }} is set to on but has no serve resolver
+            description: >-
+              Operations for {{ $labels.field }} hit mode on without a registered serve resolver, so the
+              gateway answered from Postgres and kept shadowing instead of serving from geo-db. Set the
+              field back to shadow or off in ConfigMap geodb-read-source (or GRAPHQL_GATEWAY_FIELDS).
+              Check with sum by (field) (increase(gaia_api_gateway_on_without_resolver_total{field="{{ $labels.field }}"}[10m])).
+              RUNBOOK section 13.

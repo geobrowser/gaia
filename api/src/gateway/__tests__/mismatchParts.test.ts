@@ -50,8 +50,14 @@ describe("mismatchPartsOf", () => {
 		).toEqual(["nested_entity", "property_info", "relations_membership", "relation_facets"])
 		expect(mismatchPartsOf({absentInPostgres: true, holders: 2})).toEqual(["absent_in_postgres"])
 		expect(mismatchPartsOf({edge: {typeId: "t"}})).toEqual(["relation_edge"])
+		expect(mismatchPartsOf({relationFromEntity: {relationId: "r"}})).toEqual(["relation_from_entity"])
 		expect(mismatchPartsOf({facets: {diff: {}}})).toEqual(["relation_facets"])
 		expect(mismatchPartsOf({slice: {}, onlyPostgres: [{a: 1}], onlyGeoDb: []})).toEqual(["statements_missing"])
+		expect(mismatchPartsOf({parts: ["space_type", "space_address", "space_topic_id"]})).toEqual([
+			"space_type",
+			"space_address",
+			"space_topic_id",
+		])
 	})
 
 	it("reads an operation's own parts and its first entity's detail", () => {
