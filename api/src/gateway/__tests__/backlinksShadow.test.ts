@@ -6,6 +6,7 @@ import {analyzeBacklinks, BACKLINKS_LIMIT} from "../backlinksShadow"
 import {createEntityShadow} from "../entityShadow"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
 import {createReadBudget} from "../readBudget"
+import {SPACE_ADDRESS_COLUMNS, SPACE_BY_ADDRESS_COLUMNS, SPACE_TOPIC_COLUMNS} from "../spaceServe"
 
 // geogenesis's EntityBacklinksPage and PostGraphile's answer, captured read-only from the testnet gaia API: a
 // claim referred to by a News story and a Data block, both in one Space. The geo-db side is built below in
@@ -247,6 +248,17 @@ describe("entity shadow, backlinks", () => {
 
 	it("ignores the membership references only geo-db holds", async () => {
 		const s = setup({[geoSpace(SPACE)]: fixtureRefs() + ref("9b1f76ff-9711-404c-861e-59dc3fa7d037", MEMBER, 9)})
+		await call(s.shadow as never, FIXTURE.request.variables)
+		expect(results()).toEqual({match: 1})
+	})
+
+	it("ignores the feeder's record columns only geo-db holds (Space topic, address, by-address)", async () => {
+		// Postgres keeps these as spaces.topic_id / spaces.address; geo-db holds them as record rows.
+		const record = "bbb8ada9cb2a4a919fa5e9f03d35bfe7"
+		const extra = [SPACE_TOPIC_COLUMNS.topic, SPACE_ADDRESS_COLUMNS.address, SPACE_BY_ADDRESS_COLUMNS.space]
+			.map((prop, i) => ref(record, prop, 20 + i))
+			.join("")
+		const s = setup({[geoSpace(SPACE)]: fixtureRefs() + extra})
 		await call(s.shadow as never, FIXTURE.request.variables)
 		expect(results()).toEqual({match: 1})
 	})

@@ -16,6 +16,7 @@ import {
 	type KubeApiCall,
 	patchConfigMapRevertWithTransport,
 	READ_SOURCE_CONFIGMAP_KEY,
+	readAutoRevertConfig,
 	renderReadSourceSwitchMetrics,
 } from "../readSourceSwitch"
 import {createSearchResolver} from "../searchServe"
@@ -372,10 +373,35 @@ describe("readSourceSwitch", () => {
 		expect(r4.card.source).toBe("geodb")
 	})
 
+	it("default minSamples is 100: 99 failures cannot trip auto-revert, the 100th can", async () => {
+		expect(readAutoRevertConfig({}).minSamples).toBe(100)
+		expect(readAutoRevertConfig({GEODB_READ_SOURCE_MIN_SAMPLES: "100"}).minSamples).toBe(100)
+		let now = 10_000
+		const warn = vi.fn()
+		writeConfig({fields: {entity: "on"}})
+		const sw = createReadSourceSwitch({
+			path: filePath,
+			defaults: new Map([["entity", "shadow"]]),
+			refreshMs: 1_000,
+			now: () => now,
+			log: {info: vi.fn(), warn},
+			autoRevert: readAutoRevertConfig({}),
+		})
+		await sw.refreshIfDue()
+		for (let i = 0; i < 99; i++) sw.recordOutcome("entity", {kind: "failure", latencyMs: 10})
+		expect(sw.isReverted("entity")).toBe(false)
+		expect(sw.effectiveMode("entity")).toBe("on")
+		expect(warn).not.toHaveBeenCalled()
+		sw.recordOutcome("entity", {kind: "failure", latencyMs: 10})
+		expect(sw.isReverted("entity")).toBe(true)
+		expect(sw.effectiveMode("entity")).toBe("off")
+		expect(metric("gaia_api_gateway_read_source_auto_revert_total", 'field="entity",reason="error_rate"')).toBe(1)
+	})
+
 	it("matches GatewayServeFallbackHigh and GatewayServeLatencyHigh defaults and failure classes (#1682)", () => {
 		expect(DEFAULT_AUTO_REVERT_CONFIG).toEqual({
 			windowMs: 15 * 60_000,
-			minSamples: 20,
+			minSamples: 100,
 			maxErrorRate: 0.1,
 			maxLatencyMs: 250,
 		})
@@ -414,6 +440,7 @@ describe("readSourceSwitch", () => {
 
 		let nextErr: Error | null = null
 		const searchResolver = createSearchResolver("search", {
+			everySpaceServe: true,
 			geoSpaceOf: Object.assign(async () => "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", {
 				all: async () => ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
 			}),
@@ -541,6 +568,7 @@ describe("readSourceSwitch", () => {
 		await sw.refreshIfDue()
 
 		const searchResolver = createSearchResolver("search", {
+			everySpaceServe: true,
 			geoSpaceOf: Object.assign(async () => "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", {
 				all: async () => ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
 			}),
