@@ -82,6 +82,7 @@ import {createFeedRunsShadow, readFeedRunsShadowConfig} from "./src/geodb/feedRu
 import {createGaiaIdMap, idMapQuery} from "./src/geodb/idMap"
 import {readIdMapTwinConfig, withIdMapTwin} from "./src/geodb/idMapTwin"
 import {createKeyedRecordsShadow, readKeyedRecordsShadowConfig} from "./src/geodb/keyedRecordsShadow"
+import {legacyRelationsProbe} from "./src/geodb/legacyRelations"
 import {createMetaShadow, readMetaShadowConfig} from "./src/geodb/metaShadow"
 import {createPrivateReadersShadow, readPrivateReadersShadowConfig} from "./src/geodb/privateReadersShadow"
 import {
@@ -925,6 +926,7 @@ if (sharedGeoDb) {
 		const resolver = createRelationsConnectionResolver({
 			...sharedGeoDb,
 			gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+			hasLegacyRelations: legacyRelationsProbe(db),
 		})
 		if (gatewayServeRelationsConnection) gatewayResolvers.set("relationsConnection", resolver)
 		else runtimeGatewayResolvers.set("relationsConnection", resolver)

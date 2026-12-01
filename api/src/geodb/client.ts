@@ -101,6 +101,21 @@ export type GeoDbCardClient = {
 	 * older serve refuses the argument by name.
 	 */
 	readRelationClaims?(args: {geoSpaceId: string; entityId: string; timeoutMs?: number}): Promise<GeoCardRow[]>
+	/**
+	 * One page of the relations pointing at `targetIds` in one Space (`.args.backlink_page`, geo-db RELATIONS-BY-TO-ENTITY-READ):
+	 * ascending by statement id (the relation id as 16 bytes), strictly past `after`, at most `limit` rows. Each row carries
+	 * its `statement` (the relation's geo-db id), `prop` (the type), `raw` (the target) and `entity` (the referrer). A set
+	 * past the store's answer room is refused (`client_failed`), never cut. Absent on a client that cannot do it; an older
+	 * store refuses the argument by name.
+	 */
+	readBacklinkPage?(args: {
+		geoSpaceId: string
+		targetIds: string[]
+		typeIds?: string[]
+		after?: string
+		limit: number
+		timeoutMs?: number
+	}): Promise<GeoCardRow[]>
 	readCardSpaces?(args: {
 		geoSpaceIds: GeoSpaceScope
 		entityId: string
@@ -399,6 +414,26 @@ export function cardsDocument(entityIds: string[], options: {names?: boolean; pr
 	return `.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .ids = .{ ${ids} }${names}${property} } } } }`
 }
 
+/**
+ * The geoql document for a page of the relations pointing at 1..32 entities (`.args.backlink_page`). Ids are 32 hex
+ * digits, so nothing needs escaping. `limit` is 1..512; the ids are sorted and distinct, as the store requires.
+ */
+export function backlinkPageDocument(request: {
+	targetIds: string[]
+	typeIds?: string[]
+	after?: string
+	limit: number
+}): string {
+	const list = (ids: string[]) =>
+		`.{ ${[...new Set(ids)]
+			.sort()
+			.map((id) => `"${id}"`)
+			.join(", ")} }`
+	const types = request.typeIds?.length ? `, .backlink_properties = ${list(request.typeIds)}` : ""
+	const after = request.after ? `, .backlink_after = "${request.after}"` : ""
+	return `.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .backlink_page = ${request.limit}, .backlink_ids = ${list(request.targetIds)}${types}${after} } } } }`
+}
+
 /** The geoql document for the legacy-id lookup of 1..32 original ids (`.args.by_legacy`). Ids are 32 hex digits, so nothing needs escaping. */
 export function legacyDocument(originalIds: string[]): string {
 	const ids = originalIds.map((id) => `"${id}"`).join(", ")
@@ -596,6 +631,8 @@ type Request = {
 	page?: boolean
 	/** A read of several entities' cards: the answer is every row, each keeping its entity. */
 	cards?: boolean
+	/** A backlink page: batch rows that also keep each row's statement id (the relation id). */
+	statements?: boolean
 	/** A legacy-id read: rows like a batch of cards, but a statement cell may be none whatever the Space scope. */
 	legacy?: boolean
 	/** The read asked `.args.claims = true`: two claim columns follow the row's four. */
@@ -847,6 +884,7 @@ export function createPipeGeoDbClient(
 													? rowsFromGeoDbOutput(payload, null, {
 															names: request.names,
 															spaces: request.spaces && !request.legacy,
+															statementCells: request.statements,
 														})
 													: request.backlinks
 														? backlinkRowsFromGeoDbOutput(payload, request.entityId, {
@@ -945,6 +983,7 @@ export function createPipeGeoDbClient(
 		versionOfEdit = false,
 		claims = false,
 		groups = false,
+		statements = false,
 	): Promise<GeoCardRow[]> {
 		if (now() < backoffUntil) {
 			return Promise.reject(new GeoDbError("client_failed", BACKING_OFF_MESSAGE)).catch(noted)
@@ -967,6 +1006,7 @@ export function createPipeGeoDbClient(
 				...(versionOfEdit ? {versionOfEdit} : {}),
 				...(claims ? {claims} : {}),
 				...(groups ? {groups} : {}),
+				...(statements ? {statements} : {}),
 				...(timeoutMs ? {timeoutMs} : {}),
 				resolve,
 				reject,
@@ -1145,6 +1185,36 @@ export function createPipeGeoDbClient(
 				false,
 				false,
 				timeoutMs,
+				false,
+				false,
+				false,
+				false,
+				false,
+				false,
+				false,
+				true,
+			)
+		},
+		readBacklinkPage({geoSpaceId, targetIds, typeIds, after, limit, timeoutMs}) {
+			const bad = (message: string) => Promise.reject(new GeoDbError("bad_request", message))
+			if (!HEX32.test(geoSpaceId)) return bad("the Space must be 32 hex digits")
+			if (targetIds.length === 0 || targetIds.length > MAX_CARD_IDS || !targetIds.every((id) => HEX32.test(id)))
+				return bad("1 to 32 target ids of 32 hex digits")
+			if (typeIds && (typeIds.length > MAX_CARD_IDS || !typeIds.every((id) => HEX32.test(id))))
+				return bad("at most 32 type ids of 32 hex digits")
+			if (after !== undefined && !HEX32.test(after)) return bad("the cursor must be 32 hex digits")
+			if (!Number.isInteger(limit) || limit < 1 || limit > 512) return bad("limit must be 1 to 512")
+			return submit(
+				`${geoSpaceId}\t${backlinkPageDocument({targetIds, typeIds, after, limit})}\n`,
+				NO_ENTITY,
+				false,
+				false,
+				false,
+				false,
+				true,
+				timeoutMs,
+				false,
+				false,
 				false,
 				false,
 				false,
