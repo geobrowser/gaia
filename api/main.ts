@@ -27,6 +27,7 @@ import {createEntityResolver} from "./src/gateway/entityServe"
 import {createEntityShadow, createHoldersGate, ENTITY_FIELD} from "./src/gateway/entityShadow"
 import type {FieldResolver} from "./src/gateway/gateway"
 import {createGateway, createShadowTracker, fieldModeOf, type GatewayDeps} from "./src/gateway/gateway"
+import {createMetasResolver} from "./src/gateway/metasServe"
 import {createMetasShadow, METAS_FIELD} from "./src/gateway/metasShadow"
 import {createPointReadShadows, POINT_READ_FIELDS, RELATION_FIELD} from "./src/gateway/pointReadShadows"
 import {createGatewayProbe, readGatewayProbeConfig} from "./src/gateway/probe"
@@ -367,6 +368,8 @@ const gatewayServeSearchFields = SEARCH_FIELDS.filter(
 // `space=on` / `spaces=on` serve the Space's id and type from its system entity's card (gateway/spaceServe.ts), else PostGraphile.
 const gatewayServeSpace = gatewayConfig.mode === "on" && fieldModeOf(gatewayConfig, SPACE_ROOT) === "on"
 const gatewayServeSpaces = gatewayConfig.mode === "on" && fieldModeOf(gatewayConfig, SPACES_ROOT) === "on"
+// `metas=on` serves the indexer cursors from geo-db's derived collection 10 (gateway/metasServe.ts), else PostGraphile.
+const gatewayServeMetas = gatewayConfig.mode === "on" && fieldModeOf(gatewayConfig, METAS_FIELD) === "on"
 // The ranked reads that GEODB_RANKED_READS_SERVE lists are served at the gateway only when their field is also "on" in
 // GRAPHQL_GATEWAY_FIELDS: two opt-ins, both off by default (gateway/rankedReadsServe.ts). The listing itself is read below, where
 // the serve layer is built, so the env is read here once for the two names.
@@ -980,6 +983,11 @@ if (sharedGeoDb) {
 			if (gatewayServeSpaces) gatewayResolvers.set(SPACES_ROOT, spacesResolver)
 			else runtimeGatewayResolvers.set(SPACES_ROOT, spacesResolver)
 		}
+	}
+	if (gatewayServeMetas || wireForRuntime) {
+		const metasResolver = createMetasResolver({reader: createDerivedReader(geoDbCardConfig)})
+		if (gatewayServeMetas) gatewayResolvers.set(METAS_FIELD, metasResolver)
+		else runtimeGatewayResolvers.set(METAS_FIELD, metasResolver)
 	}
 	if (gatewayServeBestOrder) {
 		gatewayResolvers.set(
