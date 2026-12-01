@@ -3,9 +3,9 @@
  * `/health/metrics` serves. The counterpart of the card route's gaia_api_geodb_card_served_total /
  * _fallback_total, per root field.
  *
- * Empty until a field is served (`activateServeMetrics`), so a deploy with every field off or in shadow
- * exports nothing. Once a field is active, each of its series is registered at zero so `increase()` sees the
- * first event after a deploy.
+ * Empty while the gateway is off. With it on, createGateway activates every field that has a serve resolver
+ * (`activateServeMetrics`), so each field's series exist at zero from startup, whatever its mode, and `increase()`
+ * sees the first event after a deploy.
  */
 
 export const SERVE_SOURCES = ["geodb", "postgres"] as const
