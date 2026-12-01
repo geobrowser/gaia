@@ -165,6 +165,9 @@ export const MISMATCH_PARTS = [
 	"space_type",
 	"space_address",
 	"space_topic_id",
+	"space_members",
+	"space_editors",
+	"space_voting",
 	"other",
 ] as const
 

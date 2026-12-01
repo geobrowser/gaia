@@ -109,7 +109,7 @@ export const SPACE_VOTING_COLUMNS = {
 } as const
 
 /** `spaceVotingSetting` fields served, by the record column each reads; `spaceId` is the Space itself. */
-const VOTING_FIELDS = {
+export const VOTING_FIELDS = {
 	partialPercentageSupportThreshold: "partial",
 	universalPercentageSupportThreshold: "universal",
 	flatSupportThreshold: "flat",
@@ -118,7 +118,7 @@ const VOTING_FIELDS = {
 	executionGracePeriod: "grace",
 	disableFastPathAccessForNewMembers: "disableFastPath",
 } as const
-type VotingColumn = (typeof VOTING_FIELDS)[keyof typeof VOTING_FIELDS]
+export type VotingColumn = (typeof VOTING_FIELDS)[keyof typeof VOTING_FIELDS]
 
 export type SpaceServeDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	/** The geo-db id of the feeder's `governance` system Space, where the address and topic records live. */
@@ -133,7 +133,7 @@ export type SpaceServeDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	allGeoSpaces?: () => Promise<string[]>
 }
 
-type Role = "member" | "editor"
+export type Role = "member" | "editor"
 type PlanField =
 	| {key: string; name: "id" | "type" | "__typename" | "address" | "topicId"}
 	/** `members` / `editors`: the connection, of which only `totalCount` is served. */
@@ -387,8 +387,8 @@ async function spaceOfAddress(
  * record (kg-indexer folds `VOTING_SETTINGS_UPDATED` of DAO Spaces only); `undefined` to decline, which includes a DAO
  * with no record (the feeder may not have reached it).
  */
-async function votingOf(
-	deps: SpaceServeDeps,
+export async function votingOf(
+	deps: Pick<SpaceServeDeps, "geoDb">,
 	governance: string,
 	space: string,
 	type: "PERSONAL" | "DAO",
@@ -423,7 +423,10 @@ async function votingOf(
  * card, where the feeder's membership dual write holds one active reference per role. A Space with neither is a Space the
  * feeder has not reached (every Space has an editor): `empty`. A reference the reverse id map does not know: `legacy_id`.
  */
-async function rolesOf(deps: SpaceServeDeps, rows: readonly GeoCardRow[]): Promise<Record<Role, string[]> | string> {
+export async function rolesOf(
+	deps: Pick<SpaceServeDeps, "gaiaIdsOf">,
+	rows: readonly GeoCardRow[],
+): Promise<Record<Role, string[]> | string> {
 	const refs: Record<Role, string[]> = {
 		member: [...new Set(rows.filter((r) => r.prop === SPACE_MEMBERSHIP_PROPERTIES[0]).map((r) => r.raw))],
 		editor: [...new Set(rows.filter((r) => r.prop === SPACE_MEMBERSHIP_PROPERTIES[1]).map((r) => r.raw))],
