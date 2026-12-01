@@ -7,7 +7,8 @@
  * to the statement `statementOfRow` (entityServe.ts, the serve's own rendering) says it stands for:
  * - `text` must be a text column of that property holding that text, `boolean` a boolean column, `reference` a relation of
  *   that type to that target; one that is not is a mismatch (`datatype`);
- * - integer, decimal, instant, date, point and the types a card does not carry as values decline in the serve, so here they
+ * - `integer` must be an integer column of that property holding that digit string;
+ * - decimal, instant, date, point and the types a card does not carry as values decline in the serve, so here they
  *   are `datatype_unrendered` (uncompared, with the datatype known);
  * - a store that refuses the argument, or a row with no datatype cell, is `datatype_unknown` (uncompared); the first read's
  *   comparison stands either way.
@@ -94,6 +95,15 @@ export async function checkDatatypes(
 			)
 			// An empty text is no text to a reader, as in the card comparison.
 			if (!hit && wanted === "") continue
+		} else if ("integer" in statement.columns) {
+			const wanted = statement.columns.integer
+			hit = textRows.find(
+				(x) =>
+					!x.used &&
+					conformingId("entity", x.v.property_id) === row.prop &&
+					x.v.integer !== null &&
+					String(x.v.integer) === wanted,
+			)
 		} else {
 			const wanted = statement.columns.boolean
 			hit = textRows.find(
