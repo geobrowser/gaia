@@ -44,6 +44,8 @@ import {
 	holderSpacesFromGeoDbOutput,
 	pageRowsFromGeoDbOutput,
 	relationGroupsFromGeoDbOutput,
+	relationIdsFromGeoDbOutput,
+	relationRowsFromGeoDbOutput,
 	rowsFromGeoDbOutput,
 	timeOnlySpaces,
 	typeCountFromGeoDbOutput,
@@ -55,6 +57,12 @@ import {BACKING_OFF_MESSAGE, noteReadFailure} from "./failReason"
 import {observeReadStage, type ReadShape, recordWorkerEnd, recordWorkerStart, type WorkerEndReason} from "./metrics"
 
 const HEX32 = /^[0-9a-f]{32}$/
+
+/** Rows one `relation_page` asks for (geo-db's bound is 512; a page ends at an entity's last statement). */
+const RELATION_PAGE_ROWS = 512
+
+/** Pages one `readRelationsOfType` follows; a set of more than 512 relations is cut at `limit` long before this. */
+const MAX_RELATION_PAGES = 8
 
 /** Most entities one `.args.ids` card read names (geo-db's bound). */
 export const MAX_CARD_IDS = 32
@@ -424,6 +432,21 @@ export function legacyDocument(originalIds: string[]): string {
 	return `.{ .version = 1, .select = .{ .l = .{ .field = "entity", .args = .{ .by_legacy = .{ ${ids} } } } } }`
 }
 
+/**
+ * The geoql document for one page of the reference statements of one relation property in the scope's one Space
+ * (`.args.relation_page` with `.args.relation_type`, geo-db RELATION-TYPE-PAGE), after the entity `after` names. Ids are 32 hex digits.
+ */
+export function relationsOfTypeDocument(typeId: string, after?: string): string {
+	const cursor = after ? `, .relation_after = "${after}"` : ""
+	return `.{ .version = 1, .select = .{ .r = .{ .field = "entity", .args = .{ .relation_page = ${RELATION_PAGE_ROWS}, .relation_type = "${typeId}"${cursor} } } } }`
+}
+
+/** The geoql document for the relation ids of 1..32 relation statement ids (`.args.legacy_of`). Ids are 32 hex digits. */
+export function legacyOfDocument(statementIds: string[]): string {
+	const ids = statementIds.map((id) => `"${id}"`).join(", ")
+	return `.{ .version = 1, .select = .{ .l = .{ .field = "entity", .args = .{ .legacy_of = .{ ${ids} } } } } }`
+}
+
 /** The geoql document for one relation by its id (`.args.statement`): its from-entity, or an empty page when closed. */
 export function relationDocument(relationId: string): string {
 	return `.{ .version = 1, .select = .{ .r = .{ .field = "entity", .args = .{ .statement = "${relationId}" } } } }`
@@ -623,6 +646,10 @@ type Request = {
 	ids?: boolean
 	/** A grouped relations read: the answer is one row a target, the target and its count. */
 	groups?: boolean
+	/** A `relation_page` read: the answer is one `{statement, from, to}` a reference statement. */
+	relationRows?: boolean
+	/** A `legacy_of` read over relation statement ids: the answer is a statement id -> relation id map. */
+	relationIds?: boolean
 	/** A type count: the answer is rows of three integers (`members`, `scanned`, `complete`), a page each. */
 	count?: boolean
 	/** A holders read: the answer is the Spaces holding `entityId`, each as a row whose `raw` is the Space. */
@@ -851,32 +878,42 @@ export function createPipeGeoDbClient(
 							? (entityVersionRowsFromGeoDbOutput(payload) as unknown as GeoCardRow[])
 							: request.groups
 								? (relationGroupsFromGeoDbOutput(payload) as unknown as GeoCardRow[])
-								: request.count
-									? ([typeCountFromGeoDbOutput(payload)] as unknown as GeoCardRow[])
-									: request.ids
-										? (typeScanIdsFromGeoDbOutput(payload) as unknown as GeoCardRow[])
-										: request.page
-											? (pageRowsFromGeoDbOutput(payload) as unknown as GeoCardRow[])
-											: request.holders
-												? holderSpacesFromGeoDbOutput(payload, request.entityId).map((raw) => ({
-														prop: "",
-														raw,
-													}))
-												: request.cards
-													? rowsFromGeoDbOutput(payload, null, {
-															names: request.names,
-															spaces: request.spaces && !request.legacy,
-														})
-													: request.backlinks
-														? backlinkRowsFromGeoDbOutput(payload, request.entityId, {
-																spaces: request.spaces,
-															})
-														: rowsFromGeoDbOutput(payload, request.entityId, {
-																names: request.names,
-																spaces: request.spaces,
-																claims: request.claims,
-																claimCells: request.claims,
-															})
+								: request.relationRows
+									? (relationRowsFromGeoDbOutput(payload) as unknown as GeoCardRow[])
+									: request.relationIds
+										? ([relationIdsFromGeoDbOutput(payload)] as unknown as GeoCardRow[])
+										: request.count
+											? ([typeCountFromGeoDbOutput(payload)] as unknown as GeoCardRow[])
+											: request.ids
+												? (typeScanIdsFromGeoDbOutput(payload) as unknown as GeoCardRow[])
+												: request.page
+													? (pageRowsFromGeoDbOutput(payload) as unknown as GeoCardRow[])
+													: request.holders
+														? holderSpacesFromGeoDbOutput(payload, request.entityId).map(
+																(raw) => ({
+																	prop: "",
+																	raw,
+																}),
+															)
+														: request.cards
+															? rowsFromGeoDbOutput(payload, null, {
+																	names: request.names,
+																	spaces: request.spaces && !request.legacy,
+																})
+															: request.backlinks
+																? backlinkRowsFromGeoDbOutput(
+																		payload,
+																		request.entityId,
+																		{
+																			spaces: request.spaces,
+																		},
+																	)
+																: rowsFromGeoDbOutput(payload, request.entityId, {
+																		names: request.names,
+																		spaces: request.spaces,
+																		claims: request.claims,
+																		claimCells: request.claims,
+																	})
 			} catch (error) {
 				outcome = new GeoDbError("client_failed", String(error))
 			}
@@ -964,6 +1001,8 @@ export function createPipeGeoDbClient(
 		versionOfEdit = false,
 		claims = false,
 		groups = false,
+		relationRows = false,
+		relationIds = false,
 	): Promise<GeoCardRow[]> {
 		if (now() < backoffUntil) {
 			return Promise.reject(new GeoDbError("client_failed", BACKING_OFF_MESSAGE)).catch(noted)
@@ -986,6 +1025,8 @@ export function createPipeGeoDbClient(
 				...(versionOfEdit ? {versionOfEdit} : {}),
 				...(claims ? {claims} : {}),
 				...(groups ? {groups} : {}),
+				...(relationRows ? {relationRows} : {}),
+				...(relationIds ? {relationIds} : {}),
 				...(timeoutMs ? {timeoutMs} : {}),
 				resolve,
 				reject,
@@ -1441,6 +1482,74 @@ export function createPipeGeoDbClient(
 			// Sorted, as the engine takes the list; `*` reads every Space, so each row's statement cell carries its Space.
 			const line = `*\t${legacyDocument([...originalIds].sort())}\n`
 			return submit(line, NO_ENTITY, false, true, false, false, true, timeoutMs, false, true)
+		},
+		async readRelationsOfType({geoSpaceId, typeId, limit, timeoutMs}) {
+			if (!HEX32.test(geoSpaceId) || !HEX32.test(typeId))
+				throw new GeoDbError("bad_request", "a space and a relation type of 32 hex digits")
+			if (!Number.isInteger(limit) || limit < 1) throw new GeoDbError("bad_request", "a limit of at least 1")
+			const rows: {statement: string; from: string; to: string}[] = []
+			let after: string | undefined
+			// A page ends at an entity's last statement and the cursor is its entity; an empty page is the end.
+			for (let page = 0; page < MAX_RELATION_PAGES && rows.length < limit; page++) {
+				const got = (await submit(
+					`${geoSpaceId}\t${relationsOfTypeDocument(typeId, after)}\n`,
+					NO_ENTITY,
+					false,
+					false,
+					false,
+					false,
+					false,
+					timeoutMs,
+					false,
+					false,
+					false,
+					false,
+					false,
+					false,
+					false,
+					false,
+					false,
+					true,
+				)) as unknown as {statement: string; from: string; to: string}[]
+				if (got.length === 0) return rows.slice(0, limit)
+				rows.push(...got)
+				after = got[got.length - 1]?.from
+			}
+			// Cut at `limit`, or out of pages: `limit` rows mean there may be more, as the contract says.
+			return rows.slice(0, limit)
+		},
+		async readRelationIds({statementIds, timeoutMs}) {
+			const distinct = [...new Set(statementIds)]
+			if (!distinct.every((id) => HEX32.test(id)))
+				throw new GeoDbError("bad_request", "statement ids of 32 hex digits")
+			const placed = new Map<string, string>()
+			for (let at = 0; at < distinct.length; at += MAX_CARD_IDS) {
+				const chunk = distinct.slice(at, at + MAX_CARD_IDS).sort()
+				// `*` reads every Space: a relation's map claim is in the Space that holds the relation.
+				const got = (await submit(
+					`*\t${legacyOfDocument(chunk)}\n`,
+					NO_ENTITY,
+					false,
+					false,
+					false,
+					false,
+					false,
+					timeoutMs,
+					false,
+					false,
+					false,
+					false,
+					false,
+					false,
+					false,
+					false,
+					false,
+					false,
+					true,
+				)) as unknown as Map<string, string>[]
+				for (const [statement, real] of got[0] ?? []) placed.set(statement, real)
+			}
+			return placed
 		},
 		readRelationEntity({relationId, timeoutMs}) {
 			if (!HEX32.test(relationId))

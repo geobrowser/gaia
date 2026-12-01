@@ -1121,6 +1121,111 @@ lines((line) => {
 	})
 })
 
+describe("readRelationsOfType", () => {
+	const TYPE = "7e000000000040008000000000000001"
+	const FROM_A = "a1000000000040008000000000000001"
+	const FROM_B = "a2000000000040008000000000000001"
+	const TO = "b1000000000040008000000000000001"
+	const S1 = "51000000000040008000000000000001"
+	const S2 = "52000000000040008000000000000001"
+	const S3 = "53000000000040008000000000000001"
+
+	it("pages one Space's relation_page by the last row's from-entity until an empty page", async () => {
+		const {client} = fakePipe(`
+process.stdout.write("ready\\n")
+lines((line) => {
+	const [scope, doc] = line.split("\\t")
+	const bad = scope !== "${SPACE}" || !doc.includes('.relation_page = 512, .relation_type = "${TYPE}"')
+	if (bad) return frame("-", "bad line " + line)
+	if (!doc.includes(".relation_after"))
+		return frame("+", "${TYPE}\\t${TO}\\t${SPACE}:${S1}\\t${FROM_A}\\t1\\n${TYPE}\\t${TO}\\t${SPACE}:${S2}\\t${FROM_A}\\t1\\n")
+	if (doc.includes('.relation_after = "${FROM_A}"'))
+		return frame("+", "${TYPE}\\t${TO}\\t${SPACE}:${S3}\\t${FROM_B}\\t1\\n")
+	frame("+", "")
+})
+`)
+		const rows = await client.readRelationsOfType?.({geoSpaceId: SPACE, typeId: TYPE, limit: 100})
+		expect(rows).toEqual([
+			{statement: S1, from: FROM_A, to: TO},
+			{statement: S2, from: FROM_A, to: TO},
+			{statement: S3, from: FROM_B, to: TO},
+		])
+		client.close()
+	})
+
+	it("cuts at limit, and refuses a malformed row or request", async () => {
+		const {client} = fakePipe(`
+process.stdout.write("ready\\n")
+lines((line) => frame("+", "${TYPE}\\t${TO}\\t${SPACE}:${S1}\\t${FROM_A}\\t1\\n${TYPE}\\t${TO}\\t${SPACE}:${S2}\\t${FROM_A}\\t1\\n"))
+`)
+		const rows = await client.readRelationsOfType?.({geoSpaceId: SPACE, typeId: TYPE, limit: 1})
+		expect(rows).toEqual([{statement: S1, from: FROM_A, to: TO}])
+		await expect(client.readRelationsOfType?.({geoSpaceId: SPACE, typeId: 'x" }', limit: 1})).rejects.toMatchObject(
+			{
+				reason: "bad_request",
+			},
+		)
+		await expect(client.readRelationsOfType?.({geoSpaceId: SPACE, typeId: TYPE, limit: 0})).rejects.toMatchObject({
+			reason: "bad_request",
+		})
+		client.close()
+	})
+
+	it("rejects a row that is not a statement, never skips it", async () => {
+		const {client} = fakePipe(`
+process.stdout.write("ready\\n")
+lines(() => frame("+", "${TYPE}\\tnot-an-id\\t${SPACE}:${S1}\\t${FROM_A}\\t1\\n"))
+`)
+		await expect(client.readRelationsOfType?.({geoSpaceId: SPACE, typeId: TYPE, limit: 5})).rejects.toBeDefined()
+		client.close()
+	})
+})
+
+describe("readRelationIds", () => {
+	const ORIGINAL = "990a4147a92855e88e630e542faf1c72"
+	const MAPPED = "51000000000040008000000000000001"
+	const NATIVE = "52000000000040008000000000000002"
+
+	it("maps a mapped statement to its original and a native one to itself, in chunks of 32", async () => {
+		const {client} = fakePipe(`
+process.stdout.write("ready\\n")
+lines((line) => {
+	const [scope, doc] = line.split("\\t")
+	if (scope !== "*" || !doc.includes(".legacy_of = .{")) return frame("-", "bad line " + line)
+	const rows = []
+	if (doc.includes('"${MAPPED}"')) rows.push("-\\t${ORIGINAL}\\t-\\tstatement:${MAPPED}\\t1")
+	if (doc.includes('"${NATIVE}"')) rows.push("-\\t${NATIVE}\\t-\\t${NATIVE}\\t1")
+	frame("+", rows.join("\\n") + "\\n")
+})
+`)
+		const got = await client.readRelationIds?.({statementIds: [NATIVE, MAPPED, MAPPED]})
+		expect(got).toEqual(
+			new Map([
+				[MAPPED, ORIGINAL],
+				[NATIVE, NATIVE],
+			]),
+		)
+		client.close()
+	})
+
+	it("gives an id with no row no entry, and an id the Spaces map differently no entry", async () => {
+		const {client} = fakePipe(`
+process.stdout.write("ready\\n")
+lines(() => frame("+", "-\\t${ORIGINAL}\\t-\\tstatement:${MAPPED}\\t1\\n-\\t${NATIVE}\\t-\\tstatement:${MAPPED}\\t1\\n"))
+`)
+		const got = await client.readRelationIds?.({statementIds: [MAPPED, NATIVE]})
+		expect(got).toEqual(new Map())
+		client.close()
+	})
+
+	it("refuses a malformed id before it reaches the worker", async () => {
+		const {client, starts} = fakePipe(`process.stdout.write("ready\\n")`)
+		await expect(client.readRelationIds?.({statementIds: ['x" }']})).rejects.toMatchObject({reason: "bad_request"})
+		expect(starts()).toBe(0)
+		client.close()
+	})
+})
+
 describe("createSpaceMap", () => {
 	it("is empty without a path", async () => {
 		expect(await createSpaceMap("")(SPACE)).toBeNull()
