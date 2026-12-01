@@ -46,7 +46,11 @@ import {
 	readAutoRevertConfig,
 } from "./src/gateway/readSourceSwitch"
 import {createRelationResolver} from "./src/gateway/relationServe"
-import {createRelationsConnectionResolver, createRelationsResolver} from "./src/gateway/relationsServe"
+import {
+	createRelationsConnectionResolver,
+	createRelationsResolver,
+	readRelationsConnectionEdgesEnabled,
+} from "./src/gateway/relationsServe"
 import {createSearchResolver} from "./src/gateway/searchServe"
 import {createSearchShadows, SEARCH_FIELDS} from "./src/gateway/searchShadow"
 import {createSpaceResolver, SPACE_ROOT, SPACES_ROOT} from "./src/gateway/spaceServe"
@@ -927,6 +931,8 @@ if (sharedGeoDb) {
 			...sharedGeoDb,
 			gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
 			hasLegacyRelations: legacyRelationsProbe(db),
+			// GEODB_RELATIONS_CONNECTION_EDGES_SERVE (off by default): the backlink page asked as `edges { cursor node }`.
+			edgesServe: readRelationsConnectionEdgesEnabled(process.env),
 		})
 		if (gatewayServeRelationsConnection) gatewayResolvers.set("relationsConnection", resolver)
 		else runtimeGatewayResolvers.set("relationsConnection", resolver)
