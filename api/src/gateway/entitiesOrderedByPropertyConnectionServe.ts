@@ -9,6 +9,7 @@ import {
 import {argsOf, fieldsOf, isPlainField, parseOperation, responseKeyOf, Unsupported} from "./entityShadow"
 import type {FieldResolver, ResolveResult} from "./gateway"
 import {ORDERED_CONNECTION_ROOT} from "./lightShadow"
+import {type NodePlan, type NodeValuesDeps, planNode, readNodeValues, renderNode} from "./nodeValuesServe"
 
 /**
  * The geo-db resolver for the `entitiesOrderedByPropertyConnection` root field (GRAPHQL_GATEWAY_FIELDS
@@ -30,8 +31,8 @@ import {ORDERED_CONNECTION_ROOT} from "./lightShadow"
  * together decline `args`); `totalCount` is the count of the whole function result, ignoring first/after/offset;
  * `hasPreviousPage` is `start > 0`; `hasNextPage` is `total > start + first`; `startCursor`/`endCursor` are null on an
  * empty page. `last`, `before`, `filter`, the vote and id narrowing, a `first` or `offset` past PostGraphile's cap
- * (1000, which it rejects), a card selection on `nodes` (name, valuesList, ...), and the edge's `__typename`
- * decline, so PostGraphile answers them.
+ * (1000, which it rejects), `name` or `relationsList` on a node, and the edge's `__typename`
+ * decline, so PostGraphile answers them. A node's filtered `valuesList` is served by nodeValuesServe.ts (GEODB_NODE_VALUES_SERVE=on).
  *
  * Exactness: whole set only (see readOrderedSet). A selection that needs the set's size (`totalCount`, `hasNextPage`)
  * reads up to MAX_PAGE and declines `truncated` at that many; one that needs only the page reads `offset + first`.
@@ -44,8 +45,8 @@ type Plan = OrderedPlan & {
 	/** The cursor that `after` named, as the offset it starts at; null when none. */
 	after: number | null
 	root: Leaf[]
-	connectionNodes: {key: string; fields: Leaf[]}[]
-	edges: {key: string; fields: Leaf[]; node: {key: string; fields: Leaf[]}[]}[]
+	connectionNodes: {key: string; node: NodePlan}[]
+	edges: {key: string; fields: Leaf[]; node: {key: string; node: NodePlan}[]}[]
 	pageInfo: {key: string; fields: Leaf[]}[]
 	needsWholeSet: boolean
 }
@@ -94,7 +95,6 @@ function leaves(
 	return out
 }
 
-const NODE_LEAVES = ["id", "__typename"] as const
 const PAGE_INFO_LEAVES = ["hasNextPage", "hasPreviousPage", "startCursor", "endCursor", "__typename"] as const
 
 /** Plans the one supported connection shape, or throws `Unsupported` with the reason. */
@@ -140,7 +140,7 @@ export function planEntitiesOrderedByPropertyConnectionServe(
 		}
 		if (field.arguments?.length || field.directives?.length) throw new Unsupported("selection")
 		if (name === "nodes") {
-			plan.connectionNodes.push({key, fields: leaves(field.selectionSet, parsed.fragments, NODE_LEAVES)})
+			plan.connectionNodes.push({key, node: planNode(field.selectionSet, parsed.fragments, parsed.variables)})
 		} else if (name === "pageInfo") {
 			const fields = leaves(field.selectionSet, parsed.fragments, PAGE_INFO_LEAVES)
 			if (fields.some((f) => f.name === "hasNextPage")) plan.needsWholeSet = true
@@ -148,7 +148,7 @@ export function planEntitiesOrderedByPropertyConnectionServe(
 		} else if (name === "edges") {
 			if (!field.selectionSet) throw new Unsupported("selection")
 			const fields: Leaf[] = []
-			const node: {key: string; fields: Leaf[]}[] = []
+			const node: {key: string; node: NodePlan}[] = []
 			for (const inner of fieldsOf(field.selectionSet, parsed.fragments)) {
 				const innerName = inner.name.value
 				if (innerName === "cursor") {
@@ -158,7 +158,7 @@ export function planEntitiesOrderedByPropertyConnectionServe(
 					if (inner.arguments?.length || inner.directives?.length) throw new Unsupported("selection")
 					node.push({
 						key: responseKeyOf(inner),
-						fields: leaves(inner.selectionSet, parsed.fragments, NODE_LEAVES),
+						node: planNode(inner.selectionSet, parsed.fragments, parsed.variables),
 					})
 				} else {
 					// Including the edge's own `__typename`, whose type name this resolver does not assert.
@@ -177,7 +177,7 @@ export function planEntitiesOrderedByPropertyConnectionServe(
 }
 
 export function createEntitiesOrderedByPropertyConnectionResolver(
-	deps: EntitiesOrderedByPropertyServeDeps,
+	deps: EntitiesOrderedByPropertyServeDeps & Pick<NodeValuesDeps, "nodeValues">,
 ): FieldResolver {
 	return async ({params, document, signal}) => {
 		let plan: Plan
@@ -192,16 +192,23 @@ export function createEntitiesOrderedByPropertyConnectionResolver(
 		if (!read.ok) return read
 		const total = read.scored.length
 		const page = read.scored.slice(start, start + plan.first)
-		const nodeOf = (fields: Leaf[], gaiaId: string) =>
-			Object.fromEntries(fields.map((f) => [f.key, f.name === "id" ? gaiaId : "Entity"]))
+		const nodePlans = [...plan.connectionNodes, ...plan.edges.flatMap((e) => e.node)].map((n) => n.node)
+		const values = await readNodeValues(
+			deps,
+			nodePlans.flatMap((n) => n.values),
+			page.map((p) => p.gaiaId),
+			signal,
+		)
+		if (!values.ok) return values
+		const nodeOf = (node: NodePlan, gaiaId: string) => renderNode(node, gaiaId, values.rendered)
 		const connection: Record<string, unknown> = {}
 		for (const f of plan.root) connection[f.key] = f.name === "totalCount" ? total : "EntitiesConnection"
-		for (const n of plan.connectionNodes) connection[n.key] = page.map((p) => nodeOf(n.fields, p.gaiaId))
+		for (const n of plan.connectionNodes) connection[n.key] = page.map((p) => nodeOf(n.node, p.gaiaId))
 		for (const e of plan.edges)
 			connection[e.key] = page.map((p, i) => {
 				const edge: Record<string, unknown> = {}
 				for (const f of e.fields) edge[f.key] = cursorOf(start + i + 1)
-				for (const n of e.node) edge[n.key] = nodeOf(n.fields, p.gaiaId)
+				for (const n of e.node) edge[n.key] = nodeOf(n.node, p.gaiaId)
 				return edge
 			})
 		for (const info of plan.pageInfo) {

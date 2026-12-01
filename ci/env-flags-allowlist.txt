@@ -89,3 +89,4 @@ GEODB_VERSIONS_SHADOW_MAX_PER_MINUTE  tuning knob (interval, sample, cap, timeou
 REPLAY_PAIR_SOURCE  selector with a safe default (postgres), set only on the replay pod by hand
 SEARCH_INDEXER_GEODB_SERVE  serve flags default off by design (unset = Postgres/current source)
 GEODB_SEARCH_SERVE_EVERY_SPACE default off: unscoped search declines to Postgres until every-Space lexical latency is under the serve timeout
+GEODB_NODE_VALUES_SERVE  serve flags default off by design (unset = Postgres/current source)

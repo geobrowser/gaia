@@ -6,6 +6,7 @@ import type {EntitiesServeDeps} from "./entitiesServe"
 import {argsOf, fieldsOf, isPlainField, parseOperation, responseKeyOf, Unsupported, uuidArg} from "./entityShadow"
 import type {FieldResolver, ResolveResult} from "./gateway"
 import {analyzeCountOnly} from "./lightShadow"
+import {type NodePlan, type NodeValuesDeps, planNode, readNodeValues, renderNode} from "./nodeValuesServe"
 import {typeScanAsk, typeScanWindow} from "./typeScanShadow"
 
 /**
@@ -28,7 +29,7 @@ type Plan = {
 	key: string
 	/** Response keys on the EntitiesConnection wrapper: `"nodes"` stands for the node list. */
 	connectionFields: {key: string; name: "nodes" | "__typename"}[]
-	nodeFields: {key: string; name: "id" | "__typename"}[]
+	node: NodePlan
 	spaceIds: string[]
 	typeIds: string[]
 	first: number
@@ -85,7 +86,7 @@ export function planEntitiesConnectionServe(
 	if (!root.selectionSet) throw new Unsupported("selection")
 
 	const connectionFields: Plan["connectionFields"] = []
-	let nodeFields: Plan["nodeFields"] | null = null
+	let nodeFields: NodePlan | null = null
 	for (const field of fieldsOf(root.selectionSet, parsed.fragments)) {
 		const name = field.name.value
 		if (name === "__typename") {
@@ -97,27 +98,20 @@ export function planEntitiesConnectionServe(
 			throw new Unsupported("selection")
 		}
 		if (nodeFields !== null) throw new Unsupported("selection")
-		const selected: Plan["nodeFields"] = []
-		for (const leaf of fieldsOf(field.selectionSet, parsed.fragments)) {
-			const leafName = leaf.name.value
-			if ((leafName !== "id" && leafName !== "__typename") || !isPlainField(leaf))
-				throw new Unsupported("selection")
-			selected.push({key: responseKeyOf(leaf), name: leafName})
-		}
-		if (selected.length === 0) throw new Unsupported("selection")
-		nodeFields = selected
+		nodeFields = planNode(field.selectionSet, parsed.fragments, parsed.variables)
 		connectionFields.push({key: responseKeyOf(field), name: "nodes"})
 	}
 	if (!nodeFields) throw new Unsupported("selection")
-	return {key: responseKeyOf(root), connectionFields, nodeFields, spaceIds, typeIds, first, offset}
+	return {key: responseKeyOf(root), connectionFields, node: nodeFields, spaceIds, typeIds, first, offset}
 }
 
-export type EntitiesConnectionServeDeps = EntitiesServeDeps & {
-	/** The `totalCount`-only form is served from geo-db's count read (GEODB_COUNT_ONLY_SHADOW=on, the same store feature). */
-	countOnly?: boolean
-	/** Every geo-db Space, for a count with no Space argument (GEODB_EVERY_SPACE_READS). Absent: such a count declines. */
-	allGeoSpaces?: () => Promise<string[]>
-}
+export type EntitiesConnectionServeDeps = EntitiesServeDeps &
+	Pick<NodeValuesDeps, "nodeValues"> & {
+		/** The `totalCount`-only form is served from geo-db's count read (GEODB_COUNT_ONLY_SHADOW=on, the same store feature). */
+		countOnly?: boolean
+		/** Every geo-db Space, for a count with no Space argument (GEODB_EVERY_SPACE_READS). Absent: such a count declines. */
+		allGeoSpaces?: () => Promise<string[]>
+	}
 
 /**
  * The `totalCount`-only operation (the topic page's counters: `filter: {and: [{typeIds: {overlaps: [T]}}, {relations: {some: ..}}]}`
@@ -235,9 +229,9 @@ export function createEntitiesConnectionResolver(deps: EntitiesConnectionServeDe
 		}
 		ids.sort()
 		const page = typeScanWindow(ids, plan)
-		const nodes = page.map((id) =>
-			Object.fromEntries(plan.nodeFields.map((f) => [f.key, f.name === "id" ? id : "Entity"])),
-		)
+		const values = await readNodeValues(deps, plan.node.values, page, signal)
+		if (!values.ok) return values
+		const nodes = page.map((id) => renderNode(plan.node, id, values.rendered))
 		const connection = Object.fromEntries(
 			plan.connectionFields.map((f) => [f.key, f.name === "nodes" ? nodes : "EntitiesConnection"]),
 		)
