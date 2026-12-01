@@ -3,10 +3,11 @@ import {parse} from "graphql"
 import {beforeEach, describe, expect, it, vi} from "vitest"
 import {RELATION_FACET_PROPERTIES, rowsFromGeoDbOutput} from "../../geodb/card"
 import {GeoDbError} from "../../geodb/client"
+import {noteReadFailure, withFailureScope} from "../../geodb/failReason"
 import {readGatewayConfig} from "../config"
-import {analyzeEntityOperation, createEntityShadow, extractPostgresCard} from "../entityShadow"
+import {analyzeEntityOperation, countLight, createEntityShadow, extractPostgresCard} from "../entityShadow"
 import {createGateway} from "../gateway"
-import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
+import {__resetGatewayMetricsForTests, activateGatewayMetrics, renderGatewayMetrics} from "../metrics"
 
 // Recorded answers for one entity in one space: PostGraphile's JSON and the `geodb-client pipe` output
 // (property, value, statement id, entity, weight; tab-separated, `\t` `\n` `\` escaped in cells).
@@ -478,7 +479,6 @@ describe("gateway wiring", () => {
 			)
 			await settle()
 		}
-		await run1(config("entity=on"), 0)
 		await run1(config(""), 0)
 		await run1(config("entity=shadow", "0.1"), 0.5)
 		await run1(config("entity=shadow", "0"), 0)
@@ -799,5 +799,164 @@ describe("entity shadow: live relationsList, selection, and multi-root shapes", 
 		__resetGatewayMetricsForTests()
 		await invoke(multiSetup({}).shadow, `{ spaces { id } }`, {data: {}})
 		expect(unsupportedCounts()).toEqual({not_single_root: 1})
+	})
+})
+
+describe("failure log reason fields", () => {
+	it("logs entityId, operationName, and noted reason on the catch-all errored warn", async () => {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const shadow = createEntityShadow({
+			geoDb: {readCard: vi.fn()},
+			geoSpaceOf: async () => GEO_SPACE,
+			log,
+		})
+		const response = {
+			json: async () => ({
+				get data(): never {
+					throw new Error("boom")
+				},
+			}),
+		} as unknown as Response
+		await withFailureScope(() =>
+			shadow({
+				classification: {operationName: "Card", operationType: "query", rootFields: ["entity"]},
+				params: {query: QUERY, operationName: "Card", variables},
+				document: parse(QUERY),
+				response,
+			}),
+		)
+		expect(counts()).toEqual({failed: 1})
+		expect(log.warn).toHaveBeenCalledWith("gateway entity shadow errored", {
+			entityId: ENTITY_HEX,
+			operationName: "Card",
+			reason: "other",
+			error: "Error: boom",
+		})
+	})
+
+	it("carries the noted pool fail reason on the catch-all errored warn", async () => {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const err = new GeoDbError("client_failed", "refused: ResourceExhausted")
+		const shadow = createEntityShadow({
+			geoDb: {readCard: vi.fn()},
+			geoSpaceOf: async () => GEO_SPACE,
+			log,
+		})
+		const response = {
+			json: async () => ({
+				get data(): never {
+					noteReadFailure(err)
+					throw err
+				},
+			}),
+		} as unknown as Response
+		await withFailureScope(() =>
+			shadow({
+				classification: {operationName: "Card", operationType: "query", rootFields: ["entity"]},
+				params: {query: QUERY, operationName: "Card", variables},
+				document: parse(QUERY),
+				response,
+			}),
+		)
+		expect(counts()).toEqual({failed: 1})
+		expect(log.warn).toHaveBeenCalledWith("gateway entity shadow errored", {
+			entityId: ENTITY_HEX,
+			operationName: "Card",
+			reason: "client_failed",
+			error: String(err),
+		})
+	})
+
+	it("logs entityId: null when the catch-all errored warn fires before a plan resolves", async () => {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const shadow = createEntityShadow({
+			geoDb: {readCard: vi.fn()},
+			geoSpaceOf: async () => GEO_SPACE,
+			log,
+		})
+		await withFailureScope(() =>
+			shadow({
+				classification: {operationName: "BrokenOp", operationType: "query", rootFields: ["entity"]},
+				params: {
+					query: QUERY,
+					operationName: "BrokenOp",
+					get variables(): never {
+						throw new Error("bad vars")
+					},
+				},
+				document: parse(QUERY),
+				response: Response.json(POSTGRAPHILE),
+			}),
+		)
+		expect(counts()).toEqual({failed: 1})
+		expect(log.warn).toHaveBeenCalledWith(
+			"gateway entity shadow errored",
+			expect.objectContaining({
+				entityId: null,
+				operationName: "BrokenOp",
+				reason: "other",
+				error: expect.any(String),
+			}),
+		)
+	})
+
+	it("logs structured context and noted reason in countLight when outcome is failed", () => {
+		activateGatewayMetrics("entity")
+		const log = {info: vi.fn(), warn: vi.fn()}
+		withFailureScope(() => {
+			noteReadFailure(new GeoDbError("client_failed", "refused: ResourceExhausted"))
+			countLight({log}, "entity", {result: "failed"}, {operationName: "EntityLight", entityId: ENTITY_HEX})
+		})
+		expect(counts()).toEqual({failed: 1})
+		expect(log.warn).toHaveBeenCalledWith("gateway entity shadow failed (light)", {
+			operationName: "EntityLight",
+			entityId: ENTITY_HEX,
+			reason: "client_failed",
+		})
+
+		__resetGatewayMetricsForTests()
+		activateGatewayMetrics("entity")
+		log.warn.mockClear()
+		withFailureScope(() => {
+			countLight({log}, "entity", {result: "failed"}, {operationName: "EntityLight", entityId: ENTITY_HEX})
+		})
+		expect(counts()).toEqual({failed: 1})
+		expect(log.warn).toHaveBeenCalledWith("gateway entity shadow failed (light)", {
+			operationName: "EntityLight",
+			entityId: ENTITY_HEX,
+			reason: "other",
+		})
+	})
+
+	it("logs entityId, operationName, and reason when a light entity shadow fails end-to-end", async () => {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const err = new GeoDbError("client_failed", "refused: ResourceExhausted")
+		const shadow = createEntityShadow({
+			geoDb: {
+				readCard: vi.fn(async () => {
+					noteReadFailure(err)
+					throw err
+				}),
+			},
+			geoSpaceOf: async () => GEO_SPACE,
+			allGeoSpaces: async () => [GEO_SPACE],
+			log,
+		})
+		const query = `query EntityLight { entity(id: "${ENTITY}") { id name spaceIds } }`
+		const body = {data: {entity: {id: ENTITY, name: "Ada", spaceIds: [SPACE]}}}
+		await withFailureScope(() =>
+			shadow({
+				classification: {operationName: "EntityLight", operationType: "query", rootFields: ["entity"]},
+				params: {query, operationName: "EntityLight", variables: {}},
+				document: parse(query),
+				response: Response.json(body),
+			}),
+		)
+		expect(counts()).toEqual({failed: 1})
+		expect(log.warn).toHaveBeenCalledWith("gateway entity shadow failed (light)", {
+			operationName: "EntityLight",
+			entityId: ENTITY_HEX,
+			reason: "client_failed",
+		})
 	})
 })

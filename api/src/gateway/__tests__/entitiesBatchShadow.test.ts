@@ -359,14 +359,16 @@ describe("the EntitiesBatch selection", () => {
 		expect(results()).toEqual({})
 	})
 
-	it("still refuses a relations list that selects no edge and is filtered or a connection", () => {
+	it("plans a filtered relations list that selects only spaceId (a subset)", () => {
 		const filtered = QUERY.replace(
 			"allRelationsList: relationsList(first: 1000) {",
 			"allRelationsList: relationsList(first: 1000, filter: {spaceId: {is: $spaceId}}) {",
 		)
-		expect(analyzeLightEntities(parse(filtered), "EntitiesBatch", VARIABLES, {entitiesBatch: true})).toEqual({
-			ok: false,
-			reason: "selection",
-		})
+		const planned = analyzeLightEntities(parse(filtered), "EntitiesBatch", VARIABLES, {entitiesBatch: true})
+		expect(planned.ok).toBe(true)
+		if (planned.ok) {
+			expect(planned.plan.uncompared).toEqual(expect.arrayContaining(["membership_only", "filter_completeness"]))
+			expect(planned.plan.lists.some((l) => l.filteredProjection === true)).toBe(true)
+		}
 	})
 })

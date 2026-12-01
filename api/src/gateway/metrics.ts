@@ -42,6 +42,12 @@ export const UNSUPPORTED_REASONS = [
 	"bad_layout",
 	/** `entitiesConnection` asking nothing but `totalCount` (alone or as several aliased roots): geo-db holds no count of a filtered set, and no card is returned to judge. */
 	"count_only",
+	/** A `totalCount`-only `entitiesConnection` root that names more than one Type (e.g. `typeIds: {overlaps: [A, B]}` or two type clauses): geo-db's count form takes one `.type`. */
+	"count_only_multi_type",
+	/** A `totalCount`-only `entitiesConnection` root whose relation filter names more than 4 target entities: geo-db's count `.where` `in` set holds at most 4. */
+	"count_only_targets_over_4",
+	/** A `totalCount`-only `entitiesConnection` root carrying a vote filter (`votedBy`, `votedByKinds`, `votedByTypes`): geo-db holds no count form over user votes. */
+	"count_only_voted_by",
 	/** A `totalCount`-only `entitiesConnection` lowered to geo-db's count form that the serve refused (`.args.count` with `.where` is geo-db DR-154 item 8 or later): the serve has not rolled yet. */
 	"count_refused",
 	/** A `totalCount`-only `entitiesConnection` lowered to the count form whose walk did not reach the end within the pages the tool fetched, so the sum is not the count. */
@@ -147,6 +153,7 @@ export const MISMATCH_PARTS = [
 	"relations_membership",
 	"relation_facets",
 	"relation_edge",
+	"relation_from_entity",
 	"backlink_rows",
 	"unmet_filter",
 	"not_in_space",
@@ -155,6 +162,9 @@ export const MISMATCH_PARTS = [
 	"type_scan",
 	"property_order",
 	"absent_in_postgres",
+	"space_type",
+	"space_address",
+	"space_topic_id",
 	"other",
 ] as const
 
@@ -172,6 +182,7 @@ const shapes = new Map<string, number>()
 const mismatchParts = new Map<string, number>()
 const requests = new Map<string, number>()
 const skipped = new Map<string, number>()
+const onWithoutResolver = new Map<string, number>()
 // gaia_api_gateway_requests_total: every operation the gateway routed to a field in mode shadow or on, whichever way it was answered.
 const fieldRequestFields = new Set<string>()
 const fieldRequests = new Map<string, number>()
@@ -251,6 +262,11 @@ export function recordGatewayShadowSkipped(field: string, reason: SkippedReason 
 	bump(skipped, `${field}\t${reason}`)
 }
 
+/** Counts an operation for a field set to "on" that has no serve resolver, so is answered by Postgres and shadowed. */
+export function recordGatewayOnWithoutResolver(field: string): void {
+	bump(onWithoutResolver, field)
+}
+
 /** Counts a shadowable operation for `field` as it arrives, before the sample decides whether to compare it. */
 export function recordGatewayRequest(field: string): void {
 	bump(requests, field)
@@ -311,8 +327,19 @@ export function recordGatewayUnsupportedShape(field: string, reason: Unsupported
 	bump(shapes, key)
 }
 
+function renderOnWithoutResolver(): string {
+	if (onWithoutResolver.size === 0) return ""
+	const lines = [
+		"# HELP gaia_api_gateway_on_without_resolver_total Operations for a field whose mode is on but that has no serve resolver: answered by Postgres and shadowed as if in shadow, by root field. Any value means a flip that serves nothing.",
+		"# TYPE gaia_api_gateway_on_without_resolver_total counter",
+	]
+	for (const [field, count] of onWithoutResolver)
+		lines.push(`gaia_api_gateway_on_without_resolver_total{field="${field}"} ${count}`)
+	return `${lines.join("\n")}\n`
+}
+
 export function renderGatewayMetrics(): string {
-	if (fields.size === 0) return `${renderFieldRequests()}${renderSearchMetrics()}`
+	if (fields.size === 0) return `${renderFieldRequests()}${renderSearchMetrics()}${renderOnWithoutResolver()}`
 	const build = geodbBuildLabel()
 	const lines = [
 		"# HELP gaia_api_gateway_shadow_total Gateway shadow comparisons by root field and result: match, mismatch, unsupported_selection (geo-db cannot answer the selection), refused_busy (the serve refused the read at once because its share of the worker pool for it was taken; not a read failure) or failed (geo-db read failed). Carries geodb_build, the geo-db pin the pod runs against.",
@@ -437,7 +464,7 @@ export function renderGatewayMetrics(): string {
 			`gaia_api_gateway_shadow_unsupported_shape_total{field="${field}",reason="${reason}",shape="${shape}"} ${count}`,
 		)
 	}
-	return `${lines.join("\n")}\n${renderFieldRequests()}${renderSearchMetrics()}`
+	return `${lines.join("\n")}\n${renderFieldRequests()}${renderSearchMetrics()}${renderOnWithoutResolver()}`
 }
 
 /** Reset accumulated state. Tests only. */
@@ -451,6 +478,7 @@ export function __resetGatewayMetricsForTests(): void {
 	mismatchParts.clear()
 	requests.clear()
 	skipped.clear()
+	onWithoutResolver.clear()
 	fieldRequestFields.clear()
 	fieldRequests.clear()
 	postgresLatency.clear()

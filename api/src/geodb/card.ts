@@ -162,6 +162,11 @@ export type GeoCardRow = {
 	propName?: string | null
 	/** The value's target's display name (a reference value only); null for `-`; absent as `propName`. */
 	targetName?: string | null
+	/**
+	 * The value's datatype tag (`text integer decimal boolean point reference instant date bytes content embedding
+	 * extension`, or `none` for a cell holding no value); present only when the read asked `.args.datatypes = true`.
+	 */
+	datatype?: string
 	/** The geo-db Space holding the statement; present only on a multi-Space read (`spaces: true`). */
 	space?: string
 	/** The entity owning the row; present only on a batch read of several entities' cards (`readCards`). */
@@ -180,6 +185,8 @@ export type CardOutputOptions = {
 	names?: boolean
 	/** The read asked `.args.claims = true`: two claim columns come before the names. */
 	claims?: boolean
+	/** The read asked `.args.datatypes = true`: one more text cell follows the names (or the claims), before the weight. */
+	datatypes?: boolean
 	/** Also keep each row's statement and claim (`GeoCardRow.statement` / `claim`); needs `claims`. */
 	claimCells?: boolean
 	/** The read named several Spaces: the statement cell is `<space>:<statement>`, and each row carries its `space`. */
@@ -197,7 +204,7 @@ const nameCell = (cell: string): string | null => (cell === "-" ? null : unescap
 /**
  * geodb-client `query` output for an entity card: one row a line, cells tab-separated, columns
  * (property, value, statement id, entity), then with `claims` the claim property and value, then with
- * `names` the property's name and the target's name, and last the weight the client appends. Keeps only
+ * `names` the property's name and the target's name, with `datatypes` the value's datatype tag, and last the weight the client appends. Keeps only
  * the rows of the entity asked for (a card query also returns the entities its backlinks name).
  *
  * Without options the answer is `{prop, raw}` rows exactly as before. A row too short to hold the names
@@ -241,6 +248,10 @@ export function rowsFromGeoDbOutput(
 				row.propName = nameCell(cells[nameAt] ?? "-")
 				row.targetName = nameCell(cells[nameAt + 1] ?? "-")
 			}
+			// The datatype cell is the last before the weight; a row too short to hold it leaves it absent.
+			const datatypeAt = nameAt + (options.names ? 2 : 0)
+			if (options.datatypes && cells.length >= datatypeAt + 2 && cells[datatypeAt])
+				row.datatype = cells[datatypeAt]
 			return row
 		})
 }
@@ -260,6 +271,29 @@ export function holderSpacesFromGeoDbOutput(output: string, entityId: string): s
 			if (cells[3] !== entityId || !/^[0-9a-f]{32}$/.test(cells[1] ?? ""))
 				throw new Error(`a holders row is not a Space of the entity: ${line.slice(0, 60)}`)
 			return cells[1] as string
+		})
+}
+
+/** One Space an entity is in, from a batched Spaces read (`.args.relation_spaces` / `.args.holders_of`). */
+export type EntitySpace = {entity: string; space: string}
+
+/**
+ * geodb-client output for a batched per-entity Spaces read (`.args.relation_spaces`, `.args.holders_of`): one row an
+ * (entity, Space) in the card's columns (property and statement `none`, the value a reference to the Space, the entity
+ * the asked one). A row that names an entity not asked for, or no Space, is refused, never skipped, so a store that
+ * answered something else is never read as a Spaces list.
+ */
+export function entitySpacesFromGeoDbOutput(output: string, entityIds: ReadonlySet<string>): EntitySpace[] {
+	return output
+		.split("\n")
+		.filter((line) => line !== "")
+		.map((line) => {
+			const cells = line.split("\t")
+			const entity = cells[3] ?? ""
+			const space = cells[1] ?? ""
+			if (!entityIds.has(entity) || !/^[0-9a-f]{32}$/.test(space))
+				throw new Error(`a Spaces row is not a Space of an asked entity: ${line.slice(0, 60)}`)
+			return {entity, space}
 		})
 }
 
@@ -593,6 +627,10 @@ export function pageRowsFromGeoDbOutput(output: string): GeoPageRow[] {
 		.filter((line) => line !== "")
 		.map((line) => {
 			const cells = line.split("\t")
+			// A page of one selected instant property (the createdAt range read) prints the entity and the value alone:
+			// `<entity>\t<instant>\t1`, where a property page prints a card's four cells.
+			if (/^[0-9a-f]{32}$/.test(cells[0] ?? "") && /^instant:/.test(cells[1] ?? "") && cells[3] === undefined)
+				return {entity: cells[0] as string, prop: CREATED_AT_PROPERTY, raw: cells[1] as string}
 			const entity = cells[3] ?? ""
 			// A claim matching the page's filter prints `statement:<hex>`: legal, and no object of the page.
 			if (STATEMENT_CELL.test(entity)) return null

@@ -262,6 +262,11 @@ export type RelationsMembership = {
 	spaces: (string | null)[]
 	/** The list came back at `first` rows, so it may have been cut. */
 	cut: boolean
+	/**
+	 * The list was filtered, so its Spaces are a SUBSET of the Spaces geo-db holds relations in: a Space listed that
+	 * geo-db does not hold is the mismatch, and geo-db holding more is not.
+	 */
+	subset?: boolean
 }
 
 export type MembershipVerdict =
@@ -282,13 +287,26 @@ export async function checkRelationsMembership(
 	toGeoSpace: (space: string) => Promise<string | null>,
 	label: string,
 ): Promise<MembershipVerdict> {
-	if (membership.cut || membership.spaces.some((s) => s === null)) return {read: false}
+	if ((membership.cut && !membership.subset) || membership.spaces.some((s) => s === null)) return {read: false}
 	const readCardSpaces = deps.geoDb.readCardSpaces?.bind(deps.geoDb)
 	if (!readCardSpaces) return {read: false}
 	// geo-db holds no statement of the entity anywhere it was read: it holds no relation, and PostgreSQL's rows are all its own.
-	if (populated.length === 0)
+	if (populated.length === 0 && !membership.subset)
 		return {read: true, mismatch: false, detail: {geoRelations: 0, spaces: 0, excessSpaces: []}}
 	if (populated.length > 1024) return {read: false}
+	if (populated.length === 0) {
+		// A filtered list with a loaded Space that geo-db holds nothing in: that Space is missing from geo-db.
+		const missing: string[] = []
+		for (const space of membership.spaces) {
+			const geo = await toGeoSpace(normalizeUuid(space as string))
+			if (geo) missing.push(geo)
+		}
+		return {
+			read: true,
+			mismatch: missing.length > 0,
+			detail: {geoRelations: 0, spaces: 0, excessSpaces: missing.slice(0, 3)},
+		}
+	}
 	const budget = every ? deps.everySpaceBudget : deps.budget
 	if (budget && !budget.tryAcquire(1)) return {read: false}
 	const started = performance.now()
@@ -321,6 +339,14 @@ export async function checkRelationsMembership(
 		const space = row.space ?? (populated.length === 1 ? populated[0] : undefined)
 		if (space === undefined) return {read: false}
 		held.set(space, (held.get(space) ?? 0) + 1)
+	}
+	if (membership.subset) {
+		const missing = [...listed.keys()].filter((space) => !held.has(space))
+		return {
+			read: true,
+			mismatch: missing.length > 0,
+			detail: {geoRelations: rows.length, spaces: held.size, excessSpaces: missing.slice(0, 3)},
+		}
 	}
 	const excessSpaces = [...held].filter(([space, count]) => count > (listed.get(space) ?? 0)).map(([space]) => space)
 	return {

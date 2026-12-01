@@ -23,18 +23,30 @@ import {SystemIds} from "@geoprotocol/geo-sdk"
 import type {SelectionSetNode} from "graphql"
 import {conformingId, type GeoCardRow} from "../geodb/card"
 import {GeoDbError} from "../geodb/client"
+import type {GaiaIdsOf} from "../geodb/idMap"
 import {askGeoDb, type CardDeps, type CardLogger} from "../geodb/service"
+import {entityRef, idPart, recordEntityId} from "../proposals/governance/recordKey"
+import type {AnySystemSpaceLookup} from "../proposals/governance/systemSpaces"
 import {argsOf, fieldsOf, parseOperation, responseKeyOf, Unsupported} from "./entityShadow"
 import type {FieldShadow} from "./gateway"
 import {noteUnsupported} from "./lightShadow"
 import {
 	activateGatewayMetrics,
+	type MismatchPart,
+	recordGatewayMismatchParts,
 	recordGatewayShadow,
 	recordGatewayUncompared,
 	recordGatewayUnsupported,
 	type UncomparedReason,
 	type UnsupportedReason,
 } from "./metrics"
+import {
+	SPACE_ADDRESS_COLUMNS,
+	SPACE_ADDRESS_KIND,
+	SPACE_TOPIC_COLUMNS,
+	SPACE_TOPIC_KIND,
+	spaceTypeOf,
+} from "./spaceServe"
 
 export const SPACES_FIELD = "spaces"
 /** The single-Space root `space(id)`: the same comparison on one Space (no page membership or order to leave uncompared). */
@@ -45,13 +57,18 @@ export const MAX_SAMPLED_SPACES = 3
 
 const NAME = conformingId("entity", SystemIds.NAME_PROPERTY)
 
-/** Fields of a Space that no entity card holds: counted `space_settings`. */
-const SETTINGS = new Set(["type", "address", "topicId", "spaceVotingSetting"])
+/** Space settings no entity card or governance record holds: counted `space_settings`. */
+const UNCOMPARED_SETTINGS = new Set(["spaceVotingSetting"])
 const MEMBERS = new Set(["members", "editors", "membersList", "editorsList"])
 /** Space-to-Space links (`subspaceTopics`): a Space read no entity card holds. */
 const SUBSPACES = new Set(["subspaceTopics"])
 
 type EntityPart = {key: string; idKey: string}
+export type SpacesSettingsPlan = {
+	typeKey?: string
+	addressKey?: string
+	topicIdKey?: string
+}
 export type SpacesPlan = {
 	/** Response key of the root (an alias, else `spaces` / `space`). */
 	key: string
@@ -61,6 +78,7 @@ export type SpacesPlan = {
 	idKey: string | null
 	/** `space(id:)`: the Space asked for, compact hex. Names the Space when the selection omits `id`. */
 	spaceId: string | null
+	settings: SpacesSettingsPlan
 	parts: {page?: EntityPart; topic?: EntityPart}
 	uncompared: UncomparedReason[]
 }
@@ -100,6 +118,7 @@ export function analyzeSpaces(
 		}
 
 		let idKey: string | null = null
+		const settings: SpacesSettingsPlan = {}
 		const parts: SpacesPlan["parts"] = {}
 		for (const field of fieldsOf(set, fragments)) {
 			const name = field.name.value
@@ -108,7 +127,12 @@ export function analyzeSpaces(
 			if (name === "id") {
 				if (field.arguments?.length) return {ok: false, reason: "args"}
 				idKey = responseKeyOf(field)
-			} else if (SETTINGS.has(name)) uncompared.add("space_settings")
+			} else if (name === "type" || name === "address" || name === "topicId") {
+				if (field.arguments?.length || field.selectionSet) return {ok: false, reason: "args"}
+				if (name === "type") settings.typeKey = responseKeyOf(field)
+				else if (name === "address") settings.addressKey = responseKeyOf(field)
+				else settings.topicIdKey = responseKeyOf(field)
+			} else if (UNCOMPARED_SETTINGS.has(name)) uncompared.add("space_settings")
 			else if (MEMBERS.has(name)) uncompared.add("space_members")
 			else if (SUBSPACES.has(name)) uncompared.add("space_subspace_topics")
 			else if (name === "page" || name === "topic") {
@@ -136,7 +160,7 @@ export function analyzeSpaces(
 		if (idKey === null && !(single && spaceId)) return {ok: false, reason: "selection"}
 		return {
 			ok: true,
-			plan: {key: responseKeyOf(root), single, idKey, spaceId, parts, uncompared: [...uncompared]},
+			plan: {key: responseKeyOf(root), single, idKey, spaceId, settings, parts, uncompared: [...uncompared]},
 		}
 	} catch (error) {
 		if (error instanceof Unsupported) return {ok: false, reason: error.reason}
@@ -167,13 +191,41 @@ export function judgeName(served: unknown, names: string[]): "ok" | "mismatch" |
 	return served === null || served === undefined ? "mismatch" : "cross_space"
 }
 
-export type SpacesShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {log: CardLogger}
+export type SpacesShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
+	log: CardLogger
+	/** The geo-db id of the feeder's `governance` system Space, where `address` and `topicId` records live. */
+	systemSpaceOf?: AnySystemSpaceLookup
+	/** geo-db id -> gaia id, for `topicId`; without it `topicId` stays uncompared (`space_settings`). */
+	gaiaIdsOf?: GaiaIdsOf
+}
+
+/**
+ * One keyed record's current column from its card (same contract as `spaceServe.ts`):
+ * `undefined` when the record is absent or not this Space's, or when the column holds two values;
+ * `null` when the record exists and holds no value; else the string value.
+ */
+function recordColumn(
+	rows: readonly GeoCardRow[],
+	keyProp: string,
+	space: string,
+	prop: string,
+): string | null | undefined {
+	if (!rows.some((r) => r.prop === keyProp && r.raw === entityRef(space))) return undefined
+	const held = [...new Set(rows.filter((r) => r.prop === prop).map((r) => r.raw))]
+	if (held.length > 1) return undefined
+	return held[0] ?? null
+}
 
 type Outcome =
 	| {result: "skip"}
 	| {result: "failed"}
 	| {result: "unsupported"; reason: UnsupportedReason}
-	| {result: "match" | "mismatch"; uncompared: UncomparedReason[]; detail: Record<string, number>}
+	| {
+			result: "match" | "mismatch"
+			uncompared: UncomparedReason[]
+			parts: MismatchPart[]
+			detail: Record<string, number>
+	  }
 
 /** Compares up to MAX_SAMPLED_SPACES Spaces of PostGraphile's answer with geo-db. Never throws. */
 export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: unknown): Promise<Outcome> {
@@ -183,13 +235,19 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 	const list = plan.single ? (answer && typeof answer === "object" ? [answer] : []) : answer
 	if (!Array.isArray(list) || list.length === 0) return {result: "skip"}
 	const uncompared = new Set<UncomparedReason>(plan.uncompared)
+	const mismatchParts = new Set<MismatchPart>()
 	const spaces = list.slice(0, MAX_SAMPLED_SPACES)
 	let held = 0
 	let notHeld = 0
 	let nameMismatch = 0
 	let nameInconclusive = 0
 	let namesCompared = 0
+	let typeMismatch = 0
+	let addressMismatch = 0
+	let topicIdMismatch = 0
 	try {
+		const needGov = Boolean(plan.settings.addressKey || plan.settings.topicIdKey)
+		const governance = needGov ? ((await deps.systemSpaceOf?.("governance")) ?? null) : null
 		for (const space of spaces) {
 			const record = space as Record<string, unknown> | null
 			const spaceId = plan.idKey === null ? plan.spaceId : compact(record?.[plan.idKey])
@@ -199,6 +257,77 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 				continue
 			}
 			held++
+			if (plan.settings.typeKey) {
+				let rows: GeoCardRow[]
+				try {
+					rows = await askGeoDb(deps, conformingId("entity", spaceId), spaceId)
+				} catch (error) {
+					if (error instanceof GeoDbError && error.reason === "unmapped_space") {
+						notHeld++
+						continue
+					}
+					throw error
+				}
+				const geoType = spaceTypeOf(rows)
+				const servedType = record?.[plan.settings.typeKey]
+				if (geoType === null || typeof servedType !== "string") uncompared.add("space_settings")
+				else if (servedType !== geoType) {
+					typeMismatch++
+					mismatchParts.add("space_type")
+				}
+			}
+			if (plan.settings.addressKey) {
+				if (!governance) uncompared.add("space_settings")
+				else {
+					const rows = await deps.geoDb.readCard({
+						geoSpaceId: governance,
+						entityId: recordEntityId(SPACE_ADDRESS_KIND, [idPart(spaceId)]),
+					})
+					const geoAddress = recordColumn(
+						rows,
+						SPACE_ADDRESS_COLUMNS.space,
+						spaceId,
+						SPACE_ADDRESS_COLUMNS.address,
+					)
+					const servedAddress = record?.[plan.settings.addressKey]
+					if (!geoAddress || typeof servedAddress !== "string") uncompared.add("space_settings")
+					else if (servedAddress !== geoAddress) {
+						addressMismatch++
+						mismatchParts.add("space_address")
+					}
+				}
+			}
+			if (plan.settings.topicIdKey) {
+				if (!governance) uncompared.add("space_settings")
+				else {
+					const rows = await deps.geoDb.readCard({
+						geoSpaceId: governance,
+						entityId: recordEntityId(SPACE_TOPIC_KIND, [idPart(spaceId)]),
+					})
+					const geoTopicRaw = recordColumn(
+						rows,
+						SPACE_TOPIC_COLUMNS.space,
+						spaceId,
+						SPACE_TOPIC_COLUMNS.topic,
+					)
+					const servedRaw = record?.[plan.settings.topicIdKey]
+					if (geoTopicRaw === undefined) uncompared.add("space_settings")
+					else if (geoTopicRaw === null) {
+						if (servedRaw !== null && servedRaw !== undefined) {
+							topicIdMismatch++
+							mismatchParts.add("space_topic_id")
+						}
+					} else if (!deps.gaiaIdsOf) uncompared.add("space_settings")
+					else {
+						const gaia = (await deps.gaiaIdsOf([geoTopicRaw])).get(geoTopicRaw)
+						if (!gaia) uncompared.add("space_settings")
+						else if (compact(servedRaw) !== compact(gaia)) {
+							topicIdMismatch++
+							mismatchParts.add("space_topic_id")
+						}
+					}
+				}
+			}
 			for (const kind of ["page", "topic"] as const) {
 				const part = plan.parts[kind]
 				if (!part) continue
@@ -222,8 +351,10 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 				const names = namesIn(rows)
 				namesCompared++
 				const verdict = judgeName(served, names)
-				if (verdict === "mismatch") nameMismatch++
-				else if (verdict === "cross_space") {
+				if (verdict === "mismatch") {
+					nameMismatch++
+					mismatchParts.add("name")
+				} else if (verdict === "cross_space") {
 					nameInconclusive++
 					uncompared.add("cross_space")
 				}
@@ -237,10 +368,22 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 	if (notHeld > 0) uncompared.add("space_not_held")
 	if (held === 0) return {result: "unsupported", reason: "unmapped_space"}
 	if (list.length > spaces.length) uncompared.add("sampled_rows")
+	const totalMismatch = nameMismatch + typeMismatch + addressMismatch + topicIdMismatch
 	return {
-		result: nameMismatch === 0 ? "match" : "mismatch",
+		result: totalMismatch === 0 ? "match" : "mismatch",
 		uncompared: [...uncompared],
-		detail: {sampled: spaces.length, held, notHeld, namesCompared, nameMismatch, nameInconclusive},
+		parts: [...mismatchParts],
+		detail: {
+			sampled: spaces.length,
+			held,
+			notHeld,
+			namesCompared,
+			nameMismatch,
+			nameInconclusive,
+			typeMismatch,
+			addressMismatch,
+			topicIdMismatch,
+		},
 	}
 }
 
@@ -272,11 +415,13 @@ function createSpaceRootShadow(field: typeof SPACES_FIELD | typeof SPACE_FIELD, 
 			}
 			for (const reason of new Set(outcome.uncompared)) recordGatewayUncompared(field, reason)
 			recordGatewayShadow(field, outcome.result)
-			if (outcome.result === "mismatch")
+			if (outcome.result === "mismatch") {
+				recordGatewayMismatchParts(field, outcome.parts)
 				deps.log.warn(`gateway ${field} shadow mismatch`, {
 					operationName: classification.operationName,
 					...outcome.detail,
 				})
+			}
 		} catch (error) {
 			try {
 				recordGatewayShadow(field, "failed")
