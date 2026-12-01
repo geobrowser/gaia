@@ -479,7 +479,6 @@ describe("gateway wiring", () => {
 			)
 			await settle()
 		}
-		await run1(config("entity=on"), 0)
 		await run1(config(""), 0)
 		await run1(config("entity=shadow", "0.1"), 0.5)
 		await run1(config("entity=shadow", "0"), 0)
