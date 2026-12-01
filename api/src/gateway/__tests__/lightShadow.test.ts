@@ -1246,12 +1246,48 @@ describe("entity answers with no Space (every-Space reads)", () => {
 			const analysis = analyzeLightEntity(parse(captured.request.query), null, captured.request.variables)
 			expect(analysis.ok && analysis.plan.everySpace).toBe(true)
 		}
-		// A real space filter on the types narrows them to types held in that Space, which a card cannot say.
+		// A real space filter narrows the types to the Type entities that live in that Space: a card cannot say where a
+		// Type lives, so it is read across every Space and only held to hold every type PostGraphile listed.
 		const scoped = analyzeLightEntity(parse(EVERY.entityTypes.request.query), null, {
 			...EVERY.entityTypes.request.variables,
 			spaceId: SPACE_A,
 		})
-		expect(scoped).toEqual({ok: false, reason: "selection"})
+		expect(scoped.ok && scoped.plan.everySpace).toBe(true)
+		expect(scoped.ok && scoped.plan.card.types?.scoped).toBe(true)
+		expect(scoped.ok && scoped.plan.uncompared).toContain("partial_values")
+		// Any other filter on `types` stays refused.
+		const other = analyzeLightEntity(
+			parse("query T($id: UUID!) { entity(id: $id) { types(filter: {id: {is: $id}}) { id name } } }"),
+			null,
+			EVERY.entityTypes.request.variables,
+		)
+		expect(other).toEqual({ok: false, reason: "selection"})
+	})
+
+	describe("EntityTypes scoped to a Space (types(filter: {spaceIds: {anyEqualTo: S}}))", () => {
+		const scopedCapture = (types: {id: string; name: string}[]): Captured => ({
+			request: {
+				query: EVERY.entityTypes.request.query,
+				variables: {...EVERY.entityTypes.request.variables, spaceId: SPACE_A},
+			},
+			response: {data: {entity: {types}}},
+		})
+		const OTHER_TYPE = "b1c2d3e4f5a64b7c8d9e0f1a2b3c4d5e"
+
+		it("matches when geo-db holds every type PostGraphile listed, even if it holds more", async () => {
+			const s = everySetup({
+				[geoSpace(SPACE_A)]: typeRow(HEX, NEWS_STORY, "News story") + typeRow(HEX, OTHER_TYPE, "Other"),
+			})
+			await run(s, scopedCapture([{id: NEWS_STORY, name: "News story"}]))
+			expect(results()).toEqual({match: 1})
+			expect(uncompared()).toMatchObject({partial_values: 1})
+		})
+
+		it("flags a type PostGraphile lists that geo-db holds in no Space", async () => {
+			const s = everySetup({[geoSpace(SPACE_A)]: typeRow(HEX, OTHER_TYPE, "Other")})
+			await run(s, scopedCapture([{id: NEWS_STORY, name: "News story"}]))
+			expect(results()).toEqual({mismatch: 1})
+		})
 	})
 
 	it("matches EntityTypes against the Types statements of every Space, in one read", async () => {

@@ -660,6 +660,8 @@ function planLightEntity(
 	)
 	// No lists and nothing to say where the entity lives: an `entity(id)` is read in every loaded Space, which
 	// settles whether it exists (`{ id }`) and its name, description and types from all its Spaces.
+	// A scoped `types` list is only judged against the entity's Types across every Space.
+	if (card.types?.scoped && (lists.length > 0 || card.spaceIds || !options.everySpace)) refuse("selection")
 	if (options.everySpace && lists.length === 0 && !card.spaceIds) {
 		if (card.name || card.description || card.types) uncompared.add("partial_values")
 		return {card, lists, everySpace: true}

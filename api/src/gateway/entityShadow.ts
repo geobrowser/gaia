@@ -231,7 +231,14 @@ export type EntityCardPlan = {
 	/** Response keys of `updatedAt` and `createdAt` (unix seconds as text), when selected plain. Their `*Block` twins stay uncompared. */
 	updatedAt: string | null
 	createdAt: string | null
-	types: {key: string; idKey: string | null; nameKey: string | null; plain?: boolean} | null
+	types: {
+		key: string
+		idKey: string | null
+		nameKey: string | null
+		plain?: boolean
+		/** `types(filter: {spaceIds: {anyEqualTo: S}})`: only the Types whose Type entity lives in S, so geo-db must hold each, not only these. */
+		scoped?: boolean
+	} | null
 	/** The unfiltered lists (every space): their response keys, and of the columns read. */
 	allValues: {key: string; first: number; spaceKey: string | null; propertyKey: string | null} | null
 	allRelations: {key: string; first: number; spaceKey: string | null} | null
@@ -347,6 +354,25 @@ export function isEmptyFilter(value: unknown): boolean {
 export function isUnfilteredField(field: FieldNode, resolved: Record<string, unknown>): boolean {
 	const args = argsOf(field, resolved)
 	return Object.entries(args).every(([name, value]) => name === "filter" && isEmptyFilter(value))
+}
+
+/**
+ * `types(filter: {spaceIds: {anyEqualTo: <uuid>}})` and nothing else: the Types whose Type entity lives in that Space.
+ * True only for a real (non-null) Space; a null operand is no filter (`isUnfilteredField`).
+ */
+export function isTypesSpaceFilter(field: FieldNode, resolved: Record<string, unknown>): boolean {
+	const args = argsOf(field, resolved)
+	const keys = Object.keys(args)
+	if (keys.length !== 1 || keys[0] !== "filter") return false
+	const filter = args.filter
+	if (filter === null || typeof filter !== "object" || Array.isArray(filter)) return false
+	const outer = Object.keys(filter)
+	if (outer.length !== 1 || outer[0] !== "spaceIds") return false
+	const clause = (filter as {spaceIds: unknown}).spaceIds
+	if (clause === null || typeof clause !== "object" || Array.isArray(clause)) return false
+	const inner = Object.entries(clause)
+	const [name, value] = inner[0] ?? []
+	return inner.length === 1 && name === "anyEqualTo" && typeof value === "string" && isValidUuid(value)
 }
 
 /**
@@ -799,10 +825,12 @@ export function planEntitySelection(
 			uncompared.add(fieldName === "backlinks" ? "backlink_count" : "relation_count")
 		} else if (
 			fieldName === "types" &&
-			(!types || types.plain) &&
-			isUnfilteredField(field, resolved) &&
-			field.selectionSet
+			field.selectionSet &&
+			((!types || types.plain) && isUnfilteredField(field, resolved)
+				? true
+				: light !== undefined && !types && isTypesSpaceFilter(field, resolved))
 		) {
+			const scoped = !isUnfilteredField(field, resolved)
 			// `typeIds` selected first: `types { id name }` is the same statements with names, so it takes over.
 			if (types?.plain) uncompared.add("types_alias")
 			let typeIdKey: string | null = null
@@ -815,7 +843,9 @@ export function planEntitySelection(
 			}
 			// `types { name }` with no id (the light selection only): the names are judged against geo-db's Types rows' names.
 			if (!typeIdKey && !(light && nameKey)) return refuse("selection")
-			types = {key, idKey: typeIdKey, nameKey}
+			types = scoped ? {key, idKey: typeIdKey, nameKey, scoped: true} : {key, idKey: typeIdKey, nameKey}
+			// A scoped list is a subset of the entity's Types: geo-db is only held to hold each one listed.
+			if (scoped) uncompared.add("partial_values")
 		} else if (light && options.derivedFields && DERIVED_FIELDS.includes(fieldName) && isPlainField(field)) {
 			uncompared.add("derived_fields")
 		} else if (light && fieldName === "typeIds" && isPlainField(field)) {
@@ -1183,7 +1213,7 @@ const inSpaces = (a: string | null | undefined, spaces: Set<string>) =>
  * `card.truncated` must be false.
  */
 export function compareDerived(
-	plan: Pick<EntityCardPlan, "spaceId" | "allValues">,
+	plan: Pick<EntityCardPlan, "spaceId" | "allValues"> & Partial<Pick<EntityCardPlan, "types">>,
 	card: NonNullable<PostgresCard>,
 	geo: GeoRow[],
 	scope?: ReadScope,
@@ -1232,9 +1262,13 @@ export function compareDerived(
 	if (card.types !== undefined) {
 		const postgres = new Set(card.types.map((id) => conformingId("entity", id)))
 		const geoTypes = new Set(geo.filter((row) => row.prop === TYPES_PROPERTY).map((row) => row.raw))
-		const missing = [...geoTypes].some((id) => !postgres.has(id))
+		// A scoped list leaves out the Types that live in other Spaces, so geo-db holding more is no difference.
+		const missing = plan.types?.scoped !== true && [...geoTypes].some((id) => !postgres.has(id))
 		const extra = [...postgres].some((id) => !geoTypes.has(id))
-		if (missing || (extra && onlyThisSpace)) checks.types = "mismatch"
+		// A scoped plan is only ever read across every Space, so a listed Type none of them holds is a difference,
+		// once geo-db holds anything at all for the entity.
+		const heldNowhere = plan.types?.scoped === true && populated.length > 0
+		if (missing || (extra && (onlyThisSpace || heldNowhere))) checks.types = "mismatch"
 		else if (extra) {
 			checks.types = "inconclusive"
 			uncompared.add("cross_space")
