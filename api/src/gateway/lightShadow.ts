@@ -1693,102 +1693,126 @@ export async function checkLight(
 		if (!geo) return {result: "unsupported", reason: "unmapped_space"}
 		geoSpaceFor.set(space, geo)
 	}
+	// The pool a row naming no Space is judged against: the Spaces read, or every Space once it is widened below.
+	let unplacedPool = read.rows
 	const rowsIn = (space: string | null): GeoCardRow[] =>
-		space ? (read.bySpace.get(geoSpaceFor.get(space) ?? space) ?? []) : read.rows
+		space ? (read.bySpace.get(geoSpaceFor.get(space) ?? space) ?? []) : unplacedPool
 
-	// Containment, in the row's own space when it names one, else against every space read.
-	const missing: {space: string | null; prop: string; norm: string}[] = []
-	const groups = new Map<string | null, {values: ValueRow[]; relations: RelationRow[]}>()
-	const group = (space: string | null) => {
-		const found = groups.get(space)
-		if (found) return found
-		const created = {values: [], relations: []}
-		groups.set(space, created)
-		return created
-	}
-	const seen = new Set<string>()
-	light.card.values.forEach((row, at) => {
-		const space = light.valueSpaces[at] ?? null
-		const key = `v\t${space}\t${JSON.stringify(row)}`
-		if (!seen.has(key)) group(space).values.push(row)
-		seen.add(key)
-	})
-	light.card.relations.forEach((row, at) => {
-		const space = light.relationSpaces[at] ?? null
-		const key = `r\t${space}\t${row.type_id}\t${row.to_entity_id}`
-		if (!seen.has(key)) group(space).relations.push(row)
-		seen.add(key)
-	})
-	let skipped = 0
-	for (const [space, rows] of groups) {
-		const pool = rowsIn(space)
-		const diff = diffCards(statementsFromPostgres(rows.values, rows.relations), pool, {skipEmptyText: true})
-		skipped += diff.skipped
-		for (const s of diff.onlyPostgres) missing.push({space, prop: s.prop, norm: s.norm})
-	}
-	// A typeless row (filtered by `typeId`, no type selected) is held when its target sits under one of the filter's Types.
-	const untyped = light.typeless.filter((row) => {
-		const pool = rowsIn(row.space)
-		const types = new Set(row.types.map((id) => conformingId("entity", id)))
-		// geo-db never holds Postgres-derived relations, so a filter of derived Types only is not judged.
-		if ([...types].every((id) => DERIVED_PROPERTIES.has(id))) return false
-		const to = conformingId("entity", row.to)
-		return !pool.some((held) => types.has(held.prop) && held.raw === to)
-	})
-	for (const row of untyped) missing.push({space: row.space, prop: row.types.join("|"), norm: row.to})
-	// A relation row whose target was not selected by id is held when geo-db has a relation of its type (derived
-	// relation types are never in geo-db, so they are not judged).
-	for (const row of light.typeOnly) {
-		const types = new Set(row.types.map((id) => conformingId("entity", id)))
-		if ([...types].every((id) => DERIVED_PROPERTIES.has(id))) continue
-		const pool = rowsIn(row.space)
-		if (!pool.some((held) => types.has(held.prop)))
-			missing.push({space: row.space, prop: [...types].join("|"), norm: ""})
-	}
-	// A value row filtered by `propertyId` with no property selected is held when geo-db has it under one of the filter's Properties.
-	for (const row of light.untypedValues) {
-		const pool = rowsIn(row.space)
-		const held = row.props.some((prop) => {
-			const one = {...row.row, property_id: prop}
-			return diffCards(statementsFromPostgres([one], []), pool, {skipEmptyText: true}).onlyPostgres.length === 0
-		})
-		if (!held) missing.push({space: row.space, prop: row.props.join("|"), norm: String(row.row.text ?? "")})
-	}
-	// A value row filtered by `propertyId: {notIn}` / `{notEqualTo}` with no property selected: when value columns were
-	// selected, geo-db must hold that value under some non-excluded Property; when only `spaceId` was selected (e.g.
-	// `placed: valuesList(filter: {propertyId: {notIn: ..}}) { spaceId }`), geo-db must hold at least one non-excluded,
-	// non-derived value statement in that Space.
-	for (const row of light.excludedValues) {
-		const pool = rowsIn(row.space)
-		const excluded = new Set(row.excluded.map((id) => conformingId("entity", id)))
-		const valueRows = pool.filter(
-			(held) =>
-				!DERIVED_PROPERTIES.has(held.prop) &&
-				!MEMBERSHIP_PROPERTIES.has(held.prop) &&
-				!ENTITY_TIME_PROPERTIES.has(held.prop) &&
-				!REFERENCE_RAW.test(held.raw) &&
-				held.raw !== "" &&
-				!excluded.has(held.prop),
-		)
-		let held: boolean
-		if (row.hasValue) {
-			const key = valueKey(row.row)
-			held =
-				key === null
-					? true
-					: valueRows.some((candidate) => {
-							const one = {...row.row, property_id: candidate.prop}
-							return (
-								diffCards(statementsFromPostgres([one], []), [candidate], {skipEmptyText: true})
-									.onlyPostgres.length === 0
-							)
-						})
-		} else {
-			held = valueRows.length > 0
+	const judgeContainment = () => {
+		// Containment, in the row's own space when it names one, else against every space read.
+		const missing: {space: string | null; prop: string; norm: string}[] = []
+		const groups = new Map<string | null, {values: ValueRow[]; relations: RelationRow[]}>()
+		const group = (space: string | null) => {
+			const found = groups.get(space)
+			if (found) return found
+			const created = {values: [], relations: []}
+			groups.set(space, created)
+			return created
 		}
-		if (!held)
-			missing.push({space: row.space, prop: `!${row.excluded.join("|")}`, norm: String(row.row.text ?? "")})
+		const seen = new Set<string>()
+		light.card.values.forEach((row, at) => {
+			const space = light.valueSpaces[at] ?? null
+			const key = `v\t${space}\t${JSON.stringify(row)}`
+			if (!seen.has(key)) group(space).values.push(row)
+			seen.add(key)
+		})
+		light.card.relations.forEach((row, at) => {
+			const space = light.relationSpaces[at] ?? null
+			const key = `r\t${space}\t${row.type_id}\t${row.to_entity_id}`
+			if (!seen.has(key)) group(space).relations.push(row)
+			seen.add(key)
+		})
+		let skipped = 0
+		for (const [space, rows] of groups) {
+			const pool = rowsIn(space)
+			const diff = diffCards(statementsFromPostgres(rows.values, rows.relations), pool, {skipEmptyText: true})
+			skipped += diff.skipped
+			for (const s of diff.onlyPostgres) missing.push({space, prop: s.prop, norm: s.norm})
+		}
+		// A typeless row (filtered by `typeId`, no type selected) is held when its target sits under one of the filter's Types.
+		const untyped = light.typeless.filter((row) => {
+			const pool = rowsIn(row.space)
+			const types = new Set(row.types.map((id) => conformingId("entity", id)))
+			// geo-db never holds Postgres-derived relations, so a filter of derived Types only is not judged.
+			if ([...types].every((id) => DERIVED_PROPERTIES.has(id))) return false
+			const to = conformingId("entity", row.to)
+			return !pool.some((held) => types.has(held.prop) && held.raw === to)
+		})
+		for (const row of untyped) missing.push({space: row.space, prop: row.types.join("|"), norm: row.to})
+		// A relation row whose target was not selected by id is held when geo-db has a relation of its type (derived
+		// relation types are never in geo-db, so they are not judged).
+		for (const row of light.typeOnly) {
+			const types = new Set(row.types.map((id) => conformingId("entity", id)))
+			if ([...types].every((id) => DERIVED_PROPERTIES.has(id))) continue
+			const pool = rowsIn(row.space)
+			if (!pool.some((held) => types.has(held.prop)))
+				missing.push({space: row.space, prop: [...types].join("|"), norm: ""})
+		}
+		// A value row filtered by `propertyId` with no property selected is held when geo-db has it under one of the filter's Properties.
+		for (const row of light.untypedValues) {
+			const pool = rowsIn(row.space)
+			const held = row.props.some((prop) => {
+				const one = {...row.row, property_id: prop}
+				return (
+					diffCards(statementsFromPostgres([one], []), pool, {skipEmptyText: true}).onlyPostgres.length === 0
+				)
+			})
+			if (!held) missing.push({space: row.space, prop: row.props.join("|"), norm: String(row.row.text ?? "")})
+		}
+		// A value row filtered by `propertyId: {notIn}` / `{notEqualTo}` with no property selected: when value columns were
+		// selected, geo-db must hold that value under some non-excluded Property; when only `spaceId` was selected (e.g.
+		// `placed: valuesList(filter: {propertyId: {notIn: ..}}) { spaceId }`), geo-db must hold at least one non-excluded,
+		// non-derived value statement in that Space.
+		for (const row of light.excludedValues) {
+			const pool = rowsIn(row.space)
+			const excluded = new Set(row.excluded.map((id) => conformingId("entity", id)))
+			const valueRows = pool.filter(
+				(held) =>
+					!DERIVED_PROPERTIES.has(held.prop) &&
+					!MEMBERSHIP_PROPERTIES.has(held.prop) &&
+					!ENTITY_TIME_PROPERTIES.has(held.prop) &&
+					!REFERENCE_RAW.test(held.raw) &&
+					held.raw !== "" &&
+					!excluded.has(held.prop),
+			)
+			let held: boolean
+			if (row.hasValue) {
+				const key = valueKey(row.row)
+				held =
+					key === null
+						? true
+						: valueRows.some((candidate) => {
+								const one = {...row.row, property_id: candidate.prop}
+								return (
+									diffCards(statementsFromPostgres([one], []), [candidate], {skipEmptyText: true})
+										.onlyPostgres.length === 0
+								)
+							})
+			} else {
+				held = valueRows.length > 0
+			}
+			if (!held)
+				missing.push({space: row.space, prop: `!${row.excluded.join("|")}`, norm: String(row.row.text ?? "")})
+		}
+		return {missing, skipped}
 	}
+	let {missing, skipped} = judgeContainment()
+	// A row that names no Space (a list that does not select `spaceId`) comes from any Space the entity lives in. With no
+	// `spaceIds` in the answer the Spaces read are only the ones other rows or the root named, so a row missing from them
+	// is read again across every Space before it is called missing. When that read is not possible the row is left
+	// unjudged (`cross_space`), not reported.
+	let unplacedUnsettled = false
+	if (!every && !light.card.spaceIds && missing.some((m) => m.space === null)) {
+		const wide = await readEverySpace(deps, entityId, label)
+		if (wide.ok) {
+			unplacedPool = wide.rows
+			;({missing, skipped} = judgeContainment())
+		} else {
+			unplacedUnsettled = true
+			missing = missing.filter((m) => m.space !== null)
+		}
+	}
+
 	// A relation target's own values, held in geo-db's card of the target: all the targets in one batch read.
 	let targetsCompared = false
 	if (deps.nestedTargetValues === true && spaces && light.targetValues.length > 0 && deps.geoDb.readCards) {
@@ -1889,6 +1913,7 @@ export async function checkLight(
 	// PostGraphile keeps an entity's row whatever its statements (a topic, or every statement since removed), so an
 	// entity it has that geo-db holds nothing about in any loaded Space is not a difference geo-db can settle.
 	const uncompared = [...derived.uncompared]
+	if (unplacedUnsettled) uncompared.push("cross_space")
 	if (derivedOnly) uncompared.push("derived_only")
 	if (every && read.scope.populated.length === 0) uncompared.push("no_statements")
 	// A list that came back cut, or one the plan could not hold both ways, leaves the rows it did not return unchecked.

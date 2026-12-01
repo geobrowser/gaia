@@ -1733,6 +1733,60 @@ describe("entities answers with no Space (every-Space reads)", () => {
 		expect(results()).toEqual({mismatch: 1})
 	})
 
+	// geogenesis's Explore frontier query: one list names its rows' Space (`featuredTags { spaceId }`, one Space) and a
+	// sibling list does not (`subtopics`, unfiltered by Space). The sibling's rows come from every Space the entity lives
+	// in, so they must not be judged against the one Space the first list happens to name.
+	describe("a list with no Space beside a list that names one", () => {
+		const TAG = "257090341ba5406f94e4d4af90042fba"
+		const FEATURED = "ec3086a54ddf43d8aaefd6cc6e1b0556"
+		const SUBTOPIC = "39e40cadb23d4f63ab2faea1596436c7"
+		const CHILD_A = "26a5453c76c748568186a9ec00a2109c"
+		const CHILD_B = "0d65c0d1e75b427dbe6dbd610e76e1e6"
+		const query = `{ entities(filter: {id: {in: ["${FIRST.id}"]}}) { id featuredTags: relationsList(filter: {typeId: {is: "${TAG}"}, toEntityId: {is: "${FEATURED}"}, spaceId: {is: "${SPACE_A}"}}) { spaceId toEntity { id } } subtopics: relationsList(filter: {typeId: {is: "${SUBTOPIC}"}}) { toEntity { id } } } }`
+		const body = {
+			data: {
+				entities: [
+					{
+						id: FIRST.id,
+						featuredTags: [{spaceId: SPACE_A, toEntity: {id: FEATURED}}],
+						subtopics: [{toEntity: {id: CHILD_A}}, {toEntity: {id: CHILD_B}}],
+					},
+				],
+			},
+		}
+		const edge = (type: string, to: string, n: number) =>
+			`${conformingId("entity", type)}\t${conformingId("entity", to)}\ts${n}\t${FIRST.id}\t-\t-\t1\n`
+		// The featured tag sits in Space A; the subtopics sit in Space B, which the answer's featuredTags never name.
+		const held = {
+			[geoSpace(SPACE_A)]: edge(TAG, FEATURED, 1),
+			[geoSpace(SPACE_B)]: edge(SUBTOPIC, CHILD_A, 2) + edge(SUBTOPIC, CHILD_B, 3),
+		}
+
+		it("matches when geo-db holds the unscoped rows in another Space of the entity (reads every Space)", async () => {
+			const s = namesSetup(held, {typeFilter: true})
+			await call(s.points.get("entities") as never, query, {}, body)
+			expect(s.log.warn).not.toHaveBeenCalled()
+			expect(results()).toEqual({match: 1})
+			expect(s.readCardSpaces.mock.calls[0]?.[0]).toMatchObject({geoSpaceIds: ALL})
+		})
+
+		it("leaves the unscoped rows unjudged (cross_space) when no every-Space read is possible", async () => {
+			const s = namesSetup(
+				{[geoSpace(SPACE_A)]: held[geoSpace(SPACE_A)] as string},
+				{typeFilter: true, flag: false},
+			)
+			await call(s.points.get("entities") as never, query, {}, body)
+			expect(results()).toEqual({match: 1})
+			expect(uncompared()).toMatchObject({cross_space: 1})
+		})
+
+		it("still flags an unscoped row held in no Space", async () => {
+			const s = namesSetup({...held, [geoSpace(SPACE_B)]: edge(SUBTOPIC, CHILD_A, 2)}, {typeFilter: true})
+			await call(s.points.get("entities") as never, query, {}, body)
+			expect(results()).toEqual({mismatch: 1})
+		})
+	})
+
 	// A type-wide listing: `entities(filter: {typeIds}) { id relations(first, filter: {typeId: {in}}) { nodes { toEntity { id name } } } }`.
 	describe("a typeId-filtered relations list that selects no type", () => {
 		const typeId = "e550fe517e904b2c8fffdf13408f5634"
