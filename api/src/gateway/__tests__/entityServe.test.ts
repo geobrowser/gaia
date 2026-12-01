@@ -235,3 +235,139 @@ describe("createEntityResolver", () => {
 		await expect(createEntityResolver(d)(context(query))).rejects.toMatchObject({reason: "id_map"})
 	})
 })
+
+describe("nested entities and cross-space fields (GEODB_ENTITY_NESTED_SERVE)", () => {
+	const OTHER = "35a8a6b8c33b4b6ab8f3c2e0a2b1c0d9"
+	const NAME = "a126ca530c8e48d5b88882c734c38935"
+	const DESCRIPTION = "9b1f76ff9711404c861e59dc3fa7d037"
+	const nested = `{ entity(id: "${ENTITY}") { id relationsList(filter: {spaceId: {is: "${SPACE}"}}) { typeId toEntity { id name __typename } fromEntity { name } } } }`
+	const named: GeoCardRow[] = [
+		{prop: NAME, raw: "Source", propName: "Name", targetName: null},
+		{prop: TYPE, raw: TARGET, propName: "Rel", targetName: "Target"},
+	]
+	const reason = (out: {ok: boolean; reason?: string}) => (out.ok ? "served" : out.reason)
+	const make = (rows: GeoCardRow[], overrides: Partial<EntityServeDeps> = {}) => {
+		const {deps: d, readCard} = deps(rows, {nested: true, ...overrides})
+		return {d, readCard}
+	}
+
+	it("serves toEntity{id name} and fromEntity{name} from a names read, only with the flag", async () => {
+		const {d, readCard} = make(named)
+		expect(await createEntityResolver(d)(context(nested))).toEqual({
+			ok: true,
+			data: {
+				entity: {
+					id: ENTITY,
+					relationsList: [
+						{
+							typeId: TYPE,
+							toEntity: {id: TARGET, name: "Target", __typename: "Entity"},
+							fromEntity: {name: "Source"},
+						},
+					],
+				},
+			},
+		})
+		expect(readCard).toHaveBeenCalledWith(expect.objectContaining({names: true}))
+		const off = deps(named)
+		expect(await createEntityResolver(off.deps)(context(nested))).toEqual({ok: false, reason: "selection"})
+		expect(off.readCard).not.toHaveBeenCalled()
+	})
+
+	it("does not ask for names when a nested entity selects only its id", async () => {
+		const {d, readCard} = make(named)
+		const q = `{ entity(id: "${ENTITY}") { relationsList(filter: {spaceId: {is: "${SPACE}"}}) { toEntity { id } } } }`
+		expect((await createEntityResolver(d)(context(q))).ok).toBe(true)
+		expect((readCard.mock.calls[0] as unknown[] | undefined)?.[0]).not.toHaveProperty("names")
+	})
+
+	it("declines a name it cannot place, and any other nested field", async () => {
+		const run = async (q: string, rows: GeoCardRow[]) =>
+			reason(await createEntityResolver(make(rows).d)(context(q)))
+		const rel = (sel: string) =>
+			`{ entity(id: "${ENTITY}") { relationsList(filter: {spaceId: {is: "${SPACE}"}}) { ${sel} } } }`
+		expect(
+			await run(rel("toEntity { name }"), [
+				named[0] as GeoCardRow,
+				{...(named[1] as GeoCardRow), targetName: null},
+			]),
+		).toBe("selection")
+		expect(await run(rel("fromEntity { name }"), named.slice(1))).toBe("selection")
+		const two = [...named, {prop: NAME, raw: "Other", propName: "Name", targetName: null}]
+		expect(await run(rel("fromEntity { name }"), two)).toBe("selection")
+		expect(await run(rel("toEntity { description }"), named)).toBe("selection")
+		expect(await run(rel("toEntity(x: 1) { name }"), named)).toBe("selection")
+	})
+
+	describe("cross-space name and description", () => {
+		const q = `{ entity(id: "${ENTITY}") { id name description relationsList(filter: {spaceId: {is: "${SPACE}"}}) { typeId toEntityId } } }`
+		const row = (space: string, prop: string, raw: string): GeoCardRow => ({
+			space,
+			entity: conformingId("entity", ENTITY),
+			prop,
+			raw,
+		})
+		const makeWide = (rows: GeoCardRow[], overrides: Partial<EntityServeDeps> = {}) => {
+			const readCards = vi.fn(async (_a: unknown) => rows)
+			const readCard = vi.fn(async (_a: unknown) => [] as GeoCardRow[])
+			const d: EntityServeDeps = {
+				geoDb: {readCard, readCards} as unknown as EntityServeDeps["geoDb"],
+				geoSpaceOf: Object.assign(async (s: string) => s, {all: async () => [SPACE, OTHER]}),
+				allGeoSpaces: async () => [SPACE, OTHER],
+				gaiaIdsOf: identity,
+				nested: true,
+				...overrides,
+			}
+			return {d, readCard, readCards}
+		}
+		it("serves a name and description every Space agrees on, with relations from the filtered Space only", async () => {
+			const {d, readCard, readCards} = makeWide([
+				row(SPACE, NAME, "Thing"),
+				row(OTHER, NAME, "Thing"),
+				row(SPACE, DESCRIPTION, "About"),
+				row(SPACE, TYPE, TARGET),
+				row(OTHER, TYPE, "1d4f1a2b3c4d4e5f8a6b7c8d9e0f1a2b"),
+			])
+			expect(await createEntityResolver(d)(context(q))).toEqual({
+				ok: true,
+				data: {
+					entity: {
+						id: ENTITY,
+						name: "Thing",
+						description: "About",
+						relationsList: [{typeId: TYPE, toEntityId: TARGET}],
+					},
+				},
+			})
+			expect(readCards).toHaveBeenCalledWith(expect.objectContaining({geoSpaceIds: [SPACE, OTHER]}))
+			expect(readCard).not.toHaveBeenCalled()
+		})
+		it("serves a name on an entity with no relationsList", async () => {
+			const {d} = makeWide([row(OTHER, NAME, "Thing")])
+			expect(await createEntityResolver(d)(context(`{ entity(id: "${ENTITY}") { id name } }`))).toEqual({
+				ok: true,
+				data: {entity: {id: ENTITY, name: "Thing"}},
+			})
+		})
+		it("declines when the Spaces disagree, hold none, or the card is empty", async () => {
+			const run = async (rows: GeoCardRow[], query = q) =>
+				reason(await createEntityResolver(makeWide(rows).d)(context(query)))
+			expect(await run([row(SPACE, NAME, "A"), row(OTHER, NAME, "B"), row(SPACE, TYPE, TARGET)])).toBe(
+				"selection",
+			)
+			expect(await run([row(SPACE, TYPE, TARGET)])).toBe("selection")
+			expect(await run([])).toBe("empty")
+		})
+		it("declines when the every-Space read is not available", async () => {
+			expect(reason(await createEntityResolver(makeWide([], {allGeoSpaces: undefined}).d)(context(q)))).toBe(
+				"not_enabled",
+			)
+			const noBatch = makeWide([]).d
+			noBatch.geoDb = {readCard: async () => []} as unknown as EntityServeDeps["geoDb"]
+			expect(reason(await createEntityResolver(noBatch)(context(q)))).toBe("not_enabled")
+		})
+		it("is not planned without the flag", () => {
+			expect(() => planEntityServe(parse(q), null, {})).toThrow()
+		})
+	})
+})
