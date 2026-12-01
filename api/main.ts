@@ -897,6 +897,8 @@ if (sharedGeoDb) {
 			gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
 			typeScan: geoDbCardConfig.typeScan === true,
 			multiSpace: geoDbCardConfig.multiSpaceReads === true,
+			countOnly: geoDbCardConfig.countOnly === true,
+			allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
 		})
 		if (gatewayServeEntitiesConnection) gatewayResolvers.set(ENTITIES_CONNECTION_FIELD, entitiesConnectionResolver)
 		else runtimeGatewayResolvers.set(ENTITIES_CONNECTION_FIELD, entitiesConnectionResolver)
