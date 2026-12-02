@@ -27,6 +27,8 @@ export const UNSUPPORTED_REASONS = [
 	"filter",
 	"batch_size",
 	"many_spaces",
+	/** The ordering property is derived (written to Postgres by an indexer, never held by geo-db). */
+	"derived_property",
 	"unmapped_space",
 	"throttled",
 	/** An unordered `entities` type scan whose window (`offset + first`) is past the 4096 geo-db's one-row cut allows. */
