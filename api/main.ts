@@ -1099,6 +1099,9 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										derivedFields: geoDbCardConfig.derivedFields === true,
 										relationsTypeFilter: geoDbCardConfig.relationsTypeFilter === true,
 										relationFacets: geoDbCardConfig.relationFacets === true,
+										...(geoDbCardConfig.shadowPointReadTimeoutMs
+											? {shadowPointReadTimeoutMs: geoDbCardConfig.shadowPointReadTimeoutMs}
+											: {}),
 										...(geoDbCardConfig.everySpaceReads === true
 											? {
 													allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
@@ -1131,6 +1134,9 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							relationFacets: geoDbCardConfig.relationFacets === true,
 							relationGroupedFacets: geoDbCardConfig.relationGroupedFacets === true,
 							relationsCount: geoDbCardConfig.relationsCount === true,
+							...(geoDbCardConfig.shadowPointReadTimeoutMs
+								? {shadowPointReadTimeoutMs: geoDbCardConfig.shadowPointReadTimeoutMs}
+								: {}),
 							...(geoDbCardConfig.everySpaceReads === true && geoDbCardConfig.everySpaceEntities === true
 								? {
 										allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
@@ -1173,6 +1179,9 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										createdAtPage: geoDbCardConfig.createdAtPage === true,
 										datatypes: geoDbCardConfig.datatypes === true,
 										gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+										...(geoDbCardConfig.shadowPointReadTimeoutMs
+											? {shadowPointReadTimeoutMs: geoDbCardConfig.shadowPointReadTimeoutMs}
+											: {}),
 										...(geoDbCardConfig.everySpaceReads === true &&
 										geoDbCardConfig.everySpaceEntities === true
 											? {
@@ -1200,6 +1209,9 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										log,
 										systemSpaceOf: createSystemSpaceLookup(geoDbCardConfig.spaceMapPath),
 										gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+										...(geoDbCardConfig.shadowPointReadTimeoutMs
+											? {shadowPointReadTimeoutMs: geoDbCardConfig.shadowPointReadTimeoutMs}
+											: {}),
 									}),
 								] as const,
 							]
@@ -1214,6 +1226,9 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										log,
 										systemSpaceOf: createSystemSpaceLookup(geoDbCardConfig.spaceMapPath),
 										gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+										...(geoDbCardConfig.shadowPointReadTimeoutMs
+											? {shadowPointReadTimeoutMs: geoDbCardConfig.shadowPointReadTimeoutMs}
+											: {}),
 									}),
 								] as const,
 							]

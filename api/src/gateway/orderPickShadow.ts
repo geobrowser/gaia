@@ -101,6 +101,7 @@ export async function checkOrderedPage(
 				direction: order.direction,
 				pick,
 				first: first + 1,
+				...(deps.everySpaceTimeoutMs ? {timeoutMs: deps.everySpaceTimeoutMs} : {}),
 			}),
 			field,
 			pick,

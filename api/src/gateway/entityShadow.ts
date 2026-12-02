@@ -1718,7 +1718,10 @@ export async function readWide(
 	const started = performance.now()
 	if (oneLine) {
 		try {
-			const bySpace = await askGeoDbSpaces(deps, conformingId("entity", entityId), spaces, {names: true})
+			const bySpace = await askGeoDbSpaces(deps, conformingId("entity", entityId), spaces, {
+				names: true,
+				...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
+			})
 			const rows = spaces.flatMap((spaceId) => bySpace.get(spaceId) ?? [])
 			const populated = spaces.filter((spaceId) => holdsStatement(bySpace.get(spaceId) ?? []))
 			return {ok: true, rows, bySpace, scope: {spaces, populated}, ms: Math.round(performance.now() - started)}
@@ -1732,7 +1735,13 @@ export async function readWide(
 	const answers = await Promise.all(
 		spaces.map(async (spaceId) => {
 			try {
-				return {spaceId, rows: await askGeoDb(deps, conformingId("entity", entityId), spaceId, {names: true})}
+				return {
+					spaceId,
+					rows: await askGeoDb(deps, conformingId("entity", entityId), spaceId, {
+						names: true,
+						...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
+					}),
+				}
 			} catch (error) {
 				return {spaceId, error}
 			}
@@ -1960,7 +1969,12 @@ export async function readNames(
 		const started = performance.now()
 		let rows: GeoCardRow[]
 		try {
-			rows = await readCards({geoSpaceIds: scopeOfSpaces(spaces), entityIds: ids, property: NAME_PROPERTY})
+			rows = await readCards({
+				geoSpaceIds: scopeOfSpaces(spaces),
+				entityIds: ids,
+				property: NAME_PROPERTY,
+				...(deps.everySpaceTimeoutMs ? {timeoutMs: deps.everySpaceTimeoutMs} : {}),
+			})
 			observeGeoDbRead((performance.now() - started) / 1000, "ok")
 		} catch (error) {
 			observeGeoDbRead((performance.now() - started) / 1000, "error")
@@ -2066,7 +2080,12 @@ async function compareRelationFacets(
 		return {uncompared: true, mismatches: []}
 	let claims: GeoCardRow[]
 	try {
-		claims = await askGeoDbRelationClaims(deps, conformingId("entity", entityId), spaceId)
+		claims = await askGeoDbRelationClaims(
+			deps,
+			conformingId("entity", entityId),
+			spaceId,
+			deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {},
+		)
 	} catch (error) {
 		deps.log.warn("entity shadow relation claims read failed", {entityId, spaceId, error: String(error)})
 		return {uncompared: true, mismatches: []}

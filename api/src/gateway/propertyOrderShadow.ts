@@ -231,7 +231,11 @@ export async function checkPropertyOrder(
 			if (!geo) return {result: "skip"}
 			geoSpaceIds.push(geo)
 		}
-		rows = await readCards({geoSpaceIds, entityIds: ids.map((id) => conformingId("entity", id))})
+		rows = await readCards({
+			geoSpaceIds,
+			entityIds: ids.map((id) => conformingId("entity", id)),
+			...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
+		})
 		observeGeoDbRead((performance.now() - started) / 1000, "ok")
 		// One Space's read carries no per-row Space; with several, a row without one cannot be placed.
 		if (geoSpaceIds.length > 1 && rows.some((row) => !row.space)) return {result: "skip"}

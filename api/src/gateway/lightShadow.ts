@@ -1960,7 +1960,12 @@ export async function checkLight(
 		const targets = [...new Set(light.targetValues.map((row) => conformingId("entity", row.to)))]
 		if (targets.length <= MAX_TARGET_CARDS && (!deps.budget || deps.budget.tryAcquire(1))) {
 			try {
-				const cards = await askGeoDbCards(deps, targets, spaces, {})
+				const cards = await askGeoDbCards(
+					deps,
+					targets,
+					spaces,
+					deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {},
+				)
 				targetsCompared = true
 				const seenTargets = new Set<string>()
 				for (const row of light.targetValues) {

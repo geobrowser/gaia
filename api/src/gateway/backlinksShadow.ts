@@ -405,12 +405,13 @@ async function readBacklinks(
 	if (!read) throw new GeoDbError("client_failed", "the geo-db client cannot read backlinks")
 	const started = performance.now()
 	try {
-		// An every-Space read gets GEODB_EVERY_SPACE_TIMEOUT_MS, like the entity shadow's other every-Space reads.
+		// An every-Space read gets GEODB_EVERY_SPACE_TIMEOUT_MS; a scoped read gets GEODB_SHADOW_POINT_READ_TIMEOUT_MS.
+		const timeoutMs = everySpace ? deps.everySpaceTimeoutMs : deps.shadowPointReadTimeoutMs
 		const rows = await read({
 			geoSpaceIds,
 			entityId: conformingId("entity", entityId),
 			limit: BACKLINKS_LIMIT,
-			...(everySpace && deps.everySpaceTimeoutMs ? {timeoutMs: deps.everySpaceTimeoutMs} : {}),
+			...(timeoutMs ? {timeoutMs} : {}),
 		})
 		observeGeoDbRead((performance.now() - started) / 1000, "ok")
 		return rows

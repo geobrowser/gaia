@@ -430,10 +430,12 @@ export async function votingOf(
 	governance: string,
 	space: string,
 	type: "PERSONAL" | "DAO",
+	timeoutMs?: number,
 ): Promise<Record<VotingColumn, bigint | boolean> | null | undefined> {
 	const rows = await deps.geoDb.readCard({
 		geoSpaceId: governance,
 		entityId: recordEntityId(SPACE_VOTING_KIND, [idPart(space)]),
+		...(timeoutMs ? {timeoutMs} : {}),
 	})
 	if (rows.length === 0) return type === "PERSONAL" ? null : undefined
 	const out: Partial<Record<VotingColumn, bigint | boolean>> = {}
