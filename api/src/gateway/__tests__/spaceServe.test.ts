@@ -926,7 +926,8 @@ describe("governance membership read edge cases (membershipRowsOf, rolesOf, spac
 					id: A,
 					members: {totalCount: memberCount},
 					editors: {totalCount: editorCount},
-					membersList: sortedMembers.map((memberSpaceId) => ({memberSpaceId})),
+					// No `first`: PostGraphile's default page for space(id) is 100; totalCount stays whole.
+					membersList: sortedMembers.slice(0, 100).map((memberSpaceId) => ({memberSpaceId})),
 					editorsList: sortedEditors.map((memberSpaceId) => ({memberSpaceId})),
 				},
 			},

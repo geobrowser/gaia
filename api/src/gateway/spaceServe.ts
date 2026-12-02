@@ -4,6 +4,7 @@ import {conformingId} from "../geodb/card"
 import {MAX_LINE_SPACES, MAX_TYPE_SCAN} from "../geodb/client"
 import type {GaiaIdsOf} from "../geodb/idMap"
 import {askGeoDb, type CardDeps} from "../geodb/service"
+import {defaultLimitForDepth} from "../kg/paginationCapPlugin"
 import {entityRef, idPart, recordEntityId, textPart} from "../proposals/governance/recordKey"
 import {wholeNumber} from "../proposals/governance/records"
 import type {AnySystemSpaceLookup} from "../proposals/governance/systemSpaces"
@@ -649,10 +650,11 @@ export function createSpaceResolver(deps: SpaceServeDeps, root: typeof SPACE_ROO
 				else if (f.name === "count" || f.name === "list") {
 					const held = (roles as Record<Role, string[]>)[f.role]
 					if (f.name === "count") item[f.key] = Object.fromEntries(f.sub.map((s) => [s.key, held.length]))
+					// No `first` was given, so PostGraphile answers one default page: 100 for `space(id)`, 25 inside `spaces`.
 					else
-						item[f.key] = held.map((m) =>
-							Object.fromEntries(f.sub.map((s) => [s.key, s.name === "spaceId" ? id : m])),
-						)
+						item[f.key] = held
+							.slice(0, defaultLimitForDepth(plan.root === SPACE_ROOT ? 0 : 1))
+							.map((m) => Object.fromEntries(f.sub.map((s) => [s.key, s.name === "spaceId" ? id : m])))
 				} else if (f.name === "voting") {
 					item[f.key] =
 						voting === null || voting === undefined
