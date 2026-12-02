@@ -648,18 +648,18 @@ spec:
           # and no_figures have a non-zero baseline (worst observed hour: 7), so they fire on more than 10 in 1h.
           # The 5m "for" lets the 1h window confirm a sustained rate before paging.
           expr: |
-            sum by (reason, op) (increase(geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason=~"owner_room|claim_queue_expiry"}[15m])) > 0
+            sum by (reason) (increase(geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason=~"owner_room|claim_queue_expiry"}[15m])) > 0
               or
-            sum by (reason, op) (increase(geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason=~"frame_or_outbox_bound|no_figures"}[1h])) > 10
+            sum by (reason) (increase(geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason=~"frame_or_outbox_bound|no_figures"}[1h])) > 10
           for: 5m
           labels:
             severity: warning
             service: geodb
             namespace: gaia
           annotations:
-            summary: geo-db refused a request with ResourceExhausted ({{ $labels.reason }}, op {{ $labels.op }})
+            summary: geo-db refused a request with ResourceExhausted ({{ $labels.reason }})
             description: >-
-              geodb_requests_refused_by_reason_total{reason="{{ $labels.reason }}", op="{{ $labels.op }}"} rose
+              geodb_requests_refused_by_reason_total{reason="{{ $labels.reason }}"} rose
               (any increase in 15m for owner_room and claim_queue_expiry; more than 10 in 1h for
               frame_or_outbox_bound and no_figures).
               owner_room is a commit refused for its owner's room; frame_or_outbox_bound is a frame,
