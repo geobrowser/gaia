@@ -1,4 +1,5 @@
 import {type ApplyDeps, applyIntents} from "./apply.js"
+import {noteAppliedEdit} from "./appliedEdits.js"
 import type {AppliedBlockWriter} from "./appliedBlock.js"
 import {parseHermesEdit} from "./hermes.js"
 import {log} from "./log.js"
@@ -87,6 +88,7 @@ export async function handleMessage(
 		recordLiveEntities(deps.store, spaceId, overlay.added())
 		overlay.commit()
 	} else log("warn", "overlay not committed: edit has dead-lettered intents", {...meta, space: spaceId, edit: editId, deadLettered, intents: intents.length})
+	noteAppliedEdit(deps.store.dir, {space: spaceId, edit: editId, block: blockNumber, partition, offset, partial: deadLettered > 0})
 	for (const [k, v] of Object.entries(stats)) deps.metrics.opsDetail.inc({counter: k}, v)
 	// Every chunk of the edit is done (applied, or dead-lettered and held above): the applied-block row may now name
 	// its block, up to any hold (appliedBlock.ts; best effort).
