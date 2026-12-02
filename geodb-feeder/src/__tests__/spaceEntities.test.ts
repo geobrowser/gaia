@@ -8,11 +8,11 @@ import {systemRelationId} from "../proposals.js"
 import {
 	applySpaceEntity,
 	handleSpaceCreationMessage,
-	PendingSpaces,
 	parseSpaceRegistered,
-	type SpaceEntityDeps,
+	PendingSpaces,
 	spaceRows,
 	sweepPending,
+	type SpaceEntityDeps,
 } from "../spaceEntities.js"
 import {Store} from "../state.js"
 
@@ -53,8 +53,7 @@ function fixture(founded = true) {
 	}
 	return {store, applied, deps}
 }
-const parse = (kind: "eoa" | "dao") =>
-	parseSpaceRegistered(undefined, message(kind)) as NonNullable<ReturnType<typeof parseSpaceRegistered>>
+const parse = (kind: "eoa" | "dao") => parseSpaceRegistered(undefined, message(kind)) as NonNullable<ReturnType<typeof parseSpaceRegistered>>
 
 describe("parseSpaceRegistered", () => {
 	it("reads space, kind, address and block; ignores SPACE_ADDRESS_UPDATED and a message without meta; rejects malformed or payload-less", () => {
@@ -121,13 +120,7 @@ describe("handleSpaceCreationMessage", () => {
 	it("applies a creation, ignores address updates and empty values, dead-letters garbage", async () => {
 		const f = fixture()
 		expect(await handleSpaceCreationMessage(f.deps, 0, {offset: "1", value: message("eoa")})).toBe("applied")
-		expect(
-			await handleSpaceCreationMessage(f.deps, 0, {
-				offset: "2",
-				value: message("eoa"),
-				headers: {"event-type": Buffer.from("SPACE_ADDRESS_UPDATED")},
-			}),
-		).toBe("ignored")
+		expect(await handleSpaceCreationMessage(f.deps, 0, {offset: "2", value: message("eoa"), headers: {"event-type": Buffer.from("SPACE_ADDRESS_UPDATED")}})).toBe("ignored")
 		expect(await handleSpaceCreationMessage(f.deps, 0, {offset: "3", value: null})).toBe("ignored")
 		expect(await handleSpaceCreationMessage(f.deps, 0, {offset: "4", value: Buffer.from([1])})).toBe("dead_letter")
 	})

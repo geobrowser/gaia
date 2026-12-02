@@ -19,13 +19,13 @@ import {
 	parseAddressUpdated,
 	parseCreateSpaceAddress,
 	type SpaceAddressRow,
-	spaceAddressesKeyedEnabled,
-	spaceAddressesOffsetsDir,
 	spaceAddressFromRow,
 	spaceAddressIndexIntents,
 	spaceAddressIntents,
 	spaceAddressRecordId,
 	spaceByAddressRecordId,
+	spaceAddressesKeyedEnabled,
+	spaceAddressesOffsetsDir,
 } from "../spaceAddressesKeyed.js"
 import {SystemSpaceCapError, systemSpaceNonce} from "../systemSpaces.js"
 import {deadLetters, fixture, ModelStore, tmp} from "./keyedHarness.js"
@@ -49,11 +49,7 @@ const hex = (h: string) => Buffer.from(h, "hex")
 const updated = (space: string, address: string) => Buffer.concat([field(1, hex(space)), field(2, hex(address))])
 /** HermesCreateSpace: space_id (1), eoa_space (3 {owner 1}) or default_dao_space (4 {address 1}), meta (5, empty). */
 const created = (space: string, address: string, payload: 3 | 4 | null = 3, meta = true) =>
-	Buffer.concat([
-		field(1, hex(space)),
-		...(payload === null ? [] : [field(payload, field(1, hex(address)))]),
-		...(meta ? [field(5, Buffer.from([0x18, 1]))] : []),
-	])
+	Buffer.concat([field(1, hex(space)), ...(payload === null ? [] : [field(payload, field(1, hex(address)))]), ...(meta ? [field(5, Buffer.from([0x18, 1]))] : [])])
 
 const msg = (value: Uint8Array | null, offset = 0, eventType: string | null = "SPACE_ADDRESS_UPDATED") => ({
 	offset: String(offset),
@@ -140,13 +136,8 @@ describe("replace (put)", () => {
 	})
 
 	it("a backfill row and the event that wrote it send the same intents", () => {
-		const row = {
-			space_id: `${SPACE.slice(0, 8)}-${SPACE.slice(8, 12)}-${SPACE.slice(12, 16)}-${SPACE.slice(16, 20)}-${SPACE.slice(20)}`,
-			address: SUM1,
-		}
-		expect(spaceAddressIntents(spaceAddressFromRow(row))).toEqual(
-			spaceAddressIntents(parseCreateSpaceAddress(created(SPACE, LOWER1))),
-		)
+		const row = {space_id: `${SPACE.slice(0, 8)}-${SPACE.slice(8, 12)}-${SPACE.slice(12, 16)}-${SPACE.slice(16, 20)}-${SPACE.slice(20)}`, address: SUM1}
+		expect(spaceAddressIntents(spaceAddressFromRow(row))).toEqual(spaceAddressIntents(parseCreateSpaceAddress(created(SPACE, LOWER1))))
 	})
 })
 
@@ -160,9 +151,7 @@ describe("handleSpaceAddressMessage", () => {
 
 	it("ignores other event types and a null value", async () => {
 		const f = sfixture()
-		expect(await handleSpaceAddressMessage(f.deps, 0, msg(updated(SPACE, LOWER1), 0, "SPACE_CREATED"))).toBe(
-			"ignored",
-		)
+		expect(await handleSpaceAddressMessage(f.deps, 0, msg(updated(SPACE, LOWER1), 0, "SPACE_CREATED"))).toBe("ignored")
 		expect(await handleSpaceAddressMessage(f.deps, 0, msg(null))).toBe("ignored")
 		expect(f.applied).toEqual([])
 		expect(deadLetters(f.store)).toEqual([])
@@ -171,9 +160,7 @@ describe("handleSpaceAddressMessage", () => {
 	it("dead-letters what kg-indexer rejects, writing nothing", async () => {
 		const f = sfixture()
 		expect(await handleSpaceAddressMessage(f.deps, 0, msg(updated(SPACE, "abcd"), 7))).toBe("dead_letter")
-		expect(await handleSpaceAddressMessage(f.deps, 0, msg(created(SPACE, LOWER1, null), 8, null))).toBe(
-			"dead_letter",
-		)
+		expect(await handleSpaceAddressMessage(f.deps, 0, msg(created(SPACE, LOWER1, null), 8, null))).toBe("dead_letter")
 		expect(f.applied).toEqual([])
 		expect(deadLetters(f.store)).toHaveLength(2)
 	})
@@ -182,29 +169,21 @@ describe("handleSpaceAddressMessage", () => {
 describe("stall, never skip", () => {
 	it("a ResourceExhausted founding throws and dead-letters nothing", async () => {
 		const f = sfixture({foundFailsOnce: "error: ResourceExhausted (space cap)"})
-		await expect(handleSpaceAddressMessage(f.deps, 0, upd(SPACE, LOWER1))).rejects.toBeInstanceOf(
-			SystemSpaceCapError,
-		)
+		await expect(handleSpaceAddressMessage(f.deps, 0, upd(SPACE, LOWER1))).rejects.toBeInstanceOf(SystemSpaceCapError)
 		expect(deadLetters(f.store)).toEqual([])
 		expect(await handleSpaceAddressMessage(f.deps, 0, upd(SPACE, LOWER1))).toBe("applied")
 	})
 
 	it("refuses to send put while not allowed", async () => {
 		const f = sfixture()
-		await expect(handleSpaceAddressMessage({...f.deps, allowPut: false}, 0, upd(SPACE, LOWER1))).rejects.toThrow(
-			/GEODB_RECORD_KEYS is off/,
-		)
+		await expect(handleSpaceAddressMessage({...f.deps, allowPut: false}, 0, upd(SPACE, LOWER1))).rejects.toThrow(/GEODB_RECORD_KEYS is off/)
 	})
 
 	it("the batch loop retries in place and counts outcomes on its own series", async () => {
 		const done = new Map<number, number>()
 		const deps = {
 			metrics: createMetrics(),
-			offsets: {
-				hadOffsets: false,
-				lastDone: (p: number) => done.get(p) ?? null,
-				markDone: (p: number, o: number) => void done.set(p, o),
-			},
+			offsets: {hadOffsets: false, lastDone: (p: number) => done.get(p) ?? null, markDone: (p: number, o: number) => void done.set(p, o)},
 		} as unknown as KeyedSpaceAddressesDeps
 		const tries: string[] = []
 		let failures = 1
@@ -220,21 +199,13 @@ describe("stall, never skip", () => {
 			},
 		})
 		await run({
-			batch: {
-				partition: 0,
-				messages: ["5", "6"].map((offset) => ({offset, value: Buffer.from([1]), timestamp: "0"})),
-			},
+			batch: {partition: 0, messages: ["5", "6"].map((offset) => ({offset, value: Buffer.from([1]), timestamp: "0"}))},
 			resolveOffset: () => {},
 			heartbeat: async () => {},
 		})
 		expect(tries).toEqual(["5", "5", "6"])
 		expect(done.get(0)).toBe(6)
-		expect(deps.metrics.spaceAddressesEvents.values).toEqual(
-			new Map([
-				['outcome="applied"', 1],
-				['outcome="ignored"', 1],
-			]),
-		)
+		expect(deps.metrics.spaceAddressesEvents.values).toEqual(new Map([['outcome="applied"', 1], ['outcome="ignored"', 1]]))
 	})
 })
 
@@ -253,41 +224,20 @@ describe("backfillSpaceAddresses", () => {
 
 	it("dead-letters a row no event could have written", async () => {
 		const f = sfixture()
-		const bad = [
-			{space_id: "xyz", address: SUM1},
-			{space_id: SPACE, address: "0x12"},
-		] as SpaceAddressRow[]
-		expect(await backfillSpaceAddresses(f.deps, [...bad, {space_id: SPACE, address: SUM1}])).toEqual({
-			rows: 3,
-			applied: 1,
-			deadLetter: 2,
-		})
+		const bad = [{space_id: "xyz", address: SUM1}, {space_id: SPACE, address: "0x12"}] as SpaceAddressRow[]
+		expect(await backfillSpaceAddresses(f.deps, [...bad, {space_id: SPACE, address: SUM1}])).toEqual({rows: 3, applied: 1, deadLetter: 2})
 	})
 })
 
 describe("flag", () => {
-	const base = {
-		KAFKA_BROKER: "b",
-		KAFKA_USERNAME: "u",
-		KAFKA_PASSWORD: "p",
-		KAFKA_SSL_CA_PEM: "c",
-		GEODB_KEY_PATH: "k",
-		GEODB_BINDING_PATH: "b",
-	}
+	const base = {KAFKA_BROKER: "b", KAFKA_USERNAME: "u", KAFKA_PASSWORD: "p", KAFKA_SSL_CA_PEM: "c", GEODB_KEY_PATH: "k", GEODB_BINDING_PATH: "b"}
 	it("is off by default and needs GEODB_RECORD_KEYS", () => {
 		const off = loadConfig(base)
-		expect(off.spaceAddresses).toEqual({
-			enabled: false,
-			byAddress: false,
-			topic: "testnet.space.creations",
-			groupId: "geodb-feeder-space-addresses-keyed-v1-testnet",
-		})
+		expect(off.spaceAddresses).toEqual({enabled: false, byAddress: false, topic: "testnet.space.creations", groupId: "geodb-feeder-space-addresses-keyed-v1-testnet"})
 		expect(loadConfig({...base, GEODB_SPACE_BY_ADDRESS: "1"}).spaceAddresses.byAddress).toBe(true)
 		expect(spaceAddressesKeyedEnabled(off)).toBe(false)
 		expect(spaceAddressesKeyedEnabled(loadConfig({...base, GEODB_SPACE_ADDRESSES: "1"}))).toBe(false)
-		expect(
-			spaceAddressesKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_SPACE_ADDRESSES: "1"})),
-		).toBe(true)
+		expect(spaceAddressesKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_SPACE_ADDRESSES: "1"}))).toBe(true)
 	})
 
 	it("has its own group and is in the backfill group check", () => {
@@ -332,9 +282,7 @@ describe("space addresses gate", () => {
 	})
 	it("reports a cleared address and a Postgres address with no record", () => {
 		const dir = setup(null)
-		expect(gateSpaceAddresses(join(dir, "pg.tsv"), dir).valueDiffs.map((d) => [d.column, d.geo])).toEqual([
-			["address", "<missing>"],
-		])
+		expect(gateSpaceAddresses(join(dir, "pg.tsv"), dir).valueDiffs.map((d) => [d.column, d.geo])).toEqual([["address", "<missing>"]])
 		writeFileSync(join(dir, "pg.tsv"), `${SPACE}\t${SUM1}\n${"b".repeat(32)}\t${SUM1}\n`)
 		expect(gateSpaceAddresses(join(dir, "pg.tsv"), dir).pgOnly).toHaveLength(1)
 	})
@@ -397,8 +345,6 @@ describe("spaceByAddress index record (the reverse lookup the gateway reads)", (
 
 	it("a backfill row sends the same index intents as the event that wrote it", () => {
 		const row = {space_id: SPACE, address: SUM1}
-		expect(spaceAddressIndexIntents(spaceAddressFromRow(row))).toEqual(
-			spaceAddressIndexIntents(parseCreateSpaceAddress(created(SPACE, LOWER1))),
-		)
+		expect(spaceAddressIndexIntents(spaceAddressFromRow(row))).toEqual(spaceAddressIndexIntents(parseCreateSpaceAddress(created(SPACE, LOWER1))))
 	})
 })

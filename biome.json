@@ -37,6 +37,6 @@
 	},
 
 	"files": {
-		"includes": ["./src/**/*", "./geodb-feeder/src/**/*", "./geodb-feeder/vitest.config.ts"]
+		"includes": ["./src/**/*"]
 	}
 }

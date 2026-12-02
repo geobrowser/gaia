@@ -23,14 +23,7 @@
  * it is found only by the gate (entityFeedConfigGate.ts), which counts it as stale.
  */
 import {existsSync, mkdirSync, readFileSync, renameSync, writeFileSync} from "node:fs"
-import {
-	applyKeyedRecord,
-	backfillKeyedRows,
-	type KeyedBackfillResult,
-	type KeyedOutcome,
-	type KeyedRecordDeps,
-	keyColumn,
-} from "./keyedRecord.js"
+import {applyKeyedRecord, backfillKeyedRows, type KeyedBackfillResult, type KeyedOutcome, type KeyedRecordDeps, keyColumn} from "./keyedRecord.js"
 import {idPart, intPart, recordEntityId, recordStatementId, textPart} from "./recordKey.js"
 import {RECORD_COLUMNS, RECORD_KINDS} from "./recordKinds.js"
 import {floatToDecimal, putIntent, zigString} from "./translate.js"
@@ -73,8 +66,7 @@ const textPut = (kind: Kind, record: string, property: string, v: string) =>
 	})
 
 /** Closes every active statement of one cell; a no-op on a cell that holds none. */
-const unset = (record: string, property: string): string =>
-	`.{ .unset = .{ .entity = "${record}", .property = "${property}" } }`
+const unset = (record: string, property: string): string => `.{ .unset = .{ .entity = "${record}", .property = "${property}" } }`
 
 export function entityTypeWeightIntents(w: EntityTypeWeight): string[] {
 	const record = entityTypeWeightRecordId(w.type)
@@ -140,10 +132,7 @@ export function fileHeldKeys(dir: string): HeldKeys {
 const meta = {partition: -1, offset: "backfill"}
 export const applyEntityTypeWeight = (deps: KeyedEntityFeedConfigDeps, w: EntityTypeWeight): Promise<KeyedOutcome> =>
 	applyKeyedRecord(deps, W.family, entityTypeWeightIntents(w), {...meta, space: "entity_type_weights"})
-export const applyEntityTypeExclusion = (
-	deps: KeyedEntityFeedConfigDeps,
-	x: EntityTypeExclusion,
-): Promise<KeyedOutcome> =>
+export const applyEntityTypeExclusion = (deps: KeyedEntityFeedConfigDeps, x: EntityTypeExclusion): Promise<KeyedOutcome> =>
 	applyKeyedRecord(deps, X.family, entityTypeExclusionIntents(x), {...meta, space: "entity_type_exclusions"})
 export const applyEntityFeedBlock = (deps: KeyedEntityFeedConfigDeps, b: EntityFeedBlock): Promise<KeyedOutcome> =>
 	applyKeyedRecord(deps, B.family, entityFeedBlockIntents(b), {...meta, space: "entity_feed_blocklist"})
@@ -174,8 +163,7 @@ export function entityTypeWeightFromRow(r: EntityTypeWeightRow): EntityTypeWeigh
 	const type = uuid("entity_type_weights", "type_id", r.type_id)
 	const text = r.weight
 	const weight = typeof text === "string" && text.trim() !== "" ? Number(text) : Number.NaN
-	if (!Number.isFinite(weight) || !(weight > 0.1) || weight > 10)
-		throw new Error(`entity_type_weights ${type}: weight ${JSON.stringify(text)}`)
+	if (!Number.isFinite(weight) || !(weight > 0.1) || weight > 10) throw new Error(`entity_type_weights ${type}: weight ${JSON.stringify(text)}`)
 	return {type, weight, note: optText("entity_type_weights", "note", r.note)}
 }
 export const entityTypeExclusionFromRow = (r: EntityTypeExclusionRow): EntityTypeExclusion => ({
@@ -188,61 +176,18 @@ export const entityFeedBlockFromRow = (r: EntityFeedBlockRow): EntityFeedBlock =
 })
 
 type Rows<R> = AsyncIterable<R> | Iterable<R>
-export const backfillEntityTypeWeights = (
-	deps: KeyedEntityFeedConfigDeps,
-	rows: Rows<EntityTypeWeightRow>,
-	progress?: (done: number) => void,
-) =>
-	backfillKeyedRows(
-		deps,
-		rows,
-		{topic: "entity_type_weights", fromRow: entityTypeWeightFromRow, apply: applyEntityTypeWeight},
-		progress,
-	)
-export const backfillEntityTypeExclusions = (
-	deps: KeyedEntityFeedConfigDeps,
-	rows: Rows<EntityTypeExclusionRow>,
-	progress?: (done: number) => void,
-) =>
-	backfillKeyedRows(
-		deps,
-		rows,
-		{topic: "entity_type_exclusions", fromRow: entityTypeExclusionFromRow, apply: applyEntityTypeExclusion},
-		progress,
-	)
-export const backfillEntityFeedBlocks = (
-	deps: KeyedEntityFeedConfigDeps,
-	rows: Rows<EntityFeedBlockRow>,
-	progress?: (done: number) => void,
-) =>
-	backfillKeyedRows(
-		deps,
-		rows,
-		{topic: "entity_feed_blocklist", fromRow: entityFeedBlockFromRow, apply: applyEntityFeedBlock},
-		progress,
-	)
+export const backfillEntityTypeWeights = (deps: KeyedEntityFeedConfigDeps, rows: Rows<EntityTypeWeightRow>, progress?: (done: number) => void) =>
+	backfillKeyedRows(deps, rows, {topic: "entity_type_weights", fromRow: entityTypeWeightFromRow, apply: applyEntityTypeWeight}, progress)
+export const backfillEntityTypeExclusions = (deps: KeyedEntityFeedConfigDeps, rows: Rows<EntityTypeExclusionRow>, progress?: (done: number) => void) =>
+	backfillKeyedRows(deps, rows, {topic: "entity_type_exclusions", fromRow: entityTypeExclusionFromRow, apply: applyEntityTypeExclusion}, progress)
+export const backfillEntityFeedBlocks = (deps: KeyedEntityFeedConfigDeps, rows: Rows<EntityFeedBlockRow>, progress?: (done: number) => void) =>
+	backfillKeyedRows(deps, rows, {topic: "entity_feed_blocklist", fromRow: entityFeedBlockFromRow, apply: applyEntityFeedBlock}, progress)
 
-type Clearing = {
-	table: string
-	family: Parameters<typeof applyKeyedRecord>[1]
-	cells: (key: string) => [string, string[]]
-}
+type Clearing = {table: string; family: Parameters<typeof applyKeyedRecord>[1]; cells: (key: string) => [string, string[]]}
 const clearing: Clearing[] = [
-	{
-		table: "entity_type_weights",
-		family: W.family,
-		cells: (k) => [entityTypeWeightRecordId(k), [WC.typeId, WC.weight, WC.note]],
-	},
-	{
-		table: "entity_type_exclusions",
-		family: X.family,
-		cells: (k) => [entityTypeExclusionRecordId(k), [XC.typeId, XC.note]],
-	},
-	{
-		table: "entity_feed_blocklist",
-		family: B.family,
-		cells: (k) => [entityFeedBlockRecordId(k), [BC.entityId, BC.reason]],
-	},
+	{table: "entity_type_weights", family: W.family, cells: (k) => [entityTypeWeightRecordId(k), [WC.typeId, WC.weight, WC.note]]},
+	{table: "entity_type_exclusions", family: X.family, cells: (k) => [entityTypeExclusionRecordId(k), [XC.typeId, XC.note]]},
+	{table: "entity_feed_blocklist", family: B.family, cells: (k) => [entityFeedBlockRecordId(k), [BC.entityId, BC.reason]]},
 ]
 
 /** The dashed key of a row's first column, or null when it is not a uuid (such a row dead-letters, and is not a deletion). */
@@ -263,12 +208,7 @@ async function* noting<R>(rows: Rows<R>, col: string, into: Set<string>): AsyncG
 /** Unset every cell of the record a deleted row held: the key column too, so the gate and the readers see it gone. */
 async function clearRecord(deps: KeyedEntityFeedConfigDeps, c: Clearing, key: string): Promise<KeyedOutcome> {
 	const [record, props] = c.cells(key)
-	return applyKeyedRecord(
-		deps,
-		c.family,
-		props.map((p) => unset(record, p)),
-		{...meta, space: c.table},
-	)
+	return applyKeyedRecord(deps, c.family, props.map((p) => unset(record, p)), {...meta, space: c.table})
 }
 
 /**
@@ -277,20 +217,12 @@ async function clearRecord(deps: KeyedEntityFeedConfigDeps, c: Clearing, key: st
  */
 export async function backfillEntityFeedConfig(
 	deps: KeyedEntityFeedConfigDeps,
-	rows: {
-		weights: Rows<EntityTypeWeightRow>
-		exclusions: Rows<EntityTypeExclusionRow>
-		blocks: Rows<EntityFeedBlockRow>
-	},
+	rows: {weights: Rows<EntityTypeWeightRow>; exclusions: Rows<EntityTypeExclusionRow>; blocks: Rows<EntityFeedBlockRow>},
 	progress?: (done: number) => void,
 ): Promise<KeyedBackfillResult> {
 	const seen = [new Set<string>(), new Set<string>(), new Set<string>()]
 	const a = await backfillEntityTypeWeights(deps, noting(rows.weights, "type_id", seen[0] as Set<string>), progress)
-	const b = await backfillEntityTypeExclusions(
-		deps,
-		noting(rows.exclusions, "type_id", seen[1] as Set<string>),
-		progress,
-	)
+	const b = await backfillEntityTypeExclusions(deps, noting(rows.exclusions, "type_id", seen[1] as Set<string>), progress)
 	const c = await backfillEntityFeedBlocks(deps, noting(rows.blocks, "entity_id", seen[2] as Set<string>), progress)
 	const dead = {n: 0}
 	if (deps.held) {
@@ -304,9 +236,5 @@ export async function backfillEntityFeedConfig(
 			deps.held.save(cl.table, now)
 		}
 	}
-	return {
-		rows: a.rows + b.rows + c.rows,
-		applied: a.applied + b.applied + c.applied,
-		deadLetter: a.deadLetter + b.deadLetter + c.deadLetter + dead.n,
-	}
+	return {rows: a.rows + b.rows + c.rows, applied: a.applied + b.applied + c.applied, deadLetter: a.deadLetter + b.deadLetter + c.deadLetter + dead.n}
 }

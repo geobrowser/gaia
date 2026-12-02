@@ -55,12 +55,7 @@ export const feedExperimentRecordId = (id: string): string => recordEntityId(KIN
 export function feedExperimentIntents(e: FeedExperiment): string[] {
 	const record = feedExperimentRecordId(e.id)
 	const put = (property: string, part: ReturnType<typeof textPart>, value: string) =>
-		putIntent({
-			id: recordStatementId(KIND, [idPart(record), idPart(property), part]),
-			entity: record,
-			property,
-			value,
-		})
+		putIntent({id: recordStatementId(KIND, [idPart(record), idPart(property), part]), entity: record, property, value})
 	const text = (property: string, v: string) => put(property, textPart(v), `.{ .text = ${zigString(v)} }`)
 	const d = floatToDecimal(e.share)
 	if (!d) throw new Error(`feed_experiments ${e.id}: share ${e.share}`)
@@ -88,8 +83,7 @@ export const applyFeedExperiment = (
 	deps: KeyedFeedExperimentsDeps,
 	e: FeedExperiment,
 	meta: {partition: number; offset: string},
-): Promise<KeyedOutcome> =>
-	applyKeyedRecord(deps, FAMILY, feedExperimentIntents(e), {...meta, space: "feed_experiments"})
+): Promise<KeyedOutcome> => applyKeyedRecord(deps, FAMILY, feedExperimentIntents(e), {...meta, space: "feed_experiments"})
 
 /** Whether the keyed writer runs: GEODB_FEED_EXPERIMENTS only takes effect with GEODB_RECORD_KEYS. */
 export const feedExperimentsKeyedEnabled = (c: {recordKeys: boolean; feedExperiments: {enabled: boolean}}): boolean =>
@@ -128,8 +122,7 @@ export function feedExperimentFromRow(r: FeedExperimentRow): FeedExperiment {
 	if (shareText.trim() === "" || !Number.isFinite(share) || share < 0 || share > 1)
 		throw new Error(`feed_experiments ${id}: share ${JSON.stringify(shareText)}`)
 	if (typeof r.active !== "boolean") throw new Error(`feed_experiments ${id}: active ${JSON.stringify(r.active)}`)
-	if (r.note !== null && typeof r.note !== "string")
-		throw new Error(`feed_experiments ${id}: note ${JSON.stringify(r.note)}`)
+	if (r.note !== null && typeof r.note !== "string") throw new Error(`feed_experiments ${id}: note ${JSON.stringify(r.note)}`)
 	return {id, active: r.active, armA: arm("arm_a"), armB: arm("arm_b"), share, salt: str("salt"), note: r.note}
 }
 

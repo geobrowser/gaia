@@ -6,21 +6,13 @@ import {UPDATED_AT_PROPERTY} from "../entityTimes.js"
 import type {EntityReader, GeoDbRow} from "../geodbPipe.js"
 import {cid} from "../ids.js"
 import {createMetrics} from "../metrics.js"
-import {
-	gatewayUrl,
-	loadPayload,
-	parseArgs,
-	type ReplayEditArgs,
-	type ReplayEditDeps,
-	runReplayEdit,
-} from "../replayEdit.js"
+import {gatewayUrl, loadPayload, parseArgs, runReplayEdit, type ReplayEditArgs, type ReplayEditDeps} from "../replayEdit.js"
 import {Overlay, Store} from "../state.js"
 import {type GrcOp, translateOps} from "../translate.js"
 
 const GAIA = "a19c345ab9866679b001d7d2138d88a1"
 const GEO = "daf0bc83ca744e1a9ee0377967846846"
-const id = (n: number) =>
-	new Uint8Array(Array.from({length: 16}, (_, i) => (i === 0 ? n : i === 6 ? 0x40 : i === 8 ? 0x80 : i)))
+const id = (n: number) => new Uint8Array(Array.from({length: 16}, (_, i) => (i === 0 ? n : i === 6 ? 0x40 : i === 8 ? 0x80 : i)))
 const ent = (n: number) => cid("entity", id(n))
 const PROP = id(200)
 const EDIT_SECONDS = 1_752_781_200
@@ -45,13 +37,7 @@ const ops: GrcOp[] = [
 function world(updatedAt: string | null | "garbage", opts: {refuse?: boolean} = {}) {
 	const rows = new Map<string, GeoDbRow[]>()
 	const held: GeoDbRow[] = [{prop: cid("entity", PROP), value: "old", statement: "s1", entity: ent(1)}]
-	if (updatedAt !== null)
-		held.push({
-			prop: UPDATED_AT_PROPERTY,
-			value: updatedAt === "garbage" ? "2025-01-01" : updatedAt,
-			statement: "s2",
-			entity: ent(1),
-		})
+	if (updatedAt !== null) held.push({prop: UPDATED_AT_PROPERTY, value: updatedAt === "garbage" ? "2025-01-01" : updatedAt, statement: "s2", entity: ent(1)})
 	rows.set(`${GEO}|${ent(1)}`, held)
 	const reads: string[] = []
 	const reader: EntityReader = {
@@ -159,9 +145,7 @@ describe("replay-edit ISS-679-318 chunk check", () => {
 	const EDIT = "742e60d91fc0490ea4cd3579bd19c72c"
 	// Edit A made a positioned relation from entity 1 and applied; edit B moves it, then deletes entity 1: one chunk
 	// holding relation_move;delete_entity on entity 1.
-	const opsA: GrcOp[] = [
-		{type: "createRelation", id: id(9), from: id(1), to: id(4), relationType: id(5), position: "a0"},
-	]
+	const opsA: GrcOp[] = [{type: "createRelation", id: id(9), from: id(1), to: id(4), relationType: id(5), position: "a0"}]
 	const opsB: GrcOp[] = [
 		{type: "updateRelation", id: id(9), unset: [], position: "b0"},
 		{type: "deleteEntity", id: id(1)},
@@ -175,25 +159,9 @@ describe("replay-edit ISS-679-318 chunk check", () => {
 		w.applied.length = 0
 		w.deps.decode = async () => ({ops: opsB})
 		// What runReplayEdit will translate edit B to, without touching the journals.
-		const intentsB = translateOps(opsB, new Overlay(w.store, GAIA), {
-			positions: true,
-			blockSeconds: EDIT_SECONDS,
-		}).intents
+		const intentsB = translateOps(opsB, new Overlay(w.store, GAIA), {positions: true, blockSeconds: EDIT_SECONDS}).intents
 		const letters = (texts: string[]) =>
-			texts
-				.map((intent) =>
-					JSON.stringify({
-						t: 1,
-						partition: 0,
-						offset: "98656",
-						space: GAIA,
-						edit: EDIT,
-						idempotent: true,
-						intent,
-						err: "connect: Refused",
-					}),
-				)
-				.join("\n")
+			texts.map((intent) => JSON.stringify({t: 1, partition: 0, offset: "98656", space: GAIA, edit: EDIT, idempotent: true, intent, err: "connect: Refused"})).join("\n")
 		return {w, intentsB, letters}
 	}
 
@@ -209,16 +177,8 @@ describe("replay-edit ISS-679-318 chunk check", () => {
 		const r = await runReplayEdit(w.deps, args({apply: true, edit: EDIT}), w.store)
 		expect(r.outcome).toBe("refused")
 		if (r.outcome !== "refused") return
-		expect(r.reason).toMatch(
-			/1 chunk already applied and hold an ISS-679-318 pair: chunk \[0,\d+\) already applied .*relation_move;delete_entity/,
-		)
-		expect(r.chunks).toMatchObject({
-			chunks: 1,
-			firstApply: 0,
-			applied: 1,
-			deadLetteredMatched: 0,
-			deadLettersInRecord: 0,
-		})
+		expect(r.reason).toMatch(/1 chunk already applied and hold an ISS-679-318 pair: chunk \[0,\d+\) already applied .*relation_move;delete_entity/)
+		expect(r.chunks).toMatchObject({chunks: 1, firstApply: 0, applied: 1, deadLetteredMatched: 0, deadLettersInRecord: 0})
 		expect(r.chunks?.withPairs[0]?.pairs.map((p) => p.pair)).toEqual(["relation_move;delete_entity"])
 		expect(w.applied).toEqual([])
 	})
@@ -249,10 +209,7 @@ describe("replay-edit ISS-679-318 chunk check", () => {
 		const {w, intentsB, letters} = await afterA()
 		w.deps.deadLetters = letters(intentsB)
 		const dry = await runReplayEdit(w.deps, args({edit: EDIT}), w.store)
-		expect(dry).toMatchObject({
-			outcome: "dry-run",
-			chunks: {chunks: 1, firstApply: 1, applied: 0, deadLetteredMatched: intentsB.length},
-		})
+		expect(dry).toMatchObject({outcome: "dry-run", chunks: {chunks: 1, firstApply: 1, applied: 0, deadLetteredMatched: intentsB.length}})
 		const r = await runReplayEdit(w.deps, args({apply: true, edit: EDIT}), w.store)
 		expect(r).toMatchObject({outcome: "applied", deadLettered: 0})
 		expect(w.applied).toHaveLength(1)
@@ -266,24 +223,13 @@ describe("replay-edit ISS-679-318 chunk check", () => {
 })
 
 describe("replay-edit arguments and payload", () => {
-	const good = [
-		"--uri",
-		"ipfs://bafyexample",
-		"--space",
-		"a19c345a-b986-6679-b001-d7d2138d88a1",
-		"--block",
-		"7",
-		"--created-at",
-		"9",
-	]
+	const good = ["--uri", "ipfs://bafyexample", "--space", "a19c345a-b986-6679-b001-d7d2138d88a1", "--block", "7", "--created-at", "9"]
 
 	it("parses the flags; dry run unless --apply", () => {
 		expect(parseArgs(good)).toMatchObject({space: GAIA, block: 7, sequence: 0, createdAt: 9, apply: false})
 		expect(parseArgs([...good, "--apply"]).apply).toBe(true)
 		expect(parseArgs(good).edit).toBeUndefined()
-		expect(parseArgs([...good, "--edit", "742E60D9-1FC0-490E-A4CD-3579BD19C72C"]).edit).toBe(
-			"742e60d91fc0490ea4cd3579bd19c72c",
-		)
+		expect(parseArgs([...good, "--edit", "742E60D9-1FC0-490E-A4CD-3579BD19C72C"]).edit).toBe("742e60d91fc0490ea4cd3579bd19c72c")
 		expect(() => parseArgs([...good, "--edit", "742e60d9"])).toThrow(/--edit/)
 	})
 
@@ -305,11 +251,7 @@ describe("replay-edit arguments and payload", () => {
 		const io = {
 			gateway: "https://gw.example/ipfs",
 			readFile: () => new Uint8Array([9]),
-			fetch: async (url: string) => ({
-				ok: url.endsWith("/bafyx"),
-				status: 404,
-				arrayBuffer: async () => new Uint8Array([7, 7]).buffer as ArrayBuffer,
-			}),
+			fetch: async (url: string) => ({ok: url.endsWith("/bafyx"), status: 404, arrayBuffer: async () => new Uint8Array([7, 7]).buffer as ArrayBuffer}),
 		}
 		expect(await loadPayload({uri: "ipfs://bafyx", file: "/x"}, io)).toEqual(new Uint8Array([9]))
 		expect(await loadPayload({uri: "ipfs://bafyx"}, io)).toEqual(new Uint8Array([7, 7]))

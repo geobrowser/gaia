@@ -46,17 +46,6 @@ if (import.meta.main) {
 	}
 	const r = gateSubspaces(pgTsv, dir)
 	const head = (a: unknown[]) => a.slice(0, 20)
-	console.log(
-		JSON.stringify(
-			{
-				...r,
-				geoOnly: head(r.geoOnly),
-				pgOnly: head(r.pgOnly),
-				counts: {geoOnly: r.geoOnly.length, pgOnly: r.pgOnly.length},
-			},
-			null,
-			2,
-		),
-	)
+	console.log(JSON.stringify({...r, geoOnly: head(r.geoOnly), pgOnly: head(r.pgOnly), counts: {geoOnly: r.geoOnly.length, pgOnly: r.pgOnly.length}}, null, 2))
 	process.exit(r.pgOnly.length === 0 ? 0 : 1)
 }

@@ -97,8 +97,7 @@ export const normalizeProposalVersion = (raw: bigint): number => {
 
 /** The version as a key part: its u32 bit pattern, injective on i32 and the version itself when >= 0. */
 export const proposalVersionKey = (version: number): bigint => {
-	if (!Number.isInteger(version) || version < -(2 ** 31) || version >= 2 ** 31)
-		throw new Error(`proposal vote: version ${version} is not an i32`)
+	if (!Number.isInteger(version) || version < -(2 ** 31) || version >= 2 ** 31) throw new Error(`proposal vote: version ${version} is not an i32`)
 	return BigInt.asUintN(32, BigInt(version))
 }
 
@@ -109,8 +108,7 @@ export function parseProposalVoted(b: Uint8Array): ProposalVote {
 	let createdAt = 0n
 	let block = 0n
 	const meta = f.get(5)
-	if (meta !== undefined && !(meta instanceof Uint8Array))
-		throw new Error("proposal vote: invalid metadata wire type")
+	if (meta !== undefined && !(meta instanceof Uint8Array)) throw new Error("proposal vote: invalid metadata wire type")
 	if (meta !== undefined) {
 		for (const [n, v] of parseFields(meta)) {
 			if (n === 1 || n === 3) {
@@ -163,12 +161,7 @@ export function proposalVoteIntents(v: ProposalVote): string[] {
 	return [
 		`.{ .create_entity = "${record}" }`,
 		...refs.flatMap(([p, t]) => keyColumn(refStatementId(record, p, t), record, p, `.{ .reference = "${t}" }`)),
-		...keyColumn(
-			valueStatementId(record, COL.version, proposalVersionKey(v.version)),
-			record,
-			COL.version,
-			`.{ .number = ${v.version} }`,
-		),
+		...keyColumn(valueStatementId(record, COL.version, proposalVersionKey(v.version)), record, COL.version, `.{ .number = ${v.version} }`),
 		put(COL.vote, v.vote, `.{ .number = ${v.vote} }`),
 		put(COL.createdAt, v.createdAtSeconds, `.{ .instant = "${v.createdAtSeconds * 1_000_000n}" }`),
 		put(COL.createdAtBlock, v.createdAtBlock, `.{ .number = ${v.createdAtBlock} }`),
@@ -240,14 +233,9 @@ export function proposalVoteFromRow(r: ProposalVoteRow): ProposalVote {
 	const vote = OPTIONS[r.vote]
 	if (vote === undefined) throw new Error(`proposal_votes: vote ${JSON.stringify(r.vote)}`)
 	// normalize_proposal_version never yields 0; a negative i32 is a u32 above i32::MAX, which an event can carry.
-	if (!Number.isInteger(r.proposal_version) || r.proposal_version === 0)
-		throw new Error(`proposal_votes: proposal_version ${r.proposal_version}`)
-	for (const [k, v] of [
-		["created_at", r.created_at],
-		["created_at_block", r.created_at_block],
-	] as const) {
-		if (!I64.test(v) || BigInt.asIntN(64, BigInt(v)) !== BigInt(v))
-			throw new Error(`proposal_votes: ${k} ${JSON.stringify(v)}`)
+	if (!Number.isInteger(r.proposal_version) || r.proposal_version === 0) throw new Error(`proposal_votes: proposal_version ${r.proposal_version}`)
+	for (const [k, v] of [["created_at", r.created_at], ["created_at_block", r.created_at_block]] as const) {
+		if (!I64.test(v) || BigInt.asIntN(64, BigInt(v)) !== BigInt(v)) throw new Error(`proposal_votes: ${k} ${JSON.stringify(v)}`)
 	}
 	return {
 		proposal: compact(r.proposal_id),
@@ -272,10 +260,6 @@ export const backfillProposalVotes = (
 	backfillKeyedRows(
 		deps,
 		rows,
-		{
-			topic: "space.governance",
-			fromRow: proposalVoteFromRow,
-			apply: (d, v) => applyProposalVote(d, v, {partition: -1, offset: "backfill"}),
-		},
+		{topic: "space.governance", fromRow: proposalVoteFromRow, apply: (d, v) => applyProposalVote(d, v, {partition: -1, offset: "backfill"})},
 		progress,
 	)

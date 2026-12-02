@@ -11,23 +11,12 @@
  */
 import {mainKeyedBackfill} from "./keyedBackfillJob.js"
 import {readProposalVersionRows} from "./pgSource.js"
-import {
-	backfillProposalVersions,
-	proposalVersionsKeyedEnabled,
-	proposalVersionsOffsetsDir,
-} from "./proposalVersionsKeyed.js"
+import {backfillProposalVersions, proposalVersionsKeyedEnabled, proposalVersionsOffsetsDir} from "./proposalVersionsKeyed.js"
 
 mainKeyedBackfill({
 	name: "proposal_versions",
-	refuse: (config) =>
-		proposalVersionsKeyedEnabled(config)
-			? null
-			: "GEODB_RECORD_KEYS=1 and GEODB_PROPOSAL_VERSIONS=1 are both required",
+	refuse: (config) => (proposalVersionsKeyedEnabled(config) ? null : "GEODB_RECORD_KEYS=1 and GEODB_PROPOSAL_VERSIONS=1 are both required"),
 	offsetsDir: proposalVersionsOffsetsDir,
 	run: (deps, pg, progress, config) =>
-		backfillProposalVersions(
-			{...deps, storeProposerSpace: config.proposalVersions.storeProposerSpace},
-			readProposalVersionRows(pg),
-			progress,
-		),
+		backfillProposalVersions({...deps, storeProposerSpace: config.proposalVersions.storeProposerSpace}, readProposalVersionRows(pg), progress),
 })

@@ -23,13 +23,13 @@
  * differ. See the PR for the read that would let a later pass repair them.
  */
 import {appendFileSync, existsSync, mkdirSync, readFileSync} from "node:fs"
-import type {GeoDbClaimRow, RelationReader} from "./geodbPipe.js"
+import type {RelationReader, GeoDbClaimRow} from "./geodbPipe.js"
 import {cid} from "./ids.js"
 import {log} from "./log.js"
 import {compactId, type PgRelationRow} from "./pgAdapter.js"
 import type {RelationSeedSource} from "./pgSource.js"
 import {type Store, writeFileDurable} from "./state.js"
-import {RELATION_FACET_PROPERTY, RELATION_FACETS, type RelationRecord} from "./translate.js"
+import {RELATION_FACETS, RELATION_FACET_PROPERTY, type RelationRecord} from "./translate.js"
 
 export type RelationSeedOptions = {
 	/** Entities per Postgres read and per journal write. */
@@ -100,16 +100,12 @@ class SeedState {
 		if (persist) mkdirSync(this.dir, {recursive: true})
 		const path = `${this.dir}/cursor.json`
 		// The not-open pass keeps no cursor: it reads a small list and is safe to repeat.
-		this.cursor =
-			!notOpenOnly && existsSync(path)
-				? {done: {}, inflight: null, ...JSON.parse(readFileSync(path, "utf8"))}
-				: {done: {}, inflight: null}
+		this.cursor = !notOpenOnly && existsSync(path) ? {done: {}, inflight: null, ...JSON.parse(readFileSync(path, "utf8"))} : {done: {}, inflight: null}
 	}
 
 	/** Remember an entity with a not-open relation, for a later `notOpenOnly` pass. */
 	noteNotOpen(space: string, entities: string[]): void {
-		if (this.persist && !this.notOpenOnly && entities.length > 0)
-			appendFileSync(`${this.dir}/not-open-${space}.txt`, entities.map((e) => `${e}\n`).join(""))
+		if (this.persist && !this.notOpenOnly && entities.length > 0) appendFileSync(`${this.dir}/not-open-${space}.txt`, entities.map((e) => `${e}\n`).join(""))
 	}
 
 	save(): void {
@@ -150,13 +146,7 @@ function facetsOf(rows: GeoDbClaimRow[], statement: string, onUnreadable: () => 
 	return held
 }
 
-async function readClaims(
-	reader: RelationReader,
-	geoSpace: string,
-	entity: string,
-	sleep: (ms: number) => Promise<void>,
-	attempts = 4,
-) {
+async function readClaims(reader: RelationReader, geoSpace: string, entity: string, sleep: (ms: number) => Promise<void>, attempts = 4) {
 	let last: unknown
 	for (let i = 0; i < attempts; i++) {
 		try {
@@ -275,12 +265,7 @@ export async function runRelationSeed(deps: RelationSeedDeps, opts: RelationSeed
 						continue
 					}
 					const held = facetsOf(rows, sid, () => void stats.facetsUnreadable++)
-					records.set(sid, {
-						from: e,
-						prop: cid("entity", compactId(r.type_id)),
-						current: sid,
-						...(Object.keys(held).length > 0 ? {facets: held} : {}),
-					})
+					records.set(sid, {from: e, prop: cid("entity", compactId(r.type_id)), current: sid, ...(Object.keys(held).length > 0 ? {facets: held} : {})})
 					if (Object.keys(held).length > 0) stats.withFacets++
 					if (!deps.store.hasStatement(sid)) {
 						statements.push(sid)
