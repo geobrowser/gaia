@@ -29,7 +29,6 @@
  */
 import {existsSync, mkdirSync, readFileSync} from "node:fs"
 import {type ApplyDeps, applyIntents} from "./apply.js"
-import {planSpaces, type Scope} from "./backfill.js"
 import type {GeoDb} from "./geodb.js"
 import type {GeoDbClaimRow, ValueClaimReader} from "./geodbPipe.js"
 import {cid, conformingId} from "./ids.js"
@@ -37,6 +36,7 @@ import {log} from "./log.js"
 import type {Metrics} from "./metrics.js"
 import {compactId, entityOps, grcValue, type Held, type PgRelationRow, type PgValueRow} from "./pgAdapter.js"
 import type {BackfillSource} from "./pgSource.js"
+import {type Scope, planSpaces} from "./backfill.js"
 import {Overlay, type Store, writeFileDurable} from "./state.js"
 import {type GrcOp, translateOps, valueZon, zigString} from "./translate.js"
 
@@ -116,9 +116,7 @@ class ValueClaimsState {
 		this.dir = `${store.dir}/value-claims`
 		if (persist) mkdirSync(this.dir, {recursive: true})
 		const path = `${this.dir}/cursor.json`
-		this.cursor = existsSync(path)
-			? {done: {}, inflight: null, ...JSON.parse(readFileSync(path, "utf8"))}
-			: {done: {}, inflight: null}
+		this.cursor = existsSync(path) ? {done: {}, inflight: null, ...JSON.parse(readFileSync(path, "utf8"))} : {done: {}, inflight: null}
 	}
 
 	save(): void {
@@ -174,17 +172,9 @@ export async function runValueClaims(deps: ValueClaimsDeps, opts: ValueClaimsOpt
 			return r
 		},
 	}
-	const applyDeps: ApplyDeps = {
-		db: pacedDb,
-		store: deps.store,
-		metrics: deps.metrics,
-		beat: async () => {},
-		sleep,
-		signal: deps.signal,
-	}
+	const applyDeps: ApplyDeps = {db: pacedDb, store: deps.store, metrics: deps.metrics, beat: async () => {}, sleep, signal: deps.signal}
 
-	if (opts.scope.kind === "all")
-		throw new Error('value-claims does not found Spaces: BACKFILL_SPACES must be "mapped" or a list')
+	if (opts.scope.kind === "all") throw new Error('value-claims does not found Spaces: BACKFILL_SPACES must be "mapped" or a list')
 	const plan = await planSpaces(opts.scope, deps.store, deps.source as BackfillSource)
 	log("info", "value-claims plan", {dryRun: opts.dryRun, spaces: plan.length})
 
@@ -252,17 +242,11 @@ export async function runValueClaims(deps: ValueClaimsDeps, opts: ValueClaimsOpt
 				const claimsOf = new Map<string, Set<string>>()
 				for (const r of geo) {
 					let s = stmtsOf.get(r.prop)
-					if (!s) {
-						s = new Set()
-						stmtsOf.set(r.prop, s)
-					}
+					if (!s) stmtsOf.set(r.prop, (s = new Set()))
 					s.add(r.statement)
 					if (r.claimProp) {
 						let c = claimsOf.get(r.statement)
-						if (!c) {
-							c = new Set()
-							claimsOf.set(r.statement, c)
-						}
+						if (!c) claimsOf.set(r.statement, (c = new Set()))
 						c.add(norm(r.claimProp))
 					}
 				}
@@ -310,11 +294,7 @@ export async function runValueClaims(deps: ValueClaimsDeps, opts: ValueClaimsOpt
 				if (fixes > 0) stats.entitiesToFix++
 			}
 			if (!opts.dryRun) {
-				const translated = translateOps(ops, overlay, {
-					positions: opts.positions,
-					facets: opts.facets,
-					valueClaims: true,
-				})
+				const translated = translateOps(ops, overlay, {positions: opts.positions, facets: opts.facets, valueClaims: true})
 				const result = await applyIntents(
 					applyDeps,
 					geoSpace,
@@ -341,13 +321,7 @@ export async function runValueClaims(deps: ValueClaimsDeps, opts: ValueClaimsOpt
 	return stats
 }
 
-async function readClaimRows(
-	reader: ValueClaimReader,
-	geoSpace: string,
-	entity: string,
-	sleep: (ms: number) => Promise<void>,
-	attempts = 4,
-): Promise<GeoDbClaimRow[]> {
+async function readClaimRows(reader: ValueClaimReader, geoSpace: string, entity: string, sleep: (ms: number) => Promise<void>, attempts = 4): Promise<GeoDbClaimRow[]> {
 	let last: unknown
 	for (let i = 0; i < attempts; i++) {
 		try {

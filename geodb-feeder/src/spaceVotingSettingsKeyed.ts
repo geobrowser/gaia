@@ -87,8 +87,7 @@ export function parseVotingSettingsUpdated(b: Uint8Array): SpaceVotingSettings {
 	let createdAt = 0n
 	let block = 0n
 	const meta = f.get(9)
-	if (meta !== undefined && !(meta instanceof Uint8Array))
-		throw new Error("voting settings: invalid metadata wire type")
+	if (meta !== undefined && !(meta instanceof Uint8Array)) throw new Error("voting settings: invalid metadata wire type")
 	if (meta !== undefined) {
 		for (const [n, v] of parseFields(meta)) {
 			if (n === 1 || n === 3) {
@@ -128,12 +127,7 @@ export function spaceVotingSettingsIntents(s: SpaceVotingSettings): string[] {
 	const n = (property: string, v: bigint) => put(property, v, `.{ .number = ${v} }`)
 	return [
 		`.{ .create_entity = "${record}" }`,
-		...keyColumn(
-			recordStatementId(KIND, [idPart(record), idPart(COL.space), idPart(space)]),
-			record,
-			COL.space,
-			`.{ .reference = "${space}" }`,
-		),
+		...keyColumn(recordStatementId(KIND, [idPart(record), idPart(COL.space), idPart(space)]), record, COL.space, `.{ .reference = "${space}" }`),
 		n(COL.partial, s.partial),
 		n(COL.universal, s.universal),
 		n(COL.flat, s.flat),
@@ -180,10 +174,8 @@ export async function handleSpaceVotingSettingsMessage(
 }
 
 /** Whether the keyed settings writer runs: GEODB_SPACE_VOTING_SETTINGS only takes effect with GEODB_RECORD_KEYS. */
-export const spaceVotingSettingsKeyedEnabled = (c: {
-	recordKeys: boolean
-	spaceVotingSettings: {enabled: boolean}
-}): boolean => c.spaceVotingSettings.enabled && c.recordKeys
+export const spaceVotingSettingsKeyedEnabled = (c: {recordKeys: boolean; spaceVotingSettings: {enabled: boolean}}): boolean =>
+	c.spaceVotingSettings.enabled && c.recordKeys
 
 /** The consumer's offsets directory under DATA_DIR; the backfill gates on it (keyedBackfillGate). */
 export const spaceVotingSettingsOffsetsDir = (dataDir: string) => `${dataDir}/feeder/space-voting-settings-keyed`
@@ -204,15 +196,13 @@ export type SpaceVotingSettingsRow = {
 
 const I64 = /^-?\d+$/
 const big = (k: string, v: string): bigint => {
-	if (!I64.test(v) || BigInt.asIntN(64, BigInt(v)) !== BigInt(v))
-		throw new Error(`space_voting_settings: ${k} ${JSON.stringify(v)}`)
+	if (!I64.test(v) || BigInt.asIntN(64, BigInt(v)) !== BigInt(v)) throw new Error(`space_voting_settings: ${k} ${JSON.stringify(v)}`)
 	return BigInt(v)
 }
 
 /** A Postgres row as the event that set it. Throws on a value no event could have written. */
 export function spaceVotingSettingsFromRow(r: SpaceVotingSettingsRow): SpaceVotingSettings {
-	if (typeof r.disable_fast_path_access_for_new_members !== "boolean")
-		throw new Error("space_voting_settings: disable_fast_path_access_for_new_members")
+	if (typeof r.disable_fast_path_access_for_new_members !== "boolean") throw new Error("space_voting_settings: disable_fast_path_access_for_new_members")
 	return {
 		space: r.space_id.replaceAll("-", "").toLowerCase(),
 		partial: big("partial_percentage_support_threshold", r.partial_percentage_support_threshold),
@@ -239,10 +229,6 @@ export const backfillSpaceVotingSettings = (
 	backfillKeyedRows(
 		deps,
 		rows,
-		{
-			topic: "space.governance",
-			fromRow: spaceVotingSettingsFromRow,
-			apply: (d, s) => applySpaceVotingSettings(d, s, {partition: -1, offset: "backfill"}),
-		},
+		{topic: "space.governance", fromRow: spaceVotingSettingsFromRow, apply: (d, s) => applySpaceVotingSettings(d, s, {partition: -1, offset: "backfill"})},
 		progress,
 	)

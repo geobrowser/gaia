@@ -14,8 +14,7 @@ import {backfillSubspaces, subspacesKeyedEnabled, subspacesOffsetsDir} from "./s
 
 mainKeyedBackfill({
 	name: "subspaces",
-	refuse: (config) =>
-		subspacesKeyedEnabled(config) ? null : "GEODB_RECORD_KEYS=1 and GEODB_SUBSPACES=1 are both required",
+	refuse: (config) => (subspacesKeyedEnabled(config) ? null : "GEODB_RECORD_KEYS=1 and GEODB_SUBSPACES=1 are both required"),
 	offsetsDir: subspacesOffsetsDir,
 	run: async (deps, pg, progress) => backfillSubspaces(deps, await readSubspaceRows(pg), progress),
 })

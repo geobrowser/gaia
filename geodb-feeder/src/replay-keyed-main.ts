@@ -23,19 +23,13 @@ import {GeoDb, spawnRunner} from "./geodb.js"
 import type {KeyedRecordDeps} from "./keyedRecord.js"
 import {errorFields, log} from "./log.js"
 import {createMetrics} from "./metrics.js"
-import {handleProposalStatusMessage, proposalStatusOffsetsDir} from "./proposalStatusKeyed.js"
-import {ProposalOffsets} from "./proposals.js"
+import {proposalStatusOffsetsDir, handleProposalStatusMessage} from "./proposalStatusKeyed.js"
 import {handleProposalVersionMessage, proposalVersionsOffsetsDir} from "./proposalVersionsKeyed.js"
 import {handleProposalVoteMessage, proposalVotesOffsetsDir} from "./proposalVotesKeyed.js"
-import {kubeConfigMapPut, SpaceMapPublisher} from "./publish.js"
+import {ProposalOffsets} from "./proposals.js"
+import {SpaceMapPublisher, kubeConfigMapPut} from "./publish.js"
 import {refusingHazardPairs} from "./replayHazard.js"
-import {
-	describeMessage,
-	parseRange,
-	type ReplayHandler,
-	type ReplayMessage,
-	replayKeyedMessages,
-} from "./replayKeyed.js"
+import {type ReplayHandler, type ReplayMessage, describeMessage, parseRange, replayKeyedMessages} from "./replayKeyed.js"
 import {readSealer} from "./spaces.js"
 import {Store} from "./state.js"
 import {SYSTEM_SPACE_MAP_KEY, SystemSpaces} from "./systemSpaces.js"
@@ -64,30 +58,18 @@ function parseArgs(argv: string[]): Args {
 }
 
 /** Read offsets [from, to] of one partition with a throwaway consumer that commits nothing. */
-async function readRange(
-	kafka: InstanceType<typeof Kafka>,
-	topic: string,
-	partition: number,
-	from: number,
-	to: number,
-): Promise<ReplayMessage[]> {
+async function readRange(kafka: InstanceType<typeof Kafka>, topic: string, partition: number, from: number, to: number): Promise<ReplayMessage[]> {
 	const admin = kafka.admin()
 	await admin.connect()
 	try {
 		const p = (await admin.fetchTopicOffsets(topic)).find((o) => o.partition === partition)
 		if (!p) throw new Error(`${topic} has no partition ${partition}`)
-		if (from < Number(p.low))
-			throw new Error(`offset ${from} is gone: ${topic} partition ${partition} starts at ${p.low}`)
-		if (to >= Number(p.high))
-			throw new Error(`offset ${to} does not exist yet: ${topic} partition ${partition} ends at ${p.high}`)
+		if (from < Number(p.low)) throw new Error(`offset ${from} is gone: ${topic} partition ${partition} starts at ${p.low}`)
+		if (to >= Number(p.high)) throw new Error(`offset ${to} does not exist yet: ${topic} partition ${partition} ends at ${p.high}`)
 	} finally {
 		await admin.disconnect().catch(() => {})
 	}
-	const consumer = kafka.consumer({
-		groupId: `geodb-feeder-replay-keyed-v1-${process.env.ENVIRONMENT ?? "testnet"}`,
-		sessionTimeout: 60_000,
-		heartbeatInterval: 5000,
-	})
+	const consumer = kafka.consumer({groupId: `geodb-feeder-replay-keyed-v1-${process.env.ENVIRONMENT ?? "testnet"}`, sessionTimeout: 60_000, heartbeatInterval: 5000})
 	const got = new Map<number, ReplayMessage>()
 	let finish: () => void = () => {}
 	const done = new Promise<void>((r) => {
@@ -101,12 +83,7 @@ async function readRange(
 			eachMessage: async ({partition: p, message}) => {
 				if (p !== partition) return
 				const o = Number(message.offset)
-				if (o >= from && o <= to)
-					got.set(o, {
-						offset: message.offset,
-						value: message.value,
-						headers: message.headers as Record<string, unknown>,
-					})
+				if (o >= from && o <= to) got.set(o, {offset: message.offset, value: message.value, headers: message.headers as Record<string, unknown>})
 				if (o >= to) finish()
 			},
 		})
@@ -117,10 +94,7 @@ async function readRange(
 	}
 	const missing = []
 	for (let o = from; o <= to; o++) if (!got.has(o)) missing.push(o)
-	if (missing.length > 0)
-		throw new Error(
-			`did not read offsets ${missing.join(",")} of ${topic} partition ${partition} (compacted away or timed out)`,
-		)
+	if (missing.length > 0) throw new Error(`did not read offsets ${missing.join(",")} of ${topic} partition ${partition} (compacted away or timed out)`)
 	return [...got.values()]
 }
 
@@ -136,14 +110,7 @@ async function main(): Promise<void> {
 		ssl: {ca: [config.kafka.caPem]},
 		sasl: {mechanism: "plain", username: config.kafka.username, password: config.kafka.password},
 	})
-	log("info", "replay-keyed starting", {
-		family: args.family,
-		topic,
-		partition: args.partition,
-		from: args.from,
-		to: args.to,
-		apply: args.apply,
-	})
+	log("info", "replay-keyed starting", {family: args.family, topic, partition: args.partition, from: args.from, to: args.to, apply: args.apply})
 	const messages = await readRange(kafka, topic, args.partition, args.from, args.to)
 	for (const m of messages) log("info", "replay-keyed message", describeMessage(m))
 	if (!args.apply) {
@@ -158,8 +125,7 @@ async function main(): Promise<void> {
 	await admin.connect()
 	try {
 		for (const g of (await admin.describeGroups(feederGroupIds(config))).groups) {
-			if (g.members.length > 0)
-				throw new Error(`group ${g.groupId} has ${g.members.length} members: scale the feeder to 0 first`)
+			if (g.members.length > 0) throw new Error(`group ${g.groupId} has ${g.members.length} members: scale the feeder to 0 first`)
 		}
 	} finally {
 		await admin.disconnect().catch(() => {})
@@ -170,21 +136,11 @@ async function main(): Promise<void> {
 	const store = new Store(`${config.dataDir}/feeder`)
 	const db = new GeoDb(
 		{runDir: config.runDir},
-		spawnRunner({
-			clientBin: config.clientBin,
-			keyPath: config.keyPath,
-			bindingPath: config.bindingPath,
-			cwd: config.runDir,
-		}),
+		spawnRunner({clientBin: config.clientBin, keyPath: config.keyPath, bindingPath: config.bindingPath, cwd: config.runDir}),
 	)
 	db.apply = refusingHazardPairs(db.apply.bind(db))
 	const systemSpaces = new SystemSpaces(`${config.dataDir}/feeder`)
-	const systemPublisher = new SpaceMapPublisher(
-		config.systemSpaceMapPath,
-		kubeConfigMapPut(config.spaceMapConfigMap),
-		metrics,
-		SYSTEM_SPACE_MAP_KEY,
-	)
+	const systemPublisher = new SpaceMapPublisher(config.systemSpaceMapPath, kubeConfigMapPut(config.spaceMapConfigMap), metrics, SYSTEM_SPACE_MAP_KEY)
 	systemPublisher.start()
 	process.on("SIGTERM", () => abort.abort())
 	process.on("SIGINT", () => abort.abort())
@@ -201,25 +157,15 @@ async function main(): Promise<void> {
 		publishSystem: (t: string) => systemPublisher.publish(t),
 	}
 	// The live consumers' offsets files are read, never written: a handler does not touch them.
-	const deps = (dir: (d: string) => string): KeyedRecordDeps => ({
-		...base,
-		offsets: new ProposalOffsets(dir(config.dataDir)),
-	})
+	const deps = (dir: (d: string) => string): KeyedRecordDeps => ({...base, offsets: new ProposalOffsets(dir(config.dataDir))})
 	const handlers: ReplayHandler<KeyedRecordDeps>[] =
 		args.family === "governance"
 			? [
-					{
-						name: "proposal_status",
-						handle: handleProposalStatusMessage,
-						deps: deps(proposalStatusOffsetsDir),
-					},
+					{name: "proposal_status", handle: handleProposalStatusMessage, deps: deps(proposalStatusOffsetsDir)},
 					{
 						name: "proposal_versions",
 						handle: handleProposalVersionMessage,
-						deps: {
-							...deps(proposalVersionsOffsetsDir),
-							storeProposerSpace: config.proposalVersions.storeProposerSpace,
-						} as KeyedRecordDeps,
+						deps: {...deps(proposalVersionsOffsetsDir), storeProposerSpace: config.proposalVersions.storeProposerSpace} as KeyedRecordDeps,
 					},
 					{name: "proposal_votes", handle: handleProposalVoteMessage, deps: deps(proposalVotesOffsetsDir)},
 				]
@@ -232,11 +178,7 @@ async function main(): Promise<void> {
 		const lines = await replayKeyedMessages(args.partition, messages, handlers)
 		for (const l of lines) log(l.outcome === "dead_letter" ? "error" : "info", "replay-keyed outcome", l)
 		deadLettered = lines.filter((l) => l.outcome === "dead_letter").length
-		log(deadLettered ? "error" : "info", "replay-keyed applied", {
-			messages: messages.length,
-			applied: lines.filter((l) => l.outcome === "applied").length,
-			deadLettered,
-		})
+		log(deadLettered ? "error" : "info", "replay-keyed applied", {messages: messages.length, applied: lines.filter((l) => l.outcome === "applied").length, deadLettered})
 	} catch (e) {
 		failure = e
 	}

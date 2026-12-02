@@ -1,25 +1,15 @@
-import type {AppliedBlockWriter} from "./appliedBlock.js"
-import {noteAppliedEdit} from "./appliedEdits.js"
 import {type ApplyDeps, applyIntents} from "./apply.js"
+import {noteAppliedEdit} from "./appliedEdits.js"
+import type {AppliedBlockWriter} from "./appliedBlock.js"
 import {parseHermesEdit} from "./hermes.js"
-import {recordLiveEntities} from "./liveLoad.js"
 import {log} from "./log.js"
 import {deadLetterSpaceCap, ensureSpace, SpaceCapError, type SpaceDeps} from "./spaces.js"
+import {recordLiveEntities} from "./liveLoad.js"
 import {Overlay} from "./state.js"
 import {type GrcOp, translateOps} from "./translate.js"
 
 export type Decode = (payload: Uint8Array) => Promise<{ops: GrcOp[]}>
-export type HandleDeps = ApplyDeps &
-	SpaceDeps & {
-		decode: Decode
-		chunk: number
-		positions?: boolean
-		facets?: boolean
-		entityTimes?: boolean
-		legacyMap?: boolean
-		valueClaims?: boolean
-		appliedBlock?: Pick<AppliedBlockWriter, "note" | "hold">
-	}
+export type HandleDeps = ApplyDeps & SpaceDeps & {decode: Decode; chunk: number; positions?: boolean; facets?: boolean; entityTimes?: boolean; legacyMap?: boolean; valueClaims?: boolean; appliedBlock?: Pick<AppliedBlockWriter, "note" | "hold">}
 export type Outcome = "applied" | "empty" | "dead_letter"
 
 /**
@@ -97,22 +87,8 @@ export async function handleMessage(
 		// Before the commit: a crash between the two replays the edit, and the list already holds its entities.
 		recordLiveEntities(deps.store, spaceId, overlay.added())
 		overlay.commit()
-	} else
-		log("warn", "overlay not committed: edit has dead-lettered intents", {
-			...meta,
-			space: spaceId,
-			edit: editId,
-			deadLettered,
-			intents: intents.length,
-		})
-	noteAppliedEdit(deps.store.dir, {
-		space: spaceId,
-		edit: editId,
-		block: blockNumber,
-		partition,
-		offset,
-		partial: deadLettered > 0,
-	})
+	} else log("warn", "overlay not committed: edit has dead-lettered intents", {...meta, space: spaceId, edit: editId, deadLettered, intents: intents.length})
+	noteAppliedEdit(deps.store.dir, {space: spaceId, edit: editId, block: blockNumber, partition, offset, partial: deadLettered > 0})
 	for (const [k, v] of Object.entries(stats)) deps.metrics.opsDetail.inc({counter: k}, v)
 	// Every chunk of the edit is done (applied, or dead-lettered and held above): the applied-block row may now name
 	// its block, up to any hold (appliedBlock.ts; best effort).

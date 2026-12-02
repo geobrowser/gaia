@@ -2,8 +2,8 @@ import {existsSync, mkdtempSync, rmSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 import {describe, expect, it} from "vitest"
-import type {EntityReader, GeoDbRow} from "../geodbPipe.js"
 import {type HeldRepairDeps, type HeldRepairOptions, runHeldRepair} from "../heldRepair.js"
+import type {EntityReader, GeoDbRow} from "../geodbPipe.js"
 import {cid} from "../ids.js"
 import {createMetrics} from "../metrics.js"
 import type {PgRelationRow, PgValueRow} from "../pgAdapter.js"
@@ -31,12 +31,7 @@ const col = (entity: string, property: string, text: string | null): PgValueRow 
 	date: null,
 	point: null,
 })
-const relRow = (n: number): PgRelationRow => ({
-	id: rel(n),
-	from_entity_id: ent(n),
-	to_entity_id: ent(99),
-	type_id: RTYPE,
-})
+const relRow = (n: number): PgRelationRow => ({id: rel(n), from_entity_id: ent(n), to_entity_id: ent(99), type_id: RTYPE})
 const relGeo = (n: number): GeoDbRow => ({
 	prop: cid("entity", RTYPE.replaceAll("-", "")),
 	value: "ref",
@@ -56,10 +51,7 @@ function source(extra: {space: string; entity: string}[] = []): HeldRepairSource
 		readBatch: async (_s: string, ids: string[]) => {
 			src.reads++
 			const want = new Set(ids)
-			return {
-				values: values.filter((v) => want.has(v.entity_id)),
-				relations: relations.filter((r) => want.has(r.from_entity_id)),
-			}
+			return {values: values.filter((v) => want.has(v.entity_id)), relations: relations.filter((r) => want.has(r.from_entity_id))}
 		},
 	}
 	return src
@@ -68,10 +60,7 @@ function source(extra: {space: string; entity: string}[] = []): HeldRepairSource
 function world() {
 	const rows = new Map<string, GeoDbRow[]>([
 		[`${GEO}|${hex(1)}`, [relGeo(1)]],
-		[
-			`${GEO}|${hex(2)}`,
-			[relGeo(2), {prop: cid("entity", RTYPE.replaceAll("-", "")), value: "x", statement: "v2", entity: hex(2)}],
-		],
+		[`${GEO}|${hex(2)}`, [relGeo(2), {prop: cid("entity", RTYPE.replaceAll("-", "")), value: "x", statement: "v2", entity: hex(2)}]],
 	])
 	const applied: string[] = []
 	const reader: EntityReader = {entityRows: async (g, e) => rows.get(`${g}|${e}`) ?? [], reset: () => {}}
@@ -110,16 +99,7 @@ describe("runHeldRepair", () => {
 		const s = store()
 		const w = world()
 		const stats = await runHeldRepair(mk(s, source(), w), OPTS)
-		expect(stats).toMatchObject({
-			candidatePairs: 3,
-			entities: 3,
-			entitiesToRepair: 1,
-			entitiesAbsent: 1,
-			valuesSharing: 3,
-			valuesAlreadyHeld: 1,
-			valuesToWrite: 1,
-			valuesWritten: 1,
-		})
+		expect(stats).toMatchObject({candidatePairs: 3, entities: 3, entitiesToRepair: 1, entitiesAbsent: 1, valuesSharing: 3, valuesAlreadyHeld: 1, valuesToWrite: 1, valuesWritten: 1})
 		expect(w.applied.length).toBe(1)
 		expect(w.applied[0]).toContain(hex(1))
 		expect(w.applied[0]).not.toContain(hex(2))
@@ -134,7 +114,7 @@ describe("runHeldRepair", () => {
 		const s = store()
 		const w = world()
 		// entity 1 was journaled, then deleted: geo-db holds no row for it, Postgres still has its values.
-		w.reader.entityRows = async (g, e) => (e === hex(1) ? [] : await world().reader.entityRows(g, e))
+		w.reader.entityRows = async (g, e) => (e === hex(1) ? [] : (await world().reader.entityRows(g, e)))
 		const stats = await runHeldRepair(mk(s, source(), w), OPTS)
 		expect(stats).toMatchObject({entitiesKnownEmpty: 1, entitiesAbsent: 1, entitiesToRepair: 0, valuesWritten: 0})
 		expect(w.applied.join("\n")).not.toContain(hex(1))
@@ -159,20 +139,9 @@ describe("runHeldRepair", () => {
 		// the first run's value is now a geo-db row: a fresh cursor finds the property held
 		w.reader.entityRows = async (g, e) =>
 			e === hex(1)
-				? [
-						relGeo(1),
-						{prop: cid("entity", RTYPE.replaceAll("-", "")), value: "", statement: "v1", entity: hex(1)},
-					]
+				? [relGeo(1), {prop: cid("entity", RTYPE.replaceAll("-", "")), value: "", statement: "v1", entity: hex(1)}]
 				: e === hex(2)
-					? [
-							relGeo(2),
-							{
-								prop: cid("entity", RTYPE.replaceAll("-", "")),
-								value: "x",
-								statement: "v2",
-								entity: hex(2),
-							},
-						]
+					? [relGeo(2), {prop: cid("entity", RTYPE.replaceAll("-", "")), value: "x", statement: "v2", entity: hex(2)}]
 					: []
 		rmSync(`${s.dir}/held-repair`, {recursive: true})
 		const third = await runHeldRepair(mk(new Store(s.dir), source(), w), OPTS)

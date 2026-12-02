@@ -13,10 +13,7 @@ import type {Store} from "./state.js"
 
 export type OffsetsAdmin = {
 	fetchTopicOffsets(topic: string): Promise<{partition: number; low: string; high: string}[]>
-	fetchOffsets(args: {
-		groupId: string
-		topics: string[]
-	}): Promise<{topic: string; partitions: {partition: number; offset: string}[]}[]>
+	fetchOffsets(args: {groupId: string; topics: string[]}): Promise<{topic: string; partitions: {partition: number; offset: string}[]}[]>
 	describeGroups(groupIds: string[]): Promise<{groups: {groupId: string; state: string; members: unknown[]}[]}>
 }
 
@@ -40,9 +37,7 @@ export async function checkOrdering(args: {
 	const group = (await admin.describeGroups([args.feederGroup])).groups.find((g) => g.groupId === args.feederGroup)
 	const feederGroupState = group?.state ?? "Unknown"
 	if (!group || group.members.length > 0 || !["Empty", "Dead"].includes(group.state)) {
-		problems.push(
-			`feeder group ${args.feederGroup} is ${feederGroupState} with ${group?.members.length ?? "?"} members: scale geodb-feeder to 0 first`,
-		)
+		problems.push(`feeder group ${args.feederGroup} is ${feederGroupState} with ${group?.members.length ?? "?"} members: scale geodb-feeder to 0 first`)
 	}
 
 	const inflight = Object.entries(store.inflight)
@@ -65,9 +60,7 @@ export async function checkOrdering(args: {
 		// The committed offset is the next one the indexer will read: everything below it is in Postgres.
 		const need = (feederDone ?? -1) + 1
 		if (indexerCommitted < need) {
-			problems.push(
-				`partition ${p.partition}: kg-indexer committed ${indexerCommitted}, feeder applied through ${feederDone}; wait for the indexer`,
-			)
+			problems.push(`partition ${p.partition}: kg-indexer committed ${indexerCommitted}, feeder applied through ${feederDone}; wait for the indexer`)
 		}
 	}
 	return {ok: problems.length === 0, problems, partitions, feederGroupState}

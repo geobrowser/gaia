@@ -106,9 +106,7 @@ describe("spaceVotingSettingsIntents", () => {
 		const all = intents.join("\n")
 		const t = cid("entity", SPACE)
 		const sid = recordStatementId(KIND, [idPart(record), idPart(COL.space), idPart(t)])
-		expect(all).toContain(
-			`.add = .{ .id = "${sid}", .entity = "${record}", .property = "${COL.space}", .value = .{ .reference = "${t}" } }`,
-		)
+		expect(all).toContain(`.add = .{ .id = "${sid}", .entity = "${record}", .property = "${COL.space}", .value = .{ .reference = "${t}" } }`)
 		expect(all).toContain(`.property = "${COL.partial}", .value = .{ .number = 500000 }`)
 		expect(all).toContain(`.property = "${COL.disableFastPath}", .value = .{ .boolean = false }`)
 		expect(all).toContain(`.property = "${COL.updatedAt}", .value = .{ .instant = "1700000000000000" }`)
@@ -118,9 +116,7 @@ describe("spaceVotingSettingsIntents", () => {
 
 describe("parseVotingSettingsUpdated (kg-indexer's handle_voting_settings_updated)", () => {
 	it("decodes an event", () => {
-		expect(parseVotingSettingsUpdated(updated(settings({disableFastPath: true})))).toEqual(
-			settings({disableFastPath: true}),
-		)
+		expect(parseVotingSettingsUpdated(updated(settings({disableFastPath: true})))).toEqual(settings({disableFastPath: true}))
 	})
 
 	it("applies the as-i64 cast to a u64 above i64::MAX", () => {
@@ -129,9 +125,7 @@ describe("parseVotingSettingsUpdated (kg-indexer's handle_voting_settings_update
 	})
 
 	it("reads missing metadata as time 0, block 0", () => {
-		expect(parseVotingSettingsUpdated(updated(settings(), {meta: false}))).toEqual(
-			settings({updatedAtSeconds: 0n, updatedAtBlock: 0n}),
-		)
+		expect(parseVotingSettingsUpdated(updated(settings(), {meta: false}))).toEqual(settings({updatedAtSeconds: 0n, updatedAtBlock: 0n}))
 	})
 
 	it("refuses a space_id that is not 16 bytes, and a wrong wire type", () => {
@@ -146,16 +140,12 @@ describe("replace on change (put)", () => {
 	const run = async (list: SpaceVotingSettings[]) => {
 		const model = new ModelStore()
 		const f = sfixture({model})
-		for (const [i, s] of list.entries())
-			expect(await handleSpaceVotingSettingsMessage(f.deps, 0, msg(updated(s), i))).toBe("applied")
+		for (const [i, s] of list.entries()) expect(await handleSpaceVotingSettingsMessage(f.deps, 0, msg(updated(s), i))).toBe("applied")
 		return {model, f}
 	}
 
 	it("a changed setting leaves one active value per column: the last", async () => {
-		const {model} = await run([
-			settings(),
-			settings({quorum: 9n, disableFastPath: true, updatedAtSeconds: 20n, updatedAtBlock: 2n}),
-		])
+		const {model} = await run([settings(), settings({quorum: 9n, disableFastPath: true, updatedAtSeconds: 20n, updatedAtBlock: 2n})])
 		const record = spaceVotingSettingsRecordId(SPACE)
 		expect(model.cell(record, COL.quorum)).toEqual([".{ .number = 9 }"])
 		expect(model.cell(record, COL.disableFastPath)).toEqual([".{ .boolean = true }"])
@@ -164,11 +154,7 @@ describe("replace on change (put)", () => {
 	})
 
 	it("A -> B -> A ends on A", async () => {
-		const {model} = await run([
-			settings({disableFastPath: false}),
-			settings({disableFastPath: true}),
-			settings({disableFastPath: false}),
-		])
+		const {model} = await run([settings({disableFastPath: false}), settings({disableFastPath: true}), settings({disableFastPath: false})])
 		expect(model.cell(spaceVotingSettingsRecordId(SPACE), COL.disableFastPath)).toEqual([".{ .boolean = false }"])
 	})
 
@@ -187,14 +173,8 @@ describe("replace on change (put)", () => {
 	})
 
 	it("a backfill row and the event that wrote it send the same intents", () => {
-		for (const s of [
-			settings(),
-			settings({disableFastPath: true, updatedAtSeconds: 0n, updatedAtBlock: 0n}),
-			settings({flat: -1n}),
-		]) {
-			expect(spaceVotingSettingsIntents(spaceVotingSettingsFromRow(rowOf(s)))).toEqual(
-				spaceVotingSettingsIntents(parseVotingSettingsUpdated(updated(s))),
-			)
+		for (const s of [settings(), settings({disableFastPath: true, updatedAtSeconds: 0n, updatedAtBlock: 0n}), settings({flat: -1n})]) {
+			expect(spaceVotingSettingsIntents(spaceVotingSettingsFromRow(rowOf(s)))).toEqual(spaceVotingSettingsIntents(parseVotingSettingsUpdated(updated(s))))
 		}
 	})
 })
@@ -203,9 +183,7 @@ describe("handleSpaceVotingSettingsMessage", () => {
 	it("founds the governance Space once and writes there", async () => {
 		const f = sfixture()
 		expect(await handleSpaceVotingSettingsMessage(f.deps, 0, msg(updated(settings()), 0))).toBe("applied")
-		expect(await handleSpaceVotingSettingsMessage(f.deps, 1, msg(updated(settings({space: SPACE2})), 1))).toBe(
-			"applied",
-		)
+		expect(await handleSpaceVotingSettingsMessage(f.deps, 1, msg(updated(settings({space: SPACE2})), 1))).toBe("applied")
 		expect(f.founds).toEqual([systemSpaceNonce("governance")])
 	})
 
@@ -214,22 +192,14 @@ describe("handleSpaceVotingSettingsMessage", () => {
 		for (const t of ["PROPOSAL_CREATED", "PROPOSAL_VOTED", null]) {
 			expect(await handleSpaceVotingSettingsMessage(f.deps, 0, msg(updated(settings()), 0, t))).toBe("ignored")
 		}
-		expect(
-			await handleSpaceVotingSettingsMessage(f.deps, 0, {
-				offset: "0",
-				value: null,
-				headers: {"event-type": "VOTING_SETTINGS_UPDATED"},
-			}),
-		).toBe("ignored")
+		expect(await handleSpaceVotingSettingsMessage(f.deps, 0, {offset: "0", value: null, headers: {"event-type": "VOTING_SETTINGS_UPDATED"}})).toBe("ignored")
 		expect(f.applied).toEqual([])
 		expect(deadLetters(f.store)).toEqual([])
 	})
 
 	it("dead-letters what kg-indexer rejects, writing nothing", async () => {
 		const f = sfixture()
-		expect(await handleSpaceVotingSettingsMessage(f.deps, 0, msg(updated(settings(), {space: "ab"}), 7))).toBe(
-			"dead_letter",
-		)
+		expect(await handleSpaceVotingSettingsMessage(f.deps, 0, msg(updated(settings(), {space: "ab"}), 7))).toBe("dead_letter")
 		expect(f.applied).toEqual([])
 		expect(deadLetters(f.store)).toHaveLength(1)
 	})
@@ -238,29 +208,21 @@ describe("handleSpaceVotingSettingsMessage", () => {
 describe("stall, never skip", () => {
 	it("a ResourceExhausted founding throws and dead-letters nothing", async () => {
 		const f = sfixture({foundFailsOnce: "error: ResourceExhausted (space cap)"})
-		await expect(handleSpaceVotingSettingsMessage(f.deps, 0, msg(updated(settings()), 0))).rejects.toBeInstanceOf(
-			SystemSpaceCapError,
-		)
+		await expect(handleSpaceVotingSettingsMessage(f.deps, 0, msg(updated(settings()), 0))).rejects.toBeInstanceOf(SystemSpaceCapError)
 		expect(deadLetters(f.store)).toEqual([])
 		expect(await handleSpaceVotingSettingsMessage(f.deps, 0, msg(updated(settings()), 0))).toBe("applied")
 	})
 
 	it("refuses to send put while not allowed", async () => {
 		const f = sfixture()
-		await expect(
-			handleSpaceVotingSettingsMessage({...f.deps, allowPut: false}, 0, msg(updated(settings()), 0)),
-		).rejects.toThrow(/GEODB_RECORD_KEYS is off/)
+		await expect(handleSpaceVotingSettingsMessage({...f.deps, allowPut: false}, 0, msg(updated(settings()), 0))).rejects.toThrow(/GEODB_RECORD_KEYS is off/)
 	})
 
 	it("the batch loop retries in place and counts outcomes on its own series", async () => {
 		const done = new Map<number, number>()
 		const deps = {
 			metrics: createMetrics(),
-			offsets: {
-				hadOffsets: false,
-				lastDone: (p: number) => done.get(p) ?? null,
-				markDone: (p: number, o: number) => void done.set(p, o),
-			},
+			offsets: {hadOffsets: false, lastDone: (p: number) => done.get(p) ?? null, markDone: (p: number, o: number) => void done.set(p, o)},
 		} as unknown as KeyedSpaceVotingSettingsDeps
 		const tries: string[] = []
 		let failures = 1
@@ -276,21 +238,13 @@ describe("stall, never skip", () => {
 			},
 		})
 		await run({
-			batch: {
-				partition: 0,
-				messages: ["5", "6"].map((offset) => ({offset, value: Buffer.from([1]), timestamp: "0"})),
-			},
+			batch: {partition: 0, messages: ["5", "6"].map((offset) => ({offset, value: Buffer.from([1]), timestamp: "0"}))},
 			resolveOffset: () => {},
 			heartbeat: async () => {},
 		})
 		expect(tries).toEqual(["5", "5", "6"])
 		expect(done.get(0)).toBe(6)
-		expect(deps.metrics.spaceVotingSettingsEvents.values).toEqual(
-			new Map([
-				['outcome="applied"', 1],
-				['outcome="ignored"', 1],
-			]),
-		)
+		expect(deps.metrics.spaceVotingSettingsEvents.values).toEqual(new Map([['outcome="applied"', 1], ['outcome="ignored"', 1]]))
 	})
 })
 
@@ -314,23 +268,12 @@ describe("backfillSpaceVotingSettings", () => {
 			{...rowOf(settings()), updated_at: "x"},
 			{...rowOf(settings()), disable_fast_path_access_for_new_members: "t" as unknown as boolean},
 		]
-		expect(await backfillSpaceVotingSettings(f.deps, [...bad, rowOf(settings())])).toEqual({
-			rows: 5,
-			applied: 1,
-			deadLetter: 4,
-		})
+		expect(await backfillSpaceVotingSettings(f.deps, [...bad, rowOf(settings())])).toEqual({rows: 5, applied: 1, deadLetter: 4})
 	})
 })
 
 describe("flag and gate", () => {
-	const base = {
-		KAFKA_BROKER: "b",
-		KAFKA_USERNAME: "u",
-		KAFKA_PASSWORD: "p",
-		KAFKA_SSL_CA_PEM: "c",
-		GEODB_KEY_PATH: "k",
-		GEODB_BINDING_PATH: "b",
-	}
+	const base = {KAFKA_BROKER: "b", KAFKA_USERNAME: "u", KAFKA_PASSWORD: "p", KAFKA_SSL_CA_PEM: "c", GEODB_KEY_PATH: "k", GEODB_BINDING_PATH: "b"}
 	it("is off by default and needs GEODB_RECORD_KEYS", () => {
 		const off = loadConfig(base)
 		expect(off.spaceVotingSettings).toEqual({
@@ -340,14 +283,8 @@ describe("flag and gate", () => {
 		})
 		expect(spaceVotingSettingsKeyedEnabled(off)).toBe(false)
 		expect(spaceVotingSettingsKeyedEnabled(loadConfig({...base, GEODB_SPACE_VOTING_SETTINGS: "1"}))).toBe(false)
-		expect(
-			spaceVotingSettingsKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_PROPOSAL_ACTIONS: "1"})),
-		).toBe(false)
-		expect(
-			spaceVotingSettingsKeyedEnabled(
-				loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_SPACE_VOTING_SETTINGS: "1"}),
-			),
-		).toBe(true)
+		expect(spaceVotingSettingsKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_PROPOSAL_ACTIONS: "1"}))).toBe(false)
+		expect(spaceVotingSettingsKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_SPACE_VOTING_SETTINGS: "1"}))).toBe(true)
 	})
 
 	it("has its own group and is in the backfill group check", () => {

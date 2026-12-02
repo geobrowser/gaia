@@ -31,49 +31,18 @@ type Opts = {mode?: bigint; executeBy?: bigint; block?: bigint | null; settings?
 const message = (o: Opts = {}): Buffer => {
 	const parts = [len(1, hexb(SPACE)), len(2, hexb(o.proposal ?? PROPOSAL))]
 	if (o.settings !== false)
-		parts.push(
-			len(
-				3,
-				Buffer.concat([
-					vi(7, o.mode ?? 1n),
-					vi(8, 500_000n),
-					vi(9, 750_000n),
-					vi(10, 5n),
-					vi(11, 10n),
-					vi(12, 1000n),
-					vi(13, 2000n),
-					vi(14, o.executeBy ?? 0n),
-				]),
-			),
-		)
+		parts.push(len(3, Buffer.concat([vi(7, o.mode ?? 1n), vi(8, 500_000n), vi(9, 750_000n), vi(10, 5n), vi(11, 10n), vi(12, 1000n), vi(13, 2000n), vi(14, o.executeBy ?? 0n)])))
 	const block = o.block === undefined ? 200n : o.block
 	if (block !== null) parts.push(len(4, Buffer.concat([vi(1, 1_700_000_000n), vi(3, block)])))
 	return Buffer.concat(parts)
 }
-const msg = (value: Uint8Array | null, offset = 0) => ({
-	offset: String(offset),
-	value,
-	headers: {"event-type": Buffer.from("PROPOSAL_SETTINGS_UPDATED")},
-})
+const msg = (value: Uint8Array | null, offset = 0) => ({offset: String(offset), value, headers: {"event-type": Buffer.from("PROPOSAL_SETTINGS_UPDATED")}})
 
 describe("parseProposalEscalation", () => {
 	it("reads the settings and the event's block; execute_by 0 is none; any non-Fast mode is Slow", () => {
 		const e = parseProposalEscalation(message({mode: 0n, executeBy: 0n}))
-		expect(e).toEqual({
-			proposal: PROPOSAL,
-			block: 200n,
-			votingMode: "Fast",
-			startTime: 1000n,
-			endTime: 2000n,
-			quorum: 10n,
-			partial: 500_000n,
-			universal: 750_000n,
-			flat: 5n,
-		})
-		expect(parseProposalEscalation(message({mode: 7n, executeBy: 9n}))).toMatchObject({
-			votingMode: "Slow",
-			executeBy: 9n,
-		})
+		expect(e).toEqual({proposal: PROPOSAL, block: 200n, votingMode: "Fast", startTime: 1000n, endTime: 2000n, quorum: 10n, partial: 500_000n, universal: 750_000n, flat: 5n})
+		expect(parseProposalEscalation(message({mode: 7n, executeBy: 9n}))).toMatchObject({votingMode: "Slow", executeBy: 9n})
 	})
 	it("throws where kg-indexer errors", () => {
 		expect(() => parseProposalEscalation(message({settings: false}))).toThrow(/settings/)

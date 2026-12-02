@@ -40,8 +40,7 @@ export class AppliedBlockTracker {
 	private readonly caps = new Map<number, number>()
 
 	constructor(caps: Record<string, number> = {}) {
-		for (const [p, c] of Object.entries(caps))
-			if (Number.isSafeInteger(Number(p)) && validBlock(c)) this.caps.set(Number(p), c)
+		for (const [p, c] of Object.entries(caps)) if (Number.isSafeInteger(Number(p)) && validBlock(c)) this.caps.set(Number(p), c)
 	}
 
 	/** An edit of `partition` was applied; `block` is its chain block, null when the edit carries none. */
@@ -136,10 +135,7 @@ export function createAppliedBlockWriter(opts: {
 			return
 		}
 		try {
-			const r = await opts.run(
-				["derived", "put", String(collection), "0", "0", APPLIED_BLOCK_KEY, `hex:${bytes.toString("hex")}`],
-				{timeoutMs: 10_000},
-			)
+			const r = await opts.run(["derived", "put", String(collection), "0", "0", APPLIED_BLOCK_KEY, `hex:${bytes.toString("hex")}`], {timeoutMs: 10_000})
 			if (r.rc === 0) {
 				written = value
 				opts.onResult?.(true)
