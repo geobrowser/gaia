@@ -38,6 +38,7 @@ import {
 	proposalStatusRecordId,
 } from "./records"
 import type {SystemSpaceLookup} from "./shadow"
+import {createTokenBucket} from "./tokenBucket"
 
 export type QueriesShadowConfig = {
 	enabled: boolean
@@ -45,11 +46,16 @@ export type QueriesShadowConfig = {
 	listMax: number
 	/** Most voters one detail comparison reads; more is counted unsupported. */
 	voterMax: number
-	/** Most comparisons running at once; a new one past it is dropped (counted `busy`). */
+	/** Most comparisons running at once; a new one past it is dropped (counted `cap`). */
 	maxInFlight: number
+	/**
+	 * GEODB_GOVERNANCE_QUERIES_SHADOW_LIST_PER_S: most list-surface comparisons one pod starts per second (the token
+	 * bucket shadow.ts uses for the status shadow's list); the rest are dropped, counted unsupported{cap}. Absent or 0: off.
+	 */
+	listPerSecond?: number
 }
 
-const DEFAULTS = {listMax: 5, voterMax: 25, maxInFlight: 8}
+const DEFAULTS = {listMax: 5, voterMax: 25, maxInFlight: 8, listPerSecond: 4}
 /** Most backlinks one proposal (versions plus actions) is read with. */
 const RECORD_MAX = 256
 /** Most candidate proposals one active check reads. */
@@ -66,6 +72,10 @@ export function readQueriesShadowConfig(env: Record<string, string | undefined>)
 		listMax: wholeNumber(env.GEODB_GOVERNANCE_QUERIES_SHADOW_LIST_MAX, DEFAULTS.listMax, 100),
 		voterMax: wholeNumber(env.GEODB_GOVERNANCE_QUERIES_SHADOW_VOTER_MAX, DEFAULTS.voterMax, 200),
 		maxInFlight: wholeNumber(env.GEODB_GOVERNANCE_QUERIES_SHADOW_MAX_IN_FLIGHT, DEFAULTS.maxInFlight, 64),
+		listPerSecond:
+			env.GEODB_GOVERNANCE_QUERIES_SHADOW_LIST_PER_S?.trim() === "0"
+				? 0
+				: wholeNumber(env.GEODB_GOVERNANCE_QUERIES_SHADOW_LIST_PER_S, DEFAULTS.listPerSecond, 1000),
 	}
 }
 
@@ -97,15 +107,18 @@ export function createGovernanceQueriesShadow(deps: {
 	systemSpaceOf: SystemSpaceLookup
 	log: QueriesLogger
 	/**
-	 * True while the geo-db pool is saturated (`poolSaturated`): a comparison then sends no read and is counted `busy`,
+	 * True while the geo-db pool is saturated (`poolSaturated`): a comparison then sends no read and is counted `shed`,
 	 * as the gateway's shadows are. Absent: never shed.
 	 */
 	shed?: () => boolean
+	/** Clock in ms, for the list rate limit; tests only. Default Date.now. */
+	now?: () => number
 }): QueriesShadow {
 	const {config, geoDb, systemSpaceOf, log} = deps
 	activateQueriesMetrics()
 	let inFlight = 0
 	let logged = 0
+	const takeListToken = createTokenBucket(config.listPerSecond ?? 0, deps.now ?? Date.now)
 
 	const space = async (family: "governance" | "votes"): Promise<string> => {
 		const id = await systemSpaceOf(family)
@@ -286,9 +299,16 @@ export function createGovernanceQueriesShadow(deps: {
 
 	function run(query: Query, work: () => Promise<void>) {
 		if (!config.enabled) return
-		if (inFlight >= config.maxInFlight || deps.shed?.()) {
+		// "cap" = this pod's own limit (list rate or in-flight); "shed" = the geo-db pool is saturated.
+		const skip =
+			(query === "list" && !takeListToken()) || inFlight >= config.maxInFlight
+				? "cap"
+				: deps.shed?.()
+					? "shed"
+					: null
+		if (skip) {
 			recordQueriesShadow(query, "unsupported")
-			recordQueriesUnsupported(query, "busy")
+			recordQueriesUnsupported(query, skip)
 			return
 		}
 		inFlight++

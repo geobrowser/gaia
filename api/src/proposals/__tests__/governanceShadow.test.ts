@@ -668,7 +668,7 @@ describe("shadow", () => {
 		).toBe(2)
 	})
 
-	it("drops a comparison past maxInFlight, counted busy", async () => {
+	it("drops a comparison past maxInFlight, counted shed", async () => {
 		let release: () => void = () => {}
 		const gate = new Promise<void>((r) => {
 			release = r
@@ -685,14 +685,14 @@ describe("shadow", () => {
 		expect(
 			metric(
 				renderGovernanceMetrics(),
-				'gaia_api_governance_shadow_unsupported_total{surface="list",reason="busy"}',
+				'gaia_api_governance_shadow_unsupported_total{surface="list",reason="cap"}',
 			),
 		).toBe(1)
 		release()
 		await settle()
 	})
 
-	it("sends no read while the geo-db pool is saturated, counted busy", async () => {
+	it("sends no read while the geo-db pool is saturated, counted shed", async () => {
 		const c = client(new Map())
 		const s = createGovernanceShadow({config: cfg, geoDb: c, systemSpaceOf: spaces, log, shed: () => true})
 		s.list([proposal({id: "1".repeat(32)}), proposal({id: "2".repeat(32)})] as unknown as ProposalListItem[], NOW)
@@ -700,8 +700,8 @@ describe("shadow", () => {
 		await settle()
 		expect(c.reads).toHaveLength(0)
 		const text = renderGovernanceMetrics()
-		expect(metric(text, 'gaia_api_governance_shadow_unsupported_total{surface="list",reason="busy"}')).toBe(2)
-		expect(metric(text, 'gaia_api_governance_shadow_unsupported_total{surface="detail",reason="busy"}')).toBe(1)
+		expect(metric(text, 'gaia_api_governance_shadow_unsupported_total{surface="list",reason="shed"}')).toBe(2)
+		expect(metric(text, 'gaia_api_governance_shadow_unsupported_total{surface="detail",reason="shed"}')).toBe(1)
 	})
 
 	it("skips a proposal it just compared with unchanged inputs, without counting a sample", async () => {
@@ -758,7 +758,7 @@ describe("shadow", () => {
 		expect(metric(text, 'gaia_api_governance_shadow_unsupported_total{surface="list",reason="rate_limited"}')).toBe(
 			7,
 		)
-		expect(metric(text, 'gaia_api_governance_shadow_unsupported_total{surface="list",reason="busy"}')).toBe(0)
+		expect(metric(text, 'gaia_api_governance_shadow_unsupported_total{surface="list",reason="cap"}')).toBe(0)
 		expect(compared).toBeGreaterThanOrEqual(3)
 		// detail is not limited.
 		s.detail(proposal({id: "9".repeat(32)}), NOW)

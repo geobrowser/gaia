@@ -57,6 +57,7 @@ import {
 	proposalVoteRecordId,
 } from "./records"
 import {type StatusSnapshot, statusFromRecords, tallyVotes} from "./status"
+import {createTokenBucket} from "./tokenBucket"
 
 export type GovernanceShadowConfig = {
 	enabled: boolean
@@ -64,7 +65,7 @@ export type GovernanceShadowConfig = {
 	listMax: number
 	/** Most voters one detail comparison reads; more is counted unsupported. */
 	voterMax: number
-	/** Most comparisons running at once; a new one past it is dropped (counted `busy`). */
+	/** Most comparisons running at once; a new one past it is dropped (counted `cap`). */
 	maxInFlight: number
 	/** Resolve proposal settings escalations onto the latest version (GEODB_GOVERNANCE_SHADOW_ESCALATIONS); off = a geo Fast against a Postgres Slow counts `escalation_pending`. */
 	escalations: boolean
@@ -174,7 +175,7 @@ export function createGovernanceShadow(deps: {
 	/** Postgres's current row for the re-read of a mismatch. Absent or null: the re-read reuses the proposal as served. */
 	reloadProposal?: (proposalId: string) => Promise<ProposalWithVotes | null>
 	/**
-	 * True while the geo-db pool is saturated (`poolSaturated`): a comparison then sends no read and is counted `busy`,
+	 * True while the geo-db pool is saturated (`poolSaturated`): a comparison then sends no read and is counted `cap`,
 	 * as the gateway's shadows are. Absent: never shed.
 	 */
 	shed?: () => boolean
@@ -221,18 +222,7 @@ export function createGovernanceShadow(deps: {
 	}
 
 	const listPerSecond = serve ? 0 : (config.listPerSecond ?? 0)
-	let tokens = listPerSecond
-	let refilledAt = nowMs()
-	/** Takes one list-comparison token (refilled continuously, capped at one second's worth); false = over the rate. */
-	function takeListToken(): boolean {
-		if (listPerSecond <= 0) return true
-		const at = nowMs()
-		tokens = Math.min(listPerSecond, tokens + ((at - refilledAt) / 1000) * listPerSecond)
-		refilledAt = at
-		if (tokens < 1) return false
-		tokens -= 1
-		return true
-	}
+	const takeListToken = createTokenBucket(listPerSecond, nowMs)
 
 	const readRecord = async (family: "governance" | "votes", entityId: string) => {
 		const geoSpaceId = await systemSpaceOf(family)
@@ -386,9 +376,11 @@ export function createGovernanceShadow(deps: {
 				recordGovernanceUnsupported(surface, "rate_limited")
 				continue
 			}
-			if (inFlight >= config.maxInFlight || deps.shed?.()) {
+			// Over the per-pod in-flight cap, or the geo-db pool is saturated: counted apart ("cap" / "shed").
+			const skip = inFlight >= config.maxInFlight ? "cap" : deps.shed?.() ? "shed" : null
+			if (skip) {
 				recordGovernanceShadow(surface, "unsupported")
-				recordGovernanceUnsupported(surface, "busy")
+				recordGovernanceUnsupported(surface, skip)
 				continue
 			}
 			inFlight++

@@ -179,7 +179,7 @@ spec:
       initContainers:
         - name: geodb-setup
           # Pinned, never :latest: deploy-v2 rewrites every :latest in this file to the api tag.
-          image: registry.digitalocean.com/geo/geodb:24a777ece5
+          image: registry.digitalocean.com/geo/geodb:73e7093303
           imagePullPolicy: IfNotPresent
           # Always exits 0. With no node id yet (geodb never started) or no Service, it writes no
           # binding and the api reads the flag as unusable and answers from Postgres.
@@ -289,7 +289,7 @@ spec:
             # The geodb image tag the geodb-setup init container above pins (the geodb-client the api runs comes from it).
             # Labels the shadow counters as geodb_build. Keep it equal to that tag: the pin roll's sed rewrites both.
             - name: GEODB_BUILD
-              value: "24a777ece5"
+              value: "73e7093303"
             # geo-db entity cards. OFF: the route is not mounted and none of the GEODB_* values
             # below is read. Turn on in two steps (geodb/RUNBOOK.md): "shadow", then "on".
             - name: GEODB_ENTITY_CARDS
@@ -509,6 +509,14 @@ spec:
             # /active routes, so they otherwise stay at 0 compared). 2 targets per kind per 30 s per pod. Shadow only; "0" turns it off.
             - name: GEODB_GOVERNANCE_ACTIVE_SAMPLER
               value: "1"
+            # Comparisons running at once per pod (code default 8, set here so it is visible); one past it is dropped
+            # (counted unsupported{cap}). Each list comparison is several parallel reads of the geo-db client's shared queue.
+            - name: GEODB_GOVERNANCE_QUERIES_SHADOW_MAX_IN_FLIGHT
+              value: "2"
+            # List comparisons one pod starts per second (token bucket, same as the status shadow's list limit);
+            # the rest are counted unsupported{cap}. Default 4, 0 = off.
+            - name: GEODB_GOVERNANCE_QUERIES_SHADOW_LIST_PER_S
+              value: "4"
             # Applies the feeder's settings-escalation records (PROPOSAL_SETTINGS_UPDATED) to the proposal version before the
             # governance shadow compares it; without it a Slow proposal whose settings changed after creation counts as a
             # mismatch and a Fast one as unsupported{escalation_pending}. Shadow only; never changes a response. "0" turns it off.
@@ -524,6 +532,9 @@ spec:
             # response); the MAX_* limits stay at their defaults.
             - name: GEODB_PROFILE_SHADOW
               value: "on"
+            # Comparisons running at once per pod (code default 8, set here so it is visible); more are dropped.
+            - name: GEODB_PROFILE_SHADOW_MAX_IN_FLIGHT
+              value: "2"
             # Compares a sampled /versioned/entities/:id/versions response (version count, order, author) with geo-db's
             # entity-versions log in the background (never changes the response). ON: the client init above carries the
             # `entity-versions` pipe line and serve is past wire revision 12; an older client reports unsupported{client}.
