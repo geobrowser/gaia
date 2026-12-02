@@ -3,6 +3,7 @@ import {parse} from "graphql"
 import {beforeEach, describe, expect, it, vi} from "vitest"
 import {facetDiff, RELATION_FACET_PROPERTIES, relationFacetsOf, rowsFromGeoDbOutput} from "../../geodb/card"
 import {cardDocument, GeoDbError} from "../../geodb/client"
+import {__resetRelationReadScopeMetricsForTests, renderRelationReadScopeMetrics} from "../../geodb/relationScope"
 import {readGatewayConfig} from "../config"
 import {createGateway} from "../gateway"
 import {
@@ -483,6 +484,108 @@ describe("relation shadow", () => {
 		const failing = setup({fail: []})
 		await run(failing.shadows, "relation", RELATION, {data: {relation: node(cardOf(A, "Ada"))}}, vars)
 		expect(totals("relation")).toEqual({failed: 1})
+	})
+
+	describe("relation(id) { id spaceId fromEntityId } reads the served row's Space first", () => {
+		const q = `query Q($id: UUID!) { relation(id: $id) { id spaceId fromEntityId } }`
+		const served = {id: A, spaceId: SPACE, fromEntityId: B}
+		const build = (
+			readRelationEntity: ReturnType<typeof vi.fn>,
+			geoSpaceOf: (id: string) => Promise<string | null>,
+		) =>
+			createPointReadShadows({
+				geoDb: {readCard: vi.fn(async () => []), readRelationEntity},
+				geoSpaceOf,
+				log: {info: vi.fn(), warn: vi.fn()},
+				shadowPointReadTimeoutMs: 1200,
+			})
+		beforeEach(() => __resetRelationReadScopeMetricsForTests())
+
+		it("scopes the read to the served Space and judges the same relation id and from-entity", async () => {
+			const read = vi.fn(async () => [{prop: REL_TYPE, raw: "", entity: hex(B)}])
+			const shadows = build(read, async () => GEO_SPACE)
+			await run(shadows, "relation", q, {data: {relation: served}}, {id: A})
+			expect(read).toHaveBeenCalledTimes(1)
+			expect(read).toHaveBeenCalledWith({relationId: hex(A), geoSpaceId: GEO_SPACE, timeoutMs: 1200})
+			expect(totals("relation")).toEqual({match: 1})
+			expect(renderRelationReadScopeMetrics()).toContain('gaia_api_relation_read_scope_total{scope="one"} 1')
+
+			// A wrong from-entity is still a mismatch.
+			read.mockResolvedValueOnce([{prop: REL_TYPE, raw: "", entity: hex(C)}])
+			await run(shadows, "relation", q, {data: {relation: served}}, {id: A})
+			expect(totals("relation")).toEqual({match: 1, mismatch: 1})
+		})
+
+		it("times a scoped read apart from the serving-equivalent series, and an every-Space read in it", async () => {
+			const read = vi.fn(async () => [{prop: REL_TYPE, raw: "", entity: hex(B)}])
+			const timed = async (query: string, row: unknown) => {
+				const timing: {servedReadSeconds?: number; scopedReadSeconds?: number} = {}
+				await build(read, async () => GEO_SPACE).get("relation")?.({
+					classification: {operationName: null, operationType: "query", rootFields: ["relation"]},
+					params: {query, operationName: null, variables: {id: A}},
+					document: parse(query),
+					response: Response.json({data: {relation: row}}),
+					timing,
+				} as never)
+				return timing
+			}
+			const scoped = await timed(q, served)
+			expect(scoped.servedReadSeconds).toBeUndefined()
+			expect(typeof scoped.scopedReadSeconds).toBe("number")
+			const unscoped = await timed(`query Q($id: UUID!) { relation(id: $id) { id fromEntityId } }`, {
+				id: A,
+				fromEntityId: B,
+			})
+			expect(typeof unscoped.servedReadSeconds).toBe("number")
+			expect(unscoped.scopedReadSeconds).toBeUndefined()
+		})
+
+		it("falls back to the every-Space read when the served Space holds nothing", async () => {
+			const read = vi.fn(async (args: {geoSpaceId?: string}) =>
+				args.geoSpaceId ? [] : [{prop: REL_TYPE, raw: "", entity: hex(B)}],
+			)
+			const shadows = build(read, async () => GEO_SPACE)
+			await run(shadows, "relation", q, {data: {relation: served}}, {id: A})
+			expect(read).toHaveBeenCalledTimes(2)
+			expect(read).toHaveBeenLastCalledWith({relationId: hex(A), timeoutMs: 1200})
+			expect(totals("relation")).toEqual({match: 1})
+			expect(renderRelationReadScopeMetrics()).toContain('gaia_api_relation_read_scope_total{scope="fallback"} 1')
+		})
+
+		it("keeps the every-Space read, counted as star, with no served Space or an unmapped one", async () => {
+			const read = vi.fn(async () => [{prop: REL_TYPE, raw: "", entity: hex(B)}])
+			const noSpace = `query Q($id: UUID!) { relation(id: $id) { id fromEntityId } }`
+			await run(
+				build(read, async () => GEO_SPACE),
+				"relation",
+				noSpace,
+				{data: {relation: {id: A, fromEntityId: B}}},
+				{id: A},
+			)
+			await run(
+				build(read, async () => null),
+				"relation",
+				q,
+				{data: {relation: served}},
+				{id: A},
+			)
+			await run(
+				build(read, async () => {
+					throw new Error("lookup down")
+				}),
+				"relation",
+				q,
+				{data: {relation: served}},
+				{id: A},
+			)
+			expect(read.mock.calls).toEqual([
+				[{relationId: hex(A), timeoutMs: 1200}],
+				[{relationId: hex(A), timeoutMs: 1200}],
+				[{relationId: hex(A), timeoutMs: 1200}],
+			])
+			expect(totals("relation")).toEqual({match: 3})
+			expect(renderRelationReadScopeMetrics()).toContain('gaia_api_relation_read_scope_total{scope="star"} 3')
+		})
 	})
 
 	it("counts an unmapped space as failed", async () => {

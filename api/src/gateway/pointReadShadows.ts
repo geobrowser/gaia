@@ -50,6 +50,7 @@ import {
 	statementsFromPostgres,
 } from "../geodb/card"
 import {GeoDbError} from "../geodb/client"
+import {readRelationEntityScoped} from "../geodb/relationScope"
 import {askGeoDb, askGeoDbCards, askGeoDbRelationClaims} from "../geodb/service"
 import {defaultLimitForDepth} from "../kg/paginationCapPlugin"
 import {isValidUuid, normalizeUuid} from "../utils/uuid"
@@ -615,6 +616,8 @@ type Item =
 			relationId: string
 			/** Null when PostGraphile returned `null` (relation absent/closed in Postgres). */
 			fromEntityId: string | null
+			/** The Space of the relation row PostGraphile served, when the selection carried `spaceId`; read first, shadow-only. */
+			spaceId?: string
 	  }
 
 /** The relation's own entity as geo-db holds it (a conformed entity id), null for anything that is not an id. */
@@ -874,7 +877,7 @@ async function judge(
 	label: string,
 	reads: CardReads = new Map(),
 	cardReads: CardReads = new Map(),
-	timing?: {servedReadSeconds?: number},
+	timing?: {servedReadSeconds?: number; scopedReadSeconds?: number},
 ): Promise<Judged> {
 	if (item.kind === "card") {
 		const prefetched = item.plan.spaceId ? cardReads.get(`${item.entityId}\t${item.plan.spaceId}`) : undefined
@@ -901,11 +904,30 @@ async function judge(
 		if (!readRelationEntity) return {result: "unsupported", uncompared: [], reason: "selection"}
 		const started = performance.now()
 		try {
-			const rows = await readRelationEntity({
-				relationId: conformingId("entity", item.relationId),
-				...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
-			}).finally(() => {
-				if (timing) timing.servedReadSeconds = (performance.now() - started) / 1000
+			// The served row's Space (when selected and mapped) lets the read try that one Space first; the scoped read falls
+			// back to every Space on an empty page, so the answer is the every-Space one. No Space, or one geo-db does not
+			// hold, keeps the every-Space read (counted as scope="star").
+			let geoSpaceId: string | null = null
+			if (item.spaceId) {
+				try {
+					geoSpaceId = await deps.geoSpaceOf(item.spaceId)
+				} catch {}
+			}
+			const rows = await readRelationEntityScoped(
+				{readRelationEntity},
+				{
+					relationId: conformingId("entity", item.relationId),
+					geoSpaceId,
+					...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
+				},
+			).finally(() => {
+				// Serving reads every Space, so only the unscoped read is serving-equivalent and feeds the bar's series; a
+				// scoped read is timed apart (stage="scoped_read") and never counted as a serving-cost sample.
+				if (timing) {
+					const seconds = (performance.now() - started) / 1000
+					if (geoSpaceId) timing.scopedReadSeconds = seconds
+					else timing.servedReadSeconds = seconds
+				}
 			})
 			const entities = [...new Set(rows.map((row) => row.entity).filter((id): id is string => Boolean(id)))]
 			if (item.fromEntityId === null) {
@@ -1046,7 +1068,21 @@ function collectItems(
 			if (!node) return null
 			const fromEntityId = pathValue(node, plan.relation.fromEntityId)
 			if (!fromEntityId) return null
-			return {items: [{kind: "relation_from_entity", relationId: plan.id, fromEntityId}], truncated: false}
+			const servedSpace = pathValue(
+				node,
+				plan.relation.spaceId ? {object: null, key: plan.relation.spaceId} : null,
+			)
+			return {
+				items: [
+					{
+						kind: "relation_from_entity",
+						relationId: plan.id,
+						fromEntityId,
+						...(servedSpace && isValidUuid(servedSpace) ? {spaceId: normalizeUuid(servedSpace)} : {}),
+					},
+				],
+				truncated: false,
+			}
 		}
 		// Without a relation-by-id lookup plan, a relation PostGraphile lacks has nothing to compare.
 		return answer === null ? null : itemsOfRelation(answer, plan.relation)

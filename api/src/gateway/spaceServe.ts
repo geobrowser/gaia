@@ -86,7 +86,7 @@ const SYSTEM_TYPES_RELATION_TYPE_ID = "88b3d6ad-288c-529c-a212-0e1c24819185"
 const EOA_SPACE_TYPE_ID = "09d28123-178f-5828-b85a-81979389c746"
 const DAO_SPACE_TYPE_ID = "afd76215-db11-5cba-81b9-e7f77f865805"
 /** SystemIds.SPACE_TYPE: PostGraphile's `spaces_page` is an entity of this Type in the Space. */
-const PAGE_TYPE = conformingId("entity", "362c1dbd-dc64-44bb-a3c4-652f38a642d7")
+export const PAGE_TYPE = conformingId("entity", "362c1dbd-dc64-44bb-a3c4-652f38a642d7")
 const KIND_RELATION = conformingId("entity", SYSTEM_TYPES_RELATION_TYPE_ID)
 const EOA = conformingId("entity", EOA_SPACE_TYPE_ID)
 const DAO = conformingId("entity", DAO_SPACE_TYPE_ID)
