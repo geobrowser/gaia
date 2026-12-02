@@ -95,6 +95,11 @@ export class NodeOpeningError extends Error {}
 
 export const SPACES_PROBE_TIMEOUT_MS = 3_000
 
+const envMs = (name: string, dflt: number): number => {
+	const v = Number(process.env[name])
+	return process.env[name] !== undefined && Number.isFinite(v) && v >= 0 ? v : dflt
+}
+
 export class GeoDb {
 	private seq = 0
 
@@ -116,11 +121,22 @@ export class GeoDb {
 		return r.rc === 0 ? spaceIds(r.out) : null
 	}
 
-	async waitReady(timeoutMs = 300_000): Promise<string[]> {
+	/**
+	 * Resolves once serve has answered a `spaces` read and answered a second one `holdMs` later, so a serve that
+	 * answers once and dies (a crash loop) does not open the gate. A failed probe, in either step, restarts the wait.
+	 * Same listing as before; a healthy serve is passed after one extra probe `holdMs` (default 3 s) later.
+	 * Throws when `timeoutMs` (default `GEODB_WAIT_READY_TIMEOUT_MS`, else 300 s) passes without two answers in a row.
+	 */
+	async waitReady(timeoutMs = envMs("GEODB_WAIT_READY_TIMEOUT_MS", 300_000), holdMs = envMs("GEODB_READY_HOLD_MS", 3_000)): Promise<string[]> {
 		const deadline = Date.now() + timeoutMs
 		for (;;) {
 			const s = await this.spaces()
-			if (s) return s
+			if (s) {
+				if (holdMs <= 0) return s
+				await this.sleep(holdMs)
+				const again = await this.spaces()
+				if (again) return again
+			}
 			if (Date.now() > deadline) throw new Error("geodb-serve did not come up")
 			await this.sleep(1000)
 		}
