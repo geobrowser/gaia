@@ -22,7 +22,7 @@
 
 import type {SelectionSetNode} from "graphql"
 import type {DerivedReader, DerivedScanReader} from "../geodb/derived"
-import {noteReadFailure} from "../geodb/failReason"
+import {type FailReason, failReason, noteReadFailure} from "../geodb/failReason"
 import {argsOf, fieldsOf, parseOperation, responseKeyOf, Unsupported} from "./entityShadow"
 import type {FieldShadow} from "./gateway"
 import {noteUnsupported} from "./lightShadow"
@@ -115,8 +115,16 @@ export function analyzeMetas(
 export type MetasOutcome =
 	| {result: "match" | "mismatch"; uncompared: UncomparedReason[]; detail: Record<string, unknown>}
 	| {result: "unsupported"; reason: UnsupportedReason}
-	| {result: "failed"}
+	| {result: "failed"; errorClass: FailReason; errorMessage: string}
 	| {result: "skip"}
+
+const ERROR_MESSAGE_MAX = 200
+
+/** A failed read as the outcome carries it: the closed class and the message cut short (no id, cursor or block). */
+function failed(error: unknown): {result: "failed"; errorClass: FailReason; errorMessage: string} {
+	const message = error instanceof Error ? error.message : String(error)
+	return {result: "failed", errorClass: failReason(error), errorMessage: message.slice(0, ERROR_MESSAGE_MAX)}
+}
 
 /** `<decimal block>:<cursor>` as the mirror writes it, or null when the bytes are not that. */
 export function parseCursorValue(value: Buffer): {block: bigint; cursor: string} | null {
@@ -169,7 +177,7 @@ export async function runMetas(reader: DerivedReader, plan: MetasPlan, body: unk
 	} catch (error) {
 		// The derived reader is not the pool, so nothing else notes why its read failed; without this every failure is `other`.
 		noteReadFailure(error)
-		return {result: "failed"}
+		return failed(error)
 	}
 }
 
@@ -240,7 +248,7 @@ export async function runMetasScan(
 		}
 	} catch (error) {
 		noteReadFailure(error)
-		return {result: "failed"}
+		return failed(error)
 	}
 }
 
@@ -272,7 +280,16 @@ export function createMetasShadow(deps: Deps): FieldShadow {
 			}
 			const outcome = await runMetas(reader, analysis.plan, body)
 			if (outcome.result === "skip") return
-			if (outcome.result === "failed") return void recordGatewayShadow(METAS_FIELD, "failed")
+			if (outcome.result === "failed") {
+				recordGatewayShadow(METAS_FIELD, "failed")
+				deps.log.warn("gateway metas shadow: the geo-db read failed", {
+					operationName: classification.operationName,
+					path: "get",
+					errorClass: outcome.errorClass,
+					errorMessage: outcome.errorMessage,
+				})
+				return
+			}
 			if (outcome.result === "unsupported")
 				return unsupported(outcome.reason, document, classification.operationName, params.variables)
 			for (const reason of new Set(outcome.uncompared)) recordGatewayUncompared(METAS_FIELD, reason)

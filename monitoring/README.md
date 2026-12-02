@@ -122,7 +122,17 @@ api's own comparison. It cannot say which side got slower. `gaia_api_gateway_sha
 
 Per-stage p50: `histogram_quantile(0.5, sum by (le, stage) (rate(gaia_api_gateway_shadow_stage_seconds_bucket{field="search"}[15m])))`.
 Both stages stretch when the api is CPU saturated (the read includes event-loop wait), so read it next to api CPU and
-geo-db's own server-side latency. The existing `shadow_geodb_seconds` series is unchanged.
+geo-db's own server-side latency. The existing `shadow_geodb_seconds` series keeps its buckets.
+
+## Shadow read scope: one vs every
+
+`gaia_api_gateway_shadow_geodb_seconds` and `gaia_api_gateway_shadow_failed_total` carry `scope="one"|"every"`. `every`
+means some geo-db read of that shadow named no Space and covered every loaded Space (entity with no row Space, an
+ordered page with no Space filter, the cross-space names read, a backlink, count or facet read with no Space argument);
+`one` is everything else, including reads of several named Spaces. The search shadows do not note a scope yet, so
+they read `one`. Anything that did not group by `scope` must `sum by (field, le)` / `sum by (field, reason)` (every
+query in this repo and the work-queue scorecard already does); a selector without a `sum` now returns two series.
+Per-scope p99: `histogram_quantile(0.99, sum by (le, scope) (rate(gaia_api_gateway_shadow_geodb_seconds_bucket{field="entity"}[1h])))`.
 
 ## Alerts that legitimately return no data
 

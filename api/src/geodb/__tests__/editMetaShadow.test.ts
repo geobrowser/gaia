@@ -3,7 +3,7 @@ import {dirname, join} from "node:path"
 import {fileURLToPath} from "node:url"
 
 import {beforeEach, describe, expect, it, vi} from "vitest"
-
+import {stripWhitespace} from "../../test-support/stripWhitespace"
 import type {GeoCardRow} from "../card"
 import {GeoDbError} from "../client"
 import {
@@ -49,10 +49,11 @@ describe("pins", () => {
 	it("match the feeder's recordKinds", () => {
 		const file = join(here, "../../../../geodb-feeder/src/recordKinds.ts")
 		if (!existsSync(file)) return
-		const src = readFileSync(file, "utf8")
-		expect(src.slice(src.indexOf('\teditMeta: {id: "'))).toContain(`id: "${EDIT_META_KIND}"`)
-		const cols = src.slice(src.indexOf("\teditMeta: {\n"))
-		for (const [prop, id] of Object.entries(C)) expect(cols).toContain(`${prop}: "${id}"`)
+		const src = stripWhitespace(readFileSync(file, "utf8"))
+		expect(src.slice(src.indexOf('editMeta:{id:"'))).toContain(stripWhitespace(`id: "${EDIT_META_KIND}"`))
+		const columns = src.slice(src.indexOf("RECORD_COLUMNS={"))
+		const cols = columns.slice(columns.indexOf("editMeta:{"))
+		for (const [prop, id] of Object.entries(C)) expect(cols).toContain(stripWhitespace(`${prop}: "${id}"`))
 	})
 	// Golden: the id the feeder's editMetaKeyed.ts derives for E1 (vitest, 2026-11-12).
 	it("derives the same record id as the feeder", () => {

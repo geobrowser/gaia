@@ -34,23 +34,70 @@ export function failReason(error: unknown): FailReason {
 	return "other"
 }
 
-const scope = new AsyncLocalStorage<{reason?: FailReason}>()
+/** How wide a shadow's geo-db reads were: `one` (Spaces the request or answer named) or `every` (no Space named, so every loaded Space). */
+export const READ_SCOPES = ["one", "every"] as const
+export type ReadScope = (typeof READ_SCOPES)[number]
+
+export type ShadowStore = {reason?: FailReason; error?: unknown; readScope?: ReadScope}
+
+const scope = new AsyncLocalStorage<ShadowStore>()
 
 /**
  * Runs one shadow so the pool's read failures inside it can be noted without every call site carrying the error
- * to its `failed` count. The first failure noted wins.
+ * to its `failed` count. The first failure noted wins. A caller that must read the store after the run (the gateway,
+ * for the latency series' `scope`) passes its own.
  */
-export function withFailureScope<T>(run: () => T): T {
-	return scope.run({}, run)
+export function withFailureScope<T>(run: () => T, store: ShadowStore = {}): T {
+	return scope.run(store, run)
+}
+
+/**
+ * Called by a shadow's read site that reads every Space (no Space named by the request or the answer). One such read
+ * makes the whole shadow `every`; a no-op outside a `withFailureScope`.
+ */
+export function noteEverySpaceRead(): void {
+	const store = scope.getStore()
+	if (store) store.readScope = "every"
+}
+
+/** The scope of the running shadow: `every` once any read noted it, else `one`. */
+export function notedReadScope(): ReadScope {
+	return scope.getStore()?.readScope ?? "one"
 }
 
 /** Called by the pool when a read rejects; a no-op outside a `withFailureScope`. */
 export function noteReadFailure(error: unknown): void {
 	const store = scope.getStore()
-	if (store && store.reason === undefined) store.reason = failReason(error)
+	if (store && store.reason === undefined) {
+		store.reason = failReason(error)
+		store.error = error
+	}
 }
 
 /** The reason noted in the running shadow, `other` when no pool read failed (or there is no scope). */
 export function notedFailReason(): FailReason {
 	return scope.getStore()?.reason ?? "other"
+}
+
+/** The longest error message a failure log carries. */
+export const ERROR_LOG_MAX = 300
+
+/**
+ * What a failure log says about an error, and nothing else: the message cut to {@link ERROR_LOG_MAX}, the class
+ * (`name`) and, when it has one, the string `code`. Log-only; never a metric label.
+ */
+export function errorLogFields(error: unknown): {errorMessage: string; errorClass: string; errorCode?: string} {
+	const message = error instanceof Error ? error.message : String(error)
+	const code = (error as {code?: unknown} | null)?.code
+	return {
+		errorMessage: message.slice(0, ERROR_LOG_MAX),
+		errorClass: error instanceof Error ? error.name : typeof error,
+		...(typeof code === "string" ? {errorCode: code} : {}),
+	}
+}
+
+/** {@link errorLogFields} of the first read failure noted in the running shadow; empty when none was noted. */
+export function notedFailErrorFields(): Partial<ReturnType<typeof errorLogFields>> {
+	const store = scope.getStore()
+	return store && store.error !== undefined ? errorLogFields(store.error) : {}
 }

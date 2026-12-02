@@ -235,6 +235,85 @@ describe("createRelationsResolver", () => {
 	})
 })
 
+describe("narrowed reads: no hub whole-card read", () => {
+	const OTHER = "6f151ba4de204e3c9cb499ddf96f48f1"
+	const NAME = "a126ca530c8e48d5b88882c734c38935"
+	/** A hub card: edges of the asked Types among many literals and other-Type edges; honours `property` and `relations`. */
+	const hub: GeoCardRow[] = [
+		{prop: NAME, raw: "Source", propName: "Name", targetName: null},
+		{prop: TYPE, raw: T1, propName: "Rel", targetName: "One"},
+		{prop: TYPE_2, raw: T2, propName: "Rel", targetName: "Two"},
+		{prop: OTHER, raw: T1},
+		{prop: OTHER, raw: "a literal"},
+	]
+	const makeWide = (withCards = true) => {
+		const readCard = vi.fn(async (args: {relations?: boolean}) =>
+			args.relations ? hub.filter((r) => REFERENCE_RAW.test(r.raw)) : hub,
+		)
+		const readCards = vi.fn(async ({entityIds, property}: {entityIds: string[]; property?: string}) =>
+			hub.filter((r) => !property || r.prop === property).map((r) => ({...r, entity: entityIds[0]})),
+		)
+		const geoDb = (withCards ? {readCard, readCards} : {readCard}) as unknown as RelationsServeDeps["geoDb"]
+		const deps: RelationsServeDeps = {geoDb, geoSpaceOf: async (s) => s, gaiaIdsOf: identity}
+		return {deps, readCard, readCards}
+	}
+	const REFERENCE_RAW = /^[0-9a-f]{32}$/
+	const wholeCard = (calls: unknown[][]) =>
+		calls.filter(([a]) => !(a as {relations?: boolean}).relations && !(a as {property?: string}).property)
+
+	it("reads one property a Type, in parallel, never the whole card", async () => {
+		const {deps, readCard, readCards} = makeWide()
+		const out = await createRelationsResolver(deps)(context(Q))
+		expect(out).toMatchObject({ok: true, data: {relations: [{toEntityId: T1}, {toEntityId: T2}]}})
+		expect(readCard).not.toHaveBeenCalled()
+		expect(readCards.mock.calls.map(([a]) => (a as {property?: string}).property).sort()).toEqual(
+			[TYPE, TYPE_2].sort(),
+		)
+	})
+
+	it("reads the reference statements alone when more than four Types are asked", async () => {
+		const types = ["1", "2", "3", "4", "5"].map((d) => `${d}f151ba4de204e3c9cb499ddf96f48f1`)
+		const q = Q.replace(`"${TYPE}", "${TYPE_2}"`, types.map((t) => `"${t}"`).join(", "))
+		const {deps, readCard, readCards} = makeWide()
+		await createRelationsResolver(deps)(context(q))
+		expect(readCards).not.toHaveBeenCalled()
+		expect(readCard).toHaveBeenCalledTimes(1)
+		expect(readCard.mock.calls[0]?.[0]).toMatchObject({relations: true})
+	})
+
+	it("reads the reference statements alone on a client without readCards", async () => {
+		const {deps, readCard} = makeWide(false)
+		await createRelationsResolver(deps)(context(Q))
+		expect(readCard).toHaveBeenCalledTimes(1)
+		expect(readCard.mock.calls[0]?.[0]).toMatchObject({relations: true})
+	})
+
+	it("reads the from entity's Name by its property when its name is selected, with target names asked", async () => {
+		const {deps, readCard, readCards} = makeWide()
+		const out = await createRelationsResolver(deps)(
+			context(Q.replace(SEL, "toEntity { name } fromEntity { name }")),
+		)
+		expect(out).toMatchObject({
+			ok: true,
+			data: {relations: [{fromEntity: {name: "Source"}, toEntity: {name: "One"}}, {}]},
+		})
+		expect(readCard).not.toHaveBeenCalled()
+		const calls = readCards.mock.calls.map(([a]) => a as {property?: string; names?: boolean})
+		expect(calls.find((a) => a.property === NAME)).toBeDefined()
+		expect(calls.filter((a) => a.property !== NAME).every((a) => a.names === true)).toBe(true)
+	})
+
+	it("decides an entity with none of the Types from its whole card, as before", async () => {
+		const {deps, readCard} = makeWide()
+		readCard.mockImplementation(async (args: {relations?: boolean}) =>
+			args.relations ? [] : [hub[3] as GeoCardRow],
+		)
+		deps.geoDb = {readCard} as unknown as RelationsServeDeps["geoDb"]
+		expect(await createRelationsResolver(deps)(context(Q))).toEqual({ok: true, data: {relations: []}})
+		expect(wholeCard(readCard.mock.calls)).toHaveLength(1)
+	})
+})
+
 describe("relations=on through the gateway", () => {
 	const post = (query: string) =>
 		new Request("http://api/graphql", {

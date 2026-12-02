@@ -26,7 +26,14 @@ const VECTORS_DIGEST = "3f9d463dc89dc8afac14a3b9bee65dba252f25014bc5093dfe78f3e9
 const UPSTREAM_PATH = "tests/vectors/record_key/record-key.json"
 
 type VectorPart = {id: string} | {bytes: string} | {int: string}
-type Vector = {name: string; kind: string; role: "entity" | "statement"; parts: VectorPart[]; preimage: string; id: string}
+type Vector = {
+	name: string
+	kind: string
+	role: "entity" | "statement"
+	parts: VectorPart[]
+	preimage: string
+	id: string
+}
 type VectorFile = {_vendored?: string; contract: string; context: string; cases: Vector[]}
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -52,7 +59,8 @@ describe("record key vectors (vendored)", () => {
 
 	const repo = process.env.GEODB_REPO
 	it.skipIf(!repo || !existsSync(join(repo ?? "", ".git")))("matches geo-db's current file (GEODB_REPO)", () => {
-		const show = (ref: string) => execFileSync("git", ["-C", repo as string, "show", `${ref}:${UPSTREAM_PATH}`], {encoding: "utf8"})
+		const show = (ref: string) =>
+			execFileSync("git", ["-C", repo as string, "show", `${ref}:${UPSTREAM_PATH}`], {encoding: "utf8"})
 		let text: string
 		try {
 			text = show("origin/final")
@@ -92,7 +100,13 @@ describe("recordKeyId", () => {
 
 	it("refuses what the engine refuses", () => {
 		const kind = file.cases[0]?.kind as string
-		expect(() => recordKeyId(kind, "entity", Array.from({length: 17}, () => intPart(0)))).toThrow(/at most 16/)
+		expect(() =>
+			recordKeyId(
+				kind,
+				"entity",
+				Array.from({length: 17}, () => intPart(0)),
+			),
+		).toThrow(/at most 16/)
 		expect(() => recordKeyId(kind, "entity", [intPart(-1)])).toThrow(/u64/)
 		expect(() => recordKeyId(kind, "entity", [intPart(1n << 64n)])).toThrow(/u64/)
 		expect(() => recordKeyId("not-an-id", "entity", [])).toThrow(/16-byte id/)

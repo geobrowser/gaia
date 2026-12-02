@@ -31,8 +31,14 @@ describe.skipIf(!url)("readSubspaceRows on a real Postgres", () => {
 		await cl.query(`CREATE TYPE "subspaceType" AS ENUM('verified', 'related')`)
 		await cl.query(`CREATE TABLE subspaces (parent_space_id uuid NOT NULL, child_space_id uuid NOT NULL,
 			type "subspaceType" NOT NULL DEFAULT 'verified', PRIMARY KEY (parent_space_id, child_space_id, type))`)
-		await cl.query(`CREATE TABLE subspace_topics (space_id uuid NOT NULL, topic_id uuid NOT NULL, PRIMARY KEY (space_id, topic_id))`)
-		await cl.query(`INSERT INTO subspaces VALUES ($1,$2,'verified'), ($1,$2,'related'), ($2,$3,'verified')`, [a, b, c])
+		await cl.query(
+			`CREATE TABLE subspace_topics (space_id uuid NOT NULL, topic_id uuid NOT NULL, PRIMARY KEY (space_id, topic_id))`,
+		)
+		await cl.query(`INSERT INTO subspaces VALUES ($1,$2,'verified'), ($1,$2,'related'), ($2,$3,'verified')`, [
+			a,
+			b,
+			c,
+		])
 		await cl.query(`INSERT INTO subspace_topics VALUES ($1,$2)`, [a, t])
 		await cl.end()
 		ro = new ReadOnlyPg({connectionString: dbUrl()})

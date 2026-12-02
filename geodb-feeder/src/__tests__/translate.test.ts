@@ -14,7 +14,8 @@ import {
 } from "../translate.js"
 
 /** A 16-byte v4-shaped id whose first byte is `n`, as GRC-20 decodes ids. */
-const id = (n: number) => new Uint8Array(Array.from({length: 16}, (_, i) => (i === 0 ? n : i === 6 ? 0x40 : i === 8 ? 0x80 : i)))
+const id = (n: number) =>
+	new Uint8Array(Array.from({length: 16}, (_, i) => (i === 0 ? n : i === 6 ? 0x40 : i === 8 ? 0x80 : i)))
 const hex = (n: number) => Buffer.from(id(n)).toString("hex")
 
 function context() {
@@ -44,8 +45,13 @@ describe("valueZon", () => {
 
 	it("passes a text's known language as its tag, and flags a language with no tag", () => {
 		expect(valueZon({type: "text", value: "plain"})).toEqual({zon: '.{ .text = "plain" }'})
-		expect(valueZon({type: "text", value: "hello", language: english})).toEqual({zon: '.{ .text = "hello" }', tag: "en"})
-		expect(valueZon({type: "text", value: "bonjour", language: Uint8Array.from(Buffer.from(french, "hex"))})).toEqual({
+		expect(valueZon({type: "text", value: "hello", language: english})).toEqual({
+			zon: '.{ .text = "hello" }',
+			tag: "en",
+		})
+		expect(
+			valueZon({type: "text", value: "bonjour", language: Uint8Array.from(Buffer.from(french, "hex"))}),
+		).toEqual({
 			zon: '.{ .text = "bonjour" }',
 			tag: "fr",
 		})
@@ -53,19 +59,33 @@ describe("valueZon", () => {
 	})
 
 	it("translates the scalar kinds", () => {
-		expect(valueZon({type: "datetime", value: "2020-01-01T00:00:00Z"})).toEqual({zon: '.{ .instant = "1577836800000000" }'})
+		expect(valueZon({type: "datetime", value: "2020-01-01T00:00:00Z"})).toEqual({
+			zon: '.{ .instant = "1577836800000000" }',
+		})
 		expect(valueZon({type: "datetime", value: "nope"})).toEqual({skip: "datetime-unparsable"})
 		expect(valueZon({type: "float", value: 1.5e-7})).toEqual({zon: '.{ .decimal = "15,-8" }'})
 		expect(valueZon({type: "float", value: Number.NaN})).toEqual({skip: "float-nonfinite"})
-		expect(valueZon({type: "decimal", mantissa: {type: "i64", value: 1200n}, exponent: -2})).toEqual({zon: '.{ .decimal = "12,0" }'})
-		expect(valueZon({type: "decimal", mantissa: {type: "big", value: 1n}, exponent: 0})).toEqual({skip: "decimal-bigmantissa"})
+		expect(valueZon({type: "decimal", mantissa: {type: "i64", value: 1200n}, exponent: -2})).toEqual({
+			zon: '.{ .decimal = "12,0" }',
+		})
+		expect(valueZon({type: "decimal", mantissa: {type: "big", value: 1n}, exponent: 0})).toEqual({
+			skip: "decimal-bigmantissa",
+		})
 		expect(valueZon({type: "point", lon: 1, lat: 2})).toEqual({zon: '.{ .point = "1, 2" }'})
 		expect(valueZon({type: "point", lon: 1, lat: 2, alt: 3})).toEqual({zon: '.{ .point = "1, 2, 3" }'})
 		// geo-db keeps 9 fractional digits of a degree and 6 of a metre; the kg-indexer text carries 12
-		expect(valueZon({type: "point", lon: 23.808333333333, lat: 52.402833333333})).toEqual({zon: '.{ .point = "23.808333333, 52.402833333" }'})
-		expect(valueZon({type: "point", lon: -75.525277777778, lat: 10.423611111111})).toEqual({zon: '.{ .point = "-75.525277778, 10.423611111" }'})
-		expect(valueZon({type: "point", lon: 30.316666666667, lat: 59.95})).toEqual({zon: '.{ .point = "30.316666667, 59.95" }'})
-		expect(valueZon({type: "point", lon: 1e-12, lat: -1e-12, alt: 1.23456789})).toEqual({zon: '.{ .point = "0, 0, 1.234568" }'})
+		expect(valueZon({type: "point", lon: 23.808333333333, lat: 52.402833333333})).toEqual({
+			zon: '.{ .point = "23.808333333, 52.402833333" }',
+		})
+		expect(valueZon({type: "point", lon: -75.525277777778, lat: 10.423611111111})).toEqual({
+			zon: '.{ .point = "-75.525277778, 10.423611111" }',
+		})
+		expect(valueZon({type: "point", lon: 30.316666666667, lat: 59.95})).toEqual({
+			zon: '.{ .point = "30.316666667, 59.95" }',
+		})
+		expect(valueZon({type: "point", lon: 1e-12, lat: -1e-12, alt: 1.23456789})).toEqual({
+			zon: '.{ .point = "0, 0, 1.234568" }',
+		})
 		expect(valueZon({type: "boolean", value: false})).toEqual({zon: ".{ .boolean = false }"})
 		expect(valueZon({type: "integer", value: 42})).toEqual({zon: ".{ .number = 42 }"})
 		expect(valueZon({type: "bytes", value: ""})).toEqual({skip: "value-bytes"})
@@ -78,33 +98,62 @@ describe("valueZon with value claims", () => {
 	const on = (v: Parameters<typeof valueZon>[0]) => valueZon(v, true)
 	it("keeps a float apart from a decimal", () => {
 		expect(on({type: "float", value: 1.5})).toEqual({zon: '.{ .decimal = "15,-1" }', kind: "float"})
-		expect(on({type: "decimal", mantissa: {type: "i64", value: 15n}, exponent: -1})).toEqual({zon: '.{ .decimal = "15,-1" }'})
+		expect(on({type: "decimal", mantissa: {type: "i64", value: 15n}, exponent: -1})).toEqual({
+			zon: '.{ .decimal = "15,-1" }',
+		})
 	})
 	it("keeps a decimal's written digits where its canonical form drops them", () => {
-		expect(on({type: "decimal", mantissa: {type: "i64", value: 150n}, exponent: -2})).toEqual({zon: '.{ .decimal = "15,-1" }', original: "1.50"})
-		expect(on({type: "decimal", mantissa: {type: "i64", value: 1200n}, exponent: 0})).toEqual({zon: '.{ .decimal = "12,2" }', original: "1200"})
-		expect(on({type: "decimal", mantissa: {type: "i64", value: -5n}, exponent: -3})).toEqual({zon: '.{ .decimal = "-5,-3" }'})
-		expect(on({type: "decimal", mantissa: {type: "i64", value: 5000n}, exponent: -4})).toEqual({zon: '.{ .decimal = "5,-1" }', original: "0.5000"})
+		expect(on({type: "decimal", mantissa: {type: "i64", value: 150n}, exponent: -2})).toEqual({
+			zon: '.{ .decimal = "15,-1" }',
+			original: "1.50",
+		})
+		expect(on({type: "decimal", mantissa: {type: "i64", value: 1200n}, exponent: 0})).toEqual({
+			zon: '.{ .decimal = "12,2" }',
+			original: "1200",
+		})
+		expect(on({type: "decimal", mantissa: {type: "i64", value: -5n}, exponent: -3})).toEqual({
+			zon: '.{ .decimal = "-5,-3" }',
+		})
+		expect(on({type: "decimal", mantissa: {type: "i64", value: 5000n}, exponent: -4})).toEqual({
+			zon: '.{ .decimal = "5,-1" }',
+			original: "0.5000",
+		})
 	})
 	it("carries a number's unit as a uuid", () => {
 		expect(on({type: "integer", value: 42, unit: id(5)})).toEqual({zon: ".{ .number = 42 }", unit: hex(5)})
-		expect(on({type: "float", value: 2, unit: hex(5)})).toEqual({zon: '.{ .decimal = "2,0" }', kind: "float", unit: hex(5)})
+		expect(on({type: "float", value: 2, unit: hex(5)})).toEqual({
+			zon: '.{ .decimal = "2,0" }',
+			kind: "float",
+			unit: hex(5),
+		})
 		expect(on({type: "integer", value: 42})).toEqual({zon: ".{ .number = 42 }"})
 	})
 	it("keeps the text of a date, a datetime and a point as written", () => {
-		expect(on({type: "datetime", value: "2020-01-01T00:00:00.5Z"})).toEqual({zon: '.{ .instant = "1577836800500000" }', original: "2020-01-01T00:00:00.5Z"})
-		expect(on({type: "date", value: "2020-05-17Z"})).toEqual({zon: '.{ .date = "2,2020,5,17" }', original: "2020-05-17Z"})
+		expect(on({type: "datetime", value: "2020-01-01T00:00:00.5Z"})).toEqual({
+			zon: '.{ .instant = "1577836800500000" }',
+			original: "2020-01-01T00:00:00.5Z",
+		})
+		expect(on({type: "date", value: "2020-05-17Z"})).toEqual({
+			zon: '.{ .date = "2,2020,5,17" }',
+			original: "2020-05-17Z",
+		})
 		expect(on({type: "point", lon: 23.808333333333, lat: 52.402833333333})).toEqual({
 			zon: '.{ .point = "23.808333333, 52.402833333" }',
 			original: "23.808333333333, 52.402833333333",
 		})
-		expect(on({type: "point", lon: 1, lat: 2, alt: 3, text: "1.00, 2.0, 3.50"})).toEqual({zon: '.{ .point = "1, 2, 3" }', original: "1.00, 2.0, 3.50"})
+		expect(on({type: "point", lon: 1, lat: 2, alt: 3, text: "1.00, 2.0, 3.50"})).toEqual({
+			zon: '.{ .point = "1, 2, 3" }',
+			original: "1.00, 2.0, 3.50",
+		})
 		// A number JS prints with an exponent has no digit text to keep.
 		expect(on({type: "point", lon: 1e-12, lat: 2})).toEqual({zon: '.{ .point = "0, 2" }'})
 	})
 	it("carries a time and a schedule as text of their kind", () => {
 		expect(on({type: "time", value: "10:00:00Z"})).toEqual({zon: '.{ .text = "10:00:00Z" }', kind: "time"})
-		expect(on({type: "schedule", value: "DTSTART:20200101T000000Z"})).toEqual({zon: '.{ .text = "DTSTART:20200101T000000Z" }', kind: "schedule"})
+		expect(on({type: "schedule", value: "DTSTART:20200101T000000Z"})).toEqual({
+			zon: '.{ .text = "DTSTART:20200101T000000Z" }',
+			kind: "schedule",
+		})
 	})
 	it("is today's valueZon with the claims off", () => {
 		expect(valueZon({type: "time", value: "10:00:00Z"})).toEqual({skip: "value-time"})
@@ -119,8 +168,17 @@ describe("translateOps with value claims", () => {
 		{type: "createEntity", id: id(1), values: values.map((value, i) => ({property: id(20 + i), value}))},
 	]
 	it("writes the unit, kind and original on the set, in that order after the language", () => {
-		const r = translateOps(edit({type: "float", value: 1.5, unit: id(5)}, {type: "time", value: "10:00:00Z"}, {type: "date", value: "2020-05-17Z"}), context().ctx, {valueClaims: true})
-		const set = (n: number, value: string, claims: string) => `.{ .set = .{ .entity = "${hex(1)}", .property = "${hex(20 + n)}", .value = ${value}${claims} } }`
+		const r = translateOps(
+			edit(
+				{type: "float", value: 1.5, unit: id(5)},
+				{type: "time", value: "10:00:00Z"},
+				{type: "date", value: "2020-05-17Z"},
+			),
+			context().ctx,
+			{valueClaims: true},
+		)
+		const set = (n: number, value: string, claims: string) =>
+			`.{ .set = .{ .entity = "${hex(1)}", .property = "${hex(20 + n)}", .value = ${value}${claims} } }`
 		expect(r.intents.slice(1)).toEqual([
 			set(0, '.{ .decimal = "15,-1" }', `, .unit = "${hex(5)}", .kind = "float"`),
 			`.{ .unset = .{ .entity = "${hex(1)}", .property = "${hex(21)}" } }`,
@@ -130,12 +188,19 @@ describe("translateOps with value claims", () => {
 		expect(r.stats["values-set"]).toBe(3)
 	})
 	it("writes none of it with the claims off, and a time and a schedule are skipped as before", () => {
-		const r = translateOps(edit({type: "float", value: 1.5, unit: id(5)}, {type: "time", value: "10:00:00Z"}), context().ctx)
-		expect(r.intents.slice(1)).toEqual([`.{ .set = .{ .entity = "${hex(1)}", .property = "${hex(20)}", .value = .{ .decimal = "15,-1" } } }`])
+		const r = translateOps(
+			edit({type: "float", value: 1.5, unit: id(5)}, {type: "time", value: "10:00:00Z"}),
+			context().ctx,
+		)
+		expect(r.intents.slice(1)).toEqual([
+			`.{ .set = .{ .entity = "${hex(1)}", .property = "${hex(20)}", .value = .{ .decimal = "15,-1" } } }`,
+		])
 		expect(r.stats["skip:value-time"]).toBe(1)
 	})
 	it("a text's language still comes first", () => {
-		const r = translateOps(edit({type: "text", value: "hi", language: languageIdOf("en")}), context().ctx, {valueClaims: true})
+		const r = translateOps(edit({type: "text", value: "hi", language: languageIdOf("en")}), context().ctx, {
+			valueClaims: true,
+		})
 		expect(r.intents[r.intents.length - 1]).toContain('.language = "en"')
 	})
 })
@@ -184,14 +249,26 @@ describe("translateOps", () => {
 			],
 		},
 		{type: "createRelation", id: id(6), from: id(1), to: id(7), relationType: id(8)},
-		{type: "updateEntity", id: id(10), set: [{property: id(2), value: {type: "integer", value: 42}}], unset: [{property: id(3)}]},
+		{
+			type: "updateEntity",
+			id: id(10),
+			set: [{property: id(2), value: {type: "integer", value: 42}}],
+			unset: [{property: id(3)}],
+		},
 		{type: "deleteRelation", id: id(6)},
 		{type: "deleteEntity", id: id(11)},
 		{type: "somethingNew"},
 	]
 
 	it("writes a relation's position only when asked, and drops one geo-db would refuse", () => {
-		const rel = (n: number, position?: unknown): GrcOp => ({type: "createRelation", id: id(n), from: id(1), to: id(7), relationType: id(8), position})
+		const rel = (n: number, position?: unknown): GrcOp => ({
+			type: "createRelation",
+			id: id(n),
+			from: id(1),
+			to: id(7),
+			relationType: id(8),
+			position,
+		})
 		const add = (n: number, position = "") =>
 			`.{ .add = .{ .id = "${conformingId("statement", hex(n))}", .entity = "${hex(1)}", .property = "${hex(8)}", .value = .{ .reference = "${hex(7)}" }${position} } }`
 		const ops = [rel(20, "a0V"), rel(21), rel(22, ""), rel(23, "a".repeat(65)), rel(24, "a\u00e9"), rel(25, 'q"\\')]
@@ -264,7 +341,12 @@ describe("translateOps", () => {
 			c.statements.add(sid)
 			return c
 		}
-		const upd = (extra: Record<string, unknown> = {}): GrcOp => ({type: "updateRelation", id: id(50), unset: [], ...extra})
+		const upd = (extra: Record<string, unknown> = {}): GrcOp => ({
+			type: "updateRelation",
+			id: id(50),
+			unset: [],
+			...extra,
+		})
 		const set = (name: string, value: string) =>
 			`.{ .set = .{ .statement = "${sid}", .property = "${prop(name)}", .value = .{ .text = "${value}" } } }`
 		const unset = (name: string) => `.{ .unset = .{ .statement = "${sid}", .property = "${prop(name)}" } }`
@@ -324,8 +406,17 @@ describe("translateOps", () => {
 				known().ctx,
 				both,
 			)
-			expect(r.intents).toEqual([set("relationToSpace", hex(40)), set("relationFromVersion", hex(43)), unset("relationFromSpace")])
-			expect(r.stats).toMatchObject({"relation-position-update-dropped": 1, "relation-facet-claims-set": 2, "relation-facet-claims-unset": 1, updateRelation: 1})
+			expect(r.intents).toEqual([
+				set("relationToSpace", hex(40)),
+				set("relationFromVersion", hex(43)),
+				unset("relationFromSpace"),
+			])
+			expect(r.stats).toMatchObject({
+				"relation-position-update-dropped": 1,
+				"relation-facet-claims-set": 2,
+				"relation-facet-claims-unset": 1,
+				updateRelation: 1,
+			})
 		})
 
 		it("an update with nothing in it is a counted no-op", () => {
@@ -347,7 +438,14 @@ describe("translateOps", () => {
 		})
 
 		it("updates a relation created earlier in the same edit, after its own claims", () => {
-			const create: GrcOp = {type: "createRelation", id: id(50), from: id(1), to: id(7), relationType: id(8), toSpace: id(40)}
+			const create: GrcOp = {
+				type: "createRelation",
+				id: id(50),
+				from: id(1),
+				to: id(7),
+				relationType: id(8),
+				toSpace: id(40),
+			}
 			const r = translateOps([create, upd({toSpace: id(41)})], context().ctx, both)
 			expect(r.intents.at(-1)).toEqual(set("relationToSpace", hex(41)))
 			expect(r.intents.some((i) => i.includes(".add") && i.includes(`.statement = "${sid}"`))).toBe(true)
@@ -358,8 +456,21 @@ describe("translateOps", () => {
 		const sid = conformingId("statement", hex(50))
 		const from = conformingId("entity", hex(1))
 		const typ = conformingId("entity", hex(8))
-		const create: GrcOp = {type: "createRelation", id: id(50), from: id(1), to: id(7), relationType: id(8), position: "a0", toSpace: id(40)}
-		const upd = (extra: Record<string, unknown> = {}): GrcOp => ({type: "updateRelation", id: id(50), unset: [], ...extra})
+		const create: GrcOp = {
+			type: "createRelation",
+			id: id(50),
+			from: id(1),
+			to: id(7),
+			relationType: id(8),
+			position: "a0",
+			toSpace: id(40),
+		}
+		const upd = (extra: Record<string, unknown> = {}): GrcOp => ({
+			type: "updateRelation",
+			id: id(50),
+			unset: [],
+			...extra,
+		})
 		const claimOn = (stmt: string, name: string, value: string) =>
 			`.{ .add = .{ .id = "${conformingId("relation-facet", `${stmt}${name}`)}", .statement = "${stmt}", .property = "${conformingId("reserved-property", name === "toSpace" ? "relationToSpace" : name)}", .value = .{ .text = "${value}" } } }`
 		const withRecords = () => {
@@ -395,7 +506,11 @@ describe("translateOps", () => {
 			const m = moveOf(sid, "b1")
 			const r = translateOps([upd({position: "b1"})], c.ctx, both)
 			expect(r.intents).toEqual([m.text, claimOn(m.replacement, "toSpace", hex(40))])
-			expect(r.stats).toMatchObject({"relation-position-moved": 1, "relation-move-claims-carried": 1, updateRelation: 1})
+			expect(r.stats).toMatchObject({
+				"relation-position-moved": 1,
+				"relation-move-claims-carried": 1,
+				updateRelation: 1,
+			})
 			expect(r.stats["relation-position-update-dropped"]).toBeUndefined()
 			expect(c.records.get(sid)?.current).toBe(m.replacement)
 		})
@@ -414,7 +529,9 @@ describe("translateOps", () => {
 			// the held facet follows the change, so a third move carries the new value
 			expect(c.records.get(sid)?.facets).toEqual({toSpace: hex(41)})
 			const del = translateOps([{type: "deleteRelation", id: id(50)}], c.ctx, both)
-			expect(del.intents).toEqual([`.{ .set_active = .{ .statement = "${second.replacement}", .active = false } }`])
+			expect(del.intents).toEqual([
+				`.{ .set_active = .{ .statement = "${second.replacement}", .active = false } }`,
+			])
 			// moving back to a position an earlier statement held is a new id, since the open statement differs
 			expect(moveOf(second.replacement, "b1").replacement).not.toBe(first.replacement)
 		})
@@ -479,7 +596,10 @@ describe("translateOps", () => {
 			const first = moveOf(sid, "b1")
 			const r = translateOps([upd({position: "b1"}), upd({position: "c2"})], c.ctx, both)
 			// the replacement id is the first move's; only the position is the final one
-			expect(r.intents).toEqual([m.text.replace(m.replacement, first.replacement), claimOn(first.replacement, "toSpace", hex(40))])
+			expect(r.intents).toEqual([
+				m.text.replace(m.replacement, first.replacement),
+				claimOn(first.replacement, "toSpace", hex(40)),
+			])
 			expect(r.stats).toMatchObject({"relation-position-moved": 1, "relation-position-moved-folded": 1})
 			expect(c.records.get(sid)?.current).toBe(first.replacement)
 		})
@@ -505,11 +625,17 @@ describe("translateOps", () => {
 			const c = withRecords()
 			translateOps([create], c.ctx, both)
 			const first = moveOf(sid, "b1")
-			const r = translateOps([upd({position: "b1"}), upd({position: "c2"}), {type: "deleteRelation", id: id(50)}], c.ctx, both)
+			const r = translateOps(
+				[upd({position: "b1"}), upd({position: "c2"}), {type: "deleteRelation", id: id(50)}],
+				c.ctx,
+				both,
+			)
 			expect(r.intents.filter((i) => i.includes("set_position"))).toEqual([
 				moveOf(sid, "c2").text.replace(moveOf(sid, "c2").replacement, first.replacement),
 			])
-			expect(r.intents.at(-1)).toBe(`.{ .set_active = .{ .statement = "${first.replacement}", .active = false } }`)
+			expect(r.intents.at(-1)).toBe(
+				`.{ .set_active = .{ .statement = "${first.replacement}", .active = false } }`,
+			)
 			expect(r.stats["relation-move-closed-in-edit"]).toBeUndefined()
 		})
 
@@ -518,12 +644,18 @@ describe("translateOps", () => {
 			known.statements.add(sid)
 			const unknown = translateOps([upd({position: "b1"})], known.ctx, both)
 			expect(unknown.intents).toEqual([])
-			expect(unknown.stats).toMatchObject({"relation-position-update-dropped": 1, "relation-move-cell-unknown": 1})
+			expect(unknown.stats).toMatchObject({
+				"relation-position-update-dropped": 1,
+				"relation-move-cell-unknown": 1,
+			})
 			const c = withRecords()
 			translateOps([create], c.ctx, both)
 			const bad = translateOps([upd({position: "\u0007"})], c.ctx, both)
 			expect(bad.intents).toEqual([])
-			expect(bad.stats).toMatchObject({"relation-position-update-dropped": 1, "relation-position-update-malformed": 1})
+			expect(bad.stats).toMatchObject({
+				"relation-position-update-dropped": 1,
+				"relation-position-update-malformed": 1,
+			})
 			const off = translateOps([upd({position: "b1"})], c.ctx, {facets: true})
 			expect(off.intents).toEqual([])
 			expect(off.stats["relation-position-update-dropped"]).toBe(1)
@@ -578,7 +710,10 @@ describe("translateOps", () => {
 					type: "createEntity",
 					id: id(1),
 					values: [
-						{property: id(2), value: {type: "text", value: "hello", language: "090adac0fca4822e8e719263e67620ec"}},
+						{
+							property: id(2),
+							value: {type: "text", value: "hello", language: "090adac0fca4822e8e719263e67620ec"},
+						},
 						{property: id(3), value: {type: "text", value: "huh", language: id(9)}},
 						{property: id(4), value: {type: "text", value: "plain"}},
 					],
@@ -595,7 +730,12 @@ describe("translateOps", () => {
 			`.{ .unset = .{ .entity = "${hex(1)}", .property = "${hex(4)}" } }`,
 			`.{ .set = .{ .entity = "${hex(1)}", .property = "${hex(4)}", .value = .{ .text = "plain" } } }`,
 		])
-		expect(stats).toMatchObject({"text-language-kept": 1, "text-language-dropped": 1, "values-set": 3, "text-cell-cleared": 3})
+		expect(stats).toMatchObject({
+			"text-language-kept": 1,
+			"text-language-dropped": 1,
+			"values-set": 3,
+			"text-cell-cleared": 3,
+		})
 	})
 
 	// geo-db's cell is (entity, property, language), gaia's (entity, property): a set in English left the name an
@@ -608,7 +748,10 @@ describe("translateOps", () => {
 					type: "updateEntity",
 					id: id(1),
 					set: [
-						{property: id(2), value: {type: "text", value: "It's okay to forgive an affair", language: english}},
+						{
+							property: id(2),
+							value: {type: "text", value: "It's okay to forgive an affair", language: english},
+						},
 						{property: id(3), value: {type: "text", value: "bonjour", language: languageIdOf("fr")}},
 						{property: id(3), value: {type: "text", value: "hello", language: english}},
 						{property: id(4), value: {type: "integer", value: 7}},
@@ -669,7 +812,9 @@ describe("translateOps", () => {
 
 describe("zonDoc", () => {
 	it("wraps intents, carrying the founding key only when given", () => {
-		expect(zonDoc("s", "k", ['.{ .create_entity = "e" }'])).toBe('.{ .space = "s", .key = "k", .intents = .{\n .{ .create_entity = "e" },\n} }\n')
+		expect(zonDoc("s", "k", ['.{ .create_entity = "e" }'])).toBe(
+			'.{ .space = "s", .key = "k", .intents = .{\n .{ .create_entity = "e" },\n} }\n',
+		)
 		expect(zonDoc("s", null, ["x"])).toBe('.{ .space = "s", .intents = .{\n x,\n} }\n')
 	})
 })

@@ -74,7 +74,10 @@ const ADDRESS20 = (v: Uint8Array | undefined): Uint8Array => {
 export function parseAddressUpdated(b: Uint8Array): SpaceAddressEvent {
 	const f = new Map<number, bigint | Uint8Array>()
 	for (const [n, v] of parseFields(b)) f.set(n, v)
-	return {space: UUID16(f.get(1), "space_id"), address: `0x${Buffer.from(ADDRESS20(f.get(2) as Uint8Array | undefined)).toString("hex")}`}
+	return {
+		space: UUID16(f.get(1), "space_id"),
+		address: `0x${Buffer.from(ADDRESS20(f.get(2) as Uint8Array | undefined)).toString("hex")}`,
+	}
 }
 
 /** Decode HermesCreateSpace to the checksummed address kg-indexer inserts. Throws on a message without a payload. */
@@ -101,7 +104,12 @@ export function spaceAddressIntents(e: SpaceAddressEvent): string[] {
 	const space = cid("entity", e.space)
 	return [
 		`.{ .create_entity = "${record}" }`,
-		...keyColumn(recordStatementId(KIND, [idPart(record), idPart(COL.space), idPart(space)]), record, COL.space, `.{ .reference = "${space}" }`),
+		...keyColumn(
+			recordStatementId(KIND, [idPart(record), idPart(COL.space), idPart(space)]),
+			record,
+			COL.space,
+			`.{ .reference = "${space}" }`,
+		),
 		putIntent({
 			id: recordStatementId(KIND, [idPart(record), idPart(COL.address), textPart(e.address)]),
 			entity: record,
@@ -115,7 +123,8 @@ const INDEX_KIND = RECORD_KINDS.spaceByAddress.id
 const INDEX_COL = RECORD_COLUMNS.spaceByAddress
 
 /** The reverse-index record of one address: keyed by its lowercase text, so the checksummed and lowercase forms are one record. */
-export const spaceByAddressRecordId = (address: string): string => recordEntityId(INDEX_KIND, [textPart(address.toLowerCase())])
+export const spaceByAddressRecordId = (address: string): string =>
+	recordEntityId(INDEX_KIND, [textPart(address.toLowerCase())])
 
 /**
  * The intents of the reverse index for one event (GEODB_SPACE_BY_ADDRESS): the record and a `put` of a reference to the
@@ -146,7 +155,12 @@ export async function applySpaceAddress(
 	e: SpaceAddressEvent,
 	meta: {partition: number; offset: string},
 ): Promise<KeyedOutcome> {
-	return applyKeyedRecord(deps, FAMILY, [...spaceAddressIntents(e), ...(deps.byAddress ? spaceAddressIndexIntents(e) : [])], {...meta, space: e.space})
+	return applyKeyedRecord(
+		deps,
+		FAMILY,
+		[...spaceAddressIntents(e), ...(deps.byAddress ? spaceAddressIndexIntents(e) : [])],
+		{...meta, space: e.space},
+	)
 }
 
 const headerText = (h: unknown): string | undefined => {
@@ -173,7 +187,8 @@ export async function handleSpaceAddressMessage(
 }
 
 /** Whether the keyed address writer runs: GEODB_SPACE_ADDRESSES only takes effect with GEODB_RECORD_KEYS. */
-export const spaceAddressesKeyedEnabled = (c: {recordKeys: boolean; spaceAddresses: {enabled: boolean}}): boolean => c.spaceAddresses.enabled && c.recordKeys
+export const spaceAddressesKeyedEnabled = (c: {recordKeys: boolean; spaceAddresses: {enabled: boolean}}): boolean =>
+	c.spaceAddresses.enabled && c.recordKeys
 
 /** The consumer's offsets directory under DATA_DIR; the backfill gates on it (keyedBackfillGate). */
 export const spaceAddressesOffsetsDir = (dataDir: string) => `${dataDir}/feeder/space-addresses-keyed`
@@ -187,7 +202,8 @@ const UUID = /^[0-9a-f]{32}$/
 export function spaceAddressFromRow(r: SpaceAddressRow): SpaceAddressEvent {
 	const space = String(r.space_id).replaceAll("-", "").toLowerCase()
 	const address = String(r.address)
-	if (!UUID.test(space) || !/^0x[0-9a-fA-F]{40}$/.test(address)) throw new Error(`spaces: address row ${JSON.stringify(r)}`)
+	if (!UUID.test(space) || !/^0x[0-9a-fA-F]{40}$/.test(address))
+		throw new Error(`spaces: address row ${JSON.stringify(r)}`)
 	return {space, address}
 }
 
@@ -200,6 +216,10 @@ export const backfillSpaceAddresses = (
 	backfillKeyedRows(
 		deps,
 		rows,
-		{topic: "space.creations", fromRow: spaceAddressFromRow, apply: (d, e) => applySpaceAddress(d, e, {partition: -1, offset: "backfill"})},
+		{
+			topic: "space.creations",
+			fromRow: spaceAddressFromRow,
+			apply: (d, e) => applySpaceAddress(d, e, {partition: -1, offset: "backfill"}),
+		},
 		progress,
 	)

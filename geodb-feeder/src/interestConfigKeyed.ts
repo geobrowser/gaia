@@ -90,7 +90,12 @@ export function interestConfigIntents(c: InterestConfig): string[] {
 	}
 	return [
 		`.{ .create_entity = "${record}" }`,
-		...keyColumn(recordStatementId(CFG_KIND, [idPart(record), idPart(CFG.id), intPart(1)]), record, CFG.id, ".{ .number = 1 }"),
+		...keyColumn(
+			recordStatementId(CFG_KIND, [idPart(record), idPart(CFG.id), intPart(1)]),
+			record,
+			CFG.id,
+			".{ .number = 1 }",
+		),
 		...INTEREST_CONFIG_COLUMNS.map(column),
 	]
 }
@@ -99,7 +104,12 @@ export function interestConfigIntents(c: InterestConfig): string[] {
 export function interestSignalWeightIntents(w: InterestSignalWeight): string[] {
 	const record = interestSignalWeightRecordId(w.kind)
 	const put = (property: string, part: ReturnType<typeof textPart>, value: string) =>
-		putIntent({id: recordStatementId(W_KIND, [idPart(record), idPart(property), part]), entity: record, property, value})
+		putIntent({
+			id: recordStatementId(W_KIND, [idPart(record), idPart(property), part]),
+			entity: record,
+			property,
+			value,
+		})
 	const text = decimalText(`interest_signal_weights ${w.kind}: weight`, w.weight)
 	return [
 		`.{ .create_entity = "${record}" }`,
@@ -121,7 +131,8 @@ export const applyInterestConfig = (
 	deps: KeyedInterestConfigDeps,
 	c: InterestConfig,
 	meta: {partition: number; offset: string},
-): Promise<KeyedOutcome> => applyKeyedRecord(deps, FAMILY, interestConfigIntents(c), {...meta, space: "interest_config"})
+): Promise<KeyedOutcome> =>
+	applyKeyedRecord(deps, FAMILY, interestConfigIntents(c), {...meta, space: "interest_config"})
 
 export const applyInterestSignalWeight = (
 	deps: KeyedInterestConfigDeps,
@@ -163,11 +174,13 @@ export function interestConfigFromRow(r: InterestConfigRow): InterestConfig {
 /** A Postgres row as a signal weight. Throws on what the table could not hold. */
 export function interestSignalWeightFromRow(r: InterestSignalWeightRow): InterestSignalWeight {
 	const n = Number(r.weight)
-	if (typeof r.kind !== "string" || r.kind === "") throw new Error(`interest_signal_weights: kind ${JSON.stringify(r.kind)}`)
+	if (typeof r.kind !== "string" || r.kind === "")
+		throw new Error(`interest_signal_weights: kind ${JSON.stringify(r.kind)}`)
 	if (typeof r.weight !== "string" || r.weight.trim() === "" || !Number.isFinite(n))
 		throw new Error(`interest_signal_weights: weight ${JSON.stringify(r.weight)}`)
 	if (typeof r.decays !== "boolean") throw new Error(`interest_signal_weights: decays ${JSON.stringify(r.decays)}`)
-	if (r.note !== null && typeof r.note !== "string") throw new Error(`interest_signal_weights: note ${JSON.stringify(r.note)}`)
+	if (r.note !== null && typeof r.note !== "string")
+		throw new Error(`interest_signal_weights: note ${JSON.stringify(r.note)}`)
 	return {kind: r.kind, weight: n, decays: r.decays, note: r.note}
 }
 

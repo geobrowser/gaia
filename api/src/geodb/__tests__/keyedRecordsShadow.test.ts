@@ -2,6 +2,7 @@ import {readFileSync} from "node:fs"
 import {join} from "node:path"
 import {beforeEach, describe, expect, it, vi} from "vitest"
 import type {Database} from "../../forYou/queries"
+import {stripWhitespace} from "../../test-support/stripWhitespace"
 import type {GeoCardRow} from "../card"
 import {GeoDbError} from "../client"
 import {
@@ -60,7 +61,9 @@ beforeEach(() => {
 
 describe("pins", () => {
 	it("copies the feeder's kinds and columns", () => {
-		const feeder = readFileSync(join(__dirname, "../../../../geodb-feeder/src/recordKinds.ts"), "utf8")
+		const feeder = stripWhitespace(
+			readFileSync(join(__dirname, "../../../../geodb-feeder/src/recordKinds.ts"), "utf8"),
+		)
 		const all = [
 			USER_VOTE_KIND,
 			RANKING_KIND,
@@ -74,12 +77,19 @@ describe("pins", () => {
 
 	it("derives each record id from the key parts the feeder uses", () => {
 		const read = (f: string) =>
-			readFileSync(join(__dirname, "../../../../geodb-feeder/src", f), "utf8").replace(/\s+/g, " ")
+			stripWhitespace(readFileSync(join(__dirname, "../../../../geodb-feeder/src", f), "utf8"))
+		// The trailing comma is the formatter's, from wrapping this call over several lines.
 		expect(read("votesKeyed.ts")).toContain(
-			"recordEntityId(KIND, [idPart(v.user), idPart(v.object), intPart(v.objectType), idPart(v.space), intPart(voteKindKey(v.kind))])",
+			stripWhitespace(
+				"recordEntityId(KIND, [idPart(v.user), idPart(v.object), intPart(v.objectType), idPart(v.space), intPart(voteKindKey(v.kind)),])",
+			),
 		)
-		expect(read("ranksKeyed.ts")).toContain("recordEntityId(K.ranking.id, [idPart(ranking), idPart(space)])")
-		expect(read("ranksKeyed.ts")).toContain("recordEntityId(K.block.id, [idPart(block), idPart(space)])")
+		expect(read("ranksKeyed.ts")).toContain(
+			stripWhitespace("recordEntityId(K.ranking.id, [idPart(ranking), idPart(space)])"),
+		)
+		expect(read("ranksKeyed.ts")).toContain(
+			stripWhitespace("recordEntityId(K.block.id, [idPart(block), idPart(space)])"),
+		)
 		// Different keys give different records; a negative kind keys as its u16 pattern, distinct from every kind >= 0.
 		const ids = new Set([
 			userVoteRecord(vote)?.entityId,

@@ -28,7 +28,13 @@ export type PgValueRow = {
 	unit?: string | null
 }
 
-export type PgRelationRow = {id: string; from_entity_id: string; to_entity_id: string; type_id: string; position?: string | null}
+export type PgRelationRow = {
+	id: string
+	from_entity_id: string
+	to_entity_id: string
+	type_id: string
+	position?: string | null
+}
 
 const I64_MIN = -(2n ** 63n)
 const I64_MAX = 2n ** 63n - 1n
@@ -42,7 +48,11 @@ export function decimalValue(text: string): GrcValue | null {
 	const frac = m[3] ?? ""
 	const mantissa = BigInt(`${m[1]}${m[2]}${frac}`)
 	const fits = mantissa >= I64_MIN && mantissa <= I64_MAX
-	return {type: "decimal", mantissa: {type: fits ? "i64" : "big", value: fits ? mantissa : text}, exponent: frac.length === 0 ? 0 : -frac.length}
+	return {
+		type: "decimal",
+		mantissa: {type: fits ? "i64" : "big", value: fits ? mantissa : text},
+		exponent: frac.length === 0 ? 0 : -frac.length,
+	}
 }
 
 /**

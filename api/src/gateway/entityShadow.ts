@@ -67,7 +67,7 @@ import {
 	valueKey,
 } from "../geodb/card"
 import {GeoDbError, type GeoSpaceScope, isHoldersUnknownArgument, MAX_LINE_SPACES} from "../geodb/client"
-import {notedFailReason} from "../geodb/failReason"
+import {notedFailErrorFields, notedFailReason, noteEverySpaceRead} from "../geodb/failReason"
 import type {GaiaIdsOf} from "../geodb/idMap"
 import {observeGeoDbRead} from "../geodb/metrics"
 import {askGeoDb, askGeoDbRelationClaims, askGeoDbSpaces, type CardDeps, type CardLogger} from "../geodb/service"
@@ -1867,6 +1867,7 @@ export async function readEverySpace(deps: EntityShadowDeps, entityId: string, l
 	let scope = scopeOfSpaces(spaces)
 	if (deps.everySpaceBudget && !deps.everySpaceBudget.tryAcquire(1))
 		return {ok: false, result: "unsupported", reason: "throttled"}
+	noteEverySpaceRead()
 	const started = performance.now()
 	const rows: GeoCardRow[] = []
 	try {
@@ -1967,6 +1968,7 @@ export async function readNames(
 		const spaces = await deps.allGeoSpaces()
 		if (spaces.length === 0) return null
 		if (deps.everySpaceBudget && !deps.everySpaceBudget.tryAcquire(1)) return null
+		noteEverySpaceRead()
 		const started = performance.now()
 		let rows: GeoCardRow[]
 		try {
@@ -2213,7 +2215,11 @@ export function countLight(
 	}
 	if (outcome.result === "failed") {
 		recordGatewayShadow(field, "failed")
-		deps.log.warn(`gateway ${field} shadow failed (light)`, {...context, reason: notedFailReason()})
+		deps.log.warn(`gateway ${field} shadow failed (light)`, {
+			...context,
+			reason: notedFailReason(),
+			...notedFailErrorFields(),
+		})
 		return
 	}
 	if (outcome.result === "unsupported") {

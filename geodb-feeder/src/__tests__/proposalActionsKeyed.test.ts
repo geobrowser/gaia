@@ -45,7 +45,9 @@ const hexb = (h: string) => Buffer.from(h, "hex")
 /** One ProposalAction message with the oneof member `member` holding `body`. */
 const action = (member: number, body: Buffer) => len(member, body)
 
-const message = (o: {actions?: Buffer[]; block?: bigint | null; settings?: boolean; proposal?: string | null} = {}): Buffer => {
+const message = (
+	o: {actions?: Buffer[]; block?: bigint | null; settings?: boolean; proposal?: string | null} = {},
+): Buffer => {
 	const parts: Buffer[] = [len(1, hexb(SPACE)), len(2, hexb(PROPOSER))]
 	if (o.proposal !== null) parts.push(len(3, hexb(o.proposal ?? PROPOSAL)))
 	for (const a of o.actions ?? []) parts.push(len(5, a))
@@ -58,7 +60,10 @@ const message = (o: {actions?: Buffer[]; block?: bigint | null; settings?: boole
 const addMember = action(10, len(1, hexb(TARGET)))
 const publish = action(15, Buffer.concat([len(1, Buffer.from("ipfs://Qm1")), len(2, Buffer.from([1, 2, 255]))]))
 const flag = action(16, len(1, Buffer.from([0xab, 0xcd])))
-const voting = action(18, Buffer.concat([vi(5, 500_000n), vi(6, 750_000n), vi(7, 5n), vi(8, 10n), vi(9, 86_400n), vi(10, 1n), vi(11, 3600n)]))
+const voting = action(
+	18,
+	Buffer.concat([vi(5, 500_000n), vi(6, 750_000n), vi(7, 5n), vi(8, 10n), vi(9, 86_400n), vi(10, 1n), vi(11, 3600n)]),
+)
 const badTarget = action(10, len(1, Buffer.from([1, 2, 3])))
 const none = Buffer.alloc(0)
 
@@ -82,7 +87,15 @@ describe("parseProposalActions (kg-indexer's map_proposal_action)", () => {
 		expect(a[0]).toMatchObject({proposal: PROPOSAL, block: 123n, target: TARGET})
 		expect(a[1]).toMatchObject({contentUri: "ipfs://Qm1", metadata: "0102ff"})
 		expect(a[2]).toMatchObject({contentId: "abcd"})
-		expect(a[3]).toMatchObject({partial: 500_000n, universal: 750_000n, flat: 5n, quorum: 10n, duration: 86_400n, grace: 3600n, disableFastPath: true})
+		expect(a[3]).toMatchObject({
+			partial: 500_000n,
+			universal: 750_000n,
+			flat: 5n,
+			quorum: 10n,
+			duration: 86_400n,
+			grace: 3600n,
+			disableFastPath: true,
+		})
 		expect(a[4]).toEqual({actionType: "Unknown", proposal: PROPOSAL, block: 123n, index: 4})
 	})
 
@@ -114,7 +127,11 @@ describe("record key", () => {
 	it("moves with each key part and with nothing else", () => {
 		const id = proposalActionRecordId(a)
 		expect(proposalActionRecordId({...a, actionType: "Flag", contentId: "ab"} as ProposalAction)).toBe(id)
-		const moved = [{...a, proposal: TARGET}, {...a, block: 124n}, {...a, index: 3}].map(proposalActionRecordId)
+		const moved = [
+			{...a, proposal: TARGET},
+			{...a, block: 124n},
+			{...a, index: 3},
+		].map(proposalActionRecordId)
 		expect(new Set([id, ...moved]).size).toBe(4)
 	})
 })
@@ -135,7 +152,14 @@ describe("proposalActionIntents", () => {
 	it("writes every voting-settings column", () => {
 		const [a] = parseProposalActions(message({actions: [voting]}))
 		const all = proposalActionIntents(a as ProposalAction).join("\n")
-		for (const [c, v] of [[COL.partial, "500000"], [COL.universal, "750000"], [COL.flat, "5"], [COL.quorum, "10"], [COL.duration, "86400"], [COL.grace, "3600"]] as const) {
+		for (const [c, v] of [
+			[COL.partial, "500000"],
+			[COL.universal, "750000"],
+			[COL.flat, "5"],
+			[COL.quorum, "10"],
+			[COL.duration, "86400"],
+			[COL.grace, "3600"],
+		] as const) {
 			expect(all).toContain(`.property = "${c}", .value = .{ .number = ${v} }`)
 		}
 		expect(all).toContain(`.property = "${COL.disableFastPath}", .value = .{ .boolean = true }`)
@@ -144,7 +168,8 @@ describe("proposalActionIntents", () => {
 
 describe("rows and events agree", () => {
 	const rowOf = (a: ProposalAction): ProposalActionRow => ({
-		proposal_id: `${a.proposal.slice(0, 8)}-${a.proposal.slice(8, 12)}-${a.proposal.slice(12, 16)}-${a.proposal.slice(16, 20)}-${a.proposal.slice(20)}`.toUpperCase(),
+		proposal_id:
+			`${a.proposal.slice(0, 8)}-${a.proposal.slice(8, 12)}-${a.proposal.slice(12, 16)}-${a.proposal.slice(16, 20)}-${a.proposal.slice(20)}`.toUpperCase(),
 		index: a.index,
 		block: String(BigInt.asIntN(64, a.block)),
 		action_type: a.actionType,
@@ -162,14 +187,18 @@ describe("rows and events agree", () => {
 	})
 	it("a backfill row and the event that wrote it send the same intents", () => {
 		for (const block of [123n, 0n, 0xffff_ffff_ffff_fff0n]) {
-			for (const a of parseProposalActions(message({actions: [addMember, publish, flag, voting, badTarget, none], block}))) {
+			for (const a of parseProposalActions(
+				message({actions: [addMember, publish, flag, voting, badTarget, none], block}),
+			)) {
 				expect(proposalActionIntents(proposalActionFromRow(rowOf(a)))).toEqual(proposalActionIntents(a))
 			}
 		}
 	})
 	it("refuses a row no event could have written", () => {
 		const [a] = parseProposalActions(message({actions: [addMember]}))
-		expect(() => proposalActionFromRow({...rowOf(a as ProposalAction), action_type: "Bogus"})).toThrow(/action_type/)
+		expect(() => proposalActionFromRow({...rowOf(a as ProposalAction), action_type: "Bogus"})).toThrow(
+			/action_type/,
+		)
 		expect(() => proposalActionFromRow({...rowOf(a as ProposalAction), quorum: "1.5"})).toThrow(/quorum/)
 	})
 })
@@ -180,13 +209,16 @@ describe("handleProposalActionMessage", () => {
 		const v = message({actions: [addMember]})
 		expect(await handleProposalActionMessage(f.deps, 0, msg(v, 0, "PROPOSAL_CREATED"))).toBe("applied")
 		expect(await handleProposalActionMessage(f.deps, 0, msg(v, 1, "PROPOSAL_UPDATED"))).toBe("applied")
-		for (const t of ["PROPOSAL_VOTED", "PROPOSAL_EXECUTED", null]) expect(await handleProposalActionMessage(f.deps, 0, msg(v, 2, t))).toBe("ignored")
+		for (const t of ["PROPOSAL_VOTED", "PROPOSAL_EXECUTED", null])
+			expect(await handleProposalActionMessage(f.deps, 0, msg(v, 2, t))).toBe("ignored")
 		expect(await handleProposalActionMessage(f.deps, 0, msg(null, 3))).toBe("ignored")
 		expect(await handleProposalActionMessage(f.deps, 0, msg(message({actions: []}), 4))).toBe("ignored")
 	})
 	it("dead-letters what kg-indexer rejects, writing nothing", async () => {
 		const f = pfixture()
-		expect(await handleProposalActionMessage(f.deps, 0, msg(message({settings: false, actions: [addMember]}), 7))).toBe("dead_letter")
+		expect(
+			await handleProposalActionMessage(f.deps, 0, msg(message({settings: false, actions: [addMember]}), 7)),
+		).toBe("dead_letter")
 		expect(f.applied).toEqual([])
 		expect(deadLetters(f.store)).toHaveLength(1)
 	})
@@ -205,11 +237,30 @@ describe("handleProposalActionMessage", () => {
 	})
 	it("a founding cap error throws, and the backfill aborts on it", async () => {
 		const f = pfixture({foundFailsOnce: "error: ResourceExhausted (space cap)"})
-		await expect(handleProposalActionMessage(f.deps, 0, msg(message({actions: [addMember]}), 0))).rejects.toBeInstanceOf(SystemSpaceCapError)
+		await expect(
+			handleProposalActionMessage(f.deps, 0, msg(message({actions: [addMember]}), 0)),
+		).rejects.toBeInstanceOf(SystemSpaceCapError)
 		expect(deadLetters(f.store)).toEqual([])
 		const g = pfixture({foundFails: "error: ResourceExhausted (space cap)"})
 		const row = {proposal_id: PROPOSAL, index: 0, block: "1", action_type: "Unknown"} as ProposalActionRow
-		await expect(backfillProposalActions(g.deps, [{...row, target_id: null, content_uri: null, metadata: null, content_id: null, quorum: null, duration: null, partial_percentage_support_threshold: null, universal_percentage_support_threshold: null, flat_support_threshold: null, disable_fast_path_access_for_new_members: null, execution_grace_period: null}])).rejects.toBeInstanceOf(SystemSpaceCapError)
+		await expect(
+			backfillProposalActions(g.deps, [
+				{
+					...row,
+					target_id: null,
+					content_uri: null,
+					metadata: null,
+					content_id: null,
+					quorum: null,
+					duration: null,
+					partial_percentage_support_threshold: null,
+					universal_percentage_support_threshold: null,
+					flat_support_threshold: null,
+					disable_fast_path_access_for_new_members: null,
+					execution_grace_period: null,
+				},
+			]),
+		).rejects.toBeInstanceOf(SystemSpaceCapError)
 	})
 })
 

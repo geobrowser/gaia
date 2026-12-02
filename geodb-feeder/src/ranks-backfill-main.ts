@@ -18,5 +18,9 @@ mainKeyedBackfill({
 	refuse: (config) => (ranksKeyedEnabled(config) ? null : "GEODB_RECORD_KEYS=1 and GEODB_RANKS=1 are both required"),
 	offsetsDir: ranksOffsetsDir,
 	run: (deps, pg, progress) =>
-		backfillRanks(deps, {blocks: readRankingBlockRows(pg), rankings: readRankingRows(pg), items: readRankingItemRows(pg)}, progress),
+		backfillRanks(
+			deps,
+			{blocks: readRankingBlockRows(pg), rankings: readRankingRows(pg), items: readRankingItemRows(pg)},
+			progress,
+		),
 })

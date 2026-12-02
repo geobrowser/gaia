@@ -42,7 +42,13 @@ export async function applyKeyedRecord(
 }
 
 /** Dead-letter one message or row that no event could have produced. */
-export function deadLetterDecode(deps: KeyedRecordDeps, topic: string, partition: number, offset: string, e: unknown): "dead_letter" {
+export function deadLetterDecode(
+	deps: KeyedRecordDeps,
+	topic: string,
+	partition: number,
+	offset: string,
+	e: unknown,
+): "dead_letter" {
 	deps.store.deadLetter({partition, offset, topic, decode: String(e instanceof Error ? e.message : e)})
 	deps.metrics.deadLetters.inc({kind: "message"})
 	return "dead_letter"

@@ -4,6 +4,7 @@
  * many results each side returned. Rendered after the other gateway series (metrics.ts); empty until a search
  * shadow is mounted.
  */
+import {geodbBuildLabel} from "../geodb/build"
 import {foldName} from "./searchFold"
 
 /** Share of PostGraphile's top ten found in geo-db's answer, bucketed. */
@@ -197,16 +198,17 @@ export function recordTop1Name(field: string, postgresName?: string, geodbName?:
 
 export function renderSearchMetrics(): string {
 	if (fields.size === 0) return ""
+	const build = geodbBuildLabel()
 	const get = (key: string) => counts.get(key) ?? 0
 	const lines = [
-		"# HELP gaia_api_gateway_shadow_search_total Completed search shadow comparisons by root field, origin (probe|organic) and outcome: compared (both sides had results) or an empty side.",
+		"# HELP gaia_api_gateway_shadow_search_total Completed search shadow comparisons by root field, origin (probe|organic) and outcome: compared (both sides had results) or an empty side. Carries geodb_build, the geo-db pin the pod runs against.",
 		"# TYPE gaia_api_gateway_shadow_search_total counter",
 	]
 	for (const f of fields)
 		for (const g of SEARCH_ORIGINS)
 			for (const o of SEARCH_OUTCOMES)
 				lines.push(
-					`gaia_api_gateway_shadow_search_total{field="${f}",origin="${g}",outcome="${o}"} ${get(`outcome\t${f}\t${g}\t${o}`)}`,
+					`gaia_api_gateway_shadow_search_total{field="${f}",origin="${g}",outcome="${o}"${build}} ${get(`outcome\t${f}\t${g}\t${o}`)}`,
 				)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_overlap_total Compared searches by how much of PostGraphile's top ten geo-db ranks: kind top10 (inside geo-db's top ten) or recall_top20 (inside geo-db's top twenty), by share bucket.",
@@ -217,7 +219,7 @@ export function renderSearchMetrics(): string {
 			for (const kind of ["top10", "recall_top20"])
 				for (const b of OVERLAP_BUCKETS)
 					lines.push(
-						`gaia_api_gateway_shadow_search_overlap_total{field="${f}",origin="${g}",kind="${kind}",bucket="${b}"} ${get(`overlap\t${f}\t${g}\t${kind}\t${b}`)}`,
+						`gaia_api_gateway_shadow_search_overlap_total{field="${f}",origin="${g}",kind="${kind}",bucket="${b}"${build}} ${get(`overlap\t${f}\t${g}\t${kind}\t${b}`)}`,
 					)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_top1_total Compared searches whose first result is the same entity on both sides.",
@@ -227,7 +229,7 @@ export function renderSearchMetrics(): string {
 		for (const g of SEARCH_ORIGINS)
 			for (const r of TOP1_RESULTS)
 				lines.push(
-					`gaia_api_gateway_shadow_search_top1_total{field="${f}",origin="${g}",result="${r}"} ${get(`top1\t${f}\t${g}\t${r}`)}`,
+					`gaia_api_gateway_shadow_search_top1_total{field="${f}",origin="${g}",result="${r}"${build}} ${get(`top1\t${f}\t${g}\t${r}`)}`,
 				)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_top1_name_total Compared searches whose first results carry the same normalized name (case-folded, whitespace collapsed) on both sides, beside top1_total's same-id bar; unresolved when a name could not be read.",
@@ -236,7 +238,7 @@ export function renderSearchMetrics(): string {
 	for (const f of fields)
 		for (const r of TOP1_NAME_RESULTS)
 			lines.push(
-				`gaia_api_gateway_shadow_search_top1_name_total{field="${f}",result="${r}"} ${get(`top1name\t${f}\t${r}`)}`,
+				`gaia_api_gateway_shadow_search_top1_name_total{field="${f}",result="${r}"${build}} ${get(`top1name\t${f}\t${r}`)}`,
 			)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_judged_total Compared searches judged ok, ok_exact or degraded, with the class of a degraded or ok_exact one: ok when PostGraphile's first result is in geo-db's top twenty or at least 3 of its top ten are; ok_exact when PostGraphile's first result is not named like the query but geo-db's is; degraded otherwise (a known ranking difference, geo-db ISS-565-842, is ok). Empty sides are not judged.",
@@ -247,7 +249,7 @@ export function renderSearchMetrics(): string {
 			for (const v of SEARCH_VERDICTS)
 				for (const c of SEARCH_CLASSES)
 					lines.push(
-						`gaia_api_gateway_shadow_search_judged_total{field="${f}",origin="${g}",verdict="${v}",class="${c}"} ${get(`judged\t${f}\t${g}\t${v}\t${c}`)}`,
+						`gaia_api_gateway_shadow_search_judged_total{field="${f}",origin="${g}",verdict="${v}",class="${c}"${build}} ${get(`judged\t${f}\t${g}\t${v}\t${c}`)}`,
 					)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_results_total Result counts per completed search comparison, by source (postgres, geodb) and count bucket.",
@@ -258,7 +260,7 @@ export function renderSearchMetrics(): string {
 			for (const s of ["postgres", "geodb"])
 				for (const b of RESULT_COUNT_BUCKETS)
 					lines.push(
-						`gaia_api_gateway_shadow_search_results_total{field="${f}",origin="${g}",source="${s}",bucket="${b}"} ${get(`results\t${f}\t${g}\t${s}\t${b}`)}`,
+						`gaia_api_gateway_shadow_search_results_total{field="${f}",origin="${g}",source="${s}",bucket="${b}"${build}} ${get(`results\t${f}\t${g}\t${s}\t${b}`)}`,
 					)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_type_filter_total Search shadows' type exclusion (Postgres's default excluded types and Claim) by result: applied, unavailable (not attempted) or error (a card read failed; the comparison is skipped, not counted failed).",
@@ -267,7 +269,7 @@ export function renderSearchMetrics(): string {
 	for (const f of fields)
 		for (const r of TYPE_FILTER_RESULTS)
 			lines.push(
-				`gaia_api_gateway_shadow_search_type_filter_total{field="${f}",result="${r}"} ${get(`typefilter\t${f}\t${r}`)}`,
+				`gaia_api_gateway_shadow_search_type_filter_total{field="${f}",result="${r}"${build}} ${get(`typefilter\t${f}\t${r}`)}`,
 			)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_failed_total Search shadows whose geo-db read failed, by root field and reason (the GeoDbError reason: timeout, overloaded, client_failed, unmapped_space, ...; error when not a GeoDbError).",
@@ -276,7 +278,7 @@ export function renderSearchMetrics(): string {
 	for (const f of fields)
 		for (const key of [...counts.keys()].filter((k) => k.startsWith(`failure\t${f}\t`)).sort())
 			lines.push(
-				`gaia_api_gateway_shadow_search_failed_total{field="${f}",origin="${key.split("\t")[2]}",reason="${key.split("\t")[3]}"} ${get(key)}`,
+				`gaia_api_gateway_shadow_search_failed_total{field="${f}",origin="${key.split("\t")[2]}",reason="${key.split("\t")[3]}"${build}} ${get(key)}`,
 			)
 	return `${lines.join("\n")}\n`
 }

@@ -143,17 +143,7 @@ describe.skipIf(!url)("pgBackfillSource shared relations on a real Postgres", ()
 			 VALUES
 			   ($1, $2, $3, $4, $5, $6, 'stale', $7, 15, NULL),
 			   ($8, $2, $9, $4, $5, $6, 'latest', $7, 30, NULL)`,
-			[
-				randomUUID(),
-				relMultiOpen,
-				randomUUID(),
-				typeId,
-				fromB,
-				toEntity,
-				spaceB,
-				randomUUID(),
-				randomUUID(),
-			],
+			[randomUUID(), relMultiOpen, randomUUID(), typeId, fromB, toEntity, spaceB, randomUUID(), randomUUID()],
 		)
 
 		// Relation owned by Space B in both relations and relation_versions: NOT EXISTS must prevent duplication.
@@ -211,7 +201,11 @@ describe.skipIf(!url)("pgBackfillSource shared relations on a real Postgres", ()
 
 		const batchA = await source.readBatch(spaceA, [fromA])
 		expect(batchA.values).toEqual([])
-		expect(batchA.relations.map((r) => ({id: r.id, from: r.from_entity_id, pos: r.position})).sort((a, b) => a.id.localeCompare(b.id))).toEqual(
+		expect(
+			batchA.relations
+				.map((r) => ({id: r.id, from: r.from_entity_id, pos: r.position}))
+				.sort((a, b) => a.id.localeCompare(b.id)),
+		).toEqual(
 			[
 				{id: relShared, from: fromA, pos: "a0"},
 				{id: relMultiOpen, from: fromA, pos: "a-multi"},
@@ -222,7 +216,11 @@ describe.skipIf(!url)("pgBackfillSource shared relations on a real Postgres", ()
 		expect(batchB.values.map((v) => ({entity_id: v.entity_id, text: v.text}))).toEqual([
 			{entity_id: valOnlyB, text: "hello"},
 		])
-		expect(batchB.relations.map((r) => ({id: r.id, from: r.from_entity_id, pos: r.position})).sort((a, b) => a.id.localeCompare(b.id))).toEqual(
+		expect(
+			batchB.relations
+				.map((r) => ({id: r.id, from: r.from_entity_id, pos: r.position}))
+				.sort((a, b) => a.id.localeCompare(b.id)),
+		).toEqual(
 			[
 				{id: relShared, from: fromB, pos: "b0"},
 				{id: relMultiOpen, from: fromB, pos: "latest"},

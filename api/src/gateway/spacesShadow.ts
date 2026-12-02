@@ -40,7 +40,9 @@ import type {FieldShadow} from "./gateway"
 import {noteUnsupported} from "./lightShadow"
 import {
 	activateGatewayMetrics,
+	activateGatewayShadowStages,
 	type MismatchPart,
+	observeGatewayShadowStage,
 	recordGatewayMismatchParts,
 	recordGatewayShadow,
 	recordGatewayUncompared,
@@ -49,8 +51,9 @@ import {
 	type UnsupportedReason,
 } from "./metrics"
 import {
-	membershipRowsOf,
+	membershipKeyedRead,
 	PAGE_TYPE,
+	pickMembershipRows,
 	type Role,
 	rolesOf,
 	SPACE_ADDRESS_COLUMNS,
@@ -59,7 +62,8 @@ import {
 	SPACE_TOPIC_KIND,
 	spaceTypeOf,
 	VOTING_FIELDS,
-	votingOf,
+	votingFromRows,
+	votingRead,
 } from "./spaceServe"
 
 export const SPACES_FIELD = "spaces"
@@ -332,7 +336,42 @@ async function resolveEntityId(
 }
 
 /** Compares up to MAX_SAMPLED_SPACES Spaces of PostGraphile's answer with geo-db. Never throws. */
-export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: unknown): Promise<Outcome> {
+export type SpacesRunTiming = {
+	/** Summed seconds of the run's geo-db card reads (each read's own wait, so overlapping reads add up). */
+	cards: number
+	/** Summed seconds of the reverse id map (Postgres) and Space lookups. */
+	idmap: number
+}
+
+/** One sampled Space's reads, all started together; each is awaited where the comparison needs it, so a read that is never needed never fails the run. */
+type Prefetch = {
+	held: Promise<string | null>
+	rows?: Promise<GeoCardRow[]>
+	keyed?: Promise<GeoCardRow[]>
+	voting?: Promise<GeoCardRow[]>
+	address?: Promise<GeoCardRow[]>
+	topic?: Promise<GeoCardRow[]>
+	parts: Partial<Record<"page" | "topic", Promise<GeoCardRow[]>>>
+}
+
+export async function runSpaces(
+	deps: SpacesShadowDeps,
+	plan: SpacesPlan,
+	body: unknown,
+	timing?: SpacesRunTiming,
+): Promise<Outcome> {
+	const spent = timing ?? {cards: 0, idmap: 0}
+	const timed = async <T>(key: keyof SpacesRunTiming, work: () => Promise<T>): Promise<T> => {
+		const started = performance.now()
+		try {
+			return await work()
+		} finally {
+			spent[key] += (performance.now() - started) / 1000
+		}
+	}
+	const timedIdsOf: GaiaIdsOf | undefined = deps.gaiaIdsOf
+		? (ids) => timed("idmap", () => (deps.gaiaIdsOf as GaiaIdsOf)(ids))
+		: undefined
 	const data = (body as {data?: Record<string, unknown>} | null)?.data
 	const answer = data?.[plan.key]
 	// `space(id)` answers one object (null for a Space PostGraphile does not hold: nothing to compare).
@@ -377,13 +416,70 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 				plan.roles.length > 0,
 		)
 		const governance = needGov ? ((await deps.systemSpaceOf?.("governance")) ?? null) : null
-		for (const space of spaces) {
+		const timeout = deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}
+		// Every sampled Space's reads start now and run together; the loop below only awaits them, in its old order.
+		const prefetched = spaces.map((space): Prefetch | null => {
 			const record = space as Record<string, unknown> | null
 			const spaceId = plan.idKey === null ? plan.spaceId : compact(record?.[plan.idKey])
+			if (!spaceId) return null
+			const held = timed("idmap", () => deps.geoSpaceOf(spaceId))
+			// A Space geo-db does not hold gets no reads (the loop skips it before it would await one).
+			const gated = <T>(work: () => Promise<T>): Promise<T> =>
+				held.then((id) => (id ? timed("cards", work) : (undefined as T)))
+			const out: Prefetch = {held, parts: {}}
+			if (plan.settings.typeKey || plan.roles.length > 0 || plan.voting)
+				out.rows = gated(() => askGeoDb(deps, conformingId("entity", spaceId), spaceId, timeout))
+			if (plan.roles.length > 0 && governance)
+				out.keyed = gated(() => membershipKeyedRead(deps, governance, spaceId, deps.shadowPointReadTimeoutMs))
+			if (plan.voting && governance)
+				out.voting = gated(() => votingRead(deps, governance, spaceId, deps.shadowPointReadTimeoutMs))
+			if (plan.settings.addressKey && governance)
+				out.address = gated(() =>
+					deps.geoDb.readCard({
+						geoSpaceId: governance,
+						entityId: recordEntityId(SPACE_ADDRESS_KIND, [idPart(spaceId)]),
+						...timeout,
+					}),
+				)
+			if (plan.settings.topicIdKey && governance)
+				out.topic = gated(() =>
+					deps.geoDb.readCard({
+						geoSpaceId: governance,
+						entityId: recordEntityId(SPACE_TOPIC_KIND, [idPart(spaceId)]),
+						...timeout,
+					}),
+				)
+			for (const kind of ["page", "topic"] as const) {
+				const part = plan.parts[kind]
+				if (!part) continue
+				const entity = record?.[part.key] as Record<string, unknown> | null | undefined
+				// Without an id in the selection the id is resolved later (resolveEntityId) and the read made on demand.
+				const entityId = part.idKey === null ? null : compact(entity?.[part.idKey])
+				if (entity && entityId)
+					out.parts[kind] = gated(() => askGeoDb(deps, conformingId("entity", entityId), spaceId, timeout))
+			}
+			// A read nobody awaits (the comparison declined first) must not surface as an unhandled rejection.
+			for (const p of [
+				out.held,
+				out.rows,
+				out.keyed,
+				out.voting,
+				out.address,
+				out.topic,
+				out.parts.page,
+				out.parts.topic,
+			])
+				p?.catch(() => {})
+			return out
+		})
+		for (const [index, space] of spaces.entries()) {
+			const record = space as Record<string, unknown> | null
+			const spaceId = plan.idKey === null ? plan.spaceId : compact(record?.[plan.idKey])
+			const pf = prefetched[index] as Prefetch
 			closeSpace()
 			if (!spaceId) return {result: "failed"}
 			open = {id: spaceId, before: total()}
-			if (!(await deps.geoSpaceOf(spaceId))) {
+			if (!(await pf.held)) {
 				notHeld++
 				continue
 			}
@@ -391,12 +487,7 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 			if (plan.settings.typeKey || plan.roles.length > 0 || plan.voting) {
 				let rows: GeoCardRow[]
 				try {
-					rows = await askGeoDb(
-						deps,
-						conformingId("entity", spaceId),
-						spaceId,
-						deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {},
-					)
+					rows = (await pf.rows) as GeoCardRow[]
 				} catch (error) {
 					if (error instanceof GeoDbError && error.reason === "unmapped_space") {
 						notHeld++
@@ -415,7 +506,8 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 				}
 				if (plan.roles.length > 0) {
 					// No member and no editor held is a Space the feeder has not reached, not a difference.
-					const geo = await rolesOf(deps, await membershipRowsOf(deps, governance, spaceId, rows))
+					const own = governance ? pickMembershipRows((await pf.keyed) as GeoCardRow[], rows) : rows
+					const geo = await rolesOf({gaiaIdsOf: timedIdsOf}, own)
 					if (typeof geo === "string") uncompared.add("space_members")
 					else
 						for (const sel of plan.roles) {
@@ -468,7 +560,7 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 					const geo =
 						!governance || geoType === null || served === undefined
 							? undefined
-							: await votingOf(deps, governance, spaceId, geoType, deps.shadowPointReadTimeoutMs)
+							: votingFromRows((await pf.voting) as GeoCardRow[], spaceId, geoType)
 					if (geo === undefined) uncompared.add("space_settings")
 					else if (served === null) {
 						// PostgreSQL holds no settings row: geo-db holding one is a difference, holding none agrees.
@@ -498,11 +590,7 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 			if (plan.settings.addressKey) {
 				if (!governance) uncompared.add("space_settings")
 				else {
-					const rows = await deps.geoDb.readCard({
-						geoSpaceId: governance,
-						entityId: recordEntityId(SPACE_ADDRESS_KIND, [idPart(spaceId)]),
-						...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
-					})
+					const rows = (await pf.address) as GeoCardRow[]
 					const geoAddress = recordColumn(
 						rows,
 						SPACE_ADDRESS_COLUMNS.space,
@@ -520,11 +608,7 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 			if (plan.settings.topicIdKey) {
 				if (!governance) uncompared.add("space_settings")
 				else {
-					const rows = await deps.geoDb.readCard({
-						geoSpaceId: governance,
-						entityId: recordEntityId(SPACE_TOPIC_KIND, [idPart(spaceId)]),
-						...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
-					})
+					const rows = (await pf.topic) as GeoCardRow[]
 					const geoTopicRaw = recordColumn(
 						rows,
 						SPACE_TOPIC_COLUMNS.space,
@@ -538,9 +622,9 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 							topicIdMismatch++
 							mismatchParts.add("space_topic_id")
 						}
-					} else if (!deps.gaiaIdsOf) uncompared.add("space_settings")
+					} else if (!timedIdsOf) uncompared.add("space_settings")
 					else {
-						const gaia = (await deps.gaiaIdsOf([geoTopicRaw])).get(geoTopicRaw)
+						const gaia = (await timedIdsOf([geoTopicRaw])).get(geoTopicRaw)
 						if (!gaia) uncompared.add("space_settings")
 						else if (compact(servedRaw) !== compact(gaia)) {
 							topicIdMismatch++
@@ -565,12 +649,11 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 				}
 				let rows: GeoCardRow[]
 				try {
-					rows = await askGeoDb(
-						deps,
-						conformingId("entity", entityId),
-						spaceId,
-						deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {},
-					)
+					const early = pf.parts[kind]
+					rows = (await (early ??
+						timed("cards", () =>
+							askGeoDb(deps, conformingId("entity", entityId as string), spaceId, timeout),
+						))) as GeoCardRow[]
 				} catch (error) {
 					if (error instanceof GeoDbError && error.reason === "unmapped_space") {
 						notHeld++
@@ -629,6 +712,7 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 /** The shadow of one Space root. Registers its metric series; never throws. */
 function createSpaceRootShadow(field: typeof SPACES_FIELD | typeof SPACE_FIELD, deps: SpacesShadowDeps): FieldShadow {
 	activateGatewayMetrics(field)
+	activateGatewayShadowStages(field, ["cards", "idmap"])
 	return async ({params, document, classification, response}) => {
 		try {
 			const analysis = analyzeSpaces(document, classification.operationName, params.variables, field)
@@ -644,7 +728,12 @@ function createSpaceRootShadow(field: typeof SPACES_FIELD | typeof SPACE_FIELD, 
 			} catch {
 				return
 			}
-			const outcome = await runSpaces(deps, analysis.plan, body)
+			const timing = {cards: 0, idmap: 0}
+			const outcome = await runSpaces(deps, analysis.plan, body, timing)
+			if (outcome.result !== "skip") {
+				observeGatewayShadowStage(field, "cards", timing.cards)
+				observeGatewayShadowStage(field, "idmap", timing.idmap)
+			}
 			if (outcome.result === "skip") return
 			if (outcome.result === "failed") return void recordGatewayShadow(field, "failed")
 			if (outcome.result === "unsupported") {

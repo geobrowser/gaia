@@ -19,6 +19,7 @@
  * a mismatch can be a missing time, not a wrong order. It never changes a response.
  */
 
+import {noteEverySpaceRead} from "../geodb/failReason"
 import {observeGeoDbRead} from "../geodb/metrics"
 import {type CreatedAtPlan, planCreatedAtServe, serveCreatedAt} from "./entitiesConnectionCreatedAtServe"
 import type {EntityShadowDeps} from "./entityShadow"
@@ -69,6 +70,7 @@ export async function checkCreatedAtPage(
 	if (!pg) return {result: "skip"}
 	if (deps.budget && !deps.budget.tryAcquire(1)) return {result: "unsupported", reason: "throttled"}
 	const started = performance.now()
+	if (plan.spaceIds === null) noteEverySpaceRead()
 	const timeoutMs = plan.spaceIds === null ? deps.everySpaceTimeoutMs : deps.shadowPointReadTimeoutMs
 	const served = await serveCreatedAt(
 		{

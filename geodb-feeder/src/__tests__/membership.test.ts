@@ -37,8 +37,18 @@ function roleMessage(space: string, member: string, role: 0 | 1): Uint8Array {
 	return Buffer.concat(parts)
 }
 
-const grant = (member: string, role: "member" | "editor" = "member", space = SPACE): RoleEvent => ({kind: "grant", space, member, role})
-const revoke = (member: string, role: "member" | "editor" = "member", space = SPACE): RoleEvent => ({kind: "revoke", space, member, role})
+const grant = (member: string, role: "member" | "editor" = "member", space = SPACE): RoleEvent => ({
+	kind: "grant",
+	space,
+	member,
+	role,
+})
+const revoke = (member: string, role: "member" | "editor" = "member", space = SPACE): RoleEvent => ({
+	kind: "revoke",
+	space,
+	member,
+	role,
+})
 
 function fixture() {
 	const store = new Store(tmp())
@@ -77,7 +87,12 @@ describe("parseRoleEvent", () => {
 		expect(parseRoleEvent("SPACE_LEFT", roleMessage(SPACE, ALICE, 1))).toBeNull()
 		expect(parseRoleEvent(undefined, roleMessage(SPACE, ALICE, 1))).toBeNull()
 		expect(() => parseRoleEvent("ROLE_GRANTED", Buffer.from([0x0a, 0x01, 0x01]))).toThrow()
-		expect(() => parseRoleEvent("ROLE_GRANTED", Buffer.concat([roleMessage(SPACE, ALICE, 1).slice(0, -2), Buffer.from([0x18, 7])]))).toThrow(/role/)
+		expect(() =>
+			parseRoleEvent(
+				"ROLE_GRANTED",
+				Buffer.concat([roleMessage(SPACE, ALICE, 1).slice(0, -2), Buffer.from([0x18, 7])]),
+			),
+		).toThrow(/role/)
 	})
 })
 
@@ -158,7 +173,10 @@ describe("space cap", () => {
 		expect(asks).toBe(1)
 		expect(f.applied).toEqual([])
 		expect(f.state.statement(statementId(SPACE, ALICE, "member"))).toBeUndefined()
-		const lines = readFileSync(`${f.store.dir}/errors.jsonl`, "utf8").trim().split("\n").map((l) => JSON.parse(l))
+		const lines = readFileSync(`${f.store.dir}/errors.jsonl`, "utf8")
+			.trim()
+			.split("\n")
+			.map((l) => JSON.parse(l))
 		expect(lines).toHaveLength(2)
 		expect(lines[0]).toMatchObject({kind: "space_cap", space: SPACE, offset: "3", topic: "membership"})
 	})
@@ -168,7 +186,9 @@ describe("space cap", () => {
 		f.deps.db.found = async () => {
 			throw new Error("found n: rc=1 ConnectionRefused")
 		}
-		await expect(applyRoleEvent(f.deps, grant(ALICE), {partition: 0, offset: "3"})).rejects.toThrow(/ConnectionRefused/)
+		await expect(applyRoleEvent(f.deps, grant(ALICE), {partition: 0, offset: "3"})).rejects.toThrow(
+			/ConnectionRefused/,
+		)
 		f.deps.db.found = async () => GEO
 		expect(await applyRoleEvent(f.deps, grant(ALICE), {partition: 0, offset: "3"})).toBe("applied")
 	})
@@ -179,18 +199,23 @@ describe("handleMembershipMessage", () => {
 		const f = fixture()
 		const h = (t: string) => ({"event-type": Buffer.from(t)})
 		const m = (value: Uint8Array | null, headers?: Record<string, unknown>) => ({offset: "5", value, headers})
-		expect(await handleMembershipMessage(f.deps, 0, m(roleMessage(SPACE, BOB, 1), h("ROLE_GRANTED")))).toBe("applied")
+		expect(await handleMembershipMessage(f.deps, 0, m(roleMessage(SPACE, BOB, 1), h("ROLE_GRANTED")))).toBe(
+			"applied",
+		)
 		expect(await handleMembershipMessage(f.deps, 0, m(roleMessage(SPACE, BOB, 1), h("SPACE_LEFT")))).toBe("ignored")
 		expect(await handleMembershipMessage(f.deps, 0, m(null))).toBe("ignored")
 		expect(await handleMembershipMessage(f.deps, 0, m(Buffer.from([1]), h("ROLE_GRANTED")))).toBe("dead_letter")
-		expect(await handleMembershipMessage(f.deps, 0, m(roleMessage(SPACE, BOB, 1), h("ROLE_REVOKED")))).toBe("applied")
+		expect(await handleMembershipMessage(f.deps, 0, m(roleMessage(SPACE, BOB, 1), h("ROLE_REVOKED")))).toBe(
+			"applied",
+		)
 	})
 })
 
 describe("backfillMembership", () => {
 	it("applies every row once, and a rerun is all no-ops", async () => {
 		const f = fixture()
-		const dashed = (h: string) => `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
+		const dashed = (h: string) =>
+			`${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
 		const rows = [
 			{space_id: dashed(SPACE), member_space_id: dashed(ALICE), role: "member" as const},
 			{space_id: dashed(SPACE), member_space_id: dashed(ALICE), role: "editor" as const},
@@ -230,8 +255,10 @@ describe("backfillMembership", () => {
 })
 
 describe("compareMembership", () => {
-	const sid = (member: string, role: "member" | "editor" = "member", space = SPACE) => statementId(space, member, role)
-	const geoRows = (ids: string[], prop: string) => ids.map((statement) => ({prop, value: "v", statement, entity: subjectEntity(SPACE)}))
+	const sid = (member: string, role: "member" | "editor" = "member", space = SPACE) =>
+		statementId(space, member, role)
+	const geoRows = (ids: string[], prop: string) =>
+		ids.map((statement) => ({prop, value: "v", statement, entity: subjectEntity(SPACE)}))
 
 	it("counts match, mismatch, unmapped and error per role and sets the metrics", async () => {
 		const metrics = createMetrics()
@@ -240,7 +267,10 @@ describe("compareMembership", () => {
 			reset: () => {},
 			entityRows: async (_geo: string, entity: string) => {
 				if (entity === subjectEntity(OTHER)) throw new Error("boom")
-				return [...geoRows([sid(ALICE), sid(BOB)], ROLE_PROPERTY.member), ...geoRows([sid(ALICE, "editor")], ROLE_PROPERTY.editor)]
+				return [
+					...geoRows([sid(ALICE), sid(BOB)], ROLE_PROPERTY.member),
+					...geoRows([sid(ALICE, "editor")], ROLE_PROPERTY.editor),
+				]
 			},
 		}
 		const GONE = "f59c345ab9866679b001d7d2138d88a5"
@@ -280,8 +310,12 @@ describe("compareMembership", () => {
 			journalSpaces: () => [],
 			metrics,
 		})
-		expect(s.mismatched).toEqual([{space: SPACE, role: "member", pg: 1, geo: 1, missing: [ALICE], extra: [sid(BOB)]}])
-		expect(metrics.render()).toContain('geodb_feeder_membership_shadow_diff_ids{role="member",side="extra_in_geo"} 1')
+		expect(s.mismatched).toEqual([
+			{space: SPACE, role: "member", pg: 1, geo: 1, missing: [ALICE], extra: [sid(BOB)]},
+		])
+		expect(metrics.render()).toContain(
+			'geodb_feeder_membership_shadow_diff_ids{role="member",side="extra_in_geo"} 1',
+		)
 	})
 
 	it("caps the ids named per mismatch but counts them all in the metric", async () => {
@@ -295,7 +329,9 @@ describe("compareMembership", () => {
 			metrics,
 		})
 		expect(s.mismatched[0]?.missing).toHaveLength(DIFF_CAP)
-		expect(metrics.render()).toContain('geodb_feeder_membership_shadow_diff_ids{role="member",side="missing_in_geo"} 12')
+		expect(metrics.render()).toContain(
+			'geodb_feeder_membership_shadow_diff_ids{role="member",side="missing_in_geo"} 12',
+		)
 	})
 
 	it("compares a Space Postgres no longer has rows for against the empty set", async () => {

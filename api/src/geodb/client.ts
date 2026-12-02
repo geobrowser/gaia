@@ -89,6 +89,8 @@ export type GeoDbCardClient = {
 		names?: boolean
 		/** `datatypes` also asks for each row's value datatype (`.args.datatypes = true`, geo-db 5f5ebe4736; an older serve refuses it). */
 		datatypes?: boolean
+		/** Read the entity's reference statements alone (`.args.relations = true`, geo-db ISS-590-263): no literal or other-class statement. */
+		relations?: boolean
 		timeoutMs?: number
 	}): Promise<GeoCardRow[]>
 	/**
@@ -1414,12 +1416,12 @@ export function createPipeGeoDbClient(
 	warmTimer.unref()
 
 	return {
-		readCard({geoSpaceId, entityId, names = false, datatypes = false, timeoutMs}) {
+		readCard({geoSpaceId, entityId, names = false, datatypes = false, relations = false, timeoutMs}) {
 			if (!HEX32.test(geoSpaceId) || !HEX32.test(entityId)) {
 				return Promise.reject(new GeoDbError("bad_request", "ids must be 32 hex digits"))
 			}
 			return submit(
-				`${geoSpaceId}\t${cardDocument(entityId, {names, datatypes})}\n`,
+				`${geoSpaceId}\t${cardDocument(entityId, {names, datatypes, relations})}\n`,
 				entityId,
 				names,
 				false,

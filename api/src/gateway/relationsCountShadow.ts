@@ -26,6 +26,7 @@ import {valueFromASTUntyped} from "graphql"
 
 import {conformingId, DERIVED_PROPERTIES} from "../geodb/card"
 import {GeoDbError, type TypeCount} from "../geodb/client"
+import {noteEverySpaceRead} from "../geodb/failReason"
 import {observeGeoDbRead} from "../geodb/metrics"
 import {askGeoDb} from "../geodb/service"
 import {geoScopeOf, isCountRefusal, totalCountsOf} from "./countOnlyShadow"
@@ -156,6 +157,7 @@ async function countTargets(
 		if (throttled(deps)) return {ok: false, outcome: {result: "unsupported", reason: "throttled"}}
 		const started = performance.now()
 		let count: TypeCount
+		if (scope.geoSpaceIds === "every") noteEverySpaceRead()
 		const timeoutMs = scope.geoSpaceIds === "every" ? deps.everySpaceTimeoutMs : deps.shadowPointReadTimeoutMs
 		try {
 			// An every-Space count names every mapped Space: GEODB_EVERY_SPACE_TIMEOUT_MS, not the pool's 500 ms.

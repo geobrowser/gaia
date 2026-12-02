@@ -519,7 +519,7 @@ describe("shadow in-flight cap", () => {
 		const shed = renderGatewayMetrics()
 		expect(shed).toContain('gaia_api_gateway_shadow_skipped_total{field="metas",reason="pool_busy"} 2')
 		expect(shed).toContain('gaia_api_gateway_shadow_skipped_total{field="metas",reason="in_flight"} 0')
-		expect(shed).toContain('gaia_api_gateway_shadow_failed_total{field="metas",reason="other"} 0')
+		expect(shed).toContain('gaia_api_gateway_shadow_failed_total{field="metas",reason="other",scope="one"} 0')
 
 		overloaded = false
 		await gateway(post(query), {})
@@ -570,8 +570,10 @@ describe("a read the pool never tried is not a failed shadow", () => {
 		expect(out).toContain('gaia_api_gateway_shadow_total{field="entity",result="failed"} 1')
 		expect(out).toContain('gaia_api_gateway_shadow_total{field="entity",result="unsupported_selection"} 1')
 		expect(out).toContain('gaia_api_gateway_shadow_unsupported_total{field="entity",reason="cooling_down"} 1')
-		expect(out).toContain('gaia_api_gateway_shadow_failed_total{field="entity",reason="cooling_down"} 0')
-		expect(out).toContain('gaia_api_gateway_shadow_failed_total{field="entity",reason="timeout"} 1')
+		expect(out).toContain(
+			'gaia_api_gateway_shadow_failed_total{field="entity",reason="cooling_down",scope="one"} 0',
+		)
+		expect(out).toContain('gaia_api_gateway_shadow_failed_total{field="entity",reason="timeout",scope="one"} 1')
 	})
 })
 

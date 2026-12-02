@@ -6,13 +6,29 @@ import {UPDATED_AT_PROPERTY} from "../entityTimes.js"
 import type {EntityReader, GeoDbRow} from "../geodbPipe.js"
 import {cid} from "../ids.js"
 import {createMetrics} from "../metrics.js"
-import {GRADE_PROPERTY, LANGUAGE_PROPERTY, parseEntityFile, parseRetractArgs, runRetractEntities, type RetractDeps} from "../retractEntities.js"
+import {
+	GRADE_PROPERTY,
+	LANGUAGE_PROPERTY,
+	parseEntityFile,
+	parseRetractArgs,
+	runRetractEntities,
+	type RetractDeps,
+} from "../retractEntities.js"
 import {Store} from "../state.js"
 
 const GAIA = "f3dab79cb5a3d9d1759656dd5361d1c6"
 const GEO = "6fbbe146d4b14db2a6a8de0f050d9052"
-const e = (n: number) => cid("entity", new Uint8Array(Array.from({length: 16}, (_, i) => (i === 0 ? n : i === 6 ? 0x40 : i === 8 ? 0x80 : i))))
-const row = (entity: string, prop: string, k = prop): GeoDbRow => ({prop, value: "v", statement: `s-${entity}-${k}`, entity})
+const e = (n: number) =>
+	cid(
+		"entity",
+		new Uint8Array(Array.from({length: 16}, (_, i) => (i === 0 ? n : i === 6 ? 0x40 : i === 8 ? 0x80 : i))),
+	)
+const row = (entity: string, prop: string, k = prop): GeoDbRow => ({
+	prop,
+	value: "v",
+	statement: `s-${entity}-${k}`,
+	entity,
+})
 const resurrected = (n: number): GeoDbRow[] => [row(e(n), GRADE_PROPERTY), row(e(n), LANGUAGE_PROPERTY)]
 
 function world(cards: Record<number, GeoDbRow[]>, opts: {refuse?: boolean; failRead?: number} = {}) {
@@ -20,7 +36,9 @@ function world(cards: Record<number, GeoDbRow[]>, opts: {refuse?: boolean; failR
 		entityRows: async (g, ent) => {
 			expect(g).toBe(GEO)
 			if (opts.failRead !== undefined && ent === e(opts.failRead)) throw new Error("boom")
-			const n = Object.keys(cards).map(Number).find((k) => e(k) === ent)
+			const n = Object.keys(cards)
+				.map(Number)
+				.find((k) => e(k) === ent)
 			return n === undefined ? [] : (cards[n] ?? [])
 		},
 		reset: () => {},
@@ -36,7 +54,16 @@ function world(cards: Record<number, GeoDbRow[]>, opts: {refuse?: boolean; failR
 	}
 	const store = new Store(mkdtempSync(join(tmpdir(), "retract-")))
 	store.spaces[GAIA] = {geo: GEO, nonce: "n", keyed: true}
-	const deps: RetractDeps = {db, store, metrics: createMetrics(), beat: async () => {}, sleep: async () => {}, reader, spaceRecord: (s) => store.spaces[s], chunk: 200}
+	const deps: RetractDeps = {
+		db,
+		store,
+		metrics: createMetrics(),
+		beat: async () => {},
+		sleep: async () => {},
+		reader,
+		spaceRecord: (s) => store.spaces[s],
+		chunk: 200,
+	}
 	return {deps, applied, store}
 }
 
@@ -47,14 +74,19 @@ describe("retract args and file", () => {
 		expect(parseRetractArgs(["--retract-file", "ids.txt", "--space", GAIA, "--apply"]).apply).toBe(true)
 	})
 	it("rejects --apply with --dry-run, a missing file, a bad space and unknown flags", () => {
-		expect(() => parseRetractArgs(["--retract-file", "f", "--space", GAIA, "--apply", "--dry-run"])).toThrow(/exclusive/)
+		expect(() => parseRetractArgs(["--retract-file", "f", "--space", GAIA, "--apply", "--dry-run"])).toThrow(
+			/exclusive/,
+		)
 		expect(() => parseRetractArgs(["--space", GAIA])).toThrow(/--retract-file/)
 		expect(() => parseRetractArgs(["--retract-file", "f", "--space", "zz"])).toThrow(/--space/)
 		expect(() => parseRetractArgs(["--retract-file", "f", "--space", GAIA, "--wat"])).toThrow(/unknown flag/)
 	})
 	it("parses one id per line, dedups, lowercases, accepts dashes, and rejects junk", () => {
 		const a = "000cc0203b004408bd52daa66fa7c0c3"
-		expect(parseEntityFile(`${a}\n\n${a.toUpperCase()}\n 002e590d-0054-4e8d-a1c0-5f2a1b0a5b3e \n`)).toEqual([a, "002e590d00544e8da1c05f2a1b0a5b3e"])
+		expect(parseEntityFile(`${a}\n\n${a.toUpperCase()}\n 002e590d-0054-4e8d-a1c0-5f2a1b0a5b3e \n`)).toEqual([
+			a,
+			"002e590d00544e8da1c05f2a1b0a5b3e",
+		])
 		expect(() => parseEntityFile("nothex\n")).toThrow(/line 1/)
 	})
 })
@@ -72,7 +104,11 @@ describe("retract dry run", () => {
 		const r = await runRetractEntities(w.deps, {space: GAIA, apply: false}, [1, 2, 3, 4, 5, 6].map(e))
 		expect(r).toMatchObject({outcome: "dry-run", entities: 6, resurrected: 1, empty: 1, intents: 1})
 		expect((r as {skipped: number}).skipped).toBe(4)
-		expect((r as {skippedReasons: Record<string, number>}).skippedReasons).toEqual({"other-properties": 2, "missing-property": 1, "duplicate-rows": 1})
+		expect((r as {skippedReasons: Record<string, number>}).skippedReasons).toEqual({
+			"other-properties": 2,
+			"missing-property": 1,
+			"duplicate-rows": 1,
+		})
 		expect(w.applied).toEqual([])
 		expect(w.store.hasEntity(GAIA, e(1))).toBe(false)
 	})

@@ -14,6 +14,7 @@ import type {NodePgDatabase} from "drizzle-orm/node-postgres"
 import {Effect} from "effect"
 import {getProposalWithVotes} from "../queries"
 import {getCurrentTimeSeconds} from "../status"
+import type {QueriesShadow} from "./queriesShadow"
 import type {GovernanceShadow} from "./shadow"
 
 export type GovernanceSamplerConfig = {enabled: boolean; intervalMs: number; sample: number}
@@ -63,10 +64,12 @@ export function createGovernanceSampler(deps: {
 	config: GovernanceSamplerConfig
 	db: NodePgDatabase<Record<string, unknown>>
 	shadow: Pick<GovernanceShadow, "detail" | "list">
+	/** The queries shadow, fed the same proposal on the same tick (its detail comparison). */
+	queriesShadow?: Pick<QueriesShadow, "detail"> | null
 	log: {warn: (message: string, data?: Record<string, unknown>) => void}
 	random?: () => string
 }): GovernanceSampler {
-	const {config, db, shadow, log} = deps
+	const {config, db, shadow, queriesShadow, log} = deps
 	const pivotOf = deps.random ?? (() => crypto.randomUUID())
 	let running = false
 
@@ -77,7 +80,9 @@ export function createGovernanceSampler(deps: {
 			const ids = await sampleProposalIds(db, pivotOf(), config.sample)
 			for (const id of ids) {
 				const proposal = await Effect.runPromise(getProposalWithVotes(db, id))
-				if (proposal) shadow.detail(proposal, getCurrentTimeSeconds())
+				if (!proposal) continue
+				shadow.detail(proposal, getCurrentTimeSeconds())
+				queriesShadow?.detail(proposal)
 			}
 		} catch (error) {
 			log.warn("governance sampler failed", {error: String(error)})

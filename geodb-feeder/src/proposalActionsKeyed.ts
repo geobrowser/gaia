@@ -158,7 +158,8 @@ export function parseAction(b: Uint8Array): ProposalActionColumns {
 			...(meta.length > 0 ? {metadata: hex(meta)} : {}),
 		}
 	}
-	if (member === 16 || member === 17) return {actionType: member === 16 ? "Flag" : "Unflag", contentId: hex(asBytes(f.get(1), "content_id"))}
+	if (member === 16 || member === 17)
+		return {actionType: member === 16 ? "Flag" : "Unflag", contentId: hex(asBytes(f.get(1), "content_id"))}
 	// 18, UpdateVotingSettings.
 	return {
 		actionType: "UpdateVotingSettings",
@@ -206,12 +207,14 @@ export function parseProposalActions(payload: Uint8Array): ProposalAction[] {
 
 /** The record entity of one action. */
 export function proposalActionRecordId(a: Pick<ProposalAction, "proposal" | "block" | "index">): string {
-	if (!Number.isInteger(a.index) || a.index < 0 || a.index > 0x7fffffff) throw new Error(`proposal action: index ${a.index}`)
+	if (!Number.isInteger(a.index) || a.index < 0 || a.index > 0x7fffffff)
+		throw new Error(`proposal action: index ${a.index}`)
 	return recordEntityId(KIND, [idPart(a.proposal), intPart(BigInt.asUintN(64, a.block)), intPart(a.index)])
 }
 
 const bits = (v: bigint) => intPart(BigInt.asUintN(64, v))
-const refStatementId = (record: string, property: string, target: string) => recordStatementId(KIND, [idPart(record), idPart(property), idPart(target)])
+const refStatementId = (record: string, property: string, target: string) =>
+	recordStatementId(KIND, [idPart(record), idPart(property), idPart(target)])
 
 /** The intents for one action. Pure, and depends on the action alone. */
 export function proposalActionIntents(a: ProposalAction): string[] {
@@ -219,13 +222,36 @@ export function proposalActionIntents(a: ProposalAction): string[] {
 	const proposal = cid("entity", a.proposal)
 	const out = [
 		`.{ .create_entity = "${record}" }`,
-		...keyColumn(refStatementId(record, COL.proposal, proposal), record, COL.proposal, `.{ .reference = "${proposal}" }`),
-		...keyColumn(recordStatementId(KIND, [idPart(record), idPart(COL.block), bits(a.block)]), record, COL.block, `.{ .number = ${BigInt.asIntN(64, a.block)} }`),
-		...keyColumn(recordStatementId(KIND, [idPart(record), idPart(COL.index), intPart(a.index)]), record, COL.index, `.{ .number = ${a.index} }`),
+		...keyColumn(
+			refStatementId(record, COL.proposal, proposal),
+			record,
+			COL.proposal,
+			`.{ .reference = "${proposal}" }`,
+		),
+		...keyColumn(
+			recordStatementId(KIND, [idPart(record), idPart(COL.block), bits(a.block)]),
+			record,
+			COL.block,
+			`.{ .number = ${BigInt.asIntN(64, a.block)} }`,
+		),
+		...keyColumn(
+			recordStatementId(KIND, [idPart(record), idPart(COL.index), intPart(a.index)]),
+			record,
+			COL.index,
+			`.{ .number = ${a.index} }`,
+		),
 	]
 	const put = (property: string, key: ReturnType<typeof intPart>, value: string) =>
-		out.push(putIntent({id: recordStatementId(KIND, [idPart(record), idPart(property), key]), entity: record, property, value}))
-	const text = (property: string, v: string) => put(property, bytesPart(new TextEncoder().encode(v)), `.{ .text = ${zigString(v)} }`)
+		out.push(
+			putIntent({
+				id: recordStatementId(KIND, [idPart(record), idPart(property), key]),
+				entity: record,
+				property,
+				value,
+			}),
+		)
+	const text = (property: string, v: string) =>
+		put(property, bytesPart(new TextEncoder().encode(v)), `.{ .text = ${zigString(v)} }`)
 	const n = (property: string, v: bigint | undefined) => {
 		if (v !== undefined) put(property, bits(v), `.{ .number = ${v} }`)
 	}
@@ -243,7 +269,8 @@ export function proposalActionIntents(a: ProposalAction): string[] {
 	n(COL.universal, a.universal)
 	n(COL.flat, a.flat)
 	n(COL.grace, a.grace)
-	if (a.disableFastPath !== undefined) put(COL.disableFastPath, intPart(a.disableFastPath ? 1 : 0), `.{ .boolean = ${a.disableFastPath} }`)
+	if (a.disableFastPath !== undefined)
+		put(COL.disableFastPath, intPart(a.disableFastPath ? 1 : 0), `.{ .boolean = ${a.disableFastPath} }`)
 	return out
 }
 
@@ -256,7 +283,10 @@ export async function applyProposalActions(
 	meta: {partition: number; offset: string},
 ): Promise<KeyedOutcome> {
 	if (actions.length === 0) return "ignored"
-	return applyKeyedRecord(deps, FAMILY, actions.flatMap(proposalActionIntents), {...meta, space: (actions[0] as ProposalAction).proposal})
+	return applyKeyedRecord(deps, FAMILY, actions.flatMap(proposalActionIntents), {
+		...meta,
+		space: (actions[0] as ProposalAction).proposal,
+	})
 }
 
 export const headerText = (h: unknown): string | undefined => {
@@ -313,21 +343,39 @@ export type ProposalActionRow = {
 const compact = (id: string) => id.replaceAll("-", "").toLowerCase()
 const I64 = /^-?\d+$/
 const ACTION_TYPES = new Set([
-	"AddMember", "RemoveMember", "AddEditor", "RemoveEditor", "UnflagEditor", "Publish", "Flag", "Unflag", "UpdateVotingSettings",
-	"SubspaceVerified", "SubspaceUnverified", "SubspaceRelated", "SubspaceUnrelated", "SubspaceTopicDeclared", "SubspaceTopicRemoved",
-	"SetTopic", "UnsetTopic", "Unknown",
+	"AddMember",
+	"RemoveMember",
+	"AddEditor",
+	"RemoveEditor",
+	"UnflagEditor",
+	"Publish",
+	"Flag",
+	"Unflag",
+	"UpdateVotingSettings",
+	"SubspaceVerified",
+	"SubspaceUnverified",
+	"SubspaceRelated",
+	"SubspaceUnrelated",
+	"SubspaceTopicDeclared",
+	"SubspaceTopicRemoved",
+	"SetTopic",
+	"UnsetTopic",
+	"Unknown",
 ])
 
 const big = (k: string, v: string | null): bigint | undefined => {
 	if (v === null) return undefined
-	if (!I64.test(v) || BigInt.asIntN(64, BigInt(v)) !== BigInt(v)) throw new Error(`proposal_actions: ${k} ${JSON.stringify(v)}`)
+	if (!I64.test(v) || BigInt.asIntN(64, BigInt(v)) !== BigInt(v))
+		throw new Error(`proposal_actions: ${k} ${JSON.stringify(v)}`)
 	return BigInt(v)
 }
-const opt = <K extends string, V>(k: K, v: V | undefined | null) => (v === undefined || v === null ? {} : ({[k]: v} as Record<K, V>))
+const opt = <K extends string, V>(k: K, v: V | undefined | null) =>
+	v === undefined || v === null ? {} : ({[k]: v} as Record<K, V>)
 
 /** A Postgres row as the action an event wrote. Throws on a value no event could have written. */
 export function proposalActionFromRow(r: ProposalActionRow): ProposalAction {
-	if (!ACTION_TYPES.has(r.action_type)) throw new Error(`proposal_actions: action_type ${JSON.stringify(r.action_type)}`)
+	if (!ACTION_TYPES.has(r.action_type))
+		throw new Error(`proposal_actions: action_type ${JSON.stringify(r.action_type)}`)
 	if (!Number.isInteger(r.index) || r.index < 0) throw new Error(`proposal_actions: index ${r.index}`)
 	const block = big("block", r.block)
 	if (block === undefined) throw new Error("proposal_actions: no version block")
@@ -362,6 +410,10 @@ export const backfillProposalActions = (
 	backfillKeyedRows(
 		deps,
 		rows,
-		{topic: "space.governance", fromRow: proposalActionFromRow, apply: (d, a) => applyProposalActions(d, [a], {partition: -1, offset: "backfill"})},
+		{
+			topic: "space.governance",
+			fromRow: proposalActionFromRow,
+			apply: (d, a) => applyProposalActions(d, [a], {partition: -1, offset: "backfill"}),
+		},
 		progress,
 	)

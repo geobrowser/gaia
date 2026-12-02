@@ -76,11 +76,21 @@ async function main(config: Config): Promise<void> {
 	const store = new Store(`${config.dataDir}/feeder`)
 	const db = new GeoDb(
 		{runDir: config.runDir},
-		spawnRunner({clientBin: config.clientBin, keyPath: config.keyPath, bindingPath: config.bindingPath, cwd: config.runDir}),
+		spawnRunner({
+			clientBin: config.clientBin,
+			keyPath: config.keyPath,
+			bindingPath: config.bindingPath,
+			cwd: config.runDir,
+		}),
 	)
 	const appliedBlock = config.appliedBlock.enabled
 		? createAppliedBlockWriter({
-				run: spawnRunner({clientBin: config.clientBin, keyPath: config.appliedBlock.keyPath, bindingPath: config.bindingPath, cwd: config.runDir}),
+				run: spawnRunner({
+					clientBin: config.clientBin,
+					keyPath: config.appliedBlock.keyPath,
+					bindingPath: config.bindingPath,
+					cwd: config.runDir,
+				}),
 				onResult: (ok) => metrics.appliedBlockPuts.inc({result: ok ? "ok" : "failed"}),
 				holdsPath: `${config.dataDir}/feeder/applied-holds.json`,
 			})
@@ -132,10 +142,19 @@ async function main(config: Config): Promise<void> {
 	}
 
 	const lock = createLock()
-	const spaceDeps = {db, store, metrics, sealer: () => readSealer(config.sealerFile), publish: (t: string) => publisher.publish(t)}
+	const spaceDeps = {
+		db,
+		store,
+		metrics,
+		sealer: () => readSealer(config.sealerFile),
+		publish: (t: string) => publisher.publish(t),
+	}
 	if (config.spacesListPath && existsSync(config.spacesListPath)) {
 		// Found the Spaces already known up front, so the first messages do not wait on a founding.
-		for (const g of readFileSync(config.spacesListPath, "utf8").split("\n").map((l) => l.trim()).filter(Boolean)) {
+		for (const g of readFileSync(config.spacesListPath, "utf8")
+			.split("\n")
+			.map((l) => l.trim())
+			.filter(Boolean)) {
 			try {
 				await ensureSpace(spaceDeps, g)
 			} catch (e) {
@@ -158,7 +177,9 @@ async function main(config: Config): Promise<void> {
 	})
 
 	const commits = createGroupCommitter((partition, offset) =>
-		consumer.commitOffsets([{topic: config.kafka.topic, partition, offset}]).catch((e) => log("warn", "group commit failed", errorFields(e))),
+		consumer
+			.commitOffsets([{topic: config.kafka.topic, partition, offset}])
+			.catch((e) => log("warn", "group commit failed", errorFields(e))),
 	)
 	await consumer.run({
 		autoCommit: false,
@@ -174,7 +195,20 @@ async function main(config: Config): Promise<void> {
 					continue
 				}
 				if (last !== null && offset > last + 1) metrics.offsetGaps.inc({}, offset - last - 1)
-				const deps = {...spaceDeps, lock, beat: heartbeat, signal: abort.signal, decode, chunk: config.chunk, positions: config.relationPositions, facets: config.relationFacets, entityTimes: config.entityTimes, legacyMap: config.legacyIdMap, valueClaims: config.valueClaims, appliedBlock}
+				const deps = {
+					...spaceDeps,
+					lock,
+					beat: heartbeat,
+					signal: abort.signal,
+					decode,
+					chunk: config.chunk,
+					positions: config.relationPositions,
+					facets: config.relationFacets,
+					entityTimes: config.entityTimes,
+					legacyMap: config.legacyIdMap,
+					valueClaims: config.valueClaims,
+					appliedBlock,
+				}
 				let outcome: string
 				for (;;) {
 					try {
@@ -182,7 +216,11 @@ async function main(config: Config): Promise<void> {
 						break
 					} catch (e) {
 						if (abort.signal.aborted) return
-						log("error", "message failed, retrying (never skipped)", {partition: batch.partition, offset, ...errorFields(e)})
+						log("error", "message failed, retrying (never skipped)", {
+							partition: batch.partition,
+							offset,
+							...errorFields(e),
+						})
 						await sleep(5000)
 						await heartbeat()
 					}
@@ -193,7 +231,8 @@ async function main(config: Config): Promise<void> {
 				metrics.lastApplied.set({}, Date.now() / 1000)
 				metrics.lastOffset.set({partition: String(batch.partition)}, offset)
 				const sentMs = Number(m.timestamp)
-				if (Number.isFinite(sentMs) && sentMs > 0) metrics.appliedMessageTimestamp.set({partition: String(batch.partition)}, sentMs / 1000)
+				if (Number.isFinite(sentMs) && sentMs > 0)
+					metrics.appliedMessageTimestamp.set({partition: String(batch.partition)}, sentMs / 1000)
 				resolveOffset(m.offset)
 				await heartbeat()
 				await commits.done(batch.partition, offset)
@@ -264,7 +303,11 @@ async function main(config: Config): Promise<void> {
 		pg = shadowComparePg()
 		if (pg) {
 			const membershipState = state
-			reader = new PipeReader({clientBin: config.clientBin, keyPath: config.membership.readerKeyPath, bindingPath: config.bindingPath})
+			reader = new PipeReader({
+				clientBin: config.clientBin,
+				keyPath: config.membership.readerKeyPath,
+				bindingPath: config.bindingPath,
+			})
 			const run = () =>
 				compareMembership({
 					pgMembers: () => readMembershipIds(pg as ReadOnlyPg),
@@ -296,7 +339,8 @@ async function main(config: Config): Promise<void> {
 
 	// Keyed user votes (votesKeyed.ts): GEODB_VOTES with GEODB_RECORD_KEYS, after the votes backfill.
 	let votes: Awaited<ReturnType<typeof startVotesConsumer>> | null = null
-	if (config.votes.enabled && !config.recordKeys) log("warn", "GEODB_VOTES is set without GEODB_RECORD_KEYS; votes consumer not started")
+	if (config.votes.enabled && !config.recordKeys)
+		log("warn", "GEODB_VOTES is set without GEODB_RECORD_KEYS; votes consumer not started")
 	if (votesKeyedEnabled(config)) {
 		votes = await startOptionalConsumer("votes", metrics.consumerStartFailed, () =>
 			startVotesConsumer({
@@ -364,7 +408,8 @@ async function main(config: Config): Promise<void> {
 
 	// Keyed subspaces (subspacesKeyed.ts): GEODB_SUBSPACES with GEODB_RECORD_KEYS, after their backfill.
 	let subspaces: Awaited<ReturnType<typeof startSubspacesConsumer>> | null = null
-	if (config.subspaces.enabled && !config.recordKeys) log("warn", "GEODB_SUBSPACES is set without GEODB_RECORD_KEYS; subspaces consumer not started")
+	if (config.subspaces.enabled && !config.recordKeys)
+		log("warn", "GEODB_SUBSPACES is set without GEODB_RECORD_KEYS; subspaces consumer not started")
 	if (subspacesKeyedEnabled(config)) {
 		subspaces = await startOptionalConsumer("subspaces", metrics.consumerStartFailed, () =>
 			startSubspacesConsumer({
@@ -387,7 +432,10 @@ async function main(config: Config): Promise<void> {
 	// Keyed space voting settings (spaceVotingSettingsKeyed.ts): GEODB_SPACE_VOTING_SETTINGS with GEODB_RECORD_KEYS, after their backfill.
 	let spaceVotingSettings: Awaited<ReturnType<typeof startSpaceVotingSettingsConsumer>> | null = null
 	if (config.spaceVotingSettings.enabled && !config.recordKeys)
-		log("warn", "GEODB_SPACE_VOTING_SETTINGS is set without GEODB_RECORD_KEYS; space voting settings consumer not started")
+		log(
+			"warn",
+			"GEODB_SPACE_VOTING_SETTINGS is set without GEODB_RECORD_KEYS; space voting settings consumer not started",
+		)
 	if (spaceVotingSettingsKeyedEnabled(config)) {
 		spaceVotingSettings = await startOptionalConsumer("space_voting_settings", metrics.consumerStartFailed, () =>
 			startSpaceVotingSettingsConsumer({
@@ -503,7 +551,8 @@ async function main(config: Config): Promise<void> {
 
 	// Keyed per-edit metadata (editMetaKeyed.ts): GEODB_EDIT_META with GEODB_RECORD_KEYS. Reads the envelope only.
 	let editMeta: Awaited<ReturnType<typeof startEditMetaConsumer>> | null = null
-	if (config.editMeta.enabled && !config.recordKeys) log("warn", "GEODB_EDIT_META is set without GEODB_RECORD_KEYS; edit-meta consumer not started")
+	if (config.editMeta.enabled && !config.recordKeys)
+		log("warn", "GEODB_EDIT_META is set without GEODB_RECORD_KEYS; edit-meta consumer not started")
 	if (editMetaKeyedEnabled(config)) {
 		editMeta = await startOptionalConsumer("edit_meta", metrics.consumerStartFailed, () =>
 			startEditMetaConsumer({
@@ -525,7 +574,8 @@ async function main(config: Config): Promise<void> {
 
 	// Keyed ranking blocks, rankings and items (ranksKeyed.ts): GEODB_RANKS with GEODB_RECORD_KEYS, after their backfill.
 	let ranks: Awaited<ReturnType<typeof startRanksConsumer>> | null = null
-	if (config.ranks.enabled && !config.recordKeys) log("warn", "GEODB_RANKS is set without GEODB_RECORD_KEYS; ranks consumer not started")
+	if (config.ranks.enabled && !config.recordKeys)
+		log("warn", "GEODB_RANKS is set without GEODB_RECORD_KEYS; ranks consumer not started")
 	if (ranksKeyedEnabled(config)) {
 		ranks = await startOptionalConsumer("ranks", metrics.consumerStartFailed, () =>
 			startRanksConsumer({
@@ -684,4 +734,3 @@ main(loadConfig()).catch((e) => {
 	log("error", "fatal", errorFields(e))
 	process.exit(1)
 })
-

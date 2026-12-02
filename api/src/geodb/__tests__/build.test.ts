@@ -5,10 +5,28 @@ import {
 	recordGatewayShadow,
 	renderGatewayMetrics,
 } from "../../gateway/metrics"
+import {
+	activateSearchMetrics,
+	recordSearchComparison,
+	recordSearchFailure,
+	recordTop1Name,
+	recordTypeFilter,
+	renderSearchMetrics,
+} from "../../gateway/searchMetrics"
 import {geodbBuild} from "../build"
 import {__resetGeoDbMetricsForTests, activateGeoDbMetrics, recordShadow, renderGeoDbCardMetrics} from "../metrics"
 
 const PIN = "73e7093303"
+const SEARCH_METRIC_FAMILIES = [
+	"gaia_api_gateway_shadow_search_total",
+	"gaia_api_gateway_shadow_search_overlap_total",
+	"gaia_api_gateway_shadow_search_top1_total",
+	"gaia_api_gateway_shadow_search_top1_name_total",
+	"gaia_api_gateway_shadow_search_judged_total",
+	"gaia_api_gateway_shadow_search_results_total",
+	"gaia_api_gateway_shadow_search_type_filter_total",
+	"gaia_api_gateway_shadow_search_failed_total",
+] as const
 
 describe("geodb_build label on the shadow counters", () => {
 	const saved = process.env.GEODB_BUILD
@@ -36,6 +54,47 @@ describe("geodb_build label on the shadow counters", () => {
 		const series = lines.filter((l) => /^gaia_api_gateway_shadow(_mismatch)?_total\{/.test(l))
 		expect(series.length).toBeGreaterThan(0)
 		for (const l of series) expect(l).toContain(`geodb_build="${PIN}"`)
+	})
+
+	it("labels every shadow search series with the same geodb_build as shadow_total, and leaves them unlabelled when unset", () => {
+		process.env.GEODB_BUILD = PIN
+		activateGatewayMetrics("search")
+		recordGatewayShadow("search", "match")
+		activateSearchMetrics("search")
+		recordSearchComparison("search", ["a"], ["a"], {query: "alpha", postgresName: "Alpha", geodbName: "Alpha"})
+		recordTop1Name("search", "Alpha", "Alpha")
+		recordTypeFilter("search", "applied")
+		recordSearchFailure("search", "timeout")
+
+		const gatewayLines = renderGatewayMetrics().split("\n")
+		expect(gatewayLines).toContain(
+			`gaia_api_gateway_shadow_total{field="search",result="match",geodb_build="${PIN}"} 1`,
+		)
+
+		const searchSeries = gatewayLines.filter((l) => /^gaia_api_gateway_shadow_search_[a-z0-9_]+\{/.test(l))
+		const seenFamilies = new Set(searchSeries.map((l) => l.slice(0, l.indexOf("{"))))
+		expect([...seenFamilies].sort()).toEqual([...SEARCH_METRIC_FAMILIES].sort())
+		for (const l of searchSeries) expect(l).toContain(`,geodb_build="${PIN}"}`)
+
+		expect(searchSeries).toContain(
+			`gaia_api_gateway_shadow_search_total{field="search",origin="organic",outcome="compared",geodb_build="${PIN}"} 1`,
+		)
+		expect(searchSeries).toContain(
+			`gaia_api_gateway_shadow_search_failed_total{field="search",origin="organic",reason="timeout",geodb_build="${PIN}"} 1`,
+		)
+
+		delete process.env.GEODB_BUILD
+		const unlabelled = renderSearchMetrics()
+			.split("\n")
+			.filter((l) => /^gaia_api_gateway_shadow_search_[a-z0-9_]+\{/.test(l))
+		expect(unlabelled.length).toBe(searchSeries.length)
+		for (const l of unlabelled) expect(l).not.toContain("geodb_build=")
+		expect(unlabelled).toContain(
+			'gaia_api_gateway_shadow_search_total{field="search",origin="organic",outcome="compared"} 1',
+		)
+		expect(unlabelled).toContain(
+			'gaia_api_gateway_shadow_search_failed_total{field="search",origin="organic",reason="timeout"} 1',
+		)
 	})
 
 	it("labels the card shadow series with the pin, and leaves them unlabelled when unset", () => {
