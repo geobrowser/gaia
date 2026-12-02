@@ -2102,7 +2102,10 @@ export async function checkCard(
 		try {
 			const rows = prefetched
 				? await prefetched
-				: await askGeoDb(deps, conformingId("entity", entityId), plan.spaceId, {names: true})
+				: await askGeoDb(deps, conformingId("entity", entityId), plan.spaceId, {
+						names: true,
+						...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
+					})
 			read = {
 				ok: true,
 				rows,
