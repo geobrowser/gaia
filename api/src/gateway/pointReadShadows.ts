@@ -785,7 +785,12 @@ function readClaimsOnce(deps: EntityShadowDeps, reads: CardReads, entityId: stri
 	const key = `claims\t${entityId}\t${spaceId}`
 	let read = reads.get(key)
 	if (!read) {
-		read = askGeoDbRelationClaims(deps, conformingId("entity", entityId), spaceId)
+		read = askGeoDbRelationClaims(
+			deps,
+			conformingId("entity", entityId),
+			spaceId,
+			deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {},
+		)
 		reads.set(key, read)
 	}
 	return read

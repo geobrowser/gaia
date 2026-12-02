@@ -101,6 +101,7 @@ export async function askGeoDbRelationClaims(
 	deps: Pick<CardDeps, "geoDb" | "geoSpaceOf">,
 	entityId: string,
 	spaceId: string,
+	options: {timeoutMs?: number} = {},
 ) {
 	const read = deps.geoDb.readRelationClaims?.bind(deps.geoDb)
 	if (!read) throw new GeoDbError("bad_request", "the geo-db client cannot read relation claims")
@@ -108,7 +109,7 @@ export async function askGeoDbRelationClaims(
 	if (!geoSpaceId) throw new GeoDbError("unmapped_space", `space ${spaceId} is not loaded in geo-db`)
 	const started = performance.now()
 	try {
-		const rows = await read({geoSpaceId, entityId})
+		const rows = await read({geoSpaceId, entityId, ...(options.timeoutMs ? {timeoutMs: options.timeoutMs} : {})})
 		observeGeoDbRead((performance.now() - started) / 1000, "ok")
 		return rows
 	} catch (error) {
