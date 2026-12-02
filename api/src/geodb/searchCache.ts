@@ -1,19 +1,22 @@
-import type {GeoDbSearchClient} from "./search"
+import type {GeoDbSearchClient, SearchHit} from "./search"
 
 /**
  * A bounded, short-lived, in-process cache of geo-db every-Space lexical hit lists, wrapped around a GeoDbSearchClient.
  *
  * Why: an every-Space lexical read costs about 0.7 s at p50 and 2.4 s at p99 on geo-db, and about 40% of those queries repeat.
- * Both the serve resolver (searchServe.ts) and the shadow (searchShadow.ts) call `search.searchLexical`, so wrapping the
- * client serves both with no change to either, and lets the shadow measure the effect without serving anything.
+ * Both the serve resolver (searchServe.ts) and the shadow (searchShadow.ts) call `search.searchLexical` and (when present)
+ * `search.searchLexicalScored`, so wrapping both methods serves both with no change to either, and lets the shadow measure the
+ * effect without serving anything.
  *
- * Keyed by normalized query text (NFKC, lower case, whitespace collapsed), mode, limit (the over-fetch `first` implies) and the
- * Space set (`*` for every Space). The root field is not in the key: the hit list does not depend on it, and `search` and
- * `searchConnection` then share entries. What the cache holds is geo-db's raw ranked ids, BEFORE the type exclusion and the id
- * map, so those still run on every call. One-Space reads (about 10 ms) are passed through uncached.
+ * Keyed by method kind (`ids` or `scored`), normalized query text (NFKC, lower case, whitespace collapsed), mode, limit (the
+ * over-fetch `first` implies), optional property filter (`prop`), and the Space set (`*` for every Space). The root field is
+ * not in the key: the hit list does not depend on it, and `search` and `searchConnection` then share entries. What the cache
+ * holds is geo-db's raw ranked ids or scored hits, BEFORE the type exclusion and the id map, so those still run on every call.
+ * One-Space reads (about 10 ms) are passed through uncached.
  *
  * Staleness is bounded by the TTL alone (at most 30 s, no invalidation). Concurrent identical misses share one read
- * (single-flight). A failed read is never cached; every waiter on it sees the error. Entries are LRU-bounded.
+ * (single-flight). A failed read is never cached; every waiter on it sees the error. Empty results from `optional` calls
+ * (which return `[]` when concurrency slots are full without reading geo-db) are not cached. Entries are LRU-bounded.
  *
  * Off unless GEODB_SEARCH_CACHE_TTL_MS is a positive number (see readSearchCacheConfig).
  */
@@ -63,55 +66,75 @@ export function __resetSearchCacheMetricsForTests(): void {
 	sizeOf = null
 }
 
+type SearchArgs = Parameters<GeoDbSearchClient["searchLexical"]>[0]
+
 const normalize = (text: string) => text.normalize("NFKC").toLowerCase().trim().replace(/\s+/gu, " ")
+const cacheKey = (kind: "ids" | "scored", args: SearchArgs) =>
+	`${kind}\t${args.mode}\t${args.limit}\t${args.prop ?? ""}\t${normalize(args.text)}`
+const cloneIds = (ids: string[]): string[] => [...ids]
+const cloneHits = (hits: SearchHit[]): SearchHit[] =>
+	hits.map((h) => ({entity: h.entity, score: h.score, texts: [...h.texts]}))
 
 export function cacheSearchClient(client: GeoDbSearchClient, config: SearchCacheConfig): GeoDbSearchClient {
 	const now = config.now ?? Date.now
 	// Map iteration order is insertion order: re-inserting on a hit makes the first key the least recently used.
-	const entries = new Map<string, {ids: string[]; expires: number}>()
-	const inflight = new Map<string, Promise<string[]>>()
+	const entries = new Map<string, {value: unknown; expires: number}>()
+	const inflight = new Map<string, Promise<unknown>>()
 	active = true
 	sizeOf = () => entries.size
-	return {
-		async searchLexical(args) {
-			if (args.everySpace !== true) return client.searchLexical(args)
-			const key = `${args.mode}\t${args.limit}\t${normalize(args.text)}`
-			const held = entries.get(key)
-			if (held) {
-				if (held.expires > now()) {
-					entries.delete(key)
-					entries.set(key, held)
-					bump("hit")
-					return [...held.ids]
-				}
+
+	async function cached<T extends readonly unknown[]>(
+		kind: "ids" | "scored",
+		args: SearchArgs,
+		fetch: (a: SearchArgs) => Promise<T>,
+		clone: (v: T) => T,
+	): Promise<T> {
+		if (args.everySpace !== true) return fetch(args)
+		const key = cacheKey(kind, args)
+		const held = entries.get(key)
+		if (held) {
+			if (held.expires > now()) {
 				entries.delete(key)
-				bump("expired")
+				entries.set(key, held)
+				bump("hit")
+				return clone(held.value as T)
 			}
-			const shared = inflight.get(key)
-			if (shared) {
-				bump("shared")
-				return [...(await shared)]
-			}
-			bump("miss")
-			const read = client.searchLexical(args).then(
-				(ids) => {
-					inflight.delete(key)
-					entries.set(key, {ids: [...ids], expires: now() + config.ttlMs})
+			entries.delete(key)
+			bump("expired")
+		}
+		const shared = inflight.get(key)
+		if (shared) {
+			bump("shared")
+			return clone((await shared) as T)
+		}
+		bump("miss")
+		const read = fetch(args).then(
+			(value) => {
+				inflight.delete(key)
+				// An `optional` call returns [] without querying geo-db when slots are busy; avoid caching that empty list.
+				if (!(args.optional === true && value.length === 0)) {
+					entries.set(key, {value: clone(value), expires: now() + config.ttlMs})
 					while (entries.size > config.maxEntries) {
 						const oldest = entries.keys().next().value
 						if (oldest === undefined) break
 						entries.delete(oldest)
 						bump("evict")
 					}
-					return ids
-				},
-				(error) => {
-					inflight.delete(key)
-					throw error
-				},
-			)
-			inflight.set(key, read)
-			return [...(await read)]
-		},
+				}
+				return value
+			},
+			(error) => {
+				inflight.delete(key)
+				throw error
+			},
+		)
+		inflight.set(key, read)
+		return clone(await read)
+	}
+
+	const scored = client.searchLexicalScored
+	return {
+		searchLexical: (args) => cached("ids", args, (a) => client.searchLexical(a), cloneIds),
+		...(scored ? {searchLexicalScored: (args) => cached("scored", args, (a) => scored(a), cloneHits)} : {}),
 	}
 }
