@@ -32,7 +32,6 @@ GEODB_SEARCH_RELATION_SHADOW_INTERVAL_MS  tuning knob (interval, sample, cap, ti
 GEODB_SEARCH_RELATION_SHADOW_SAMPLE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_FOR_YOU_CONFIG_SHADOW_INTERVAL_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_GOVERNANCE_QUERIES_SHADOW_LIST_MAX  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
-GEODB_GOVERNANCE_QUERIES_SHADOW_MAX_IN_FLIGHT  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_GOVERNANCE_QUERIES_SHADOW_VOTER_MAX  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_GOVERNANCE_SHADOW_LIST_MAX  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_GOVERNANCE_SHADOW_REREAD_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
@@ -55,7 +54,6 @@ GEODB_OUTBOX_MIRROR_BACKLOG_EXPIRE_SECS  tuning knob (interval, sample, cap, tim
 GEODB_OUTBOX_MIRROR_BACKLOG_MAX  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_POOL_SIZE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_PRIVATE_READERS_SHADOW_INTERVAL_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
-GEODB_PROFILE_SHADOW_MAX_IN_FLIGHT  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_PROFILE_SHADOW_MAX_PER_RESPONSE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_RANKED_READS_SERVE_CACHE_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_RANKED_READS_SERVE_MAX_LAG_BLOCKS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value

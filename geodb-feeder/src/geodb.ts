@@ -203,6 +203,13 @@ export class GeoDb {
 		}
 	}
 
+	/** One entity's card rows as geodb-client prints them (tab-separated: property, value, statement id, entity), or null when the read failed. */
+	async readCard(space: string, entity: string): Promise<string | null> {
+		const doc = `.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${entity}" } } } }`
+		const r = await this.run(["query", "--space", space, doc], {timeoutMs: 60_000})
+		return r.rc === 0 ? r.out : null
+	}
+
 	/** One entity's rows, for the read-back probe. */
 	async readEntity(space: string, entity: string): Promise<boolean> {
 		const doc = `.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${entity}" } } } }`

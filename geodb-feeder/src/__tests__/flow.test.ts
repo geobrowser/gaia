@@ -280,6 +280,77 @@ describe("applyIntents", () => {
 		const line = JSON.parse(readFileSync(`${dir}/errors.jsonl`, "utf8").trim())
 		expect(line).toMatchObject({offset: "7", intent: '.{ .create_entity = "e3" }'})
 	})
+
+	const S1 = "e12e9a65e8204bf9bd190c85eef896c5"
+	const E1 = "1abc4751ada44c25a4a8209d5f8c38ba"
+	const P1 = "8f151ba4de204e3c9cb499ddf96f48f1"
+	const T1 = "96f859efa1ca4b229372c86ad58b694b"
+	const posAdd = (target = T1) =>
+		`.{ .add = .{ .id = "${S1}", .entity = "${E1}", .property = "${P1}", .value = .{ .reference = "${target}" }, .position = "a080c" } }`
+	const conflicting = (zon: string) =>
+		zon.includes(`.id = "${S1}"`) ? {rc: 1, out: "", err: "error: ConflictingStatementBody"} : ok
+	const withCard = (fake: ReturnType<typeof fakeDb>, card: string | null) => ({
+		...base(new Store(tmp()), fake),
+		db: {...fake.db, readCard: async () => card},
+	})
+
+	it("skips a positioned add refused as ConflictingStatementBody when geo-db holds the same statement (position differs only)", async () => {
+		// Edit 6641eead (Space 224406e0, 2026-12-02 19:25Z): 32 re-sent relations, all active in geo-db, only position differed.
+		const m = withCard(fakeDb(conflicting), `${P1}\t${T1}\t${S1}\t${E1}\t1\n`)
+		const done: number[] = []
+		const r = await applyIntents(
+			m,
+			{...space, keyed: true},
+			{space: GAIA, partition: 1, offset: "42935"},
+			['.{ .create_entity = "e0" }', posAdd()],
+			2,
+			0,
+			(n) => done.push(n),
+		)
+		expect(r).toEqual({applied: 1, deadLettered: 0})
+		expect(done).toEqual([1, 2])
+		expect(m.metrics.chunks.render()).toContain('result="skipped_known"')
+	})
+
+	it("dead-letters the conflict when geo-db's statement differs in more than position (other target, missing, or unreadable)", async () => {
+		for (const card of [`${P1}\t${"b".repeat(32)}\t${S1}\t${E1}\t1\n`, "", null]) {
+			const dir = tmp()
+			const fake = fakeDb(conflicting)
+			const m = {...withCard(fake, card), store: new Store(dir)}
+			const r = await applyIntents(
+				m,
+				{...space, keyed: true},
+				{space: GAIA, partition: 1, offset: "9"},
+				[posAdd()],
+				1,
+				0,
+				() => {},
+			)
+			expect(r).toEqual({applied: 0, deadLettered: 1})
+			expect(JSON.parse(readFileSync(`${dir}/errors.jsonl`, "utf8").trim())).toMatchObject({
+				offset: "9",
+				intent: posAdd(),
+			})
+			expect(m.metrics.chunks.render()).not.toContain('result="skipped_known"')
+		}
+	})
+
+	it("still dead-letters ConflictingStatementBody on an intent that is not a positioned add", async () => {
+		const dir = tmp()
+		const store = new Store(dir)
+		const add = '.{ .add = .{ .id = "s1", .entity = "e1", .property = "p1", .value = .{ .reference = "t1" } } }'
+		const fake = fakeDb(() => ({rc: 1, out: "", err: "error: ConflictingStatementBody"}))
+		const r = await applyIntents(
+			base(store, fake),
+			{...space, keyed: true},
+			{space: GAIA, partition: 1, offset: "9"},
+			[add],
+			1,
+			0,
+			() => {},
+		)
+		expect(r).toEqual({applied: 0, deadLettered: 1})
+	})
 })
 
 describe("ensureSpace", () => {

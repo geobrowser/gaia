@@ -6,7 +6,7 @@ import type {SpaceRecord, Store} from "./state.js"
 import {zonDoc} from "./translate.js"
 
 export type ApplyDeps = {
-	db: Pick<GeoDb, "apply" | "waitReady">
+	db: Pick<GeoDb, "apply" | "waitReady"> & Partial<Pick<GeoDb, "readCard">>
 	store: Store
 	metrics: Metrics
 	/** Keeps the Kafka session alive while geo-db is slow or down. */
@@ -125,10 +125,29 @@ export async function applyIntents(
 			await range(mid, hi)
 			return
 		}
+		// A re-sent relation arrives with a regenerated position, so geo-db refuses the changed body of a statement it
+		// already holds (edit 6641eead, 2026-12-02: 32 lines, every statement active). That is a duplicate, not a loss,
+		// but only when the statement geo-db holds matches the refused add in everything except position. Read it back:
+		// same statement id, entity, property and target, active (a card lists only active statements). Anything else,
+		// or a read that fails, stays a dead letter.
+		const conflict = !outcome.pool && isPositionedAddConflict(slice[0] as string, outcome.error)
+		if (conflict && (await holdsSameStatement(deps, space.geo, slice[0] as string))) {
+			deps.metrics.chunks.inc({result: "skipped_known"})
+			log(
+				"info",
+				"positioned add refused as a conflicting body, but geo-db holds the same statement; position differs only, skipped",
+				{...meta, intent: slice[0]},
+			)
+			progress(hi)
+			return
+		}
 		deps.store.deadLetter({...meta, intent: slice[0], err: outcome.error})
 		deps.metrics.deadLetters.inc({kind: outcome.pool ? "host_pool" : "intent"})
 		deps.metrics.chunks.inc({result: "dead_letter"})
-		log("error", "intent refused by geo-db, skipped", {...meta, error: outcome.error.slice(0, 300)})
+		log(conflict ? "warn" : "error", "intent refused by geo-db, skipped", {
+			...meta,
+			error: outcome.error.slice(0, 300),
+		})
 		deadLettered += 1
 		onDeadLetter?.()
 		progress(hi)
@@ -136,6 +155,37 @@ export async function applyIntents(
 
 	for (let lo = from; lo < intents.length; lo += chunk) await range(lo, Math.min(lo + chunk, intents.length))
 	return {applied, deadLettered}
+}
+
+/** A lone `.add` carrying a `.position` that geo-db refused with ConflictingStatementBody. */
+function isPositionedAddConflict(intent: string, error: string): boolean {
+	return (
+		error.includes("ConflictingStatementBody") &&
+		intent.startsWith(".{ .add = ") &&
+		intent.includes(", .position = ")
+	)
+}
+
+/** True when geo-db's card for the add's entity has the add's statement id, property and target (so only position can differ). */
+async function holdsSameStatement(deps: ApplyDeps, space: string, intent: string): Promise<boolean> {
+	if (!deps.db.readCard) return false
+	const m =
+		/\.id = "([0-9a-f]{32})", \.entity = "([0-9a-f]{32})", \.property = "([0-9a-f]{32})", \.value = \.\{ \.reference = "([0-9a-f]{32})" \}/.exec(
+			intent,
+		)
+	if (!m) return false
+	const [, sid, entity, prop, target] = m as unknown as [string, string, string, string, string]
+	let out: string | null
+	try {
+		out = await deps.db.readCard(space, entity)
+	} catch {
+		return false
+	}
+	if (out === null) return false
+	return out.split("\n").some((line) => {
+		const c = line.split("\t")
+		return c[3] === entity && c[0] === prop && (c[2] ?? "").endsWith(sid) && (c[1] ?? "").includes(target)
+	})
 }
 
 async function tryApply(

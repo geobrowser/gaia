@@ -34,7 +34,7 @@ import {type ChildProcess, spawn as nodeSpawn} from "node:child_process"
 import {readFile, stat} from "node:fs/promises"
 import type {Readable, Writable} from "node:stream"
 import {type BackoffOptions, createReconnectBackoff} from "./backoff"
-import {currentReadCaller, type ReadCaller} from "./caller"
+import {currentReadCaller, type ReadCaller, readClassOf} from "./caller"
 import {
 	backlinkRowsFromGeoDbOutput,
 	CREATED_AT_PROPERTY,
@@ -60,6 +60,7 @@ import {
 import type {GeoDbCardConfig} from "./config"
 import {BACKING_OFF_MESSAGE, noteReadFailure} from "./failReason"
 import {
+	observeQueueWait,
 	observeReadStage,
 	type ReadShape,
 	recordReadByCaller,
@@ -749,6 +750,8 @@ const MAX_RETRIES_PER_WINDOW = 8
 const RETRY_WINDOW_MS = 10_000
 /** Idle time after which a worker is sent a keep-warm read (the server's idle bound is a minute). */
 const KEEP_WARM_MS = 25_000
+/** One queue hand-out in this many goes to a waiting shadow read even while served reads wait. */
+const SHADOW_EVERY = 8
 /** geo-db's default `grant_ttl_s`, in ms: a worker's token expires this long after its handshake. */
 const GRANT_TTL_MS = 300_000
 /** How long before its token expires an idle worker is replaced. */
@@ -839,6 +842,10 @@ type Request = {
 	timeoutMs?: number
 	/** The part of the api that submitted it, captured at submit (the async context is gone when the reply lands). */
 	caller?: ReadCaller
+	/** Shadow reads wait in their own queue, behind every served read. */
+	shadow?: boolean
+	/** Whether its queue wait is already observed (a retry is assigned twice). */
+	waitObserved?: boolean
 }
 
 type Slot = {
@@ -914,8 +921,26 @@ export function createPipeGeoDbClient(
 		readyAt: 0,
 		lastSpace: null,
 	}))
+	// Served reads (a response waits on them) are always handed to a worker before shadow reads, except that one
+	// in every `SHADOW_EVERY` hand-outs goes to a waiting shadow read, so shadows still progress under steady served load.
 	const queue: Request[] = []
+	const shadowQueue: Request[] = []
+	let servedStreak = 0
 	const maxQueue = slots.length * 64
+	const queued = () => queue.length + shadowQueue.length
+
+	function nextQueued(): Request | undefined {
+		if (shadowQueue.length === 0) servedStreak = 0
+		if (shadowQueue.length > 0 && (queue.length === 0 || servedStreak >= SHADOW_EVERY - 1)) {
+			servedStreak = 0
+			return shadowQueue.shift()
+		}
+		if (queue.length > 0) {
+			servedStreak++
+			return queue.shift()
+		}
+		return undefined
+	}
 	let backoffTimer: ReturnType<typeof setTimeout> | null = null
 	let retryTimes: number[] = []
 	/** The Space of the pool's last read, which a worker that has read nothing yet warms with. */
@@ -978,7 +1003,7 @@ export function createPipeGeoDbClient(
 				} else if (retryBudget()) {
 					request.retried = true
 					request.slot = null
-					queue.unshift(request)
+					;(request.shadow ? shadowQueue : queue).unshift(request)
 				} else settle(request, failure)
 			} else settle(request, failure)
 		}
@@ -1171,20 +1196,24 @@ export function createPipeGeoDbClient(
 
 	/** Hand queued requests to idle slots, deferring new worker starts while backoff is active. */
 	function pump() {
-		while (queue.length > 0) {
+		while (queued() > 0) {
 			const slot = idleSlot()
 			if (!slot) return
 			if (!slot.child && backoff.remainingMs(now()) > 0) {
 				schedulePump()
 				return
 			}
-			const request = queue.shift() as Request
+			const request = nextQueued() as Request
 			assign(slot, request)
 		}
 	}
 
 	function assign(slot: Slot, request: Request) {
 		slot.request = request
+		if (!request.keepWarm && !request.waitObserved) {
+			request.waitObserved = true
+			observeQueueWait(request.shadow ? "shadow" : "served", (performance.now() - request.submittedAt) / 1000)
+		}
 		// An every-Space line (`*`) names no Space the keep-warm read could repeat.
 		if (!request.keepWarm && !request.line.startsWith("*\t")) {
 			slot.lastSpace = request.line.slice(0, request.line.indexOf("\t")).split(",")[0] ?? null
@@ -1196,8 +1225,10 @@ export function createPipeGeoDbClient(
 	}
 
 	function onTimeout(request: Request) {
-		const queued = queue.indexOf(request)
-		if (queued >= 0) queue.splice(queued, 1)
+		for (const q of [queue, shadowQueue]) {
+			const at = q.indexOf(request)
+			if (at >= 0) q.splice(at, 1)
+		}
 		const slot = request.slot
 		const failure = new GeoDbError("timeout", `geo-db read exceeded ${request.timeoutMs ?? config.timeoutMs} ms`)
 		if (slot && slot.request === request) reset(slot, failure, false, "timeout")
@@ -1238,6 +1269,7 @@ export function createPipeGeoDbClient(
 			return Promise.reject(new GeoDbError("client_failed", BACKING_OFF_MESSAGE)).catch(noted)
 		}
 		return new Promise<GeoCardRow[]>((resolve, reject) => {
+			const caller = currentReadCaller()
 			const request: Request = {
 				line,
 				entityId,
@@ -1269,14 +1301,16 @@ export function createPipeGeoDbClient(
 				submittedAt: performance.now(),
 				sentAt: null,
 				firstByteAt: null,
-				caller: currentReadCaller(),
+				caller,
+				shadow: readClassOf(caller) === "shadow",
 			}
+			const waiting = request.shadow ? shadowQueue : queue
 			const idle = idleSlot()
 			if (idle) assign(idle, request)
-			else if (queue.length >= maxQueue) {
+			else if (waiting.length >= maxQueue) {
 				clearTimeout(request.timer)
-				reject(new GeoDbError("overloaded", `${queue.length} geo-db reads already waiting`))
-			} else queue.push(request)
+				reject(new GeoDbError("overloaded", `${waiting.length} geo-db reads already waiting`))
+			} else waiting.push(request)
 		}).catch(noted)
 	}
 
@@ -1939,7 +1973,7 @@ export function createPipeGeoDbClient(
 			return {
 				slots: slots.length,
 				busy: slots.filter((slot) => slot.request !== null).length,
-				queued: queue.length,
+				queued: queued(),
 			}
 		},
 		close() {
@@ -1949,7 +1983,8 @@ export function createPipeGeoDbClient(
 				backoffTimer = null
 			}
 			for (const slot of slots) reset(slot, new GeoDbError("client_failed", "client closed"))
-			for (const request of queue.splice(0)) settle(request, new GeoDbError("client_failed", "client closed"))
+			for (const request of [...queue.splice(0), ...shadowQueue.splice(0)])
+				settle(request, new GeoDbError("client_failed", "client closed"))
 		},
 	}
 }

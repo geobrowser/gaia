@@ -239,7 +239,7 @@ describe("governance queries shadow", () => {
 		expect(metric('gaia_api_governance_queries_shadow_total{query="list",result="mismatch"}')).toBe(1)
 	})
 
-	it("drops a comparison past maxInFlight as busy", async () => {
+	it("drops a comparison past maxInFlight as cap", async () => {
 		const p = proposal()
 		const w = world(p)
 		const slow: GeoDbCardClient = {
@@ -250,10 +250,11 @@ describe("governance queries shadow", () => {
 		s.detail(p)
 		s.detail(p)
 		await settle()
-		expect(metric('gaia_api_governance_queries_shadow_unsupported_total{query="detail",reason="busy"}')).toBe(1)
+		expect(metric('gaia_api_governance_queries_shadow_unsupported_total{query="detail",reason="cap"}')).toBe(1)
+		expect(metric('gaia_api_governance_queries_shadow_unsupported_total{query="detail",reason="shed"}')).toBe(0)
 	})
 
-	it("sends no read while the geo-db pool is saturated, counted busy", async () => {
+	it("sends no read while the geo-db pool is saturated, counted shed", async () => {
 		const p = proposal()
 		const w = world(p)
 		const reads: string[] = []
@@ -270,8 +271,39 @@ describe("governance queries shadow", () => {
 		s.list([p as unknown as ProposalListItem], {})
 		await settle()
 		expect(reads).toHaveLength(0)
-		expect(metric('gaia_api_governance_queries_shadow_unsupported_total{query="detail",reason="busy"}')).toBe(1)
-		expect(metric('gaia_api_governance_queries_shadow_unsupported_total{query="list",reason="busy"}')).toBe(1)
+		expect(metric('gaia_api_governance_queries_shadow_unsupported_total{query="detail",reason="shed"}')).toBe(1)
+		expect(metric('gaia_api_governance_queries_shadow_unsupported_total{query="list",reason="shed"}')).toBe(1)
+	})
+
+	it("rate-limits the list comparisons per pod, counted cap; detail is not limited", async () => {
+		let t = 1_000
+		const ps = Array.from({length: 10}, (_, i) => proposal({id: String(i + 1).padStart(32, "0")}))
+		const w = world(ps[0] as Parameters<typeof world>[0])
+		const s = createGovernanceQueriesShadow({
+			config: {...cfg, listMax: 100, maxInFlight: 64, listPerSecond: 3},
+			geoDb: client(w.cards, w.links),
+			systemSpaceOf: spaces,
+			log,
+			now: () => t,
+		})
+		s.list(ps as unknown as ProposalListItem[], {})
+		await settle()
+		const capped = 'gaia_api_governance_queries_shadow_unsupported_total{query="list",reason="cap"}'
+		expect(metric(capped)).toBe(7)
+		s.detail(ps[0] as Parameters<typeof s.detail>[0])
+		await settle()
+		expect(metric('gaia_api_governance_queries_shadow_unsupported_total{query="detail",reason="cap"}')).toBe(0)
+		// a second later the bucket has refilled: 3 more are admitted, none capped.
+		t += 1_000
+		s.list(ps.slice(0, 3) as unknown as ProposalListItem[], {})
+		await settle()
+		expect(metric(capped)).toBe(7)
+	})
+
+	it("reads GEODB_GOVERNANCE_QUERIES_SHADOW_LIST_PER_S, default 4, 0 = off", () => {
+		expect(readQueriesShadowConfig({}).listPerSecond).toBe(4)
+		expect(readQueriesShadowConfig({GEODB_GOVERNANCE_QUERIES_SHADOW_LIST_PER_S: "10"}).listPerSecond).toBe(10)
+		expect(readQueriesShadowConfig({GEODB_GOVERNANCE_QUERIES_SHADOW_LIST_PER_S: "0"}).listPerSecond).toBe(0)
 	})
 
 	describe("active checks", () => {
