@@ -78,6 +78,7 @@ import {
 	GEODB_OVERFETCH,
 	recordSearchComparison,
 	recordSearchFailure,
+	recordTop1Name,
 	recordTypeFilter,
 	sampleDegraded,
 } from "./searchMetrics"
@@ -280,6 +281,27 @@ export async function withoutExcludedTypes(
 			: typeFilter.typeIds.some((t) => types.has(t))
 	}
 	return hits.filter((id) => !excluded.has(id) && matches(id)).slice(0, limit)
+}
+
+/** The first Name of each id (geo-db ids), read in one card read; an id with no Name is absent. */
+async function readTopNames(
+	readCards: NonNullable<GeoDbCardClient["readCards"]>,
+	geoSpaceIds: string[],
+	entityIds: string[],
+	everySpaceTimeoutMs?: number,
+): Promise<Map<string, string>> {
+	const scope = scopeOfSpaces(geoSpaceIds)
+	const rows = await readCards({
+		geoSpaceIds: scope,
+		entityIds,
+		property: NAME_PROPERTY,
+		...(scope === "every" && everySpaceTimeoutMs ? {timeoutMs: everySpaceTimeoutMs} : {}),
+	})
+	const names = new Map<string, string>()
+	for (const row of rows)
+		if (row.prop === NAME_PROPERTY && row.entity !== undefined && !names.has(row.entity))
+			names.set(row.entity, row.raw)
+	return names
 }
 
 export type SearchPlan = {
@@ -741,6 +763,25 @@ function createSearchShadow(
 				})
 			compareMs += performance.now() - compareStart
 			compared = true
+			let top1NameSame: boolean | undefined
+			if (verdict.outcome === "compared") {
+				let names = new Map<string, string>()
+				if (readCards)
+					try {
+						names = await timedRead(() =>
+							readTopNames(
+								readCards,
+								searched,
+								[...new Set([postgres[0] as string, geodb[0] as string])],
+								deps.everySpaceTimeoutMs,
+							),
+						)
+					} catch (error) {
+						deps.log.warn(`${label} top1 name read failed`, {error: String(error)})
+					}
+				const byName = recordTop1Name(field, names.get(postgres[0] as string), names.get(geodb[0] as string))
+				if (byName !== "unresolved") top1NameSame = byName === "same"
+			}
 			deps.log.info(`${label} compared`, {
 				operationName: classification.operationName,
 				spaceId: plan.spaceId,
@@ -751,6 +792,8 @@ function createSearchShadow(
 				outcome: verdict.outcome,
 				top10Overlap: verdict.top10Overlap,
 				recallInGeoDb: verdict.recallInGeoDb,
+				top1Same: verdict.top1Same,
+				top1NameSame,
 				postgres: postgres.length,
 				geodb: geodb.length,
 				samplePostgres: postgres.slice(0, SAMPLE),

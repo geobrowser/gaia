@@ -13,6 +13,14 @@ export const RESULT_COUNT_BUCKETS = ["0", "1-4", "5-9", "10-19", "20+"] as const
 export const SEARCH_OUTCOMES = ["compared", "both_empty", "postgres_empty", "geodb_empty"] as const
 export const TOP1_RESULTS = ["same", "different"] as const
 /**
+ * Second top1 measure, beside the id bar: the first results carry the same normalized name. `unresolved` is a name
+ * that could not be read for either side (no card reader, a failed read, an entity with no Name).
+ */
+export const TOP1_NAME_RESULTS = ["same", "different", "unresolved"] as const
+export type Top1NameResult = (typeof TOP1_NAME_RESULTS)[number]
+/** Case-folded, whitespace collapsed to single spaces, trimmed. */
+export const normalizeName = (name: string): string => name.toLowerCase().replace(/\s+/gu, " ").trim()
+/**
  * The judged verdict of a compared search. Top1 and overlap buckets alone call a ranking difference a miss, and
  * geo-db's lexical search differs from gaia's on six counted points (geo-db ISS-565-842), most of them ranking:
  * a recorded difference must not read as degraded.
@@ -174,6 +182,15 @@ export function recordSearchComparison(
 	return verdict
 }
 
+/** Records the name-level top1 verdict of a compared search; a missing name on either side is `unresolved`. */
+export function recordTop1Name(field: string, postgresName?: string, geodbName?: string): Top1NameResult {
+	const a = postgresName === undefined ? "" : normalizeName(postgresName)
+	const b = geodbName === undefined ? "" : normalizeName(geodbName)
+	const result: Top1NameResult = a === "" || b === "" ? "unresolved" : a === b ? "same" : "different"
+	bump(`top1name\t${field}\t${result}`)
+	return result
+}
+
 export function renderSearchMetrics(): string {
 	if (fields.size === 0) return ""
 	const get = (key: string) => counts.get(key) ?? 0
@@ -204,6 +221,15 @@ export function renderSearchMetrics(): string {
 		for (const r of TOP1_RESULTS)
 			lines.push(
 				`gaia_api_gateway_shadow_search_top1_total{field="${f}",result="${r}"} ${get(`top1\t${f}\t${r}`)}`,
+			)
+	lines.push(
+		"# HELP gaia_api_gateway_shadow_search_top1_name_total Compared searches whose first results carry the same normalized name (case-folded, whitespace collapsed) on both sides, beside top1_total's same-id bar; unresolved when a name could not be read.",
+		"# TYPE gaia_api_gateway_shadow_search_top1_name_total counter",
+	)
+	for (const f of fields)
+		for (const r of TOP1_NAME_RESULTS)
+			lines.push(
+				`gaia_api_gateway_shadow_search_top1_name_total{field="${f}",result="${r}"} ${get(`top1name\t${f}\t${r}`)}`,
 			)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_judged_total Compared searches judged ok, ok_exact or degraded, with the class of a degraded or ok_exact one: ok when PostGraphile's first result is in geo-db's top twenty or at least 3 of its top ten are; ok_exact when PostGraphile's first result is not named like the query but geo-db's is; degraded otherwise (a known ranking difference, geo-db ISS-565-842, is ok). Empty sides are not judged.",
