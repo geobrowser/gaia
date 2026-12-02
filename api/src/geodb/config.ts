@@ -196,6 +196,14 @@ export type GeoDbCardConfig = {
 	 * read finds the token dead. Absent means the default.
 	 */
 	grantTtlS?: number
+	/**
+	 * Prefix each `geodb-client pipe` read line with `timed\t` so the child stamps its wire round trip
+	 * (`+<n> rt_us=<micros>`) on the reply header, recorded as the `wire` stage of
+	 * `gaia_api_geodb_read_stage_seconds`. Needs a `geodb-client` built from geo-db `cb4121b5d0` or later;
+	 * an older client refuses `timed\t` as `MalformedLine` and kills the worker. Off by default.
+	 * GEODB_PIPE_TIMED=1 (or `on` / `true`).
+	 */
+	pipeTimed?: boolean
 }
 
 const DEFAULT_TIMEOUT_MS = 500
@@ -212,6 +220,7 @@ export function readGeoDbCardConfig(env: Record<string, string | undefined>): Ge
 	const timeout = Number(env.GEODB_TIMEOUT_MS)
 	const pool = Math.floor(Number(env.GEODB_POOL_SIZE))
 	const grantTtl = Number(env.GEODB_GRANT_TTL_S)
+	const pipeTimed = env.GEODB_PIPE_TIMED?.trim().toLowerCase()
 	return {
 		mode: parseMode(env.GEODB_ENTITY_CARDS),
 		clientBin: env.GEODB_CLIENT_BIN ?? "geodb-client",
@@ -255,5 +264,6 @@ export function readGeoDbCardConfig(env: Record<string, string | undefined>): Ge
 		holdersLookup: env.GEODB_HOLDERS_LOOKUP?.trim().toLowerCase() === "on",
 		poolSize: Number.isFinite(pool) && pool > 0 ? Math.min(pool, MAX_POOL_SIZE) : DEFAULT_POOL_SIZE,
 		grantTtlS: Number.isFinite(grantTtl) && grantTtl > 0 ? grantTtl : DEFAULT_GRANT_TTL_S,
+		pipeTimed: pipeTimed === "1" || pipeTimed === "on" || pipeTimed === "true",
 	}
 }

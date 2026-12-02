@@ -30,7 +30,13 @@ const OTHER_SPACE = "33333333333343338333333333333333"
 /** A fake `geodb-client pipe`: a node script speaking the frame protocol, run through the client's spawn seam. */
 function fakePipe(
 	body: string,
-	options: {timeoutMs?: number; poolSize?: number; keepWarmMs?: number; grantTtlMs?: number} = {},
+	options: {
+		timeoutMs?: number
+		poolSize?: number
+		keepWarmMs?: number
+		grantTtlMs?: number
+		pipeTimed?: boolean
+	} = {},
 ) {
 	const dir = mkdtempSync(join(tmpdir(), "geodb-pipe-"))
 	const script = join(dir, "fake.mjs")
@@ -61,6 +67,7 @@ ${body}
 		spaceMapPath: "",
 		timeoutMs: options.timeoutMs ?? 2000,
 		poolSize: options.poolSize ?? 2,
+		...(options.pipeTimed !== undefined ? {pipeTimed: options.pipeTimed} : {}),
 	}
 	let starts = 0
 	const client = createPipeGeoDbClient(config, {
@@ -326,6 +333,94 @@ lines(() => setTimeout(() => { process.stdout.write("+2\\n"); setTimeout(() => p
 		expect(first).toBeGreaterThanOrEqual(0.035)
 		expect(first).toBeLessThan(0.08)
 		expect(answer).toBeGreaterThanOrEqual(0.095)
+		client.close()
+	})
+
+	it("with pipeTimed off (default), sends untimed lines, parses plain +<n>, and leaves the wire stage at 0", async () => {
+		const row = [PROP, "Untimed", "stmt", ENTITY, "1"].join("\t") + "\n"
+		const {client} = fakePipe(
+			`
+process.stdout.write("ready\\n")
+lines((line) => {
+	if (line.startsWith("timed\\t")) frame("-", "unexpected timed prefix: " + line)
+	else frame("+", ${JSON.stringify(row)})
+})
+`,
+			{poolSize: 1, keepWarmMs: 60_000},
+		)
+		activateGeoDbMetrics()
+		const wireCount = () =>
+			Number(
+				/gaia_api_geodb_read_stage_seconds_count\{stage="wire",shape="one"\} (\d+)/.exec(
+					renderGeoDbCardMetrics(),
+				)?.[1],
+			)
+		const before = wireCount()
+		expect(Number.isNaN(before)).toBe(false)
+		expect(await client.readCard({geoSpaceId: SPACE, entityId: ENTITY})).toEqual([{prop: PROP, raw: "Untimed"}])
+		expect(wireCount()).toBe(before)
+		client.close()
+	})
+
+	it("with pipeTimed on, sends timed\\t, parses +<n> rt_us=<n>, and records the wire stage in seconds", async () => {
+		const row = [PROP, "Timed", "stmt", ENTITY, "1"].join("\t") + "\n"
+		const {client} = fakePipe(
+			`
+process.stdout.write("ready\\n")
+lines((line) => {
+	if (!line.startsWith("timed\\t${SPACE}\\t")) {
+		frame("-", "missing timed prefix: " + line)
+		return
+	}
+	const body = ${JSON.stringify(row)}
+	process.stdout.write("+" + Buffer.byteLength(body) + " rt_us=1234\\n" + body)
+})
+`,
+			{poolSize: 1, keepWarmMs: 60_000, pipeTimed: true},
+		)
+		activateGeoDbMetrics()
+		const read = (name: "count" | "sum") =>
+			Number(
+				new RegExp(`gaia_api_geodb_read_stage_seconds_${name}\\{stage="wire",shape="one"\\} ([0-9.e-]+)`).exec(
+					renderGeoDbCardMetrics(),
+				)?.[1],
+			)
+		const countBefore = read("count")
+		const sumBefore = read("sum")
+		expect(await client.readCard({geoSpaceId: SPACE, entityId: ENTITY})).toEqual([{prop: PROP, raw: "Timed"}])
+		expect(read("count") - countBefore).toBe(1)
+		expect(read("sum") - sumBefore).toBeCloseTo(0.001234, 9)
+		client.close()
+	})
+
+	it("parses both untimed +<n> and timed +<n> rt_us=<n> frames regardless of pipeTimed", async () => {
+		const row = [PROP, "Compat", "stmt", ENTITY, "1"].join("\t") + "\n"
+		const {client} = fakePipe(
+			`
+let n = 0
+process.stdout.write("ready\\n")
+lines(() => {
+	n++
+	const body = ${JSON.stringify(row)}
+	if (n === 1) process.stdout.write("+" + Buffer.byteLength(body) + " rt_us=2500\\n" + body)
+	else process.stdout.write("+" + Buffer.byteLength(body) + "\\n" + body)
+})
+`,
+			{poolSize: 1, keepWarmMs: 60_000, pipeTimed: false},
+		)
+		activateGeoDbMetrics()
+		const read = (name: "count" | "sum") =>
+			Number(
+				new RegExp(`gaia_api_geodb_read_stage_seconds_${name}\\{stage="wire",shape="one"\\} ([0-9.e-]+)`).exec(
+					renderGeoDbCardMetrics(),
+				)?.[1],
+			)
+		const countBefore = read("count")
+		const sumBefore = read("sum")
+		expect(await client.readCard({geoSpaceId: SPACE, entityId: ENTITY})).toEqual([{prop: PROP, raw: "Compat"}])
+		expect(await client.readCard({geoSpaceId: SPACE, entityId: ENTITY})).toEqual([{prop: PROP, raw: "Compat"}])
+		expect(read("count") - countBefore).toBe(1)
+		expect(read("sum") - sumBefore).toBeCloseTo(0.0025, 9)
 		client.close()
 	})
 
