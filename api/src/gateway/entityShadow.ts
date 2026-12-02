@@ -262,8 +262,70 @@ export type EntityCardPlan = {
 	relations: ListPlan
 	/** Light selections only: the `backlinks` / `backlinksList` fields whose rows geo-db settles (`backlink_rows` otherwise). */
 	backlinkRows?: BacklinkRowsPlan[]
+	/** Light selections only: `relations { totalCount }` fields compared against the entity's card rows. */
+	relationCounts?: RelationCountPlan[]
 	/** Light selections only: `backlinks(filter) { totalCount }` with an exact non-derived `typeId` filter (`backlink_count` otherwise). */
 	backlinkCounts?: BacklinkCountPlan[]
+}
+
+export type RelationCountPlan = {
+	/** Response key of the `relations` connection field on the entity. */
+	key: string
+	/** Response key of `totalCount` inside that connection. */
+	countKey: string
+	/** Filter's `spaceId` (`is` / `equalTo` / `in`), normalized gaia ids; null when unfiltered by Space. */
+	spaceIds: string[] | null
+	/** Filter's `typeId` (`is` / `equalTo` / `in`), normalized gaia ids; null when unfiltered by Type. */
+	typeIds: string[] | null
+	/** Filter's `toEntityId` (`is` / `equalTo` / `in`), normalized gaia ids; null when unfiltered by target. */
+	toEntityIds: string[] | null
+	/** True when the filter has no other clauses and no derived relation Types. */
+	exact: boolean
+}
+
+function relationCountUuidFilter(clause: unknown): string[] | null {
+	const rec = asRecord(clause)
+	if (!rec) return null
+	const keys = Object.keys(rec)
+	if (keys.length !== 1) return null
+	const [op] = keys
+	if (op === "is" || op === "equalTo") {
+		return typeof rec[op] === "string" && isValidUuid(rec[op]) ? [normalizeUuid(rec[op])] : null
+	}
+	if (op === "in" && Array.isArray(rec.in) && rec.in.length > 0) {
+		if (!rec.in.every((id) => typeof id === "string" && isValidUuid(id))) return null
+		return [...new Set((rec.in as string[]).map((id) => normalizeUuid(id)))]
+	}
+	return null
+}
+
+/** Extracts exact `spaceId`/`typeId`/`toEntityId` bounds from a `relations(filter: ...)` connection for card-based counting. */
+export function planRelationCountFilter(
+	filter: unknown,
+): Pick<RelationCountPlan, "spaceIds" | "typeIds" | "toEntityIds" | "exact"> {
+	if (filter === undefined || filter === null) return {spaceIds: null, typeIds: null, toEntityIds: null, exact: true}
+	const rec = asRecord(filter)
+	if (!rec) return {spaceIds: null, typeIds: null, toEntityIds: null, exact: false}
+	let spaceIds: string[] | null = null
+	let typeIds: string[] | null = null
+	let toEntityIds: string[] | null = null
+	for (const [key, value] of Object.entries(rec)) {
+		if (value === undefined || value === null) continue
+		if (key === "spaceId") {
+			spaceIds = relationCountUuidFilter(value)
+			if (!spaceIds) return {spaceIds: null, typeIds: null, toEntityIds: null, exact: false}
+		} else if (key === "typeId") {
+			typeIds = relationCountUuidFilter(value)
+			if (!typeIds || typeIds.some((id) => DERIVED_PROPERTIES.has(conformingId("entity", id))))
+				return {spaceIds: null, typeIds: null, toEntityIds: null, exact: false}
+		} else if (key === "toEntityId") {
+			toEntityIds = relationCountUuidFilter(value)
+			if (!toEntityIds) return {spaceIds: null, typeIds: null, toEntityIds: null, exact: false}
+		} else {
+			return {spaceIds: null, typeIds: null, toEntityIds: null, exact: false}
+		}
+	}
+	return {spaceIds, typeIds, toEntityIds, exact: true}
 }
 
 export type EntityPlan = EntityCardPlan & {
@@ -794,6 +856,7 @@ export function planEntitySelection(
 	let allRelations: EntityPlan["allRelations"] = null
 	let backlinkRows = false
 	const backlinkPlans: BacklinkRowsPlan[] = []
+	const relationCountPlans: RelationCountPlan[] = []
 	const backlinkCounts: BacklinkCountPlan[] = []
 	const seen = new Set<string>()
 	const valueSpec = {
@@ -839,7 +902,7 @@ export function planEntitySelection(
 			// entity card, so the field is counted uncompared and the rest of the entity is still judged.
 			uncompared.add("topic_spaces")
 		} else if (isCountOnly(field, fragments, directiveVars)) {
-			// `relations { totalCount }`: a count of rows geo-db cannot be asked for without the list.
+			// `relations { totalCount }`: compared against the entity's card rows in light mode when the filter is exact.
 			// `backlinks(filter) { totalCount }`: checkable in light mode when the filter is exact and names at least one
 			// non-derived `typeId`; unfiltered `backlinks { totalCount }` counts derived relations and unloaded Spaces
 			// geo-db never holds, so it stays `backlink_count`.
@@ -862,6 +925,18 @@ export function planEntitySelection(
 				}
 			} else {
 				uncompared.add(fieldName === "backlinks" ? "backlink_count" : "relation_count")
+				if (light && fieldName === "relations" && field.selectionSet) {
+					const countField = fieldsOf(field.selectionSet, fragments, 0, [], directiveVars).find(
+						(f) => f.name.value === "totalCount" && isPlainField(f),
+					)
+					if (countField) {
+						relationCountPlans.push({
+							key,
+							countKey: responseKeyOf(countField),
+							...planRelationCountFilter(argsOf(field, resolved).filter),
+						})
+					}
+				}
 			}
 		} else if (
 			fieldName === "types" &&
@@ -934,6 +1009,7 @@ export function planEntitySelection(
 			values: NO_LIST,
 			relations: NO_LIST,
 			backlinkRows: backlinkPlans,
+			relationCounts: relationCountPlans,
 			...(backlinkCounts.length > 0 ? {backlinkCounts} : {}),
 		}
 	}

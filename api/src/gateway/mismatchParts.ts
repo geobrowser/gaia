@@ -49,6 +49,7 @@ export function mismatchPartsOf(detail: Record<string, unknown> | undefined): Mi
 			if (isRecord(d.propertyInfoMismatches) && Object.keys(d.propertyInfoMismatches).length > 0)
 				out.add("property_info")
 			if (d.relationsMembership !== undefined) out.add("relations_membership")
+			if (some(d.relationCountMismatches)) out.add("relation_count")
 			if (some(d.relationFacets) || d.facets !== undefined) out.add("relation_facets")
 			if (d.edge !== undefined) out.add("relation_edge")
 			if (d.relationFromEntity !== undefined) out.add("relation_from_entity")

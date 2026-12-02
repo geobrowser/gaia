@@ -37,6 +37,21 @@ export type EntitiesServeDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	typeScan: boolean
 	/** A page may name several Spaces (GEODB_MULTI_SPACE_READS=on). */
 	multiSpace: boolean
+	/** Serve id/typeIds filters and ID_ASC/ID_DESC orderBy on type-scan pages (GEODB_ENTITIES_FILTER_SERVE=on). */
+	entitiesFilter?: boolean
+}
+
+export type EntitiesIdBounds = {
+	gt?: string
+	gte?: string
+	lt?: string
+	lte?: string
+	inIds?: Set<string>
+}
+
+export type EntitiesFilterPlan = {
+	bounds: EntitiesIdBounds | null
+	typeIds: string[] | null
 }
 
 type Plan = {
@@ -46,12 +61,158 @@ type Plan = {
 	typeIds: string[]
 	first: number
 	offset: number
+	descending: boolean
+	bounds: EntitiesIdBounds | null
 }
 
 export const decline = (reason: string): ResolveResult => ({ok: false, reason})
 
 const ARGS = new Set(["spaceId", "spaceIds", "typeId", "typeIds", "first", "offset"])
+const FILTER_ARGS = new Set([...ARGS, "filter", "orderBy"])
 export const given = (value: unknown) => value !== undefined && value !== null
+
+const plainRecord = (value: unknown): Record<string, unknown> | null =>
+	value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null
+
+const sameIdSet = (a: string[], b: string[]): boolean => {
+	const setA = new Set(a)
+	const setB = new Set(b)
+	return setA.size === setB.size && [...setA].every((id) => setB.has(id))
+}
+
+/** `orderBy` as one `ID_ASC`/`ID_DESC` key (a bare enum or a one-item list), `[]` and null as no order. True when descending. */
+export function readEntitiesOrder(value: unknown): boolean {
+	if (!given(value)) return false
+	const names = Array.isArray(value) ? value : [value]
+	if (names.length === 0) return false
+	if (names.length > 1) throw new Unsupported("args")
+	if (names[0] === "ID_ASC") return false
+	if (names[0] === "ID_DESC") return true
+	throw new Unsupported("args")
+}
+
+const ID_RANGE_OPS = ["greaterThan", "greaterThanOrEqualTo", "lessThan", "lessThanOrEqualTo"] as const
+
+/**
+ * Parses an `entities` `filter` into exact id bounds and/or a `typeIds` scan filter.
+ * When `expanded` is false, accepts only the single-op `{id: {gt|gte|lt|lte: <uuid>}}` form;
+ * when true (GEODB_ENTITIES_FILTER_SERVE=on), also accepts `id: {is|equalTo|in}`, compound id bounds,
+ * `typeIds: {anyEqualTo|overlaps}`, `and: [...]` and `{}`.
+ */
+export function readEntitiesFilter(value: unknown, expanded: boolean): EntitiesFilterPlan {
+	if (!given(value)) return {bounds: null, typeIds: null}
+	const root = plainRecord(value)
+	if (!root) throw new Unsupported("filter")
+	if (!expanded) {
+		if (Object.keys(root).length !== 1 || !given(root.id)) throw new Unsupported("filter")
+		const idClause = plainRecord(root.id)
+		if (!idClause || Object.keys(idClause).length !== 1) throw new Unsupported("filter")
+		const [op, operand] = Object.entries(idClause)[0] as [string, unknown]
+		if (!(ID_RANGE_OPS as readonly string[]).includes(op)) throw new Unsupported("filter")
+		const id = uuidArg(operand)
+		const bounds: EntitiesIdBounds =
+			op === "greaterThan"
+				? {gt: id}
+				: op === "greaterThanOrEqualTo"
+					? {gte: id}
+					: op === "lessThan"
+						? {lt: id}
+						: {lte: id}
+		return {bounds, typeIds: null}
+	}
+	const bounds: EntitiesIdBounds = {}
+	let hasBounds = false
+	let typeIds: string[] | null = null
+	const intersectIn = (ids: string[]) => {
+		hasBounds = true
+		bounds.inIds = bounds.inIds ? new Set(ids.filter((id) => bounds.inIds?.has(id))) : new Set(ids)
+	}
+	const read = (node: Record<string, unknown>, depth: number) => {
+		for (const [key, clause] of Object.entries(node)) {
+			if (!given(clause)) continue
+			if (key === "and") {
+				if (!Array.isArray(clause) || depth >= 4) throw new Unsupported("filter")
+				for (const item of clause) {
+					const inner = plainRecord(item)
+					if (!inner) throw new Unsupported("filter")
+					read(inner, depth + 1)
+				}
+			} else if (key === "id") {
+				const idObj = plainRecord(clause)
+				if (!idObj || Object.keys(idObj).length === 0) throw new Unsupported("filter")
+				for (const [op, operand] of Object.entries(idObj)) {
+					if (!given(operand)) continue
+					if (op === "is" || op === "equalTo") {
+						intersectIn([uuidArg(operand)])
+					} else if (op === "in") {
+						if (!Array.isArray(operand)) throw new Unsupported("filter")
+						intersectIn(operand.map((x) => uuidArg(x)))
+					} else if (op === "greaterThan") {
+						const id = uuidArg(operand)
+						hasBounds = true
+						if (bounds.gt === undefined || id > bounds.gt) bounds.gt = id
+					} else if (op === "greaterThanOrEqualTo") {
+						const id = uuidArg(operand)
+						hasBounds = true
+						if (bounds.gte === undefined || id > bounds.gte) bounds.gte = id
+					} else if (op === "lessThan") {
+						const id = uuidArg(operand)
+						hasBounds = true
+						if (bounds.lt === undefined || id < bounds.lt) bounds.lt = id
+					} else if (op === "lessThanOrEqualTo") {
+						const id = uuidArg(operand)
+						hasBounds = true
+						if (bounds.lte === undefined || id < bounds.lte) bounds.lte = id
+					} else {
+						throw new Unsupported("filter")
+					}
+				}
+			} else if (key === "typeIds") {
+				const tObj = plainRecord(clause)
+				if (!tObj || Object.keys(tObj).length !== 1) throw new Unsupported("filter")
+				let listed: string[]
+				if (given(tObj.anyEqualTo)) {
+					listed = [uuidArg(tObj.anyEqualTo)]
+				} else if (Array.isArray(tObj.overlaps) && tObj.overlaps.length > 0) {
+					listed = [...new Set(tObj.overlaps.map((x) => uuidArg(x)))]
+				} else {
+					throw new Unsupported("filter")
+				}
+				if (typeIds === null) typeIds = listed
+				else if (!sameIdSet(typeIds, listed)) throw new Unsupported("filter")
+			} else {
+				throw new Unsupported("filter")
+			}
+		}
+	}
+	read(root, 0)
+	return {bounds: hasBounds ? bounds : null, typeIds}
+}
+
+/** Combines root `typeId`/`typeIds` with `filter.typeIds`, declining when they name different sets. */
+export function mergeTypeIds(rootTypes: string[] | null, filterTypes: string[] | null): string[] | null {
+	if (rootTypes && filterTypes) {
+		if (!sameIdSet(rootTypes, filterTypes)) throw new Unsupported("filter")
+		return rootTypes
+	}
+	return rootTypes ?? filterTypes
+}
+
+/** Filters ascending gaia ids by `bounds` and reverses when `descending`. */
+export function applyEntitiesFilter(ids: string[], bounds: EntitiesIdBounds | null, descending: boolean): string[] {
+	let out = ids
+	if (bounds) {
+		out = out.filter(
+			(id) =>
+				(bounds.inIds === undefined || bounds.inIds.has(id)) &&
+				(bounds.gt === undefined || id > bounds.gt) &&
+				(bounds.gte === undefined || id >= bounds.gte) &&
+				(bounds.lt === undefined || id < bounds.lt) &&
+				(bounds.lte === undefined || id <= bounds.lte),
+		)
+	}
+	return descending ? [...out].reverse() : out
+}
 
 /** `{in: [<uuid> ..]}` and nothing else: the ids, distinct. */
 export function inList(value: unknown): string[] {
@@ -74,11 +235,12 @@ export function oneOf(args: Record<string, unknown>, single: string, list: strin
 	return given(args[list]) ? inList(args[list]) : null
 }
 
-/** Plans the one supported shape, or throws `Unsupported` with the reason. */
+/** Plans the supported `entities` id-only shape, or throws `Unsupported` with the reason. */
 export function planEntitiesServe(
 	document: Parameters<typeof parseOperation>[0],
 	operationName: string | null,
 	variables: Record<string, unknown>,
+	options: {entitiesFilter?: boolean} = {},
 ): Plan {
 	const parsed = parseOperation(document, operationName, variables)
 	const operation = document.definitions.find(
@@ -90,11 +252,16 @@ export function planEntitiesServe(
 	const [root] = parsed.roots
 	if (parsed.roots.length !== 1 || !root || root.name.value !== "entities") throw new Unsupported("not_single_root")
 	const args = argsOf(root, parsed.variables)
-	if (given(args.filter)) throw new Unsupported("filter")
-	for (const [name, value] of Object.entries(args)) if (given(value) && !ARGS.has(name)) throw new Unsupported("args")
+	const expanded = options.entitiesFilter === true
+	if (!expanded && given(args.filter)) throw new Unsupported("filter")
+	const allowedArgs = expanded ? FILTER_ARGS : ARGS
+	for (const [name, value] of Object.entries(args))
+		if (given(value) && !allowedArgs.has(name)) throw new Unsupported("args")
+	const filter = expanded ? readEntitiesFilter(args.filter, true) : {bounds: null, typeIds: null}
+	const descending = expanded ? readEntitiesOrder(args.orderBy) : false
 	const spaceIds = oneOf(args, "spaceId", "spaceIds")
 	if (!spaceIds) throw new Unsupported("no_space")
-	const typeIds = oneOf(args, "typeId", "typeIds")
+	const typeIds = mergeTypeIds(oneOf(args, "typeId", "typeIds"), filter.typeIds)
 	// Without a Type the page is every entity of the Spaces, which a type scan does not list.
 	if (!typeIds) throw new Unsupported("filter")
 	const first = whole(args.first, 1)
@@ -107,7 +274,7 @@ export function planEntitiesServe(
 		fields.push({key: responseKeyOf(field), name})
 	}
 	if (fields.length === 0) throw new Unsupported("selection")
-	return {key: responseKeyOf(root), fields, spaceIds, typeIds, first, offset}
+	return {key: responseKeyOf(root), fields, spaceIds, typeIds, first, offset, descending, bounds: filter.bounds}
 }
 
 /**
@@ -159,14 +326,17 @@ export function createEntitiesResolver(deps: EntitiesServeDeps): FieldResolver {
 	return async ({params, document, signal}) => {
 		let plan: Plan
 		try {
-			plan = planEntitiesServe(document, params.operationName, params.variables ?? {})
+			plan = planEntitiesServe(document, params.operationName, params.variables ?? {}, {
+				entitiesFilter: deps.entitiesFilter === true,
+			})
 		} catch (error) {
 			if (error instanceof Unsupported) return decline(error.reason)
 			throw error
 		}
-		const ids = await readScannedIds(deps, plan, signal)
+		const filtered = plan.bounds !== null || plan.descending
+		const ids = await readScannedIds(deps, {...plan, ...(filtered ? {ask: MAX_TYPE_SCAN} : {})}, signal)
 		if (!Array.isArray(ids)) return ids
-		const page = typeScanWindow(ids, plan)
+		const page = typeScanWindow(applyEntitiesFilter(ids, plan.bounds, plan.descending), plan)
 		return {
 			ok: true,
 			data: {

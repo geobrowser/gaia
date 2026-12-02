@@ -62,8 +62,10 @@ import {
 	parseOperation,
 	planColumns,
 	planEntitySelection,
+	planRelationCountFilter,
 	RELATION_IGNORED,
 	RELATION_OBJECTS,
+	type RelationCountPlan,
 	read,
 	readEverySpace,
 	readName,
@@ -169,6 +171,8 @@ type LightList = {
 	 * read that the list's filter allows must be in it (`reverseCheck`). `props` is that filter, null for none.
 	 */
 	reverse?: {props: string[] | null}
+	/** A `relations` connection that also selects `totalCount`: compared against the entity's card rows when exact. */
+	relationCount?: RelationCountPlan
 }
 
 const noted = new Set<string>()
@@ -509,6 +513,7 @@ function planLightList(
 	const first = typeof args.first === "number" && Number.isInteger(args.first) && args.first > 0 ? args.first : 0
 	let rows: PlannedColumns
 	let nodesKey: string | null = null
+	let relationCount: RelationCountPlan | undefined
 	if (!connection) {
 		rows = planColumns(field.selectionSet, fragments, spec, uncompared, undefined, directiveVars)
 	} else {
@@ -516,8 +521,16 @@ function planLightList(
 		for (const child of fieldsOf(field.selectionSet, fragments, 0, [], directiveVars)) {
 			const childName = child.name.value
 			if (childName === "__typename") continue
-			if (childName === "totalCount" && isPlainField(child)) uncompared.add("relation_count")
-			else if (childName === "pageInfo" && child.selectionSet && !child.arguments?.length) continue
+			if (childName === "totalCount" && isPlainField(child)) {
+				uncompared.add("relation_count")
+				if (kind === "relations") {
+					relationCount = {
+						key: responseKeyOf(field),
+						countKey: responseKeyOf(child),
+						...planRelationCountFilter(filter),
+					}
+				}
+			} else if (childName === "pageInfo" && child.selectionSet && !child.arguments?.length) continue
 			else if (childName === "nodes" && child.selectionSet && !child.arguments?.length && !planned) {
 				nodesKey = responseKeyOf(child)
 				planned = planColumns(child.selectionSet, fragments, spec, uncompared, undefined, directiveVars)
@@ -643,6 +656,7 @@ function planLightList(
 		spaceKey: rows.columns.spaceId ?? null,
 		...(target ? {target} : {}),
 		...(reverse ? {reverse} : {}),
+		...(relationCount ? {relationCount} : {}),
 	}
 }
 
@@ -1431,6 +1445,8 @@ type LightCard = {
 	excludedValues: {excluded: string[]; row: ValueRow; hasValue: boolean; space: string | null}[]
 	/** What each reverse-checkable list returned: its kind and filter, how many rows, its `first`, and the rows' properties (values) or (type, target) pairs (relations). */
 	reverse: {kind: "values" | "relations"; props: string[] | null; first: number; rows: string[]}[]
+	/** `relations { totalCount }` values extracted from the entity, paired with their count plans. */
+	relationCounts: {plan: RelationCountPlan; count: number}[]
 }
 
 const push = (
@@ -1657,6 +1673,18 @@ export function lightCardFromEntity(entity: unknown, plan: LightPlan): LightCard
 		if (plan.card.types.nameKey) card.typeNames = names
 	}
 	if (Object.keys(nested).length > 0) card.nested = nested
+	const relationCounts: LightCard["relationCounts"] = []
+	const countPlans = [
+		...(plan.card.relationCounts ?? []),
+		...plan.lists.flatMap((l) => (l.relationCount ? [l.relationCount] : [])),
+	]
+	for (const rc of countPlans) {
+		const holder = asRecord(object[rc.key])
+		const count = holder?.[rc.countKey]
+		if (typeof count === "number" && Number.isInteger(count) && count >= 0) {
+			relationCounts.push({plan: rc, count})
+		}
+	}
 	return {
 		card,
 		valueSpaces,
@@ -1673,6 +1701,7 @@ export function lightCardFromEntity(entity: unknown, plan: LightPlan): LightCard
 		untypedValues,
 		excludedValues,
 		reverse,
+		relationCounts,
 	}
 }
 
@@ -2071,8 +2100,83 @@ export async function checkLight(
 	}
 	const badRelations = membership.read && membership.mismatch
 	const badInfo = propertyInfoMismatches !== undefined
+	// Compare `relations { totalCount }` against the entity's already-read card rows (zero extra geo-db reads).
+	const relationCountMismatches: {key: string; postgres: number; geoDb: number}[] = []
+	const totalPlannedCounts =
+		(plan.card.relationCounts?.length ?? 0) + plan.lists.filter((l) => l.relationCount !== undefined).length
+	if (totalPlannedCounts > 0) {
+		let allSettled = light.relationCounts.length === totalPlannedCounts
+		for (const {plan: rc, count: pgCount} of light.relationCounts) {
+			if (!rc.exact) {
+				allSettled = false
+				continue
+			}
+			let pool: GeoCardRow[]
+			let completeScope: boolean
+			if (rc.spaceIds !== null) {
+				const mappedSpaces: string[] = []
+				let allRead = true
+				for (const s of rc.spaceIds) {
+					if (every) {
+						const geo = await deps.geoSpaceOf(s)
+						if (!geo) {
+							allRead = false
+							break
+						}
+						mappedSpaces.push(geo)
+					} else if (spaces?.includes(s)) {
+						mappedSpaces.push(s)
+					} else {
+						allRead = false
+						break
+					}
+				}
+				if (!allRead) {
+					allSettled = false
+					continue
+				}
+				pool = [...new Set(mappedSpaces)].flatMap((s) => read.bySpace.get(s) ?? [])
+				completeScope = true
+			} else {
+				pool = read.rows
+				completeScope =
+					every ||
+					(light.card.spaceIds !== undefined &&
+						spaces !== null &&
+						light.card.spaceIds.every((s) => spaces.includes(s)))
+			}
+			const types = rc.typeIds ? new Set(rc.typeIds.map((id) => conformingId("entity", id))) : null
+			const targets = rc.toEntityIds ? new Set(rc.toEntityIds.map((id) => conformingId("entity", id))) : null
+			let geoCount = 0
+			for (const row of pool) {
+				if (
+					DERIVED_PROPERTIES.has(row.prop) ||
+					MEMBERSHIP_PROPERTIES.has(row.prop) ||
+					ENTITY_TIME_PROPERTIES.has(row.prop)
+				)
+					continue
+				if (!REFERENCE_RAW.test(row.raw)) continue
+				if (types && !types.has(row.prop)) continue
+				if (targets && !targets.has(row.raw)) continue
+				geoCount++
+			}
+			if (geoCount > pgCount) {
+				relationCountMismatches.push({key: rc.key, postgres: pgCount, geoDb: geoCount})
+			} else if (types !== null && completeScope) {
+				if (geoCount !== pgCount)
+					relationCountMismatches.push({key: rc.key, postgres: pgCount, geoDb: geoCount})
+			} else if (types === null && completeScope) {
+				// Unfiltered count: Postgres may include derived relations that geo-db never holds.
+				if (geoCount < pgCount) allSettled = false
+			} else {
+				allSettled = false
+			}
+		}
+		if (allSettled && relationCountMismatches.length === 0) settles.push("relation_count")
+	}
+	const badRelationCount = relationCountMismatches.length > 0
 	return {
-		result: bad || badRelations || badInfo ? "mismatch" : "match",
+		result: bad || badRelations || badInfo || badRelationCount ? "mismatch" : "match",
 		uncompared,
 		settles,
 		detail: {
@@ -2086,7 +2190,7 @@ export async function checkLight(
 			skipped,
 			derivedMismatches: wrong,
 			parts:
-				bad || badRelations || badInfo
+				bad || badRelations || badInfo || badRelationCount
 					? mismatchPartsOf({
 							missingInGeoDb: missing.length,
 							geoOnlyRows: reverse.geoOnly.length,
@@ -2095,6 +2199,7 @@ export async function checkLight(
 							notInSpace: outsideSpace,
 							propertyInfoMismatches,
 							relationsMembership: badRelations && membership.read ? membership.detail : undefined,
+							relationCountMismatches: badRelationCount ? relationCountMismatches : undefined,
 						})
 					: undefined,
 			unmetFilter: unmet.slice(0, 3),
@@ -2102,6 +2207,7 @@ export async function checkLight(
 			targetsCompared,
 			propertyInfoMismatches,
 			relationsMembership: membership.read ? membership.detail : undefined,
+			relationCountMismatches: badRelationCount ? relationCountMismatches : undefined,
 			geoDbMs: read.ms,
 		},
 	}
@@ -2334,7 +2440,7 @@ export async function runLight(
 	for (const {check} of checks) if (check.result === "match") for (const r of check.uncompared) uncompared.add(r)
 	// A reason every compared entity settled is no longer open. An entity the check could not read leaves it.
 	const matched = checks.filter((c) => c.check.result === "match")
-	for (const reason of ["property_info", "membership_only"] as const)
+	for (const reason of ["property_info", "membership_only", "relation_count"] as const)
 		if (
 			uncompared.has(reason) &&
 			matched.length > 0 &&
