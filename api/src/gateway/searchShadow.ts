@@ -134,12 +134,23 @@ const foldName = (text: string): string =>
 		.replace(/\s+/g, " ")
 		.toLowerCase()
 
+/** Postgres's global-score boost on a hit is (clamp(score, 0, 1) + 1) * 75, added to its text score (opensearch.ts SCORE_SHIFT, SCORE_BOOST). */
+const SCORE_SHIFT = 1
+const SCORE_BOOST = 75
+/** At most this many exact-name hits (best bm25 first) are re-ranked by global score; the rest follow in bm25 order. */
+const EXACT_RERANK_MAX = 50
+
 /**
  * Orders geo-db's bm25 hits the way Postgres's search orders them (opensearch.ts): an entity whose matched text is the
- * query itself, case-insensitively (the `name_raw` exact and case-insensitive clauses), first; then bm25 score, as geo-db
- * ranked; then, among exactly equal scores, the entity's global score (clamped to 1, unscored 0.08), then the entity id
- * ascending (`buildResultSort`'s last key; its canonical-graph key before it is not known here). Only runs of equal
- * score that start inside `first` need scores, so only those are read; a failed read keeps geo-db's order.
+ * query itself, case-insensitively (the `name_raw` exact and case-insensitive clauses), first. Postgres adds the
+ * entity's global score to its text score (function_score, score_mode sum), so among the exact-name hits the order is
+ * bm25 plus (global score, clamped to 1, unscored 0.08, plus 1) times 75, then the entity id ascending
+ * (`buildResultSort`'s last key; its canonical-graph key before it is not known here). A global-score gap of 0.1 is
+ * worth 7.5 points, more than the bm25 noise (length norm, stems) that separates same-named entities, which is why
+ * the score is not only an equal-score tie-break there. Below the exact-name hits the order is bm25 as geo-db ranked,
+ * and among exactly equal scores the global score, then the id. Only hits that start inside `first` need scores, so only
+ * those are read; a failed read keeps geo-db's order. Serving and the shadow both rank through `rankAsServed`, so they
+ * apply this identically.
  */
 export async function orderLikePostgres(
 	hits: SearchHit[],
@@ -160,8 +171,11 @@ export async function orderLikePostgres(
 			(Number.isNaN(a.hit.score) || Number.isNaN(b.hit.score) ? a.i - b.i : b.hit.score - a.hit.score),
 	)
 	if (tieKeys) {
+		const exactEnd = rows.findIndex((r) => r.exact === 0)
+		const exactCount = exactEnd === -1 ? rows.length : exactEnd
+		const exactRun = exactCount > 1 ? rows.slice(0, Math.min(exactCount, EXACT_RERANK_MAX)) : []
 		const runs: (typeof rows)[] = []
-		let at = 0
+		let at = exactCount
 		while (at < rows.length) {
 			let end = at + 1
 			const head = rows[at]
@@ -169,17 +183,18 @@ export async function orderLikePostgres(
 				head &&
 				!Number.isNaN(head.hit.score) &&
 				end < rows.length &&
-				rows[end]?.exact === head.exact &&
 				rows[end]?.hit.score === head.hit.score
 			)
 				end++
 			if (end - at > 1 && at < first) runs.push(rows.slice(at, end))
 			at = end
 		}
-		if (runs.length > 0) {
+		const exactNaN = exactRun.some((r) => Number.isNaN(r.hit.score))
+		const reranked = exactRun.length > 0 && !exactNaN
+		if (reranked || runs.length > 0) {
 			let keys: ReadonlyMap<string, TieKey> | null = null
 			try {
-				keys = await tieKeys(runs.flatMap((run) => run.map((r) => r.hit.entity)))
+				keys = await tieKeys([...(reranked ? exactRun : []), ...runs.flat()].map((r) => r.hit.entity))
 			} catch {
 				keys = null
 			}
@@ -189,6 +204,20 @@ export async function orderLikePostgres(
 					return score === undefined || !Number.isFinite(score)
 						? UNSCORED
 						: Math.min(MAX_GLOBAL_SCORE, Math.max(0, score))
+				}
+				if (reranked) {
+					const combined = (r: (typeof rows)[number]) =>
+						r.hit.score + (global(r.hit.entity) + SCORE_SHIFT) * SCORE_BOOST
+					const sorted = [...exactRun].sort((a, b) => {
+						const ka = keys.get(a.hit.entity)
+						const kb = keys.get(b.hit.entity)
+						return (
+							combined(b) - combined(a) ||
+							(ka && kb ? (ka.id < kb.id ? -1 : ka.id > kb.id ? 1 : 0) : 0) ||
+							a.i - b.i
+						)
+					})
+					rows.splice(0, exactRun.length, ...sorted)
 				}
 				for (const run of runs) {
 					const sorted = [...run].sort((a, b) => {
