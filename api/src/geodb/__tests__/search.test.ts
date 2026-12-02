@@ -125,6 +125,31 @@ describe("createCliGeoDbSearchClient concurrency cap and bounded queue", () => {
 		await Promise.all([p1, p2, p3, p4])
 	})
 
+	it("answers an optional search with no hits instead of queueing when every slot is busy", async () => {
+		const releases: ((output: string) => void)[] = []
+		const run = vi.fn(
+			() =>
+				new Promise<string>((resolve) => {
+					releases.push(resolve)
+				}),
+		)
+		const client = createCliGeoDbSearchClient(config, {run, maxConcurrent: 2, maxQueue: 8, queueTimeoutMs: 500})
+		const ask = {geoSpaceIds: [GEO_SPACE], text: "one", mode: "bm25" as const, limit: 5}
+
+		// A free slot admits an optional search like any other.
+		const first = client.searchLexical(ask)
+		const optionalFree = client.searchLexical({...ask, optional: true})
+		expect(run).toHaveBeenCalledTimes(2)
+
+		// With both slots held it neither runs nor waits: it answers empty at once.
+		expect(await client.searchLexical({...ask, optional: true})).toEqual([])
+		expect(await client.searchLexicalScored?.({...ask, optional: true})).toEqual([])
+		expect(run).toHaveBeenCalledTimes(2)
+
+		for (const release of releases) release("")
+		await Promise.all([first, optionalFree])
+	})
+
 	it("rejects immediately as queue_full when the bounded wait queue is full", async () => {
 		const releases: ((output: string) => void)[] = []
 		const run = vi.fn(
