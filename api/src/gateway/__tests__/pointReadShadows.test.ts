@@ -635,7 +635,19 @@ describe("relation shadow", () => {
 			const read = vi.fn(async () => [{prop: REL_TYPE, raw: "", entity: hex(B)}])
 			const timing = await timedRun(RELATION, node(null), read)
 			expect(read).toHaveBeenCalledTimes(1)
-			expect(read).toHaveBeenCalledWith({relationId: hex(A), timeoutMs: 1200})
+			expect(read).toHaveBeenCalledWith({relationId: hex(A), geoSpaceId: GEO_SPACE, timeoutMs: 1200})
+			expect(typeof timing.servedReadSeconds).toBe("number")
+		})
+
+		it("on an edge-checkable selection, falls back to every Space when the served Space is empty", async () => {
+			const read = vi.fn(async (args: {geoSpaceId?: string}) =>
+				args.geoSpaceId ? [] : [{prop: REL_TYPE, raw: "", entity: hex(B)}],
+			)
+			const timing = await timedRun(RELATION, node(null), read)
+			expect(read.mock.calls.map(([a]) => a)).toEqual([
+				{relationId: hex(A), geoSpaceId: GEO_SPACE, timeoutMs: 1200},
+				{relationId: hex(A), timeoutMs: 1200},
+			])
 			expect(typeof timing.servedReadSeconds).toBe("number")
 		})
 
