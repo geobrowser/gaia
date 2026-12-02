@@ -2,7 +2,7 @@ import type {DocumentNode} from "graphql"
 import {readCallerOf, withReadCaller} from "../geodb/caller"
 import {withFailureScope} from "../geodb/failReason"
 import {type Classification, classifyRequestWithDocument, type GraphqlRequestParams} from "./classify"
-import {DEFAULT_SHADOW_MAX_IN_FLIGHT, type FieldMode, type GatewayConfig} from "./config"
+import {DEFAULT_FIELD_MODE, DEFAULT_SHADOW_MAX_IN_FLIGHT, type FieldMode, type GatewayConfig} from "./config"
 import {
 	activateGatewayRequests,
 	observeGatewayGeoDb,
@@ -124,7 +124,9 @@ export type GatewayDeps<Ctx> = {
 }
 
 export function fieldModeOf(config: GatewayConfig, field: string, readSourceSwitch?: ReadSourceSwitch): FieldMode {
-	return readSourceSwitch ? readSourceSwitch.effectiveMode(field) : (config.fieldModes.get(field) ?? "off")
+	return readSourceSwitch
+		? readSourceSwitch.effectiveMode(field)
+		: (config.fieldModes.get(field) ?? DEFAULT_FIELD_MODE)
 }
 
 /**
