@@ -49,6 +49,7 @@ import {
  *   - every_space: the search names no Space and GEODB_SEARCH_SERVE_EVERY_SPACE is not on (see SearchServeDeps.everySpaceServe).
  *   - no_space, many_spaces, unmapped_space: the space map names no Space, more than geo-db searches in one request,
  *     or not the named one.
+ *   - underfill: a type-filtered serve returned fewer than `first` rows (not an error class).
  *   - empty: geo-db found nothing; PostgreSQL's similarity search may still.
  *   - legacy_id: a hit the reverse id map (geodb/idMap.ts) cannot place; without the map nothing is served.
  *   - definite_refusal: geo-db refused the query text by design (`DefiniteRefusal`, e.g. folds under 2 code points).
@@ -127,6 +128,9 @@ export function planSearchServe(
 	if (parsed.roots.length !== 1 || !root || root.name.value !== field) throw new Unsupported("not_single_root")
 	const args = argsOf(root, parsed.variables)
 	const typeFilter = parseSearchFilter(args.filter)
+	// PostgreSQL's `in` with two or more ids matches nothing (overlaps/anyEqualTo are any-of), while geo-db would serve any-of.
+	const typeOp = (args.filter as {typeIds?: {in?: unknown}} | null | undefined)?.typeIds?.in
+	if (typeFilter && Array.isArray(typeOp) && typeOp.length > 1) throw new Unsupported("filter_operator")
 	for (const [name, value] of Object.entries(args))
 		if (given(value) && !["query", "spaceId", "first", "filter"].includes(name)) throw new Unsupported("args")
 	const first = args.first
@@ -220,6 +224,9 @@ export function createSearchResolver(field: SearchField, deps: SearchServeDeps):
 		}
 		if (hits === null) return decline("timeout")
 		if (hits.length === 0) return decline("empty")
+		// geo-db filters only its bm25 top 100, so a type filter can leave a short page where PostgreSQL (type-restricted
+		// candidates) fills it. Any short page declines; a genuinely short result is then answered by PostgreSQL too.
+		if (plan.typeFilter && hits.length < plan.first) return decline("underfill")
 		const gaia = await gaiaIdsOf(hits)
 		if (signal.aborted) return decline("timeout")
 		const ids: string[] = []
