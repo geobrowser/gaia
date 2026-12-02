@@ -30,6 +30,8 @@ export type ShadowContext = {
 	params: GraphqlRequestParams
 	document: DocumentNode
 	response: Response
+	/** True when the request carried `x-gateway-probe` (a synthetic probe, not a client's request). */
+	probe?: boolean
 }
 
 /** Compares geo-db's answer with PostGraphile's for one field. Must settle without throwing; the gateway ignores it. */
@@ -211,6 +213,7 @@ function scheduleShadow<Ctx>(
 	response: Response,
 	postgresSeconds: number,
 	inFlight: {count: number},
+	probe = false,
 ): void {
 	try {
 		const {classification, params, document} = classified
@@ -260,7 +263,7 @@ function scheduleShadow<Ctx>(
 				const started = performance.now()
 				withFailureScope(() =>
 					withReadCaller(readCallerOf(field), () =>
-						shadow({classification, params, document, response: clone}),
+						shadow({classification, params, document, response: clone, probe}),
 					),
 				)
 					.catch(() => {})
@@ -371,7 +374,14 @@ export function createGateway<Ctx>(deps: GatewayDeps<Ctx>): Delegate<Ctx> {
 		}
 		const delegated = performance.now()
 		const response = await deps.delegate(request, context)
-		scheduleShadow(deps, classified, response, (performance.now() - delegated) / 1000, shadowsInFlight)
+		scheduleShadow(
+			deps,
+			classified,
+			response,
+			(performance.now() - delegated) / 1000,
+			shadowsInFlight,
+			request.headers.get("x-gateway-probe") !== null,
+		)
 		scheduleObservers(deps, classified, response)
 		return response
 	}

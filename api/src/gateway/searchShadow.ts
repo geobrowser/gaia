@@ -79,6 +79,7 @@ import {
 	recordSearchComparison,
 	recordSearchFailure,
 	recordTypeFilter,
+	type SearchOrigin,
 	sampleDegraded,
 } from "./searchMetrics"
 
@@ -469,7 +470,8 @@ function createSearchShadow(
 	activateGatewayShadowStages(field)
 	const label = `gateway ${field} shadow`
 	const mode = deps.mode ?? "serve"
-	return async ({params, document, classification, response}) => {
+	return async ({params, document, classification, response, probe}) => {
+		const origin: SearchOrigin = probe === true ? "probe" : "organic"
 		// Split the run's time: `read` is every wait on geo-db, `compare` is the api's own parsing and comparison.
 		let readMs = 0
 		let compareMs = 0
@@ -670,7 +672,7 @@ function createSearchShadow(
 				// The CLI client does not go through the pool, which is what notes a failure's reason for the gateway counter.
 				noteReadFailure(error)
 				recordGatewayShadow(field, "failed")
-				recordSearchFailure(field, error instanceof GeoDbError ? error.reason : "error")
+				recordSearchFailure(field, error instanceof GeoDbError ? error.reason : "error", origin)
 				deps.log.warn(`${label} read failed`, {
 					spaceId: plan.spaceId,
 					reason: error instanceof GeoDbError ? error.reason : "error",
@@ -731,7 +733,7 @@ function createSearchShadow(
 					}
 				}
 			}
-			const verdict = recordSearchComparison(field, postgres, geodb, names)
+			const verdict = recordSearchComparison(field, postgres, geodb, names, origin)
 			if (verdict.verdict === "degraded" && sampleDegraded())
 				deps.log.warn(`${label} degraded (sampled 1 in 50)`, {
 					query: plan.query,
