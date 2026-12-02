@@ -219,10 +219,11 @@ export function parseDerivedScan(body: string): DerivedScan {
 			more = true
 			continue
 		}
-		const [score = "", keyHex = "", valueHex = "", ...rest] = line.split("\t")
+		const parts = line.split("\t")
+		const [score = "", keyHex = "", valueHex = ""] = parts
 		const n = Number(score)
 		if (
-			rest.length > 0 ||
+			parts.length !== 3 ||
 			score === "" ||
 			!Number.isFinite(n) ||
 			!/^([0-9a-f]{2})+$/.test(keyHex) ||
