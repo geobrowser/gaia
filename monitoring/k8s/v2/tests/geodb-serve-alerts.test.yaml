@@ -1245,7 +1245,7 @@ tests:
                 region's FIFO timed out at claim_timeout_ns; no_figures is any other ResourceExhausted
                 without figures (e.g. no thread for the deadline). Inspect serve logs and capacity metrics
                 for the named reason.
-      - {eval_time: 90m, alertname: GeoDbResourceExhaustedByReason, exp_alerts: []}
+      - {eval_time: 2h, alertname: GeoDbResourceExhaustedByReason, exp_alerts: []}
 
   - name: already-alerted or baseline by-reason labels, flat counters, and other namespaces stay silent
     interval: 1m
