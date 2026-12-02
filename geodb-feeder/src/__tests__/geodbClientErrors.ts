@@ -13,7 +13,7 @@
  *   - REFUSAL_CATEGORIES / REFUSAL_CODES: `OutcomeCategory` and `code_names` in src/format/wire/error_frame.zig,
  *     printed as `refused: <category> <code>`.
  */
-export const GEODB_COMMIT = "24a777ece5"
+export const GEODB_COMMIT = "73e7093303"
 
 export const CONN_ERRORS = [
 	"TransportFailed",
