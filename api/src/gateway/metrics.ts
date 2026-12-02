@@ -219,7 +219,7 @@ const geodbLatency = new Map<string, Histogram>()
 const stageLatency = new Map<string, Histogram>()
 const stageFields = new Set<string>()
 /** The stages a shadow run's time is split into: the geo-db read, and the in-process comparison. */
-export const SHADOW_STAGES = ["read", "compare"] as const
+export const SHADOW_STAGES = ["read", "compare", "scoped_read"] as const
 export type ShadowStage = (typeof SHADOW_STAGES)[number]
 
 /** Upper bounds in seconds of a shadowed field's PostgreSQL answer and of its geo-db shadow run. */
@@ -435,7 +435,7 @@ export function renderGatewayMetrics(): string {
 	{
 		const name = "gaia_api_gateway_shadow_stage_seconds"
 		lines.push(
-			`# HELP ${name} Time a sampled shadow run spent in one stage, by root field and stage: read (waiting on geo-db, a failed or timed-out read included) or compare (the api's own parsing and comparison). Under api CPU saturation both stages stretch, but a read that grows while geo-db's own latency does not points at the api, not geo-db. gaia_api_gateway_shadow_geodb_seconds is read plus compare.`,
+			`# HELP ${name} Time a sampled shadow run spent in one stage, by root field and stage: read (waiting on geo-db, a failed or timed-out read included) compare (the api's own parsing and comparison), or scoped_read (a relation read of one known Space, kept out of the geodb series because serving reads every Space). Under api CPU saturation both stages stretch, but a read that grows while geo-db's own latency does not points at the api, not geo-db. gaia_api_gateway_shadow_geodb_seconds is read plus compare.`,
 			`# TYPE ${name} histogram`,
 		)
 		for (const field of [...stageFields].sort())

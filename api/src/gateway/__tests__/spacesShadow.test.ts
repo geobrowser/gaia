@@ -83,7 +83,6 @@ describe("analyzeSpaces", () => {
 		["an unknown argument", `{ spaces(condition: {}) { id } }`, "args"],
 		["an unknown field", `{ spaces { id wat } }`, "selection"],
 		["no id", `{ spaces { type } }`, "selection"],
-		["a name without its id", `{ spaces { id page { name } } }`, "selection"],
 		["a directive", `{ spaces { id @skip(if: false) } }`, "directives"],
 	])("refuses %s", (_label, query, reason) => {
 		const a = analyze(query)
@@ -904,5 +903,79 @@ describe("spacesShadow governance membership read edge cases", () => {
 		expect(result("space", "mismatch")).toBe(1)
 		expect(part("space", "space_members")).toBe(1)
 		expect(d.log.warn.mock.calls[0]?.[1]).toMatchObject({membersMissingInGeoDb: 1, membersExtraInGeoDb: 0})
+	})
+})
+
+describe("page / topic selected without id", () => {
+	const GOV = "ab".repeat(16)
+	const TOPIC_GEO = "0d4f1a2b3c4d4e5f8a6b7c8d9e0f1a2b"
+	const TOPIC_GAIA = "7e57c0de7e57c0de7e57c0de7e57c0de"
+	const PAGE_GEO = "1c2d3e4f5a6b4c7d8e9f0a1b2c3d4e5f"
+	const topicRec = recordEntityId(SPACE_TOPIC_KIND, [idPart(SPACE_A)])
+	const Q = `query S($ids: [UUID!]!) { spaces(filter: {id: {in: $ids}}) { id topic { name } page { name } } }`
+	const plan = () => {
+		const a = analyze(Q)
+		if (!a.ok) throw new Error("no plan")
+		return a.plan
+	}
+	const make = (opts: {pages?: string[]; topic?: string | "absent"} = {}) => {
+		const cards: string[] = []
+		const readCard = vi.fn(async ({geoSpaceId, entityId}: {geoSpaceId: string; entityId: string}) => {
+			if (geoSpaceId === GOV && entityId === topicRec)
+				return opts.topic === "absent"
+					? []
+					: ([
+							{prop: SPACE_TOPIC_COLUMNS.space, raw: entityRef(SPACE_A)},
+							{prop: SPACE_TOPIC_COLUMNS.topic, raw: opts.topic ?? TOPIC_GEO},
+						] as GeoCardRow[])
+			cards.push(entityId)
+			return cardRows("Alpha") as never
+		})
+		const readTypeScan = vi.fn(async () => opts.pages ?? [PAGE_GEO])
+		return {
+			geoDb: {readCard, readTypeScan} as never,
+			geoSpaceOf: vi.fn(async (id: string) => (id === SPACE_A ? `geo-${id}` : null)),
+			systemSpaceOf: vi.fn(async () => GOV),
+			gaiaIdsOf: vi.fn(
+				async (ids: readonly string[]) => new Map(ids.map((i) => [i, i === TOPIC_GEO ? TOPIC_GAIA : PAGE_A])),
+			),
+			log: {info: vi.fn(), warn: vi.fn()},
+			readCard,
+			cards,
+		}
+	}
+	const body = (page: string | null, topic: string | null) =>
+		answer([{id: SPACE_A, page: {name: page}, topic: {name: topic}}])
+
+	it("plans both parts with no id key instead of refusing", () => {
+		const a = analyze(Q)
+		expect(a.ok && a.plan.parts).toEqual({topic: {key: "topic", idKey: null}, page: {key: "page", idKey: null}})
+		expect(analyze(`{ spaces { id page { name } } }`).ok).toBe(true)
+	})
+
+	it("resolves topic from the governance record and page from the Space's one Space-typed entity, and compares both names", async () => {
+		const d = make()
+		const out = await runSpaces(d, plan(), body("Alpha", "Alpha"))
+		expect(out).toMatchObject({result: "match", detail: {namesCompared: 2, nameMismatch: 0}})
+		expect(out.result === "match" && out.uncompared).not.toContain("nested_entity")
+		expect(d.cards).toEqual([conformingId("entity", PAGE_A), conformingId("entity", TOPIC_GAIA)])
+	})
+
+	it("finds a name mismatch through the resolved entity", async () => {
+		const d = make()
+		expect(await runSpaces(d, plan(), body(null, "Alpha"))).toMatchObject({
+			result: "mismatch",
+			detail: {nameMismatch: 1},
+		})
+	})
+
+	it("leaves a part uncompared when geo-db has no single answer (two pages, no topic record)", async () => {
+		const out = await runSpaces(
+			make({pages: ["a".repeat(32), "b".repeat(32)], topic: "absent"}),
+			plan(),
+			body("Alpha", "Alpha"),
+		)
+		expect(out).toMatchObject({result: "match", uncompared: expect.arrayContaining(["nested_entity"])})
+		expect(out.result === "match" && out.detail.namesCompared).toBe(0)
 	})
 })
