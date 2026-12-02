@@ -3,7 +3,7 @@ import {mkdtempSync, readFileSync, writeFileSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 import {describe, expect, it} from "vitest"
-import {withReadCaller} from "../caller"
+import {READ_CALLERS, READ_CLASSES, readClassOf, withReadCaller} from "../caller"
 import {
 	cardDocument,
 	cardsDocument,
@@ -20,7 +20,7 @@ import {
 	typeScanDocument,
 } from "../client"
 import type {GeoDbCardConfig} from "../config"
-import {activateGeoDbMetrics, renderGeoDbCardMetrics} from "../metrics"
+import {__resetGeoDbMetricsForTests, activateGeoDbMetrics, renderGeoDbCardMetrics} from "../metrics"
 
 const ENTITY = "073ff16be7fe4591a984c325d629d92d"
 const SPACE = "22222222222242228222222222222222"
@@ -644,6 +644,158 @@ lines(() => {})
 		client.close()
 		await Promise.all(reads)
 		expect(client.load().queued).toBe(0)
+	})
+
+	describe("served reads jump shadow reads in the pool queue", () => {
+		const slowEcho = `
+process.stdout.write("ready\\n")
+lines((line) => {
+	const entity = /id = "([0-9a-f]{32})"/.exec(line)[1]
+	setTimeout(() => frame("+", ["${PROP}", entity, "stmt", entity, "1"].join("\\t") + "\\n"), 5)
+})
+`
+		const id = (n: number) => n.toString(16).padStart(32, "0")
+
+		it("hands a worker a waiting served read before earlier shadow reads", async () => {
+			const {client} = fakePipe(slowEcho, {poolSize: 1})
+			const done: number[] = []
+			const read = (n: number, caller: "serve" | "governance_shadow") =>
+				withReadCaller(caller, () => client.readCard({geoSpaceId: SPACE, entityId: id(n)})).then(() => {
+					done.push(n)
+				})
+			const all = [
+				read(0, "serve"), // takes the only worker
+				read(1, "governance_shadow"),
+				read(2, "governance_shadow"),
+				read(3, "serve"),
+				read(4, "serve"),
+			]
+			await Promise.all(all)
+			expect(done).toEqual([0, 3, 4, 1, 2])
+			client.close()
+		})
+
+		it("treats an unlabelled read as a shadow, not served", async () => {
+			const {client} = fakePipe(slowEcho, {poolSize: 1})
+			const done: number[] = []
+			const all = [
+				withReadCaller("serve", () => client.readCard({geoSpaceId: SPACE, entityId: id(0)})),
+				client.readCard({geoSpaceId: SPACE, entityId: id(1)}).then(() => {
+					done.push(1)
+				}),
+				withReadCaller("card_route", () => client.readCard({geoSpaceId: SPACE, entityId: id(2)})).then(() => {
+					done.push(2)
+				}),
+			]
+			await Promise.all(all)
+			expect(done).toEqual([2, 1])
+			client.close()
+		})
+
+		it("classes every caller on purpose: only serve and card_route are served", () => {
+			const served = READ_CALLERS.filter((c) => readClassOf(c) === "served")
+			expect(served).toEqual(["serve", "card_route"])
+			expect(readClassOf("other")).toBe("shadow")
+			for (const c of READ_CALLERS) expect(READ_CLASSES).toContain(readClassOf(c))
+		})
+
+		it("still serves shadow reads while served reads keep waiting", async () => {
+			const {client} = fakePipe(slowEcho, {poolSize: 1, timeoutMs: 10_000})
+			const done: number[] = []
+			const all: Promise<unknown>[] = [
+				withReadCaller("serve", () => client.readCard({geoSpaceId: SPACE, entityId: id(0)})),
+			]
+			all.push(
+				withReadCaller("governance_shadow", () => client.readCard({geoSpaceId: SPACE, entityId: id(1)})).then(
+					() => {
+						done.push(1)
+					},
+				),
+			)
+			for (let n = 2; n < 30; n++)
+				all.push(
+					withReadCaller("serve", () => client.readCard({geoSpaceId: SPACE, entityId: id(n)})).then(() => {
+						done.push(n)
+					}),
+				)
+			await Promise.all(all)
+			// The shadow read is not last: it ran well before the served backlog drained.
+			expect(done.indexOf(1)).toBeGreaterThanOrEqual(0)
+			expect(done.indexOf(1)).toBeLessThan(done.length - 10)
+			client.close()
+		})
+
+		const hang = `process.stdout.write("ready\\n")\nlines(() => {})`
+		const quiet = (p: Promise<unknown>) => p.catch((e: unknown) => e)
+
+		it("bounds each class's queue on its own", async () => {
+			const {client} = fakePipe(hang, {poolSize: 1, timeoutMs: 400})
+			const as = (caller: "serve" | "governance_shadow", n: number) =>
+				quiet(withReadCaller(caller, () => client.readCard({geoSpaceId: SPACE, entityId: id(n)})))
+			const first = as("serve", 0) // the worker
+			const shadows = Array.from({length: 64}, (_, n) => as("governance_shadow", n + 1))
+			const refused = await as("governance_shadow", 999)
+			expect(refused).toBeInstanceOf(GeoDbError)
+			expect((refused as GeoDbError).reason).toBe("overloaded")
+			// A served read still enqueues while the shadow queue is full.
+			const servedRead = as("serve", 1000)
+			expect(client.load()).toEqual({slots: 1, busy: 1, queued: 65})
+			client.close()
+			const settled = await Promise.all([first, servedRead, ...shadows])
+			for (const r of settled) expect(r).toBeInstanceOf(GeoDbError)
+			expect(client.load().queued).toBe(0)
+		})
+
+		it("times a queued shadow read out of its queue and lets close() settle the rest", async () => {
+			const {client} = fakePipe(hang, {poolSize: 1, timeoutMs: 150})
+			const read = (caller: "serve" | "profile_shadow", n: number) =>
+				quiet(withReadCaller(caller, () => client.readCard({geoSpaceId: SPACE, entityId: id(n)})))
+			const busy = read("serve", 0)
+			const shadow = read("profile_shadow", 1)
+			expect(client.load().queued).toBe(1)
+			const timedOut = await shadow
+			expect((timedOut as GeoDbError).reason).toBe("timeout")
+			await busy
+			expect(client.load().queued).toBe(0)
+			client.close()
+		})
+
+		it("closes with queued shadow reads settled", async () => {
+			const {client} = fakePipe(hang, {poolSize: 1, timeoutMs: 400})
+			const reads = [
+				withReadCaller("serve", () => client.readCard({geoSpaceId: SPACE, entityId: id(0)})),
+				withReadCaller("profile_shadow", () => client.readCard({geoSpaceId: SPACE, entityId: id(1)})),
+			].map(quiet)
+			expect(client.load().queued).toBe(1)
+			client.close()
+			const [, shadow] = await Promise.all(reads)
+			expect(shadow).toBeInstanceOf(GeoDbError)
+			expect(client.load().queued).toBe(0)
+		})
+
+		it("keeps a retried read in its own lane and counts its queue wait once", async () => {
+			__resetGeoDbMetricsForTests()
+			activateGeoDbMetrics()
+			// The first worker dies on its first line; later workers answer.
+			const {client} = fakePipe(
+				`
+process.stdout.write("ready\\n")
+lines((line) => {
+	if (process.argv[2] === "1") process.exit(1)
+	const entity = /id = "([0-9a-f]{32})"/.exec(line)[1]
+	frame("+", ["${PROP}", entity, "stmt", entity, "1"].join("\\t") + "\\n")
+})
+`,
+				{poolSize: 1},
+			)
+			const rows = await withReadCaller("profile_shadow", () =>
+				client.readCard({geoSpaceId: SPACE, entityId: id(7)}),
+			)
+			expect(rows).toEqual([{prop: PROP, raw: id(7)}])
+			const m = /gaia_api_geodb_queue_wait_seconds_count\{class="shadow"\} (\d+)/.exec(renderGeoDbCardMetrics())
+			expect(Number(m?.[1])).toBe(1)
+			client.close()
+		})
 	})
 
 	it("refuses ids that are not 32 hex digits before starting anything", async () => {
