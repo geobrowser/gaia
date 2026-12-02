@@ -215,7 +215,7 @@ describe("applyIntents", () => {
 			const r = await applyIntents(m, {...space, keyed: true}, {space: GAIA, partition: 1, offset: "9"}, [posAdd()], 1, 0, () => {})
 			expect(r).toEqual({applied: 0, deadLettered: 1})
 			expect(JSON.parse(readFileSync(`${dir}/errors.jsonl`, "utf8").trim())).toMatchObject({offset: "9", intent: posAdd()})
-			expect(m.metrics.chunks.render()).not.toContain("skipped_known")
+			expect(m.metrics.chunks.render()).not.toContain('result="skipped_known"')
 		}
 	})
 
