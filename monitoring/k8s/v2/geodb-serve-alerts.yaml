@@ -65,6 +65,9 @@
 #                             construction while the sts is scaled to 0 (a migrate window); a planned roll that
 #                             reopens a big store slowly can be covered with an Alertmanager silence on alertname.
 #   GeoDbServeRestarting      the serve container restarted 3 or more times in 30m (a crash loop)
+#   GeoDbServeCrashLoop       the serve container restarted 2 or more times in 10m (critical, no `for`: the 12-02
+#                             19:10Z segfault loop was 7 restarts in 7 minutes; GeoDbServeRestarting below is the
+#                             slower warning and stays)
 #   GeoDbMigrateJobFailed     a geodb-migrate-* Job has a failed pod (kube_job_status_failed > 0) for 5m
 #   GeoDbMigrateJobRunningLong
 #                             a geodb-migrate-* Job has been active for more than 3h (the measured 11-25
@@ -706,6 +709,24 @@ spec:
               The serve container is crash-looping or being killed. Read `kubectl -n gaia logs geodb-0 -c serve --previous`
               and the last state (OOMKilled, a store that fails to open, a fenced store). A single restart for a pin roll
               does not reach 3.
+
+        - alert: GeoDbServeCrashLoop
+          expr: |
+            sum by (namespace, pod) (increase(kube_pod_container_status_restarts_total{namespace="gaia", pod=~"geodb-[0-9]+", container="serve"}[10m])) >= 2
+          labels:
+            severity: critical
+            service: geodb
+            namespace: gaia
+          annotations:
+            summary: geo-db serve restarted 2 or more times in 10m
+            description: >-
+              The serve container is crash-looping (the 12-02 19:10Z loop was a segfault, rc=139, seven times in
+              seven minutes). Every geo-db read fails or falls back while it loops. Read `kubectl -n gaia logs
+              geodb-0 -c serve --previous` and `kubectl -n gaia get pod geodb-0 -o jsonpath='{.status.containerStatuses[?(@.name=="serve")].lastState}'`
+              for the exit code (139 is a segfault, 137 an OOMKill). The supervisor keeps the last five runs as
+              serve.log.1 to serve.log.5 and prints the dying run's tail and signal (#1911): read them with
+              `kubectl -n gaia exec geodb-0 -c serve -- sh -c 'ls /data/run; tail -n 100 /data/run/serve.log.1'`
+              (read-only). Do not restart geodb-0 to clear it. A planned pin roll is one restart and does not reach 2.
 
     # Offline migrate Jobs (geodb-migrate-<rev>, run by hand with sts/geodb scaled to 0). Nothing else watches them:
     # serve is down by design, so GeoDbServeNotReady is silent and no serve series exist. kube-state-metrics labels
