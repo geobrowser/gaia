@@ -188,6 +188,31 @@ describe("applyIntents", () => {
 		const line = JSON.parse(readFileSync(`${dir}/errors.jsonl`, "utf8").trim())
 		expect(line).toMatchObject({offset: "7", intent: '.{ .create_entity = "e3" }'})
 	})
+
+	it("skips a positioned add of an already-bound statement (ConflictingStatementBody) without a dead letter", async () => {
+		// Edit 6641eead (Space 224406e0, 2026-12-02 19:25Z): a re-sent relation carries a regenerated position, geo-db
+		// refuses the changed body, and 32 lines went to errors.jsonl although every statement was already active.
+		const dir = tmp()
+		const store = new Store(dir)
+		const add = '.{ .add = .{ .id = "s1", .entity = "e1", .property = "p1", .value = .{ .reference = "t1" }, .position = "a080c" } }'
+		const fake = fakeDb((zon) => (zon.includes('.id = "s1"') ? {rc: 1, out: "", err: "error: ConflictingStatementBody"} : ok))
+		const m = base(store, fake)
+		const done: number[] = []
+		const r = await applyIntents(m, {...space, keyed: true}, {space: GAIA, partition: 1, offset: "42935"}, ['.{ .create_entity = "e0" }', add], 2, 0, (n) => done.push(n))
+		expect(r).toEqual({applied: 1, deadLettered: 0})
+		expect(done).toEqual([1, 2])
+		expect(() => readFileSync(`${dir}/errors.jsonl`, "utf8")).toThrow()
+		expect(m.metrics.chunks.render()).toContain('result="skipped_known"')
+	})
+
+	it("still dead-letters ConflictingStatementBody on an intent that is not a positioned add", async () => {
+		const dir = tmp()
+		const store = new Store(dir)
+		const add = '.{ .add = .{ .id = "s1", .entity = "e1", .property = "p1", .value = .{ .reference = "t1" } } }'
+		const fake = fakeDb(() => ({rc: 1, out: "", err: "error: ConflictingStatementBody"}))
+		const r = await applyIntents(base(store, fake), {...space, keyed: true}, {space: GAIA, partition: 1, offset: "9"}, [add], 1, 0, () => {})
+		expect(r).toEqual({applied: 0, deadLettered: 1})
+	})
 })
 
 describe("ensureSpace", () => {

@@ -122,6 +122,16 @@ export async function applyIntents(
 			await range(mid, hi)
 			return
 		}
+		// A re-sent relation arrives with a regenerated position, so geo-db refuses the changed body of a statement it
+		// already holds (edit 6641eead, 2026-12-02: 32 lines, every statement active). That is a duplicate, not a loss:
+		// skip it at info, with no errors.jsonl line. Only a positioned `add` qualifies, since position is the one field
+		// the source regenerates; any other conflict is still dead-lettered.
+		if (!outcome.pool && isPositionedAddConflict(slice[0] as string, outcome.error)) {
+			deps.metrics.chunks.inc({result: "skipped_known"})
+			log("info", "positioned add of an already-bound statement refused as a conflicting body, skipped", {...meta, intent: slice[0]})
+			progress(hi)
+			return
+		}
 		deps.store.deadLetter({...meta, intent: slice[0], err: outcome.error})
 		deps.metrics.deadLetters.inc({kind: outcome.pool ? "host_pool" : "intent"})
 		deps.metrics.chunks.inc({result: "dead_letter"})
@@ -133,6 +143,11 @@ export async function applyIntents(
 
 	for (let lo = from; lo < intents.length; lo += chunk) await range(lo, Math.min(lo + chunk, intents.length))
 	return {applied, deadLettered}
+}
+
+/** A lone `.add` carrying a `.position` that geo-db refused with ConflictingStatementBody. */
+function isPositionedAddConflict(intent: string, error: string): boolean {
+	return error.includes("ConflictingStatementBody") && intent.startsWith(".{ .add = ") && intent.includes(", .position = ")
 }
 
 async function tryApply(
