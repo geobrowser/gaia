@@ -332,16 +332,21 @@ describe("search=on through the gateway", () => {
 	it("falls back to Postgres on queue_full and counts the reason without erroring to the user", async () => {
 		__resetServeMetricsForTests()
 		const releases: ((output: string) => void)[] = []
-		const runSearch = vi.fn(
-			() =>
-				new Promise<string>((resolve) => {
-					releases.push(resolve)
-				}),
+		// Only the bm25 search is held; the exact-name leg's typeahead answers at once.
+		const held = vi.fn()
+		const runSearch = vi.fn((_config: unknown, args: string[]) =>
+			args.includes("typeahead")
+				? Promise.resolve("")
+				: new Promise<string>((resolve) => {
+						held()
+						releases.push(resolve)
+					}),
 		)
 		const searchClient = createCliGeoDbSearchClient(cardConfig, {
 			run: runSearch,
 			maxConcurrent: 1,
-			maxQueue: 1,
+			maxQueue: 2, // each request now queues two searches: bm25 and the exact-name typeahead
+
 			queueTimeoutMs: 200,
 		})
 		const delegate = vi.fn(async () => new Response('{"data":{"search":[{"id":"pg"}]}}'))
@@ -356,7 +361,7 @@ describe("search=on through the gateway", () => {
 		const handle = createGateway({config, delegate, resolvers})
 
 		const r1 = handle(post(S), {})
-		await vi.waitFor(() => expect(runSearch).toHaveBeenCalledTimes(1))
+		await vi.waitFor(() => expect(held).toHaveBeenCalledTimes(1))
 		const r2 = handle(post(S), {})
 		const r3 = await handle(post(S), {})
 
@@ -369,7 +374,7 @@ describe("search=on through the gateway", () => {
 		expect(renderServeMetrics()).toContain('gaia_api_gateway_served_total{field="search",source="postgres"} 1')
 
 		releases[0]?.(`${A}\t1\ts\tAda\t1\n${B}\t1\ts\tBob\t1\n${C}\t1\ts\tCarol\t1\n`)
-		await vi.waitFor(() => expect(runSearch).toHaveBeenCalledTimes(2))
+		await vi.waitFor(() => expect(held).toHaveBeenCalledTimes(2))
 		releases[1]?.(`${A}\t1\ts\tAda\t1\n${B}\t1\ts\tBob\t1\n${C}\t1\ts\tCarol\t1\n`)
 		const [res1, res2] = await Promise.all([r1, r2])
 		expect(res1.headers.get("x-gaia-source")).toBe("geodb")
@@ -379,11 +384,15 @@ describe("search=on through the gateway", () => {
 	it("falls back to Postgres on queue_timeout and counts the reason without erroring to the user", async () => {
 		__resetServeMetricsForTests()
 		const releases: ((output: string) => void)[] = []
-		const runSearch = vi.fn(
-			() =>
-				new Promise<string>((resolve) => {
-					releases.push(resolve)
-				}),
+		// Only the bm25 search is held; the exact-name leg's typeahead answers at once.
+		const held = vi.fn()
+		const runSearch = vi.fn((_config: unknown, args: string[]) =>
+			args.includes("typeahead")
+				? Promise.resolve("")
+				: new Promise<string>((resolve) => {
+						held()
+						releases.push(resolve)
+					}),
 		)
 		const searchClient = createCliGeoDbSearchClient(cardConfig, {
 			run: runSearch,
@@ -403,7 +412,7 @@ describe("search=on through the gateway", () => {
 		const handle = createGateway({config, delegate, resolvers})
 
 		const r1 = handle(post(S), {})
-		await vi.waitFor(() => expect(runSearch).toHaveBeenCalledTimes(1))
+		await vi.waitFor(() => expect(held).toHaveBeenCalledTimes(1))
 		const r2 = await handle(post(S), {})
 
 		expect(r2.status).toBe(200)
