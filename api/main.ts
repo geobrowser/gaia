@@ -60,7 +60,7 @@ import {
 import {createSearchResolver} from "./src/gateway/searchServe"
 import {createSearchShadows, SEARCH_FIELDS} from "./src/gateway/searchShadow"
 import {createTieKeys} from "./src/gateway/searchTieKeys"
-import {createServeBreaker, readServeBreakerConfig} from "./src/gateway/serveBreaker"
+import {createServeBreakers, readServeBreakerConfig} from "./src/gateway/serveBreaker"
 import {createSpaceResolver, SPACE_ROOT, SPACES_ROOT} from "./src/gateway/spaceServe"
 import {createSpaceShadow, createSpacesShadow, SPACE_FIELD, SPACES_FIELD} from "./src/gateway/spacesShadow"
 import {createPipeGeoDbClient, createSpaceMap, type PoolLoad, poolSaturated} from "./src/geodb/client"
@@ -422,8 +422,8 @@ const readSourceSwitch = createReadSourceSwitch({
 	autoRevert: readAutoRevertConfig(process.env),
 	persistRevert: kubeConfigMapPatchRevert(process.env.GEODB_READ_SOURCE_CONFIGMAP ?? "") ?? undefined,
 })
-// One geo-db circuit breaker per process, shared by the card route and the GraphQL gateway: they hit the same serve.
-const serveBreaker = createServeBreaker({
+// One set of geo-db circuit breakers (one per field) per process, shared by the card route and the GraphQL gateway: they hit the same serve.
+const serveBreakers = createServeBreakers({
 	...readServeBreakerConfig(process.env),
 	onChange: (state, detail) => log.warn(`geo-db serve circuit ${state}`, detail),
 })
@@ -450,7 +450,11 @@ const sharedGeoDb =
 if (geoDbCardConfig.mode !== "off") {
 	app.route(
 		"/geodb",
-		createGeoDbRouter(db, geoDbCardConfig, {...(sharedGeoDb ?? {}), readSourceSwitch, breaker: serveBreaker}),
+		createGeoDbRouter(db, geoDbCardConfig, {
+			...(sharedGeoDb ?? {}),
+			readSourceSwitch,
+			breaker: serveBreakers.get("entityCards"),
+		}),
 	)
 	log.info("GeoDB entity card route enabled", {mode: geoDbCardConfig.mode, timeoutMs: geoDbCardConfig.timeoutMs})
 	// geodb-card-replay's pair list (GEODB_REPLAY_PAIRS=on; off by default), so the replay pod needs no DATABASE_URL.
@@ -1094,7 +1098,7 @@ if (sharedGeoDb) {
 const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 	config: gatewayConfig,
 	readSourceSwitch,
-	breaker: serveBreaker,
+	breakers: serveBreakers,
 	observers: rankTypedObserver ? [rankTypedObserver] : undefined,
 	resolvers: gatewayResolvers.size > 0 ? gatewayResolvers : undefined,
 	runtimeResolvers: runtimeGatewayResolvers.size > 0 ? runtimeGatewayResolvers : undefined,

@@ -1,5 +1,5 @@
 /**
- * A per-process circuit breaker on geo-db health for every served root field (and the entity card route).
+ * A per-process circuit breaker on geo-db health, one state per served root field (and one for the entity card route).
  *
  * A served field already falls back to Postgres when its resolver declines, throws or outlasts the serve budget
  * (`runResolver`). That keeps every answer correct, but while geo-db is down or restarting each request still
@@ -13,6 +13,10 @@
  * Only geo-db health counts: `client_failed`, `timeout`, `overloaded` (ResourceExhausted) and `error`. A decline
  * (a query shape geo-db cannot answer, an unmapped Space) says nothing about health and neither opens nor closes
  * the breaker; a bad request is the request's own fault; `id_map` is Postgres failing.
+ *
+ * One state per field (`createServeBreakers`): a field whose reads are slow on their own (say `relation` timing out) opens
+ * only its own breaker, never the others'. A dead serve fails every field's requests, so each field's breaker opens after
+ * `threshold` of its own requests.
  *
  * State is in memory and per process on purpose: it is not shared through the ConfigMap, never changes a field's
  * mode, and a restarted pod starts closed.
@@ -40,7 +44,7 @@ export type ServeBreakerConfig = {
 	now?: () => number
 	random?: () => number
 	/** Called on every open and close, for logging. */
-	onChange?: (state: "open" | "closed", detail: {cooldownMs?: number}) => void
+	onChange?: (state: "open" | "closed", detail: {cooldownMs?: number; field?: string}) => void
 }
 
 export const BREAKER_FAILURE_REASONS = new Set(["client_failed", "timeout", "overloaded", "error"])
@@ -118,6 +122,29 @@ export function createServeBreaker(config: ServeBreakerConfig = readServeBreaker
 		},
 		release() {
 			if (state === "half") probeSince = null
+		},
+	}
+}
+
+export type ServeBreakers = {
+	/** The breaker for one field (created closed on first use); the card route uses the key `entityCards`. */
+	get(key: string): ServeBreaker
+}
+
+export function createServeBreakers(config: ServeBreakerConfig = readServeBreakerConfig({})): ServeBreakers {
+	const byKey = new Map<string, ServeBreaker>()
+	return {
+		get(key) {
+			let breaker = byKey.get(key)
+			if (!breaker) {
+				const onChange = config.onChange
+				breaker = createServeBreaker({
+					...config,
+					...(onChange ? {onChange: (state, detail) => onChange(state, {...detail, field: key})} : {}),
+				})
+				byKey.set(key, breaker)
+			}
+			return breaker
 		},
 	}
 }

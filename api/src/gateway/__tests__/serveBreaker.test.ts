@@ -4,7 +4,7 @@ import {readGatewayConfig} from "../config"
 import {createGateway, type FieldResolver} from "../gateway"
 import {createMetasResolver} from "../metasServe"
 import {createRelationResolver, type RelationServeDeps} from "../relationServe"
-import {createServeBreaker, readServeBreakerConfig} from "../serveBreaker"
+import {createServeBreaker, createServeBreakers, readServeBreakerConfig} from "../serveBreaker"
 import {__resetServeMetricsForTests, renderServeMetrics} from "../serveMetrics"
 
 const SERVE_FIELDS = [
@@ -91,7 +91,7 @@ describe("serve falls back to Postgres while geo-db is down, for every served fi
 	for (const field of SERVE_FIELDS)
 		it(`${field}: after a run of failures the circuit opens and geo-db is not asked again until the cooldown ends`, async () => {
 			const now = 1_000
-			const breaker = createServeBreaker({
+			const breakers = createServeBreakers({
 				threshold: 3,
 				openMs: 1_000,
 				maxOpenMs: 8_000,
@@ -106,7 +106,7 @@ describe("serve falls back to Postgres while geo-db is down, for every served fi
 				config: config(field),
 				delegate,
 				resolvers: new Map([[field, resolver]]),
-				breaker,
+				breakers,
 			})
 			for (let i = 0; i < 3; i++) expect(await (await gateway(json(field), {})).text()).toBe("pg")
 			expect(resolver).toHaveBeenCalledTimes(3)
@@ -119,7 +119,7 @@ describe("serve falls back to Postgres while geo-db is down, for every served fi
 
 	it("a recovered geo-db is served again after exactly one probe", async () => {
 		let now = 1_000
-		const breaker = createServeBreaker({
+		const breakers = createServeBreakers({
 			threshold: 2,
 			openMs: 1_000,
 			maxOpenMs: 8_000,
@@ -135,7 +135,7 @@ describe("serve falls back to Postgres while geo-db is down, for every served fi
 			config: config("entity"),
 			delegate: async () => new Response("pg"),
 			resolvers: new Map([["entity", resolver]]),
-			breaker,
+			breakers,
 		})
 		for (let i = 0; i < 2; i++) await gateway(json("entity"), {})
 		down = false
@@ -145,6 +145,48 @@ describe("serve falls back to Postgres while geo-db is down, for every served fi
 		expect(JSON.parse(await (await gateway(json("entity"), {})).text())).toEqual({data: {entity: {id: "e1"}}})
 		expect(resolver).toHaveBeenCalledTimes(3)
 		expect(JSON.parse(await (await gateway(json("entity"), {})).text())).toEqual({data: {entity: {id: "e1"}}})
+	})
+})
+
+describe("one breaker per field", () => {
+	beforeEach(() => __resetServeMetricsForTests())
+
+	it("5 relation timeouts leave entity, metas and the other fields closed", async () => {
+		const breakers = createServeBreakers({threshold: 5, openMs: 60_000, maxOpenMs: 60_000, random: () => 0.5})
+		const hang: FieldResolver = () => new Promise(() => {})
+		const ok = vi.fn<FieldResolver>(async () => ({ok: true, data: {}}))
+		const gw = (field: string, resolver: FieldResolver) =>
+			createGateway({
+				config: config(field, "5"),
+				delegate: async () => new Response("pg"),
+				resolvers: new Map([[field, resolver]]),
+				breakers,
+			})
+		const relation = gw("relation", hang)
+		for (let i = 0; i < 5; i++) await relation(json("relation"), {})
+		await relation(json("relation"), {})
+		expect(metric("relation", "circuit_open")).toBe(1)
+		for (const field of SERVE_FIELDS.filter((f) => f !== "relation")) {
+			expect(breakers.get(field).admit()).toBe("closed")
+			expect(await (await gw(field, ok)(json(field), {})).text()).toBe('{"data":{}}')
+		}
+	})
+
+	it("a dead serve opens every field's breaker within 5 of its own requests", async () => {
+		const breakers = createServeBreakers({threshold: 5, openMs: 60_000, maxOpenMs: 60_000, random: () => 0.5})
+		const dead: FieldResolver = async () => {
+			throw transportClosed()
+		}
+		for (const field of SERVE_FIELDS) {
+			const gateway = createGateway({
+				config: config(field),
+				delegate: async () => new Response("pg"),
+				resolvers: new Map([[field, dead]]),
+				breakers,
+			})
+			for (let i = 0; i < 5; i++) await gateway(json(field), {})
+			expect(breakers.get(field).admit()).toBe("open")
+		}
 	})
 })
 
