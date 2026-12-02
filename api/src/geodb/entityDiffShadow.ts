@@ -43,6 +43,7 @@ import {entityVersionsTooMany, type GeoDbCardClient, GeoDbError, MAX_CARD_IDS} f
 import {SHADOW_VERSIONS_TIMEOUT_MS} from "./entityVersionsShadow"
 import {FAIL_REASONS, type FailReason, failReason} from "./failReason"
 import {baseStatements, compareBase} from "./proposalDiffShadow"
+import {readRelationEntityScoped} from "./relationScope"
 
 export type EntityDiffShadowConfig = {
 	enabled: boolean
@@ -311,7 +312,7 @@ export function createEntityDiffShadow(deps: {
 			let closed = 0
 			if (geoDb.readRelationEntity)
 				for (const relationId of after.removedRelations)
-					(await geoDb.readRelationEntity({relationId})).length === 0 ? closed++ : open++
+					(await readRelationEntityScoped(geoDb, {relationId, geoSpaceId})).length === 0 ? closed++ : open++
 			if (open > 0) bump(mismatches, "entity_diff\tremoved_open")
 			finish("entity_diff", "after_missing", 1, found + closed, missing + open)
 		} catch (error) {

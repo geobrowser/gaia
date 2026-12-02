@@ -35,7 +35,14 @@ const unsupported = (r: string) => count("gaia_api_relation_lookup_shadow_unsupp
 const skipped = (r: string) => count("gaia_api_relation_lookup_shadow_skipped_total", "reason", r)
 const settle = () => new Promise((r) => setTimeout(r, 0))
 
-const make = (client: Partial<GeoDbCardClient>, over: {sampleEvery?: number; maxInFlight?: number} = {}) => {
+const make = (
+	client: Partial<GeoDbCardClient>,
+	over: {
+		sampleEvery?: number
+		maxInFlight?: number
+		geoSpaceOf?: (gaiaSpaceId: string) => Promise<string | null>
+	} = {},
+) => {
 	const warn = vi.fn()
 	const shadow = createRelationLookupShadow({
 		config: {
@@ -46,12 +53,52 @@ const make = (client: Partial<GeoDbCardClient>, over: {sampleEvery?: number; max
 			concurrency: 8,
 		},
 		geoDb: client as GeoDbCardClient,
+		geoSpaceOf: over.geoSpaceOf,
 		log: {warn},
 	})
 	return {shadow, warn}
 }
 
 beforeEach(() => __resetRelationLookupShadowMetricsForTests())
+
+describe("one-Space scope", () => {
+	const GAIA_SPACE = "99999999-9999-4999-8999-999999999999"
+	const GEO_SPACE = "5".repeat(32)
+	const geoSpaceOf = async (id: string) => (id === compact(GAIA_SPACE) ? GEO_SPACE : null)
+
+	it("reads the relation's Space first and does not fall back on a hit", async () => {
+		const read = vi.fn(async (args: {relationId: string; geoSpaceId?: string}) =>
+			args.geoSpaceId ? fromRow(FROM_A) : [],
+		)
+		const {shadow} = make({readRelationEntity: read}, {geoSpaceOf})
+		shadow.lookup([REL_A], new Map([[REL_A, FROM_A]]), new Map([[REL_A, GAIA_SPACE]]))
+		await settle()
+		expect(read).toHaveBeenCalledTimes(1)
+		expect(read).toHaveBeenCalledWith({relationId: conformingId("entity", REL_A), geoSpaceId: GEO_SPACE})
+		expect(result("match")).toBe(1)
+	})
+
+	it("falls back to every Space on a one-Space miss, so the answer is unchanged", async () => {
+		const read = vi.fn(async (args: {relationId: string; geoSpaceId?: string}) =>
+			args.geoSpaceId ? [] : fromRow(FROM_A),
+		)
+		const {shadow} = make({readRelationEntity: read}, {geoSpaceOf})
+		shadow.lookup([REL_A], new Map([[REL_A, FROM_A]]), new Map([[REL_A, GAIA_SPACE]]))
+		await settle()
+		expect(read.mock.calls.map(([a]) => a.geoSpaceId)).toEqual([GEO_SPACE, undefined])
+		expect(result("match")).toBe(1)
+	})
+
+	it("reads every Space for a relation Postgres has no Space for (closed) or geo-db does not map", async () => {
+		const read = vi.fn(async () => [] as GeoCardRow[])
+		const {shadow} = make({readRelationEntity: read}, {geoSpaceOf})
+		shadow.lookup([REL_CLOSED, REL_B], new Map(), new Map([[REL_B, "88888888-8888-4888-8888-888888888888"]]))
+		await settle()
+		expect(read.mock.calls.length).toBe(2)
+		expect(read).not.toHaveBeenCalledWith(expect.objectContaining({geoSpaceId: expect.anything()}))
+		expect(result("match")).toBe(1)
+	})
+})
 
 describe("readRelationLookupShadowConfig", () => {
 	it("is off unless the flag says on, and defaults the concurrency to 8", () => {

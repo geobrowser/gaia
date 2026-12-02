@@ -26,6 +26,7 @@ import {renderRankedReadsServeMetrics} from "./geodb/rankedReadsServe"
 import {renderRankedReadsShadowMetrics} from "./geodb/rankedReadsShadow"
 import {renderRankingScoresShadowMetrics} from "./geodb/rankingScoresShadow"
 import {renderRelationLookupShadowMetrics} from "./geodb/relationLookupShadow"
+import {renderRelationReadScopeMetrics} from "./geodb/relationScope"
 import {renderScoresShadowMetrics} from "./geodb/scoresShadow"
 import {renderServeGateMetrics} from "./geodb/serveGate"
 import {renderTypeCountsShadowMetrics} from "./geodb/typeCountsShadow"
@@ -185,6 +186,7 @@ function renderPrometheusMetrics(): string {
 		renderProposalDiffShadowMetrics(),
 		// Relation id to from-entity lookups from geo-db's statement read against Postgres's (GEODB_RELATION_LOOKUP_SHADOW) — see geodb/relationLookupShadow.ts.
 		renderRelationLookupShadowMetrics(),
+		renderRelationReadScopeMetrics(),
 		renderEntityAtVersionShadowMetrics(),
 		// Governance and versions serve counters: reads answered from geo-db and the ones Postgres answered instead, by reason (GEODB_GOVERNANCE_SERVE, GEODB_VERSIONS_SERVE) — see geodb/serveGate.ts.
 		renderServeGateMetrics(),
