@@ -120,6 +120,18 @@ spec:
             # list was frozen (a Space marked loaded is otherwise never revisited). Set it for a repair run.
             - name: BACKFILL_RELIST
               value: "0"
+            # Claims the Space backfill writes with each cell. Same values as the live feeder (geodb-feeder.yaml) so a
+            # backfilled Space matches what the feeder writes for a new edit; default off in config, so they must be
+            # set here. GEODB_VALUE_CLAIMS is "1" here ahead of the feeder's flip: the 69-space run (RUNBOOK 2b,
+            # W-ZAWD) writes unit/kind/original, and the feeder flips to "1" only after that run completes. Needs the
+            # geodb-setup init image above to carry a client that accepts value cells (24a777ece5 or later).
+            # The backfill never overwrites a held cell, so these cover only cells it writes, not existing rows.
+            - name: GEODB_VALUE_CLAIMS
+              value: "1"
+            - name: GEODB_RELATION_POSITIONS
+              value: "1"
+            - name: GEODB_RELATION_FACETS
+              value: "1"
             # The Store loads the feeder's whole journals (known-entities, known-statements, known-relations: ~800k
             # relation records) into the heap in its constructor, before the first log line. The live feeder needs
             # a 6144 MB heap for them (geodb-feeder.yaml); 2048 died at startup ("heap out of memory", 12-01).
