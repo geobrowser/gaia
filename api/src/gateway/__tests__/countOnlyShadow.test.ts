@@ -228,6 +228,17 @@ describe("checkCountOnly", () => {
 		})
 	})
 
+	it("gives an every-Space count the every-Space timeout, and a Space-scoped count the pool's", async () => {
+		const read = vi.fn(async (_: unknown) => ({members: 1, scanned: 1, complete: true}))
+		const open: CountOnlyPlan = {roots: [{...(ONE.roots[0] as object), spaceIds: null} as never]}
+		await checkCountOnly(deps(read, {everySpaceTimeoutMs: 1500}), open, body(1), "t")
+		expect(read.mock.calls[0]?.[0]).toMatchObject({geoSpaceIds: "every", timeoutMs: 1500})
+		await checkCountOnly(deps(read, {everySpaceTimeoutMs: 1500}), ONE, body(1), "t")
+		expect(read.mock.calls[1]?.[0]).not.toHaveProperty("timeoutMs")
+		await checkCountOnly(deps(read), open, body(1), "t")
+		expect(read.mock.calls[2]?.[0]).not.toHaveProperty("timeoutMs")
+	})
+
 	it("flags a differing count with the counts and no ids", async () => {
 		const read = vi.fn(async () => ({members: 6, scanned: 90, complete: true}))
 		const out = await checkCountOnly(deps(read), ONE, body(7), "t")

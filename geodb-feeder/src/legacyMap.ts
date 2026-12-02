@@ -42,16 +42,25 @@ export function legacyStatementId(keyed: string, original: string): string {
 }
 
 /**
+ * A relation maps the same way with its STATEMENT as the subject (`subject = "statement"`, geo-db df7f3a9a44):
+ * `(statement S, sys.legacy.Id, Bytes original16)` under `legacyStatementId(S, original)`, S being `cid("statement", id)`
+ * of the relation id. geo-db's `legacy_of` / `by_legacy` then map a relation's statement id to the Postgres relation id
+ * and back. A v4 relation id is its own statement id and needs no map.
+ *
  * The `add` intent of the map statement for `keyed` (the feeder's id for `original`), or a reason it writes none:
  * `v4` (a v4 original is its own id: nothing to map) or `malformed` (not 16 bytes of hex). The Bytes value is
  * `.{ .bytes = "<32 hex>" }`; the geodb-client edit grammar must carry that form before the flag goes on.
  */
-export function legacyMapIntent(keyed: string, original: string): {intent: string} | {skip: "v4" | "malformed"} {
+export function legacyMapIntent(
+	keyed: string,
+	original: string,
+	subject: "entity" | "statement" = "entity",
+): {intent: string} | {skip: "v4" | "malformed"} {
 	const compact = compactOriginal(original)
 	if (compact === null) return {skip: "malformed"}
 	if (isUuidV4(compact)) return {skip: "v4"}
 	const sid = legacyStatementId(keyed, compact)
 	return {
-		intent: `.{ .add = .{ .id = "${sid}", .entity = "${keyed}", .property = "${LEGACY_ID_PROPERTY}", .value = .{ .bytes = "${compact}" } } }`,
+		intent: `.{ .add = .{ .id = "${sid}", .${subject} = "${keyed}", .property = "${LEGACY_ID_PROPERTY}", .value = .{ .bytes = "${compact}" } } }`,
 	}
 }

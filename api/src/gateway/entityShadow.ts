@@ -1316,6 +1316,8 @@ export type DerivedChecks = {
 	>
 	/** Reasons found while comparing (beyond the ones the query alone implies). */
 	uncompared: UncomparedReason[]
+	/** When `types` is a mismatch: the Type rows each side holds (Type id to row count, at most 10 ids a side), so a log line shows the direction. */
+	typesDetail?: {postgres: Record<string, number>; geo: Record<string, number>}
 }
 
 type GeoRow = GeoCardRow
@@ -1338,6 +1340,7 @@ export function compareDerived(
 	names?: Map<string, string[]>,
 ): DerivedChecks {
 	const checks: DerivedChecks["checks"] = {}
+	let typesDetail: DerivedChecks["typesDetail"]
 	const uncompared = new Set<UncomparedReason>()
 	// One space (the plan's), or the several the entity lives in (every space): `geo` is the union of their cards.
 	const spaces = new Set(scope?.spaces ?? (plan.spaceId ? [plan.spaceId] : []))
@@ -1398,9 +1401,11 @@ export function compareDerived(
 		// A scoped plan is only ever read across every Space, so a listed Type none of them holds is a difference,
 		// once geo-db holds anything at all for the entity.
 		const heldNowhere = scoped && populated.length > 0
-		if (missing || moreInGeo || ((extra || moreInPostgres) && (onlyThisSpace || heldNowhere)))
+		if (missing || moreInGeo || ((extra || moreInPostgres) && (onlyThisSpace || heldNowhere))) {
 			checks.types = "mismatch"
-		else if (extra || moreInPostgres) {
+			const sample = (counts: Map<string, number>) => Object.fromEntries([...counts].slice(0, 10))
+			typesDetail = {postgres: sample(postgresCount), geo: sample(geoCount)}
+		} else if (extra || moreInPostgres) {
 			checks.types = "inconclusive"
 			uncompared.add("cross_space")
 		} else checks.types = "ok"
@@ -1550,7 +1555,7 @@ export function compareDerived(
 		card.allRelations.rows.some((r) => !inSpaces(r.spaceId, spaces))
 	)
 		uncompared.add("cross_space")
-	return {checks, uncompared: [...uncompared]}
+	return {checks, uncompared: [...uncompared], ...(typesDetail ? {typesDetail} : {})}
 }
 
 export type EntityShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
@@ -1713,7 +1718,10 @@ export async function readWide(
 	const started = performance.now()
 	if (oneLine) {
 		try {
-			const bySpace = await askGeoDbSpaces(deps, conformingId("entity", entityId), spaces, {names: true})
+			const bySpace = await askGeoDbSpaces(deps, conformingId("entity", entityId), spaces, {
+				names: true,
+				...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
+			})
 			const rows = spaces.flatMap((spaceId) => bySpace.get(spaceId) ?? [])
 			const populated = spaces.filter((spaceId) => holdsStatement(bySpace.get(spaceId) ?? []))
 			return {ok: true, rows, bySpace, scope: {spaces, populated}, ms: Math.round(performance.now() - started)}
@@ -1727,7 +1735,13 @@ export async function readWide(
 	const answers = await Promise.all(
 		spaces.map(async (spaceId) => {
 			try {
-				return {spaceId, rows: await askGeoDb(deps, conformingId("entity", entityId), spaceId, {names: true})}
+				return {
+					spaceId,
+					rows: await askGeoDb(deps, conformingId("entity", entityId), spaceId, {
+						names: true,
+						...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
+					}),
+				}
 			} catch (error) {
 				return {spaceId, error}
 			}
@@ -1955,7 +1969,12 @@ export async function readNames(
 		const started = performance.now()
 		let rows: GeoCardRow[]
 		try {
-			rows = await readCards({geoSpaceIds: scopeOfSpaces(spaces), entityIds: ids, property: NAME_PROPERTY})
+			rows = await readCards({
+				geoSpaceIds: scopeOfSpaces(spaces),
+				entityIds: ids,
+				property: NAME_PROPERTY,
+				...(deps.everySpaceTimeoutMs ? {timeoutMs: deps.everySpaceTimeoutMs} : {}),
+			})
 			observeGeoDbRead((performance.now() - started) / 1000, "ok")
 		} catch (error) {
 			observeGeoDbRead((performance.now() - started) / 1000, "error")
@@ -2061,7 +2080,12 @@ async function compareRelationFacets(
 		return {uncompared: true, mismatches: []}
 	let claims: GeoCardRow[]
 	try {
-		claims = await askGeoDbRelationClaims(deps, conformingId("entity", entityId), spaceId)
+		claims = await askGeoDbRelationClaims(
+			deps,
+			conformingId("entity", entityId),
+			spaceId,
+			deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {},
+		)
 	} catch (error) {
 		deps.log.warn("entity shadow relation claims read failed", {entityId, spaceId, error: String(error)})
 		return {uncompared: true, mismatches: []}
@@ -2086,6 +2110,7 @@ export async function checkCard(
 	postgres: NonNullable<PostgresCard>,
 	entityId: string,
 	label: string,
+	prefetched?: Promise<GeoCardRow[]>,
 ): Promise<CardCheck> {
 	const spaces = spacesToRead(plan, postgres)
 	if (!spaces) return {result: "unsupported", reason: "no_space"}
@@ -2094,7 +2119,12 @@ export async function checkCard(
 		// One space, as before: not metered, and a space geo-db lacks is a failed read.
 		const started = performance.now()
 		try {
-			const rows = await askGeoDb(deps, conformingId("entity", entityId), plan.spaceId, {names: true})
+			const rows = prefetched
+				? await prefetched
+				: await askGeoDb(deps, conformingId("entity", entityId), plan.spaceId, {
+						names: true,
+						...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
+					})
 			read = {
 				ok: true,
 				rows,

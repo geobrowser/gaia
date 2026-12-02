@@ -8,6 +8,7 @@
  */
 
 import {geodbBuildLabel} from "./build"
+import {READ_CALLERS, type ReadCaller} from "./caller"
 import {FAIL_REASONS, type FailReason} from "./failReason"
 
 export const FALLBACK_REASONS = [
@@ -16,6 +17,7 @@ export const FALLBACK_REASONS = [
 	"client_failed",
 	"bad_request",
 	"overloaded",
+	"circuit_open",
 	"error",
 ] as const
 export const SHADOW_RESULTS = ["match", "only_postgres", "only_geodb", "both", "failed"] as const
@@ -77,13 +79,22 @@ export function activateGeoDbMetrics(): void {
 
 /**
  * The stages of one pipe read, by shape (`one` or `several` Spaces on the line, with or without `names`, or a
- * `backlinks` read of an entity's inward references):
+ * `backlinks` read of an entity's inward references, a `relation_claims` read of an entity's relations with their facet
+ * claims, or a batched `spaces_of` read of the Spaces holding entities):
  * `wait` from submit until the line is written (queue and worker start), `answer` from the write until the
  * whole frame is in (the connection, the serve, and any delay in the event loop delivering the reply), and
  * `parse` turning the frame into rows.
  */
 export const READ_STAGES = ["wait", "answer", "parse"] as const
-export const READ_SHAPES = ["one", "one_names", "several", "several_names", "backlinks"] as const
+export const READ_SHAPES = [
+	"one",
+	"one_names",
+	"several",
+	"several_names",
+	"backlinks",
+	"relation_claims",
+	"spaces_of",
+] as const
 export type ReadStage = (typeof READ_STAGES)[number]
 export type ReadShape = (typeof READ_SHAPES)[number]
 const stageBuckets = new Map<string, number[]>()
@@ -91,6 +102,30 @@ const stageSums = new Map<string, number>()
 
 export function observeReadStage(stage: ReadStage, shape: ReadShape, seconds: number): void {
 	observe(stageBuckets, stageSums, seconds, `stage="${stage}",shape="${shape}"`)
+}
+
+const callerReads = new Map<string, number>()
+const callerSeconds = new Map<string, number>()
+
+/**
+ * Counts one finished pipe read under the part of the api that asked it, with the time it took (queue wait through
+ * parse). Labels are `READ_CALLERS` x `READ_SHAPES`, both closed sets.
+ */
+export function recordReadByCaller(caller: ReadCaller, shape: ReadShape, seconds: number): void {
+	const key = `caller="${caller}",shape="${shape}"`
+	callerReads.set(key, (callerReads.get(key) ?? 0) + 1)
+	callerSeconds.set(key, (callerSeconds.get(key) ?? 0) + seconds)
+}
+
+const callerKeys = () =>
+	READ_CALLERS.flatMap((caller) => READ_SHAPES.map((shape) => `caller="${caller}",shape="${shape}"`))
+
+function keyedCounter(name: string, help: string, map: Map<string, number>) {
+	return [
+		`# HELP ${name} ${help}`,
+		`# TYPE ${name} counter`,
+		...callerKeys().map((key) => `${name}{${key}} ${map.get(key) ?? 0}`),
+	]
 }
 
 /** Event-loop lag: how late a 100 ms timer fires. A late loop delays every reply the pipe delivers. */
@@ -267,6 +302,16 @@ export function renderGeoDbCardMetrics(): string {
 			stageBuckets,
 			stageSums,
 		),
+		...keyedCounter(
+			"gaia_api_geodb_reads_by_caller_total",
+			"Finished geo-db pipe reads by the gateway field (or serve, or other) that asked, and shape.",
+			callerReads,
+		),
+		...keyedCounter(
+			"gaia_api_geodb_reads_by_caller_seconds_total",
+			"Seconds those reads took, queue wait to parse; divide by the count for a mean.",
+			callerSeconds,
+		),
 		...keyedHistogram(
 			"gaia_api_event_loop_lag_seconds",
 			"How late a 100 ms timer fires on the api's event loop.",
@@ -311,6 +356,8 @@ export function __resetGeoDbMetricsForTests(): void {
 		rowSkips,
 		stageBuckets,
 		stageSums,
+		callerReads,
+		callerSeconds,
 		lagBuckets,
 		lagSums,
 	] as Map<string, unknown>[])

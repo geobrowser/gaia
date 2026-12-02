@@ -2440,6 +2440,8 @@ StatefulSet, the Deployment `geodb-feeder`, the PVCs `data-geodb-0` and `geodb-f
 | `GeoDbFeederStalled` | lag above 0 and nothing applied for 15m | the repeating error in the feeder log (`transient` = serve unreachable, `exhausted` = serve is out of capacity: `$K rollout restart statefulset/geodb`) |
 | `GeoDbFeederLagHigh` | more than 5000 behind for 30m | expected once on first catch-up; otherwise throughput or a stall |
 | `GeoDbFeederDeadLetters` | an edit or intent was skipped | `errors.jsonl` on the volume (see above) |
+| `GeoDbFeederAppliedAgeHigh` | lag above 0 and nothing applied for 120s, for 10m | card-shadow `only_postgres` while this fires is feeder lag, not data loss; check `get deploy geodb-feeder` (0 replicas during a backfill looks the same), then the feeder log |
+| `GeoDbFeederDeadLettersGrowing` | more than 10 dead letters in 30m | `errors.jsonl`; `only_postgres` while this fires is lag or a skipped item, not proof of loss; skipped items are replayable (2b-quater-replay) |
 | `GeoDbFeederMembershipStalled` | `space.membership` lag above 0 for 30m | the repeating error in the feeder log; with `GEODB_RECORD_KEYS`, an `exhausted` founding of the governance Space (§2c-bis) |
 | `GeoDbFeederVotesStalled` | `curation.votes` lag above 0 and nothing applied for 30m | the repeating error in the feeder log; an `exhausted` founding of the votes Space (§2c-ter) |
 | `GeoDbFeederProposalVotesStalled` | `space.governance` lag above 0 and nothing handled by the proposal-votes consumer for 30m | the repeating error in the feeder log; an `exhausted` founding of the votes Space (§2c-quater) |

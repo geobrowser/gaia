@@ -27,7 +27,9 @@ type Database = NodePgDatabase<Record<string, unknown>>
 export function createGeoDbRouter(
 	db: Database,
 	config: GeoDbCardConfig,
-	overrides: Partial<Pick<CardDeps, "geoSpaceOf" | "log" | "readSourceSwitch">> & {geoDb?: GeoDbCardClient} = {},
+	overrides: Partial<Pick<CardDeps, "geoSpaceOf" | "log" | "readSourceSwitch" | "breaker">> & {
+		geoDb?: GeoDbCardClient
+	} = {},
 ) {
 	const deps: CardDeps = {
 		mode: config.mode,
@@ -36,6 +38,8 @@ export function createGeoDbRouter(
 		readPostgres: (entityId, spaceId) => getCardRows(db, entityId, spaceId),
 		log: overrides.log ?? log,
 		readSourceSwitch: overrides.readSourceSwitch,
+		breaker: overrides.breaker,
+		...(config.shadowPointReadTimeoutMs ? {shadowPointReadTimeoutMs: config.shadowPointReadTimeoutMs} : {}),
 	}
 	const router = new Hono()
 	activateGeoDbMetrics()

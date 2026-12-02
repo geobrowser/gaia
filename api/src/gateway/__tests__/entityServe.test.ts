@@ -494,4 +494,19 @@ describe("nested entities and cross-space fields (GEODB_ENTITY_NESTED_SERVE)", (
 			expect(() => planEntityServe(parse(q), null, {})).toThrow()
 		})
 	})
+
+	it("skips feeder record reference columns in relationsList (userVote object, subspaceTopic)", async () => {
+		const userVoteObject = "46e83cb03e0c46a4a874d7deeb5889dd"
+		const subspaceTopic = "90ee068ad2d44a8b95cf939d2d1ceabb"
+		const q = `{ entity(id: "${ENTITY}") { id relationsList(filter: {spaceId: {is: "${SPACE}"}}) { typeId toEntityId } } }`
+		const {deps: d} = deps([
+			{prop: TYPE, raw: TARGET},
+			{prop: userVoteObject, raw: TARGET},
+			{prop: subspaceTopic, raw: TARGET},
+		])
+		expect(await createEntityResolver(d)(context(q))).toEqual({
+			ok: true,
+			data: {entity: {id: ENTITY, relationsList: [{typeId: TYPE, toEntityId: TARGET}]}},
+		})
+	})
 })

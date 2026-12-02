@@ -49,18 +49,21 @@ import {
 	lexicalDefiniteRefusal,
 	MAX_EVERY_SPACE_SEARCH,
 	MAX_LISTED_SPACES,
+	type SearchHit,
 } from "../geodb/search"
 import {DEFAULT_EXCLUDED_TYPE_IDS} from "../search"
 import {isValidUuid, normalizeUuid} from "../utils/uuid"
 import {
 	asRecord,
 	type EntityShadowDeps,
+	NAME_PROPERTY,
 	parseOperation,
 	scopeOfSpaces,
 	TYPES_PROPERTY,
 	Unsupported,
 } from "./entityShadow"
 import type {FieldShadow} from "./gateway"
+import {noteUnsupported} from "./lightShadow"
 import {
 	activateGatewayMetrics,
 	activateGatewayShadowStages,
@@ -71,11 +74,15 @@ import {
 } from "./metrics"
 import {
 	activateSearchMetrics,
+	compareRanked,
 	GEODB_LIMIT,
 	GEODB_OVERFETCH,
 	recordSearchComparison,
 	recordSearchFailure,
+	recordTop1Name,
 	recordTypeFilter,
+	type SearchOrigin,
+	sampleDegraded,
 } from "./searchMetrics"
 
 export const SEARCH_FIELD = "search"
@@ -110,27 +117,126 @@ export const finalToken = (text: string): string | null => {
 	return last !== undefined && queryTokens(last).length === 1 ? last : null
 }
 
+/** What Postgres's search knows of an entity beyond its text score: the global score and the id it breaks the last tie by. */
+export type TieKey = {score: number; id: string}
+/** Reads TieKeys for geo-db ids; an id left out has none (it counts as unscored and sorts after the keyed ones). */
+export type TieKeys = (geoIds: string[]) => Promise<ReadonlyMap<string, TieKey>>
+
+/** Postgres's default for an entity with no global score, and its clamp (opensearch.ts DEFAULT_AVERAGE_SCORE, MAX_SCORE_THRESHOLD). */
+const UNSCORED = 0.08
+const MAX_GLOBAL_SCORE = 1
+
+const foldName = (text: string): string =>
+	text
+		.normalize("NFKC")
+		.replace(/[\u2018\u2019\u02bc]/g, "'")
+		.trim()
+		.replace(/\s+/g, " ")
+		.toLowerCase()
+
+/**
+ * Orders geo-db's bm25 hits the way Postgres's search orders them (opensearch.ts): an entity whose matched text is the
+ * query itself, case-insensitively (the `name_raw` exact and case-insensitive clauses), first; then bm25 score, as geo-db
+ * ranked; then, among exactly equal scores, the entity's global score (clamped to 1, unscored 0.08), then the entity id
+ * ascending (`buildResultSort`'s last key; its canonical-graph key before it is not known here). Only runs of equal
+ * score that start inside `first` need scores, so only those are read; a failed read keeps geo-db's order.
+ */
+export async function orderLikePostgres(
+	hits: SearchHit[],
+	text: string,
+	first: number,
+	tieKeys?: TieKeys,
+): Promise<string[]> {
+	const want = foldName(text)
+	const rows = hits.map((hit, i) => ({
+		hit,
+		i,
+		exact: want !== "" && hit.texts.some((t) => foldName(t) === want) ? 1 : 0,
+	}))
+	// Array.sort is stable: equal exactness and score keep geo-db's order.
+	rows.sort(
+		(a, b) =>
+			b.exact - a.exact ||
+			(Number.isNaN(a.hit.score) || Number.isNaN(b.hit.score) ? a.i - b.i : b.hit.score - a.hit.score),
+	)
+	if (tieKeys) {
+		const runs: (typeof rows)[] = []
+		let at = 0
+		while (at < rows.length) {
+			let end = at + 1
+			const head = rows[at]
+			while (
+				head &&
+				!Number.isNaN(head.hit.score) &&
+				end < rows.length &&
+				rows[end]?.exact === head.exact &&
+				rows[end]?.hit.score === head.hit.score
+			)
+				end++
+			if (end - at > 1 && at < first) runs.push(rows.slice(at, end))
+			at = end
+		}
+		if (runs.length > 0) {
+			let keys: ReadonlyMap<string, TieKey> | null = null
+			try {
+				keys = await tieKeys(runs.flatMap((run) => run.map((r) => r.hit.entity)))
+			} catch {
+				keys = null
+			}
+			if (keys) {
+				const global = (entity: string) => {
+					const score = keys.get(entity)?.score
+					return score === undefined || !Number.isFinite(score)
+						? UNSCORED
+						: Math.min(MAX_GLOBAL_SCORE, Math.max(0, score))
+				}
+				for (const run of runs) {
+					const sorted = [...run].sort((a, b) => {
+						const ka = keys.get(a.hit.entity)
+						const kb = keys.get(b.hit.entity)
+						if (!ka || !kb) return !ka && !kb ? a.i - b.i : ka ? -1 : 1
+						return (
+							global(b.hit.entity) - global(a.hit.entity) || (ka.id < kb.id ? -1 : ka.id > kb.id ? 1 : 0)
+						)
+					})
+					const start = rows.indexOf(run[0] as (typeof rows)[number])
+					rows.splice(start, run.length, ...sorted)
+				}
+			}
+		}
+	}
+	return rows.map((r) => r.hit.entity)
+}
+
 /**
  * The ranking the geo-db serve answers a search with, shared by the resolver and the shadow so the shadow measures
- * what would be served: bm25 over the Spaces, minus the excluded types; when that leaves fewer than `first`, a
+ * what would be served: bm25 over the Spaces, ordered like Postgres (`orderLikePostgres`: exact name, score, global
+ * score, id; only when the client reports scores), minus the excluded types; when that leaves fewer than `first`, a
  * typeahead search on the query's FINAL token appended below, each entity once (ISS-565-842 point 5, option b).
  * `exclude` drops Postgres's excluded types (identity when absent). `aborted` is checked after each search; a true
  * answer returns null. `typeaheadLeg` wraps the second search (the shadow caps its every-Space concurrency there).
  */
 export async function rankAsServed(
 	search: GeoDbSearchClient,
-	args: {geoSpaceIds: string[]; text: string; first: number; everySpace?: boolean},
+	args: {geoSpaceIds: string[]; text: string; first: number; everySpace?: boolean; filtered?: boolean},
 	hooks: {
 		exclude?: (hits: string[], limit: number) => Promise<string[]>
 		aborted?: () => boolean
 		typeaheadLeg?: <T>(run: () => Promise<T>) => Promise<T>
+		tieKeys?: TieKeys
 	} = {},
 ): Promise<string[] | null> {
 	const {geoSpaceIds, text, first} = args
-	const ask = Math.min(SERVE_MAX_ASK, Math.max(SERVE_MIN_ASK, first * 3))
+	// A Type filter drops most hits, so it asks for the most one search returns.
+	const ask = args.filtered ? SERVE_MAX_ASK : Math.min(SERVE_MAX_ASK, Math.max(SERVE_MIN_ASK, first * 3))
 	const base = {geoSpaceIds, limit: ask, ...(args.everySpace ? {everySpace: true} : {})}
 	const keep = hooks.exclude ?? (async (hits: string[], limit: number) => hits.slice(0, limit))
-	const bm25 = await search.searchLexical({...base, text, mode: "bm25"})
+	let bm25: string[]
+	if (search.searchLexicalScored) {
+		const scored = await search.searchLexicalScored({...base, text, mode: "bm25"})
+		if (hooks.aborted?.()) return null
+		bm25 = await orderLikePostgres(scored, text, first, hooks.tieKeys)
+	} else bm25 = await search.searchLexical({...base, text, mode: "bm25"})
 	if (hooks.aborted?.()) return null
 	const hits = await keep(bm25, first)
 	const token = finalToken(text)
@@ -178,6 +284,8 @@ export type SearchShadowDeps = Pick<EntityShadowDeps, "geoSpaceOf" | "log"> & {
 	 * geo-db and counted under `gaia_api_gateway_shadow_skipped_total{reason="every_space_typeahead_cap"}`.
 	 */
 	maxEverySpaceTypeaheadInFlight?: number
+	/** Global score and id per entity for the equal-score tie-break (`orderLikePostgres`); absent: ties keep geo-db's order. */
+	tieKeys?: TieKeys
 }
 
 /** Control flow inside the shadow's read: the typeahead leg was shed by the every-Space cap, nothing to record. */
@@ -197,8 +305,45 @@ export const EXCLUDED_TYPES: ReadonlySet<string> = new Set(
 )
 
 /**
+ * The connection `filter` a search can take: `filter: {typeIds: {in | overlaps: [T..]}}` or `{typeIds: {anyEqualTo: T}}` (an
+ * entity with ANY of the types) and `{typeIds: {contains: [T..]}}` (an entity with ALL of them). Ids are in geo-db's id space.
+ * PostGraphile applies the filter in SQL after its OpenSearch ranking; here it is applied to geo-db's hits by their Type
+ * statements, like the type exclusion. A Type the filter names is not excluded (graphqlSearchOpenSearchPlugin.ts).
+ */
+export type SearchTypeFilter = {typeIds: string[]; all: boolean}
+
+const MAX_FILTER_TYPES = 16
+
+/** The filter of a search's arguments as a `SearchTypeFilter`, null when none is given, or throws `Unsupported`. */
+export function parseSearchFilter(filter: unknown): SearchTypeFilter | null {
+	if (filter === undefined || filter === null) return null
+	const record = asRecord(filter)
+	if (!record) return refuse("filter")
+	const keys = Object.keys(record).filter((k) => record[k] !== undefined && record[k] !== null)
+	if (keys.length === 0) return null
+	if (keys.length !== 1 || keys[0] !== "typeIds") return refuse("filter")
+	const op = asRecord(record.typeIds)
+	if (!op) return refuse("filter_operator")
+	const ops = Object.keys(op).filter((k) => op[k] !== undefined && op[k] !== null)
+	const only = ops[0]
+	if (ops.length !== 1 || only === undefined || !["in", "overlaps", "anyEqualTo", "contains"].includes(only))
+		return refuse("filter_operator")
+	const raw = op[only]
+	const list = only === "anyEqualTo" ? [raw] : raw
+	if (!Array.isArray(list) || list.length === 0 || list.length > MAX_FILTER_TYPES) return refuse("filter_operator")
+	const ids: string[] = []
+	for (const id of list) {
+		if (typeof id !== "string" || !isValidUuid(id)) return refuse("filter_operator")
+		ids.push(conformingId("entity", normalizeUuid(id)))
+	}
+	return {typeIds: [...new Set(ids)], all: only === "contains"}
+}
+
+/**
  * `hits` without the entities that hold an excluded Type, in order, and at most `limit`. Reads the hits' Type statements alone (no other
  * property's detached value is read) in one read (the `every_space` scope past MAX_LINE_SPACES Spaces). An entity whose card shows no Type is kept.
+ * With a `typeFilter`, only the entities holding its Types (any, or all) are kept, an entity with no Type is dropped, and a Type
+ * the filter names is not excluded.
  */
 export async function withoutExcludedTypes(
 	readCards: NonNullable<GeoDbCardClient["readCards"]>,
@@ -206,6 +351,7 @@ export async function withoutExcludedTypes(
 	hits: string[],
 	limit: number,
 	everySpaceTimeoutMs?: number,
+	typeFilter?: SearchTypeFilter | null,
 ): Promise<string[]> {
 	// Nothing to read: readCards refuses an empty id list (bad_request), which would abort an empty answer's comparison.
 	if (hits.length === 0) return []
@@ -218,11 +364,46 @@ export async function withoutExcludedTypes(
 		property: TYPES_PROPERTY,
 		...(scope === "every" && everySpaceTimeoutMs ? {timeoutMs: everySpaceTimeoutMs} : {}),
 	})
+	const mentioned = new Set(typeFilter?.typeIds ?? [])
 	const excluded = new Set<string>()
-	for (const row of answer)
-		if (row.prop === TYPES_PROPERTY && row.entity !== undefined && EXCLUDED_TYPES.has(row.raw))
-			excluded.add(row.entity)
-	return hits.filter((id) => !excluded.has(id)).slice(0, limit)
+	const held = new Map<string, Set<string>>()
+	for (const row of answer) {
+		if (row.prop !== TYPES_PROPERTY || row.entity === undefined) continue
+		if (EXCLUDED_TYPES.has(row.raw) && !mentioned.has(row.raw)) excluded.add(row.entity)
+		const types = held.get(row.entity) ?? new Set<string>()
+		types.add(row.raw)
+		held.set(row.entity, types)
+	}
+	const matches = (id: string): boolean => {
+		if (!typeFilter) return true
+		const types = held.get(id)
+		if (!types) return false
+		return typeFilter.all
+			? typeFilter.typeIds.every((t) => types.has(t))
+			: typeFilter.typeIds.some((t) => types.has(t))
+	}
+	return hits.filter((id) => !excluded.has(id) && matches(id)).slice(0, limit)
+}
+
+/** The first Name of each id (geo-db ids), read in one card read; an id with no Name is absent. */
+async function readTopNames(
+	readCards: NonNullable<GeoDbCardClient["readCards"]>,
+	geoSpaceIds: string[],
+	entityIds: string[],
+	everySpaceTimeoutMs?: number,
+): Promise<Map<string, string>> {
+	const scope = scopeOfSpaces(geoSpaceIds)
+	const rows = await readCards({
+		geoSpaceIds: scope,
+		entityIds,
+		property: NAME_PROPERTY,
+		...(scope === "every" && everySpaceTimeoutMs ? {timeoutMs: everySpaceTimeoutMs} : {}),
+	})
+	const names = new Map<string, string>()
+	for (const row of rows)
+		if (row.prop === NAME_PROPERTY && row.entity !== undefined && !names.has(row.entity))
+			names.set(row.entity, row.raw)
+	return names
 }
 
 export type SearchPlan = {
@@ -232,6 +413,8 @@ export type SearchPlan = {
 	query: string
 	/** gaia space id, normalized; null when the search names none and ranks every Space. */
 	spaceId: string | null
+	/** The connection `filter`, when it names Types (parseSearchFilter); absent without one. */
+	typeFilter?: SearchTypeFilter
 }
 
 export type SearchAnalysis = {ok: true; plan: SearchPlan} | {ok: false; reason: Unsupported["reason"]}
@@ -278,7 +461,7 @@ export function analyzeSearchOperation(
 		const root = parsed.roots[0] as FieldNode
 		const args: Record<string, unknown> = {}
 		for (const arg of root.arguments ?? []) args[arg.name.value] = valueFromASTUntyped(arg.value, parsed.variables)
-		if (args.filter !== undefined && args.filter !== null) refuse("filter")
+		const typeFilter = parseSearchFilter(args.filter)
 		for (const name of Object.keys(args))
 			if (!["query", "spaceId", "first", "filter"].includes(name)) refuse("args")
 		if (args.first !== undefined && args.first !== null && (typeof args.first !== "number" || args.first < 1))
@@ -301,7 +484,12 @@ export function analyzeSearchOperation(
 			nodesKey = nodes.alias?.value ?? "nodes"
 			idKey = idKeyOf(nodes.selectionSet, parsed.fragments)
 		}
-		return {ok: true, plan: {field, key, query: text, spaceId}, idKey, nodesKey}
+		return {
+			ok: true,
+			plan: {field, key, query: text, spaceId, ...(typeFilter ? {typeFilter} : {})},
+			idKey,
+			nodesKey,
+		}
 	} catch (error) {
 		if (error instanceof Unsupported) return {ok: false, reason: error.reason}
 		throw error
@@ -322,6 +510,39 @@ export function extractRankedIds(body: unknown, plan: SearchPlan, idKey: string,
 		ids.push(conformingId("entity", id))
 	}
 	return [...new Set(ids)]
+}
+
+/** The `name` PostGraphile returned for its first result, when the operation selected it. */
+export function extractTop1Name(body: unknown, plan: SearchPlan, nodesKey?: string): string | undefined {
+	let list = asRecord(asRecord(body)?.data)?.[plan.key]
+	if (nodesKey !== undefined) list = asRecord(list)?.[nodesKey]
+	const name = Array.isArray(list) ? asRecord(list[0])?.name : undefined
+	return typeof name === "string" ? name : undefined
+}
+
+/** The Names geo-db holds for the given entities (geo ids), one read; undefined when the read is unavailable or fails. */
+async function readTop1Names(
+	readCards: NonNullable<GeoDbCardClient["readCards"]>,
+	geoSpaceIds: string[],
+	entityIds: string[],
+	everySpaceTimeoutMs?: number,
+): Promise<Map<string, string> | undefined> {
+	try {
+		const scope = scopeOfSpaces(geoSpaceIds)
+		const rows = await readCards({
+			geoSpaceIds: scope,
+			entityIds,
+			property: NAME_PROPERTY,
+			...(scope === "every" && everySpaceTimeoutMs ? {timeoutMs: everySpaceTimeoutMs} : {}),
+		})
+		const names = new Map<string, string>()
+		for (const row of rows)
+			if (row.prop === NAME_PROPERTY && row.entity !== undefined && !names.has(row.entity))
+				names.set(row.entity, row.raw)
+		return names
+	} catch {
+		return undefined
+	}
 }
 
 /** The words of a query that can be searched alone (two code points or more, not a flag), distinct, in order. */
@@ -372,7 +593,8 @@ function createSearchShadow(
 	activateGatewayShadowStages(field)
 	const label = `gateway ${field} shadow`
 	const mode = deps.mode ?? "serve"
-	return async ({params, document, classification, response}) => {
+	return async ({params, document, classification, response, probe}) => {
+		const origin: SearchOrigin = probe === true ? "probe" : "organic"
 		// Split the run's time: `read` is every wait on geo-db, `compare` is the api's own parsing and comparison.
 		let readMs = 0
 		let compareMs = 0
@@ -392,6 +614,8 @@ function createSearchShadow(
 			if (!analysis.ok) {
 				recordGatewayShadow(field, "unsupported_selection")
 				recordGatewayUnsupported(field, analysis.reason)
+				// The argument shape (names and filter operators, no values) says which filters clients really send.
+				noteUnsupported(deps, field, analysis.reason, document, classification.operationName, params.variables)
 				return
 			}
 			const {plan} = analysis
@@ -410,6 +634,12 @@ function createSearchShadow(
 			}
 			const started = performance.now()
 			const typeFilter = deps.excludeTypes === true && deps.readCards !== undefined
+			// A filter on Types is applied from the cards; without the card read the filtered answer cannot be built.
+			if (plan.typeFilter && !typeFilter) {
+				recordGatewayShadow(field, "unsupported_selection")
+				recordGatewayUnsupported(field, "filter")
+				return
+			}
 			let geodb: string[]
 			let searched: string[] = []
 			let spaces = 1
@@ -464,6 +694,7 @@ function createSearchShadow(
 												hits,
 												limit,
 												deps.everySpaceTimeoutMs,
+												plan.typeFilter,
 											)
 										} catch (error) {
 											throw new TypeFilterFailed(error)
@@ -473,8 +704,15 @@ function createSearchShadow(
 						const ranked = await timedRead(() =>
 							rankAsServed(
 								deps.search,
-								{geoSpaceIds, text: plan.query, first: GEODB_LIMIT, everySpace},
 								{
+									geoSpaceIds,
+									text: plan.query,
+									first: GEODB_LIMIT,
+									everySpace,
+									...(plan.typeFilter ? {filtered: true} : {}),
+								},
+								{
+									...(deps.tieKeys ? {tieKeys: deps.tieKeys} : {}),
 									...(exclude ? {exclude} : {}),
 									typeaheadLeg: async (run) => {
 										if (!everySpace) return run()
@@ -558,7 +796,7 @@ function createSearchShadow(
 				// The CLI client does not go through the pool, which is what notes a failure's reason for the gateway counter.
 				noteReadFailure(error)
 				recordGatewayShadow(field, "failed")
-				recordSearchFailure(field, error instanceof GeoDbError ? error.reason : "error")
+				recordSearchFailure(field, error instanceof GeoDbError ? error.reason : "error", origin)
 				deps.log.warn(`${label} read failed`, {
 					spaceId: plan.spaceId,
 					reason: error instanceof GeoDbError ? error.reason : "error",
@@ -573,7 +811,14 @@ function createSearchShadow(
 				try {
 					const hits = geodb
 					geodb = await timedRead(() =>
-						withoutExcludedTypes(readCards, searched, hits, GEODB_LIMIT, deps.everySpaceTimeoutMs),
+						withoutExcludedTypes(
+							readCards,
+							searched,
+							hits,
+							GEODB_LIMIT,
+							deps.everySpaceTimeoutMs,
+							plan.typeFilter,
+						),
 					)
 					recordTypeFilter(field, "applied")
 				} catch (error) {
@@ -587,9 +832,60 @@ function createSearchShadow(
 				}
 			} else if (deps.excludeTypes === true) recordTypeFilter(field, "unavailable")
 			const compareStart = performance.now()
-			const verdict = recordSearchComparison(field, postgres, geodb)
+			// A degraded verdict is refined by the first results' names (class, and ok_exact); an unreadable name leaves it degraded, class other.
+			let names: {query: string; postgresName?: string; geodbName?: string} | undefined
+			if (compareRanked(postgres, geodb).verdict === "degraded") {
+				const pgName = extractTop1Name(body, plan, analysis.nodesKey)
+				const pgTop = postgres[0] as string
+				const geoTop = geodb[0] as string
+				names = {query: plan.query, ...(pgName !== undefined ? {postgresName: pgName} : {})}
+				if (readCards) {
+					const got = await timedRead(() =>
+						readTop1Names(
+							readCards,
+							searched,
+							pgName === undefined ? [pgTop, geoTop] : [geoTop],
+							deps.everySpaceTimeoutMs,
+						),
+					)
+					const geoName = got?.get(geoTop)
+					const readPg = pgName ?? got?.get(pgTop)
+					names = {
+						query: plan.query,
+						...(readPg !== undefined ? {postgresName: readPg} : {}),
+						...(geoName !== undefined ? {geodbName: geoName} : {}),
+					}
+				}
+			}
+			const verdict = recordSearchComparison(field, postgres, geodb, names, origin)
+			if (verdict.verdict === "degraded" && sampleDegraded())
+				deps.log.warn(`${label} degraded (sampled 1 in 50)`, {
+					query: plan.query,
+					class: verdict.class,
+					postgresTop1: postgres[0],
+					geodbTop1: geodb[0],
+				})
 			compareMs += performance.now() - compareStart
 			compared = true
+			let top1NameSame: boolean | undefined
+			if (verdict.outcome === "compared") {
+				let names = new Map<string, string>()
+				if (readCards)
+					try {
+						names = await timedRead(() =>
+							readTopNames(
+								readCards,
+								searched,
+								[...new Set([postgres[0] as string, geodb[0] as string])],
+								deps.everySpaceTimeoutMs,
+							),
+						)
+					} catch (error) {
+						deps.log.warn(`${label} top1 name read failed`, {error: String(error)})
+					}
+				const byName = recordTop1Name(field, names.get(postgres[0] as string), names.get(geodb[0] as string))
+				if (byName !== "unresolved") top1NameSame = byName === "same"
+			}
 			deps.log.info(`${label} compared`, {
 				operationName: classification.operationName,
 				spaceId: plan.spaceId,
@@ -600,6 +896,8 @@ function createSearchShadow(
 				outcome: verdict.outcome,
 				top10Overlap: verdict.top10Overlap,
 				recallInGeoDb: verdict.recallInGeoDb,
+				top1Same: verdict.top1Same,
+				top1NameSame,
 				postgres: postgres.length,
 				geodb: geodb.length,
 				samplePostgres: postgres.slice(0, SAMPLE),

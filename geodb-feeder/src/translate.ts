@@ -32,6 +32,12 @@ export type TranslateContext = {
 	knownEntity(entity: string): boolean
 	markEntity(entity: string): void
 	knownStmt(statement: string): boolean
+	/**
+	 * Whether `statement` was created in this context's own Space. geo-db keys a statement by (Space, id) and one relation
+	 * id can be published to several Spaces, so a create must not be skipped for another Space's statement. Optional: a
+	 * context without it answers with `knownStmt`.
+	 */
+	knownStmtHere?(statement: string): boolean
 	markStmt(statement: string): void
 	/**
 	 * What the feeder recorded of a relation when it created it (`RelationRecord`), or undefined for one it never saw
@@ -338,6 +344,16 @@ export function translateOps(ops: GrcOp[], ctx: TranslateContext, opts: Translat
 			bump("legacy-map-written")
 		} else if (r.skip === "malformed") bump("legacy-map-skipped-malformed")
 	}
+	// The map claim of a relation statement `sid` (a created relation, or the replacement of a moved one) whose gaia
+	// relation id is `original`; a v4 id is its own statement id and writes none (GEODB_LEGACY_ID_MAP).
+	const mapRelation = (sid: string, original: string | Uint8Array) => {
+		if (!opts.legacyMap) return
+		const r = legacyMapIntent(sid, hexId(original), "statement")
+		if ("intent" in r) {
+			intents.push(r.intent)
+			bump("legacy-relation-map-written")
+		} else if (r.skip === "malformed") bump("legacy-relation-map-skipped-malformed")
+	}
 	const ensure = (e: string, original?: string | Uint8Array) => {
 		if (ctx.knownEntity(e)) return false
 		ctx.markEntity(e)
@@ -424,7 +440,7 @@ export function translateOps(ops: GrcOp[], ctx: TranslateContext, opts: Translat
 				const to = cid("entity", op.to as string | Uint8Array)
 				const sid = cid("statement", op.id as string | Uint8Array)
 				ensure(from, op.from)
-				if (ctx.knownStmt(sid)) {
+				if ((ctx.knownStmtHere ?? ctx.knownStmt)(sid)) {
 					bump("create-of-known-relation")
 					break
 				}
@@ -441,6 +457,7 @@ export function translateOps(ops: GrcOp[], ctx: TranslateContext, opts: Translat
 				intents.push(
 					`.{ .add = .{ .id = "${sid}", .entity = "${from}", .property = "${prop}", .value = .{ .reference = "${to}" }${position} } }`,
 				)
+				mapRelation(sid, op.id as string | Uint8Array)
 				const facets = facetIntents(sid, op)
 				if (facets.present > 0) {
 					if (opts.facets) {
@@ -529,6 +546,7 @@ export function translateOps(ops: GrcOp[], ctx: TranslateContext, opts: Translat
 								intents.push(facetClaim(replacement, facet as keyof typeof RELATION_FACET_PROPERTY, heldFacetValue(facet, held)))
 								bump("relation-move-claims-carried")
 							}
+							mapRelation(replacement, op.id as string | Uint8Array)
 							current = replacement
 							bump("relation-position-moved")
 						}

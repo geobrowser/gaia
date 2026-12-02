@@ -4,6 +4,7 @@
  * many results each side returned. Rendered after the other gateway series (metrics.ts); empty until a search
  * shadow is mounted.
  */
+import {foldName} from "./searchFold"
 
 /** Share of PostGraphile's top ten found in geo-db's answer, bucketed. */
 export const OVERLAP_BUCKETS = ["0", "1-49", "50-99", "100"] as const
@@ -12,11 +13,39 @@ export const RESULT_COUNT_BUCKETS = ["0", "1-4", "5-9", "10-19", "20+"] as const
 export const SEARCH_OUTCOMES = ["compared", "both_empty", "postgres_empty", "geodb_empty"] as const
 export const TOP1_RESULTS = ["same", "different"] as const
 /**
+ * Second top1 measure, beside the id bar: the first results carry the same normalized name. `unresolved` is a name
+ * that could not be read for either side (no card reader, a failed read, an entity with no Name).
+ */
+export const TOP1_NAME_RESULTS = ["same", "different", "unresolved"] as const
+export type Top1NameResult = (typeof TOP1_NAME_RESULTS)[number]
+/** Case-folded, whitespace collapsed to single spaces, trimmed. */
+export const normalizeName = (name: string): string => name.toLowerCase().replace(/\s+/gu, " ").trim()
+/**
  * The judged verdict of a compared search. Top1 and overlap buckets alone call a ranking difference a miss, and
  * geo-db's lexical search differs from gaia's on six counted points (geo-db ISS-565-842), most of them ranking:
  * a recorded difference must not read as degraded.
  */
-export const SEARCH_VERDICTS = ["ok", "degraded"] as const
+export const SEARCH_VERDICTS = ["ok", "ok_exact", "degraded"] as const
+/**
+ * Why a compared search got its verdict. Only a degraded or ok_exact verdict is classed; ok carries `none`. Bounded:
+ * a label never holds a query or a name.
+ *   exact_name_missing: PostGraphile's first result is named exactly like the query and geo-db has it nowhere near the top.
+ *   fuzzy_candidate: PostGraphile's first result is a prefix, partial or fuzzy name match.
+ *   pg_post_top1: PostGraphile's first result is a long statement (a post) that contains the words.
+ *   proposal_uuid: the query is `Proposal <uuid>`.
+ *   other: names unavailable (no card read) or none of the above.
+ */
+export const SEARCH_CLASSES = [
+	"none",
+	"exact_name_missing",
+	"fuzzy_candidate",
+	"pg_post_top1",
+	"proposal_uuid",
+	"other",
+] as const
+export type SearchClass = (typeof SEARCH_CLASSES)[number]
+/** One degraded search in this many is logged at warn with its query and both first results. */
+export const DEGRADED_LOG_EVERY = 50
 export type SearchVerdict = (typeof SEARCH_VERDICTS)[number]
 /** Fewest of PostGraphile's top ten that geo-db's top twenty must hold for the answer to be judged ok without the first result. */
 export const OK_MIN_RECALL = 0.3
@@ -34,6 +63,9 @@ export type OverlapBucket = (typeof OVERLAP_BUCKETS)[number]
 export type ResultCountBucket = (typeof RESULT_COUNT_BUCKETS)[number]
 export type SearchOutcome = (typeof SEARCH_OUTCOMES)[number]
 export type SearchSource = "postgres" | "geodb"
+/** Who sent the request a shadow compared: the synthetic probe (`x-gateway-probe`) or a client. The verdict is judged on organic. */
+export const SEARCH_ORIGINS = ["probe", "organic"] as const
+export type SearchOrigin = (typeof SEARCH_ORIGINS)[number]
 
 const fields = new Set<string>()
 const counts = new Map<string, number>()
@@ -44,8 +76,8 @@ export function activateSearchMetrics(field: string): void {
 }
 
 /** Why a search shadow's geo-db read failed: the GeoDbError reason (timeout, overloaded, client_failed, ...) or `error`. */
-export function recordSearchFailure(field: string, reason: string): void {
-	bump(`failure\t${field}\t${/^[a-z_]{1,32}$/.test(reason) ? reason : "error"}`)
+export function recordSearchFailure(field: string, reason: string, origin: SearchOrigin = "organic"): void {
+	bump(`failure\t${field}\t${origin}\t${/^[a-z_]{1,32}$/.test(reason) ? reason : "error"}`)
 }
 
 export function recordTypeFilter(field: string, result: TypeFilterResult): void {
@@ -71,6 +103,37 @@ export const resultCountBucket = (n: number): ResultCountBucket =>
  */
 export function judgeCompared(input: {top1Present: boolean; recall: number}): SearchVerdict {
 	return input.top1Present || input.recall >= OK_MIN_RECALL ? "ok" : "degraded"
+}
+
+let degradedSeen = 0
+const PROPOSAL_UUID = /^proposal\s+[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+/** A name this long (words or characters) is a post or statement, not an entity name. */
+const POST_MIN_WORDS = 6
+const POST_MIN_CHARS = 60
+
+/**
+ * Refines a degraded verdict with the first result's names (folded by foldName). When PostGraphile's first result is
+ * not an exact-name match for the query but geo-db's first result is, PostGraphile is the worse answer: ok_exact.
+ * Otherwise degraded, classed. Names are undefined when they could not be read.
+ */
+export function classifyDegraded(input: {query: string; postgresName?: string; geodbName?: string}): {
+	verdict: "ok_exact" | "degraded"
+	class: SearchClass
+} {
+	const want = foldName(input.query)
+	if (PROPOSAL_UUID.test(want)) return {verdict: "degraded", class: "proposal_uuid"}
+	if (input.postgresName === undefined) return {verdict: "degraded", class: "other"}
+	const pg = foldName(input.postgresName)
+	if (want !== "" && pg === want) return {verdict: "degraded", class: "exact_name_missing"}
+	const cls: SearchClass =
+		pg.split(" ").length >= POST_MIN_WORDS || pg.length >= POST_MIN_CHARS ? "pg_post_top1" : "fuzzy_candidate"
+	const geoExact = want !== "" && input.geodbName !== undefined && foldName(input.geodbName) === want
+	return {verdict: geoExact ? "ok_exact" : "degraded", class: cls}
+}
+
+/** True for the first degraded search and every DEGRADED_LOG_EVERY-th after it. */
+export function sampleDegraded(): boolean {
+	return degradedSeen++ % DEGRADED_LOG_EVERY === 0
 }
 
 export function compareRanked(
@@ -102,70 +165,101 @@ export function recordSearchComparison(
 	field: string,
 	postgres: readonly string[],
 	geodb: readonly string[],
-): ReturnType<typeof compareRanked> {
-	const verdict = compareRanked(postgres, geodb)
-	bump(`outcome\t${field}\t${verdict.outcome}`)
-	bump(`results\t${field}\tpostgres\t${resultCountBucket(postgres.length)}`)
-	bump(`results\t${field}\tgeodb\t${resultCountBucket(geodb.length)}`)
+	names?: {query: string; postgresName?: string; geodbName?: string},
+	origin: SearchOrigin = "organic",
+): ReturnType<typeof compareRanked> & {class?: SearchClass} {
+	const verdict: ReturnType<typeof compareRanked> & {class?: SearchClass} = compareRanked(postgres, geodb)
+	if (verdict.verdict === "degraded") {
+		const refined = classifyDegraded(names ?? {query: ""})
+		verdict.verdict = refined.verdict
+		verdict.class = refined.class
+	} else if (verdict.verdict === "ok") verdict.class = "none"
+	bump(`outcome\t${field}\t${origin}\t${verdict.outcome}`)
+	bump(`results\t${field}\t${origin}\tpostgres\t${resultCountBucket(postgres.length)}`)
+	bump(`results\t${field}\t${origin}\tgeodb\t${resultCountBucket(geodb.length)}`)
 	if (verdict.outcome === "compared") {
-		bump(`overlap\t${field}\ttop10\t${overlapBucket(verdict.top10Overlap ?? 0)}`)
-		bump(`overlap\t${field}\trecall_top20\t${overlapBucket(verdict.recallInGeoDb ?? 0)}`)
-		bump(`top1\t${field}\t${verdict.top1Same ? "same" : "different"}`)
-		bump(`judged\t${field}\t${verdict.verdict ?? "degraded"}`)
+		bump(`overlap\t${field}\t${origin}\ttop10\t${overlapBucket(verdict.top10Overlap ?? 0)}`)
+		bump(`overlap\t${field}\t${origin}\trecall_top20\t${overlapBucket(verdict.recallInGeoDb ?? 0)}`)
+		bump(`top1\t${field}\t${origin}\t${verdict.top1Same ? "same" : "different"}`)
+		bump(`judged\t${field}\t${origin}\t${verdict.verdict ?? "degraded"}\t${verdict.class ?? "other"}`)
 	}
 	return verdict
+}
+
+/** Records the name-level top1 verdict of a compared search; a missing name on either side is `unresolved`. */
+export function recordTop1Name(field: string, postgresName?: string, geodbName?: string): Top1NameResult {
+	const a = postgresName === undefined ? "" : normalizeName(postgresName)
+	const b = geodbName === undefined ? "" : normalizeName(geodbName)
+	const result: Top1NameResult = a === "" || b === "" ? "unresolved" : a === b ? "same" : "different"
+	bump(`top1name\t${field}\t${result}`)
+	return result
 }
 
 export function renderSearchMetrics(): string {
 	if (fields.size === 0) return ""
 	const get = (key: string) => counts.get(key) ?? 0
 	const lines = [
-		"# HELP gaia_api_gateway_shadow_search_total Completed search shadow comparisons by root field and outcome: compared (both sides had results) or an empty side.",
+		"# HELP gaia_api_gateway_shadow_search_total Completed search shadow comparisons by root field, origin (probe|organic) and outcome: compared (both sides had results) or an empty side.",
 		"# TYPE gaia_api_gateway_shadow_search_total counter",
 	]
 	for (const f of fields)
-		for (const o of SEARCH_OUTCOMES)
-			lines.push(
-				`gaia_api_gateway_shadow_search_total{field="${f}",outcome="${o}"} ${get(`outcome\t${f}\t${o}`)}`,
-			)
+		for (const g of SEARCH_ORIGINS)
+			for (const o of SEARCH_OUTCOMES)
+				lines.push(
+					`gaia_api_gateway_shadow_search_total{field="${f}",origin="${g}",outcome="${o}"} ${get(`outcome\t${f}\t${g}\t${o}`)}`,
+				)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_overlap_total Compared searches by how much of PostGraphile's top ten geo-db ranks: kind top10 (inside geo-db's top ten) or recall_top20 (inside geo-db's top twenty), by share bucket.",
 		"# TYPE gaia_api_gateway_shadow_search_overlap_total counter",
 	)
 	for (const f of fields)
-		for (const kind of ["top10", "recall_top20"])
-			for (const b of OVERLAP_BUCKETS)
-				lines.push(
-					`gaia_api_gateway_shadow_search_overlap_total{field="${f}",kind="${kind}",bucket="${b}"} ${get(`overlap\t${f}\t${kind}\t${b}`)}`,
-				)
+		for (const g of SEARCH_ORIGINS)
+			for (const kind of ["top10", "recall_top20"])
+				for (const b of OVERLAP_BUCKETS)
+					lines.push(
+						`gaia_api_gateway_shadow_search_overlap_total{field="${f}",origin="${g}",kind="${kind}",bucket="${b}"} ${get(`overlap\t${f}\t${g}\t${kind}\t${b}`)}`,
+					)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_top1_total Compared searches whose first result is the same entity on both sides.",
 		"# TYPE gaia_api_gateway_shadow_search_top1_total counter",
 	)
 	for (const f of fields)
-		for (const r of TOP1_RESULTS)
+		for (const g of SEARCH_ORIGINS)
+			for (const r of TOP1_RESULTS)
+				lines.push(
+					`gaia_api_gateway_shadow_search_top1_total{field="${f}",origin="${g}",result="${r}"} ${get(`top1\t${f}\t${g}\t${r}`)}`,
+				)
+	lines.push(
+		"# HELP gaia_api_gateway_shadow_search_top1_name_total Compared searches whose first results carry the same normalized name (case-folded, whitespace collapsed) on both sides, beside top1_total's same-id bar; unresolved when a name could not be read.",
+		"# TYPE gaia_api_gateway_shadow_search_top1_name_total counter",
+	)
+	for (const f of fields)
+		for (const r of TOP1_NAME_RESULTS)
 			lines.push(
-				`gaia_api_gateway_shadow_search_top1_total{field="${f}",result="${r}"} ${get(`top1\t${f}\t${r}`)}`,
+				`gaia_api_gateway_shadow_search_top1_name_total{field="${f}",result="${r}"} ${get(`top1name\t${f}\t${r}`)}`,
 			)
 	lines.push(
-		"# HELP gaia_api_gateway_shadow_search_judged_total Compared searches judged ok or degraded: ok when PostGraphile's first result is in geo-db's top twenty or at least 3 of its top ten are; degraded otherwise (a known ranking difference, geo-db ISS-565-842, is ok). Empty sides are not judged.",
+		"# HELP gaia_api_gateway_shadow_search_judged_total Compared searches judged ok, ok_exact or degraded, with the class of a degraded or ok_exact one: ok when PostGraphile's first result is in geo-db's top twenty or at least 3 of its top ten are; ok_exact when PostGraphile's first result is not named like the query but geo-db's is; degraded otherwise (a known ranking difference, geo-db ISS-565-842, is ok). Empty sides are not judged.",
 		"# TYPE gaia_api_gateway_shadow_search_judged_total counter",
 	)
 	for (const f of fields)
-		for (const v of SEARCH_VERDICTS)
-			lines.push(
-				`gaia_api_gateway_shadow_search_judged_total{field="${f}",verdict="${v}"} ${get(`judged\t${f}\t${v}`)}`,
-			)
+		for (const g of SEARCH_ORIGINS)
+			for (const v of SEARCH_VERDICTS)
+				for (const c of SEARCH_CLASSES)
+					lines.push(
+						`gaia_api_gateway_shadow_search_judged_total{field="${f}",origin="${g}",verdict="${v}",class="${c}"} ${get(`judged\t${f}\t${g}\t${v}\t${c}`)}`,
+					)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_results_total Result counts per completed search comparison, by source (postgres, geodb) and count bucket.",
 		"# TYPE gaia_api_gateway_shadow_search_results_total counter",
 	)
 	for (const f of fields)
-		for (const s of ["postgres", "geodb"])
-			for (const b of RESULT_COUNT_BUCKETS)
-				lines.push(
-					`gaia_api_gateway_shadow_search_results_total{field="${f}",source="${s}",bucket="${b}"} ${get(`results\t${f}\t${s}\t${b}`)}`,
-				)
+		for (const g of SEARCH_ORIGINS)
+			for (const s of ["postgres", "geodb"])
+				for (const b of RESULT_COUNT_BUCKETS)
+					lines.push(
+						`gaia_api_gateway_shadow_search_results_total{field="${f}",origin="${g}",source="${s}",bucket="${b}"} ${get(`results\t${f}\t${g}\t${s}\t${b}`)}`,
+					)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_type_filter_total Search shadows' type exclusion (Postgres's default excluded types and Claim) by result: applied, unavailable (not attempted) or error (a card read failed; the comparison is skipped, not counted failed).",
 		"# TYPE gaia_api_gateway_shadow_search_type_filter_total counter",
@@ -182,7 +276,7 @@ export function renderSearchMetrics(): string {
 	for (const f of fields)
 		for (const key of [...counts.keys()].filter((k) => k.startsWith(`failure\t${f}\t`)).sort())
 			lines.push(
-				`gaia_api_gateway_shadow_search_failed_total{field="${f}",reason="${key.split("\t")[2]}"} ${get(key)}`,
+				`gaia_api_gateway_shadow_search_failed_total{field="${f}",origin="${key.split("\t")[2]}",reason="${key.split("\t")[3]}"} ${get(key)}`,
 			)
 	return `${lines.join("\n")}\n`
 }
@@ -191,4 +285,5 @@ export function renderSearchMetrics(): string {
 export function __resetSearchMetricsForTests(): void {
 	fields.clear()
 	counts.clear()
+	degradedSeen = 0
 }

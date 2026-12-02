@@ -156,8 +156,15 @@ async function countTargets(
 		if (throttled(deps)) return {ok: false, outcome: {result: "unsupported", reason: "throttled"}}
 		const started = performance.now()
 		let count: TypeCount
+		const timeoutMs = scope.geoSpaceIds === "every" ? deps.everySpaceTimeoutMs : deps.shadowPointReadTimeoutMs
 		try {
-			count = await read({geoSpaceIds: scope.geoSpaceIds, typeId, toEntityId: conformingId("entity", target)})
+			// An every-Space count names every mapped Space: GEODB_EVERY_SPACE_TIMEOUT_MS, not the pool's 500 ms.
+			count = await read({
+				geoSpaceIds: scope.geoSpaceIds,
+				typeId,
+				toEntityId: conformingId("entity", target),
+				...(timeoutMs ? {timeoutMs} : {}),
+			})
 			observeGeoDbRead((performance.now() - started) / 1000, "ok")
 		} catch (error) {
 			observeGeoDbRead((performance.now() - started) / 1000, "error")
@@ -185,7 +192,12 @@ async function countCard(
 		return {ok: false, outcome: {result: "unsupported", reason: "unmapped_space"}}
 	if (throttled(deps)) return {ok: false, outcome: {result: "unsupported", reason: "throttled"}}
 	try {
-		const card = await askGeoDb(deps, conformingId("entity", root.fromEntityId), root.spaceId)
+		const card = await askGeoDb(
+			deps,
+			conformingId("entity", root.fromEntityId),
+			root.spaceId,
+			deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {},
+		)
 		const types = new Set(root.typeIds.map((id) => conformingId("entity", id)))
 		const targets = root.targets ? new Set(root.targets.map((id) => conformingId("entity", id))) : null
 		const rows = card.filter((row) => types.has(row.prop) && (!targets || targets.has(row.raw))).length

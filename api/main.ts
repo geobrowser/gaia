@@ -59,6 +59,8 @@ import {
 } from "./src/gateway/relationsServe"
 import {createSearchResolver} from "./src/gateway/searchServe"
 import {createSearchShadows, SEARCH_FIELDS} from "./src/gateway/searchShadow"
+import {createTieKeys} from "./src/gateway/searchTieKeys"
+import {createServeBreakers, readServeBreakerConfig} from "./src/gateway/serveBreaker"
 import {createSpaceResolver, SPACE_ROOT, SPACES_ROOT} from "./src/gateway/spaceServe"
 import {createSpaceShadow, createSpacesShadow, SPACE_FIELD, SPACES_FIELD} from "./src/gateway/spacesShadow"
 import {createPipeGeoDbClient, createSpaceMap, type PoolLoad, poolSaturated} from "./src/geodb/client"
@@ -122,6 +124,7 @@ import {createReplayPairsRouter} from "./src/geodb/replayPairs"
 import {createGeoDbRouter} from "./src/geodb/router"
 import {createScoresShadow, readScoresShadowConfig} from "./src/geodb/scoresShadow"
 import {createCliGeoDbSearchClient, readGeoDbSearchConfig} from "./src/geodb/search"
+import {cacheSearchClient, readSearchCacheConfig} from "./src/geodb/searchCache"
 import {createSearchRelationShadow, readSearchRelationShadowConfig} from "./src/geodb/searchRelationShadow"
 import {readServeGateConfig} from "./src/geodb/serveGate"
 import {createSpacesOf, spaceTypeQuery} from "./src/geodb/spaceInfo"
@@ -179,6 +182,17 @@ type AppEnv = {
 			traceFlags: number
 		}
 	}
+}
+
+// One geo-db search client for the serve and the shadow. GEODB_SEARCH_CACHE_TTL_MS (off when unset) puts a short-TTL every-Space hit-list cache in front of it (geodb/searchCache.ts), shared so the shadow warms what the serve reads.
+let searchClientShared: ReturnType<typeof createCliGeoDbSearchClient> | undefined
+function sharedSearchClient() {
+	if (!searchClientShared) {
+		const client = createCliGeoDbSearchClient(geoDbCardConfig, readGeoDbSearchConfig(process.env))
+		const cache = readSearchCacheConfig(process.env)
+		searchClientShared = cache ? cacheSearchClient(client, cache) : client
+	}
+	return searchClientShared
 }
 
 const app = new Hono<AppEnv>()
@@ -408,6 +422,11 @@ const readSourceSwitch = createReadSourceSwitch({
 	autoRevert: readAutoRevertConfig(process.env),
 	persistRevert: kubeConfigMapPatchRevert(process.env.GEODB_READ_SOURCE_CONFIGMAP ?? "") ?? undefined,
 })
+// One set of geo-db circuit breakers (one per field) per process, shared by the card route and the GraphQL gateway: they hit the same serve.
+const serveBreakers = createServeBreakers({
+	...readServeBreakerConfig(process.env),
+	onChange: (state, detail) => log.warn(`geo-db serve circuit ${state}`, detail),
+})
 // One geodb-client pipe pool and space map serve the card route and the gateway's entity shadow, so the
 // pool's worker count, queue bound and timeout cap the two together.
 const sharedGeoDb =
@@ -429,7 +448,14 @@ const sharedGeoDb =
 		? {geoDb: createPipeGeoDbClient(geoDbCardConfig), geoSpaceOf: createSpaceMap(geoDbCardConfig.spaceMapPath)}
 		: null
 if (geoDbCardConfig.mode !== "off") {
-	app.route("/geodb", createGeoDbRouter(db, geoDbCardConfig, {...(sharedGeoDb ?? {}), readSourceSwitch}))
+	app.route(
+		"/geodb",
+		createGeoDbRouter(db, geoDbCardConfig, {
+			...(sharedGeoDb ?? {}),
+			readSourceSwitch,
+			breaker: serveBreakers.get("entityCards"),
+		}),
+	)
 	log.info("GeoDB entity card route enabled", {mode: geoDbCardConfig.mode, timeoutMs: geoDbCardConfig.timeoutMs})
 	// geodb-card-replay's pair list (GEODB_REPLAY_PAIRS=on; off by default), so the replay pod needs no DATABASE_URL.
 	// Gated by GAIA_INTERNAL_TOKEN (x-internal-token, 401 otherwise); not mounted without a long enough token.
@@ -997,7 +1023,7 @@ if (sharedGeoDb) {
 	}
 	const wiredSearchFields = wireForRuntime ? SEARCH_FIELDS : gatewayServeSearchFields
 	if (wiredSearchFields.length > 0) {
-		const searchClient = createCliGeoDbSearchClient(geoDbCardConfig, readGeoDbSearchConfig(process.env))
+		const searchClient = sharedSearchClient()
 		const searchGaiaIdsOf = createGaiaIdMap(idMapQuery(db))
 		const searchServeEnvOn = process.env.GEODB_SEARCH_SERVE?.trim().toLowerCase() === "on"
 		const searchEverySpaceServe = process.env.GEODB_SEARCH_SERVE_EVERY_SPACE?.trim().toLowerCase() === "on"
@@ -1008,6 +1034,7 @@ if (sharedGeoDb) {
 				search: searchClient,
 				readCards: sharedGeoDb.geoDb.readCards?.bind(sharedGeoDb.geoDb),
 				gaiaIdsOf: searchGaiaIdsOf,
+				tieKeys: createTieKeys({gaiaIdsOf: searchGaiaIdsOf, reader: createDerivedReader(geoDbCardConfig)}),
 				enabled: wireForRuntime
 					? () => searchServeEnvOn || readSourceSwitch.effectiveMode(field) === "on"
 					: searchServeEnvOn,
@@ -1071,6 +1098,7 @@ if (sharedGeoDb) {
 const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 	config: gatewayConfig,
 	readSourceSwitch,
+	breakers: serveBreakers,
 	observers: rankTypedObserver ? [rankTypedObserver] : undefined,
 	resolvers: gatewayResolvers.size > 0 ? gatewayResolvers : undefined,
 	runtimeResolvers: runtimeGatewayResolvers.size > 0 ? runtimeGatewayResolvers : undefined,
@@ -1099,6 +1127,9 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										derivedFields: geoDbCardConfig.derivedFields === true,
 										relationsTypeFilter: geoDbCardConfig.relationsTypeFilter === true,
 										relationFacets: geoDbCardConfig.relationFacets === true,
+										...(geoDbCardConfig.shadowPointReadTimeoutMs
+											? {shadowPointReadTimeoutMs: geoDbCardConfig.shadowPointReadTimeoutMs}
+											: {}),
 										...(geoDbCardConfig.everySpaceReads === true
 											? {
 													allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
@@ -1131,6 +1162,9 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							relationFacets: geoDbCardConfig.relationFacets === true,
 							relationGroupedFacets: geoDbCardConfig.relationGroupedFacets === true,
 							relationsCount: geoDbCardConfig.relationsCount === true,
+							...(geoDbCardConfig.shadowPointReadTimeoutMs
+								? {shadowPointReadTimeoutMs: geoDbCardConfig.shadowPointReadTimeoutMs}
+								: {}),
 							...(geoDbCardConfig.everySpaceReads === true && geoDbCardConfig.everySpaceEntities === true
 								? {
 										allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
@@ -1173,6 +1207,9 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										createdAtPage: geoDbCardConfig.createdAtPage === true,
 										datatypes: geoDbCardConfig.datatypes === true,
 										gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+										...(geoDbCardConfig.shadowPointReadTimeoutMs
+											? {shadowPointReadTimeoutMs: geoDbCardConfig.shadowPointReadTimeoutMs}
+											: {}),
 										...(geoDbCardConfig.everySpaceReads === true &&
 										geoDbCardConfig.everySpaceEntities === true
 											? {
@@ -1200,6 +1237,9 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										log,
 										systemSpaceOf: createSystemSpaceLookup(geoDbCardConfig.spaceMapPath),
 										gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+										...(geoDbCardConfig.shadowPointReadTimeoutMs
+											? {shadowPointReadTimeoutMs: geoDbCardConfig.shadowPointReadTimeoutMs}
+											: {}),
 									}),
 								] as const,
 							]
@@ -1214,6 +1254,9 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										log,
 										systemSpaceOf: createSystemSpaceLookup(geoDbCardConfig.spaceMapPath),
 										gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+										...(geoDbCardConfig.shadowPointReadTimeoutMs
+											? {shadowPointReadTimeoutMs: geoDbCardConfig.shadowPointReadTimeoutMs}
+											: {}),
 									}),
 								] as const,
 							]
@@ -1233,7 +1276,7 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
 							log,
 							// Unset keeps the defaults (3000 ms, 2 at once, bounded queue). A novel multi-word query is cold on geo-db and can take 2-5 s.
-							search: createCliGeoDbSearchClient(geoDbCardConfig, readGeoDbSearchConfig(process.env)),
+							search: sharedSearchClient(),
 							// Unset ranks as the serve does (bm25, then a final-token typeahead leg); "typeahead" or "bm25" pins one mode.
 							mode:
 								process.env.GEODB_SEARCH_MODE === "bm25"
@@ -1249,6 +1292,10 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							// On unless GEODB_SEARCH_TYPE_FILTER=off: geo-db's hits lose the types Postgres excludes.
 							excludeTypes: process.env.GEODB_SEARCH_TYPE_FILTER?.trim().toLowerCase() !== "off",
 							readCards: sharedGeoDb.geoDb.readCards?.bind(sharedGeoDb.geoDb),
+							tieKeys: createTieKeys({
+								gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+								reader: createDerivedReader(geoDbCardConfig),
+							}),
 							...(geoDbCardConfig.everySpaceTimeoutMs
 								? {everySpaceTimeoutMs: geoDbCardConfig.everySpaceTimeoutMs}
 								: {}),

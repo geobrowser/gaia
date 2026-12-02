@@ -221,12 +221,14 @@ export async function checkRelationFacets(
 		}
 		const started = performance.now()
 		let groups: RelationGroup[]
+		const timeoutMs = scope.geoSpaceIds === "every" ? deps.everySpaceTimeoutMs : deps.shadowPointReadTimeoutMs
 		try {
 			groups = await read({
 				geoSpaceIds: scope.geoSpaceIds,
 				typeId: conformingId("entity", root.typeId),
 				fromEntityIds: [...new Set(root.fromEntityIds.map((id) => conformingId("entity", id)))],
 				first: RELATION_GROUPS_FIRST,
+				...(timeoutMs ? {timeoutMs} : {}),
 			})
 			observeGeoDbRead((performance.now() - started) / 1000, "ok")
 		} catch (error) {

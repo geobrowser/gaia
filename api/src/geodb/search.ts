@@ -11,7 +11,7 @@
  */
 
 import {execFile} from "node:child_process"
-import {STATEMENT_CELL} from "./card"
+import {STATEMENT_CELL, unescapeText} from "./card"
 import {GeoDbError} from "./client"
 import type {GeoDbCardConfig} from "./config"
 import {recordRowSkipped} from "./metrics"
@@ -85,7 +85,27 @@ export type GeoDbSearchClient = {
 		limit: number
 		everySpace?: boolean
 	}): Promise<string[]>
+	/**
+	 * Same search as `searchLexical`, but each hit keeps the score geo-db printed (best first). Lets a caller order
+	 * equal scores itself (searchShadow.ts `orderTies`). Absent on a client that cannot report scores.
+	 */
+	searchLexicalScored?(args: {
+		geoSpaceIds: string[]
+		text: string
+		mode: GeoDbSearchMode
+		limit: number
+		everySpace?: boolean
+	}): Promise<SearchHit[]>
 }
+
+/** One ranked entity of a lexical search and the score geo-db gave it. */
+export type SearchHit = {
+	entity: string
+	score: number
+	/** The text of each statement that matched, as printed (fourth cell), at most MAX_HIT_TEXTS. */
+	texts: string[]
+}
+const MAX_HIT_TEXTS = 8
 
 /** Runs the client tool with these arguments after its global flags; resolves to its standard output. */
 export type RunSearch = (config: GeoDbCardConfig, args: string[], timeoutMs: number) => Promise<string>
@@ -147,16 +167,39 @@ export function searchQueueTimeout(error: unknown): boolean {
 	)
 }
 
-/** The entities of the tool's `search` output, in order, each once. A `partial: <n>` line is not a hit. */
-export function parseSearchOutput(output: string): string[] {
-	const seen = new Set<string>()
+/**
+ * The hits of the tool's `search` output, in order, each entity once (its first, best line). The score is the second
+ * cell; a cell that is not a number is NaN, which never ties with anything. A `partial: <n>` line is not a hit.
+ */
+export function parseSearchHits(output: string): SearchHit[] {
+	const byEntity = new Map<string, SearchHit>()
 	for (const line of output.split("\n")) {
-		const entity = line.split("\t", 1)[0] ?? ""
-		if (HEX32.test(entity)) seen.add(entity)
+		const cells = line.split("\t")
+		const entity = cells[0] ?? ""
+		if (HEX32.test(entity)) {
+			const text = cells[3] === undefined ? undefined : unescapeText(cells[3])
+			const seen = byEntity.get(entity)
+			if (seen) {
+				if (text !== undefined && seen.texts.length < MAX_HIT_TEXTS && !seen.texts.includes(text))
+					seen.texts.push(text)
+				continue
+			}
+			const score = (cells[1] ?? "").trim()
+			byEntity.set(entity, {
+				entity,
+				score: score === "" ? Number.NaN : Number(score),
+				texts: text === undefined ? [] : [text],
+			})
+		}
 		// A hit on a claim's text is under the claim's statement: no entity to rank, counted so it is not silent.
 		else if (STATEMENT_CELL.test(entity)) recordRowSkipped("statement_hit")
 	}
-	return [...seen]
+	return [...byEntity.values()]
+}
+
+/** The entities of the tool's `search` output, in order, each once. A `partial: <n>` line is not a hit. */
+export function parseSearchOutput(output: string): string[] {
+	return parseSearchHits(output).map((h) => h.entity)
 }
 
 type QueueWaiter = {
@@ -230,32 +273,41 @@ export function createCliGeoDbSearchClient(
 		}
 	}
 
+	const searchScored: NonNullable<GeoDbSearchClient["searchLexicalScored"]> = async ({
+		geoSpaceIds,
+		text,
+		mode,
+		limit,
+		everySpace,
+	}) => {
+		const bound = everySpace ? MAX_EVERY_SPACE_SEARCH : MAX_LISTED_SPACES
+		if (geoSpaceIds.length === 0 || geoSpaceIds.length > bound)
+			throw new GeoDbError("bad_request", `a search takes 1 to ${bound} spaces`)
+		if (!geoSpaceIds.every((id) => HEX32.test(id)))
+			throw new GeoDbError("bad_request", "space id must be 32 hex digits")
+		// The tool reads any later argument that looks like a flag as a flag, so text cannot start with `-`.
+		if (text.length === 0 || text.startsWith("-")) throw new GeoDbError("bad_request", "unusable query text")
+		if (inFlight < maxConcurrent) inFlight++
+		else await waitForSlot()
+		try {
+			const n = String(Math.max(1, Math.min(Math.floor(limit), 100)))
+			const output = await run(
+				config,
+				[
+					"search",
+					...(everySpace ? ["--space", "*"] : [...new Set(geoSpaceIds)].flatMap((id) => ["--space", id])),
+					...["--mode", mode, "--limit", n, "--first", n, "--pages", "1", text],
+				],
+				timeoutMs,
+			)
+			return parseSearchHits(output)
+		} finally {
+			releaseSlot()
+		}
+	}
+
 	return {
-		async searchLexical({geoSpaceIds, text, mode, limit, everySpace}) {
-			const bound = everySpace ? MAX_EVERY_SPACE_SEARCH : MAX_LISTED_SPACES
-			if (geoSpaceIds.length === 0 || geoSpaceIds.length > bound)
-				throw new GeoDbError("bad_request", `a search takes 1 to ${bound} spaces`)
-			if (!geoSpaceIds.every((id) => HEX32.test(id)))
-				throw new GeoDbError("bad_request", "space id must be 32 hex digits")
-			// The tool reads any later argument that looks like a flag as a flag, so text cannot start with `-`.
-			if (text.length === 0 || text.startsWith("-")) throw new GeoDbError("bad_request", "unusable query text")
-			if (inFlight < maxConcurrent) inFlight++
-			else await waitForSlot()
-			try {
-				const n = String(Math.max(1, Math.min(Math.floor(limit), 100)))
-				const output = await run(
-					config,
-					[
-						"search",
-						...(everySpace ? ["--space", "*"] : [...new Set(geoSpaceIds)].flatMap((id) => ["--space", id])),
-						...["--mode", mode, "--limit", n, "--first", n, "--pages", "1", text],
-					],
-					timeoutMs,
-				)
-				return parseSearchOutput(output)
-			} finally {
-				releaseSlot()
-			}
-		},
+		searchLexical: async (args) => (await searchScored(args)).map((h) => h.entity),
+		searchLexicalScored: searchScored,
 	}
 }

@@ -123,6 +123,7 @@ async function readRoot(
 	const geoSpaceIds = scope.geoSpaceIds
 	if (deps.budget && !deps.budget.tryAcquire(1))
 		return {ok: false, outcome: {result: "unsupported", reason: "throttled"}}
+	const timeoutMs = geoSpaceIds === "every" ? deps.everySpaceTimeoutMs : deps.shadowPointReadTimeoutMs
 	const request = {
 		geoSpaceIds,
 		typeId: conformingId("entity", root.typeId),
@@ -134,10 +135,15 @@ async function readRoot(
 					},
 				}
 			: {}),
+		...(timeoutMs ? {timeoutMs} : {}),
 	}
 	const started = performance.now()
 	try {
-		const count = await readTypeCount(request)
+		// An every-Space count names every mapped Space, so it gets GEODB_EVERY_SPACE_TIMEOUT_MS, as the backlinks shadow's does.
+		const count = await readTypeCount({
+			...request,
+			...(geoSpaceIds === "every" && deps.everySpaceTimeoutMs ? {timeoutMs: deps.everySpaceTimeoutMs} : {}),
+		})
 		observeGeoDbRead((performance.now() - started) / 1000, "ok")
 		return {ok: true, count}
 	} catch (error) {

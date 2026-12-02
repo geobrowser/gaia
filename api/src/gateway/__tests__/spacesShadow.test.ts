@@ -193,11 +193,11 @@ describe("createSpacesShadow", () => {
 		expect(metric("gaia_api_gateway_shadow_total", 'field="spaces",result="mismatch"')).toBe(1)
 	})
 
-	it("never logs an id or a name on a mismatch", async () => {
+	it("names the differing Space by id on a mismatch, and never logs a name", async () => {
 		const d = deps({name: "Beta"})
-		await run(d, QUERY, answer([space(SPACE_A, null)]))
+		await run(d, QUERY, answer([space(SPACE_B), space(SPACE_A, null)]))
 		const logged = JSON.stringify(d.log.warn.mock.calls)
-		expect(logged).not.toContain(SPACE_A)
+		expect(d.log.warn.mock.calls[0]?.[1]).toMatchObject({spaceIds: SPACE_A})
 		expect(logged).not.toContain("Alpha")
 		expect(logged).not.toContain("Beta")
 	})
@@ -391,7 +391,7 @@ describe("space / spaces settings comparison (type, address, topicId)", () => {
 		expect(metric("gaia_api_gateway_shadow_mismatch_total", 'field="space",part="space_address"')).toBe(1)
 		expect(metric("gaia_api_gateway_shadow_mismatch_total", 'field="space",part="space_topic_id"')).toBe(1)
 		const logged = JSON.stringify(d.log.warn.mock.calls)
-		expect(logged).not.toContain(SPACE_A)
+		expect(d.log.warn.mock.calls[0]?.[1]).toMatchObject({spaceIds: SPACE_A})
 		expect(logged).not.toContain(ADDRESS)
 		expect(logged).not.toContain(TOPIC_GAIA)
 	})
@@ -533,10 +533,23 @@ describe("space / spaces members, editors and voting settings", () => {
 			})),
 		]
 	}
-	const make = (opts: {kind?: string; roles?: [string, string][]; voting?: GeoCardRow[]; gov?: boolean} = {}) => {
+	const make = (
+		opts: {
+			kind?: string
+			roles?: [string, string][]
+			keyed?: [string, string][]
+			voting?: GeoCardRow[]
+			gov?: boolean
+		} = {},
+	) => {
 		const readCard = vi.fn(
 			async ({geoSpaceId, entityId}: {geoSpaceId: string; entityId: string}): Promise<GeoCardRow[]> => {
-				if (geoSpaceId === GOV) return entityId === votingRec ? (opts.voting ?? []) : []
+				if (geoSpaceId === GOV) {
+					if (entityId === votingRec) return opts.voting ?? []
+					if (entityId === conformingId("entity", SPACE_A))
+						return (opts.keyed ?? []).map(([prop, g]) => ({prop, raw: geoOf(g)}))
+					return []
+				}
 				if (entityId === conformingId("entity", SPACE_A))
 					return [
 						{prop: KIND, raw: opts.kind ?? DAO},
@@ -602,7 +615,7 @@ describe("space / spaces members, editors and voting settings", () => {
 		expect(m('part="space_editors"')).toBe(1)
 		expect(m('part="space_voting"')).toBe(1)
 		const logged = JSON.stringify(d.log.warn.mock.calls)
-		for (const v of [SPACE_A, M1, M2, M3]) expect(logged).not.toContain(v)
+		for (const v of [M1, M2, M3]) expect(logged).not.toContain(v)
 	})
 	it("reports how many members PostgreSQL holds that geo-db lacks and the reverse, counts only", async () => {
 		const d = make({
@@ -614,6 +627,34 @@ describe("space / spaces members, editors and voting settings", () => {
 		})
 		await run(d, served({members: {totalCount: 2}}))
 		expect(d.log.warn.mock.calls[0]?.[1]).toMatchObject({membersMissingInGeoDb: 1, membersExtraInGeoDb: 0})
+	})
+	it("reads members and editors from the governance Space when the keyed records hold them (the Space's own card is frozen)", async () => {
+		// The Space's own card still lists M3 as a member (revoked since the switch) and lacks M2 (granted since).
+		const stale: [string, string][] = [
+			[MEMBER, M1],
+			[MEMBER, M3],
+			[EDITOR, M3],
+		]
+		await run(make({roles: stale, keyed: roles, voting: votingRows()}), served())
+		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="match"')).toBe(1)
+		expect(m('part="space_members"')).toBe(0)
+	})
+	it("still mismatches when the governance rows differ from PostgreSQL", async () => {
+		const d = make({
+			roles,
+			keyed: [
+				[MEMBER, M1],
+				[EDITOR, M3],
+			],
+			voting: votingRows(),
+		})
+		await run(d, served())
+		expect(m('part="space_members"')).toBe(1)
+		expect(d.log.warn.mock.calls[0]?.[1]).toMatchObject({membersMissingInGeoDb: 1, membersExtraInGeoDb: 0})
+	})
+	it("falls back to the Space's own card when governance holds no membership rows for it", async () => {
+		await run(make({roles, voting: votingRows()}), served())
+		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="match"')).toBe(1)
 	})
 	it("counts a Space geo-db holds no member or editor for uncompared, not a mismatch (a feeder gap)", async () => {
 		await run(make({voting: votingRows()}), served())
@@ -648,5 +689,220 @@ describe("space / spaces members, editors and voting settings", () => {
 		await run(make({roles, voting: votingRows(), gov: false}), body, q)
 		expect(unc("space_settings")).toBe(3)
 		expect(m('part="space_voting"')).toBe(0)
+	})
+})
+
+describe("spacesShadow governance membership read edge cases", () => {
+	const GOV = "ab".repeat(16)
+	const KIND = conformingId("entity", "88b3d6ad-288c-529c-a212-0e1c24819185")
+	const DAO = conformingId("entity", "afd76215-db11-5cba-81b9-e7f77f865805")
+	const [MEMBER, EDITOR] = SPACE_MEMBERSHIP_PROPERTIES
+	const NON_ROLE_GOV_PROP = "4b9c5b2b6a4e4f32a0c8d1e2f3a4b5c6"
+	const M1 = "11111111111141118111111111111111"
+	const M2 = "22222222222242228222222222222222"
+	const M3 = "00000000000040008000000000000003"
+	const geoOf = (g: string) => `geo${g.slice(3)}`
+	const idOf = (n: number) => `${n.toString(16).padStart(12, "0")}40008000${n.toString(16).padStart(12, "0")}`
+	const ROLE_Q = `query S($id: UUID!) { space(id: $id) { id members { totalCount } editors { totalCount } membersList { memberSpaceId } editorsList { memberSpaceId } } }`
+	const SPACES_ROLE_Q = `query L($ids: [UUID!]!) { spaces(filter: {id: {in: $ids}}) { id members { totalCount } editors { totalCount } membersList { memberSpaceId } editorsList { memberSpaceId } } }`
+
+	const make = (opts: {
+		ownRoles?: [string, string][]
+		govRows?: GeoCardRow[]
+		gov?: boolean
+		knownGaia?: string[]
+	}) => {
+		const known = opts.knownGaia ?? [M1, M2, M3]
+		const byGeo = new Map(known.map((g) => [geoOf(g), g]))
+		const readCard = vi.fn(
+			async ({geoSpaceId, entityId}: {geoSpaceId: string; entityId: string}): Promise<GeoCardRow[]> => {
+				if (geoSpaceId === GOV && entityId === conformingId("entity", SPACE_A)) return opts.govRows ?? []
+				if (entityId === conformingId("entity", SPACE_A))
+					return [
+						{prop: KIND, raw: DAO},
+						...(opts.ownRoles ?? []).map(([prop, g]) => ({prop, raw: geoOf(g)})),
+					]
+				return []
+			},
+		)
+		const gaiaIdsOf = vi.fn(async (ids: readonly string[]) => {
+			const out = new Map<string, string>()
+			for (const id of ids) {
+				const gaia = byGeo.get(id)
+				if (gaia) out.set(id, gaia)
+			}
+			return out
+		})
+		return {
+			geoDb: {readCard} as never,
+			geoSpaceOf: vi.fn(async (id: string) => (id === SPACE_A ? `geo-${id}` : null)),
+			systemSpaceOf: opts.gov === false ? undefined : vi.fn(async () => GOV),
+			gaiaIdsOf,
+			log: {info: vi.fn(), warn: vi.fn()},
+			readCard,
+		}
+	}
+
+	const runSpace = async (d: ReturnType<typeof make>, members: string[], editors: string[]) => {
+		const body = {
+			data: {
+				space: {
+					id: SPACE_A,
+					members: {totalCount: members.length},
+					editors: {totalCount: editors.length},
+					membersList: members.map((memberSpaceId) => ({memberSpaceId})),
+					editorsList: editors.map((memberSpaceId) => ({memberSpaceId})),
+				},
+			},
+		}
+		await createSpaceShadow(d)({
+			classification: {operationName: null, operationType: "query", rootFields: ["space"]},
+			params: {query: ROLE_Q, operationName: null, variables: {id: SPACE_A}},
+			document: parse(ROLE_Q),
+			response: new Response(JSON.stringify(body), {headers: {"content-type": "application/json"}}),
+		})
+	}
+
+	const runSpacesList = async (d: ReturnType<typeof make>, members: string[], editors: string[]) => {
+		const body = {
+			data: {
+				spaces: [
+					{
+						id: SPACE_A,
+						members: {totalCount: members.length},
+						editors: {totalCount: editors.length},
+						membersList: members.map((memberSpaceId) => ({memberSpaceId})),
+						editorsList: editors.map((memberSpaceId) => ({memberSpaceId})),
+					},
+				],
+			},
+		}
+		await createSpacesShadow(d)({
+			classification: {operationName: null, operationType: "query", rootFields: ["spaces"]},
+			params: {query: SPACES_ROLE_Q, operationName: null, variables: {ids: [SPACE_A]}},
+			document: parse(SPACES_ROLE_Q),
+			response: new Response(JSON.stringify(body), {headers: {"content-type": "application/json"}}),
+		})
+	}
+
+	const result = (field: "space" | "spaces", r: string) =>
+		metric("gaia_api_gateway_shadow_total", `field="${field}",result="${r}"`)
+	const part = (field: "space" | "spaces", p: string) =>
+		metric("gaia_api_gateway_shadow_mismatch_total", `field="${field}",part="${p}"`)
+	const unc = (field: "space" | "spaces", reason: string) =>
+		metric("gaia_api_gateway_shadow_uncompared_total", `field="${field}",reason="${reason}"`)
+
+	it("revoke after grant: matches PostGraphile with revoked member absent despite stale own card", async () => {
+		const d = make({
+			ownRoles: [
+				[MEMBER, M1],
+				[MEMBER, M2],
+				[EDITOR, M3],
+			],
+			govRows: [
+				{prop: MEMBER, raw: geoOf(M1)},
+				{prop: EDITOR, raw: geoOf(M3)},
+			],
+		})
+		await runSpace(d, [M1], [M3])
+		await runSpacesList(d, [M1], [M3])
+		expect(result("space", "match")).toBe(1)
+		expect(result("spaces", "match")).toBe(1)
+		expect(part("space", "space_members")).toBe(0)
+		expect(part("spaces", "space_members")).toBe(0)
+	})
+
+	it("re-grant after revoke: matches once (even with duplicate rows in governance)", async () => {
+		const d = make({
+			ownRoles: [[EDITOR, M3]],
+			govRows: [
+				{prop: MEMBER, raw: geoOf(M1)},
+				{prop: MEMBER, raw: geoOf(M1)},
+				{prop: EDITOR, raw: geoOf(M3)},
+			],
+		})
+		await runSpace(d, [M1], [M3])
+		expect(result("space", "match")).toBe(1)
+		expect(part("space", "space_members")).toBe(0)
+	})
+
+	it("editor to member demotion: matches 1 member and 0 editors despite stale own card", async () => {
+		const d = make({
+			ownRoles: [[EDITOR, M1]],
+			govRows: [{prop: MEMBER, raw: geoOf(M1)}],
+		})
+		await runSpace(d, [M1], [])
+		await runSpacesList(d, [M1], [])
+		expect(result("space", "match")).toBe(1)
+		expect(result("spaces", "match")).toBe(1)
+		expect(part("space", "space_editors")).toBe(0)
+		expect(part("space", "space_members")).toBe(0)
+	})
+
+	it("member with several roles: matches when member holds both member and editor roles", async () => {
+		const d = make({
+			ownRoles: [[MEMBER, M2]],
+			govRows: [
+				{prop: MEMBER, raw: geoOf(M1)},
+				{prop: EDITOR, raw: geoOf(M1)},
+				{prop: MEMBER, raw: geoOf(M2)},
+			],
+		})
+		await runSpace(d, [M2, M1], [M1])
+		expect(result("space", "match")).toBe(1)
+		expect(part("space", "space_members")).toBe(0)
+		expect(part("space", "space_editors")).toBe(0)
+	})
+
+	it("Space whose governance rows exist but are all revoked must NOT fall back to the stale own card", async () => {
+		const d = make({
+			ownRoles: [
+				[MEMBER, M1],
+				[EDITOR, M2],
+			],
+			govRows: [{prop: NON_ROLE_GOV_PROP, raw: geoOf(M3)}],
+		})
+		// PostGraphile accurately reports 0 members / 0 editors; falling back to stale own would falsely mismatch.
+		await runSpace(d, [], [])
+		await runSpacesList(d, [], [])
+		expect(result("space", "mismatch")).toBe(0)
+		expect(result("spaces", "mismatch")).toBe(0)
+		expect(unc("space", "space_members")).toBe(1)
+		expect(unc("spaces", "space_members")).toBe(1)
+	})
+
+	it("Space with no governance rows falls back to the own card (empty governance entity and no governance Space)", async () => {
+		const ownRoles: [string, string][] = [
+			[MEMBER, M1],
+			[EDITOR, M3],
+		]
+		await runSpace(make({ownRoles, govRows: []}), [M1], [M3])
+		await runSpace(make({ownRoles, gov: false}), [M1], [M3])
+		expect(result("space", "match")).toBe(2)
+		expect(unc("space", "space_members")).toBe(0)
+	})
+
+	it("compares more than one page (> 512) of role rows accurately and flags a single missing member", async () => {
+		const memberCount = 600
+		const editorCount = 25
+		const memberIds = Array.from({length: memberCount}, (_, i) => idOf(memberCount - i))
+		const editorIds = Array.from({length: editorCount}, (_, i) => idOf(10_000 + editorCount - i))
+		const govRows: GeoCardRow[] = [
+			...memberIds.map((id) => ({prop: MEMBER, raw: geoOf(id)})),
+			...editorIds.map((id) => ({prop: EDITOR, raw: geoOf(id)})),
+		]
+		const d = make({ownRoles: [[MEMBER, M1]], govRows, knownGaia: [...memberIds, ...editorIds]})
+
+		// Exact match across > 512 rows (order-independent).
+		await runSpace(d, [...memberIds].reverse(), [...editorIds].reverse())
+		expect(result("space", "match")).toBe(1)
+		expect(part("space", "space_members")).toBe(0)
+
+		// Single extra member in PostGraphile (missing in geo-db) is detected.
+		const extraMember = idOf(99_999)
+		await runSpace(d, [...memberIds, extraMember], editorIds)
+		expect(result("space", "mismatch")).toBe(1)
+		expect(part("space", "space_members")).toBe(1)
+		expect(d.log.warn.mock.calls[0]?.[1]).toMatchObject({membersMissingInGeoDb: 1, membersExtraInGeoDb: 0})
 	})
 })

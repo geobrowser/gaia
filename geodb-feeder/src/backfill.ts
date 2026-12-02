@@ -300,7 +300,10 @@ export async function runBackfill(deps: BackfillDeps, opts: BackfillOptions): Pr
 				0,
 				() => {},
 			)
-			overlay.commit()
+			// Same rule as the live path (handle.ts): a journaled statement is skipped on every later pass, so journaling one
+			// geo-db refused would hide it from the backfill for good. The cursor still moves on; a rerun reads geo-db back.
+			if (result.deadLettered === 0) overlay.commit()
+			else log("warn", "overlay not committed: batch has dead-lettered intents", {space, from, to, deadLettered: result.deadLettered})
 			state.cursor.done[space] = to
 			state.cursor.inflight = null
 			state.save()

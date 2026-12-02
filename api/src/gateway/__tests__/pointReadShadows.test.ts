@@ -363,6 +363,83 @@ describe("relation shadow", () => {
 		expect(edgeRead).not.toHaveProperty("timeoutMs")
 	})
 
+	describe("edge read scoped to the one property", () => {
+		const OTHER = "0f0f0f0f0f0f4f0f8f0f0f0f0f0f0f0f"
+		/** A client with `readCards` that honours `property`, as geo-db's `.args.property` does. */
+		function propertySetup(edge = true, extra: {shadowPointReadTimeoutMs?: number} = {}) {
+			const wide = [`${OTHER}\tdetached value\ts8\t${hex(B)}\t1`, ...(edge ? edgeRows() : [])]
+			const log = {info: vi.fn(), warn: vi.fn()}
+			const readCard = vi.fn(async ({entityId}: {entityId: string}) =>
+				rowsFromGeoDbOutput((entityId === hex(B) ? wide : []).join("\n"), entityId),
+			)
+			const readCards = vi.fn(async ({entityIds, property}: {entityIds: string[]; property?: string}) => {
+				const lines = entityIds.includes(hex(B))
+					? wide.filter((l) => !property || l.startsWith(`${property}\t`))
+					: []
+				return rowsFromGeoDbOutput(lines.join("\n"), null)
+			})
+			const shadows = createPointReadShadows({
+				geoDb: {readCard, readCards},
+				geoSpaceOf: async (space) => (space === hex(SPACE) ? GEO_SPACE : null),
+				log,
+				...extra,
+			})
+			return {readCard, readCards, shadows}
+		}
+		const edgeOnly = `query One($id: UUID!) { relation(id: $id) { id spaceId fromEntityId typeId toEntityId } }`
+		const edgeBody = {
+			data: {relation: {id: A, spaceId: SPACE, fromEntityId: B, typeId: REL_TYPE, toEntityId: PERSON}},
+		}
+
+		it("asks geo-db for the relation's type property alone, with the configured timeout", async () => {
+			const {shadows, readCard, readCards} = propertySetup(true, {shadowPointReadTimeoutMs: 1500})
+			await run(shadows, "relation", edgeOnly, edgeBody, vars)
+			expect(totals("relation")).toEqual({match: 1})
+			expect(readCard).not.toHaveBeenCalled()
+			expect(readCards).toHaveBeenCalledTimes(1)
+			expect(readCards).toHaveBeenCalledWith(
+				expect.objectContaining({
+					geoSpaceIds: [GEO_SPACE],
+					entityIds: [hex(B)],
+					property: REL_TYPE,
+					timeoutMs: 1500,
+				}),
+			)
+		})
+
+		it("still reports a mismatch when the edge is absent", async () => {
+			const {shadows} = propertySetup(false)
+			await run(shadows, "relation", edgeOnly, edgeBody, vars)
+			expect(totals("relation")).toEqual({mismatch: 1})
+		})
+
+		it("counts failed when the scoped read fails", async () => {
+			const {shadows, readCards} = propertySetup()
+			readCards.mockRejectedValueOnce(new GeoDbError("timeout", "slow"))
+			await run(shadows, "relation", edgeOnly, edgeBody, vars)
+			expect(totals("relation")).toEqual({failed: 1})
+		})
+
+		it("reads the whole card on a client without readCards", async () => {
+			const {shadows, readCard} = setup(outputs())
+			await run(shadows, "relation", edgeOnly, edgeBody, vars)
+			expect(totals("relation")).toEqual({match: 1})
+			expect(readCard).toHaveBeenCalledWith(expect.objectContaining({entityId: hex(B)}))
+		})
+	})
+
+	it("gives the relation's entity-card read the shadow point-read timeout too, and none otherwise", async () => {
+		const set = setup(outputs(), {shadowPointReadTimeoutMs: 1500})
+		await run(set.shadows, "relation", RELATION, {data: {relation: node(cardOf(A, "Ada"))}}, vars)
+		const cardRead = set.readCard.mock.calls.find(([args]) => args.entityId === hex(A))?.[0]
+		expect(cardRead).toEqual(expect.objectContaining({timeoutMs: 1500}))
+		const unset = setup(outputs())
+		await run(unset.shadows, "relation", RELATION, {data: {relation: node(cardOf(A, "Ada"))}}, vars)
+		expect(unset.readCard.mock.calls.find(([args]) => args.entityId === hex(A))?.[0]).not.toHaveProperty(
+			"timeoutMs",
+		)
+	})
+
 	it("is a mismatch when the edge is missing from geo-db", async () => {
 		const {shadows, log} = setup(outputs(false))
 		await run(shadows, "relation", RELATION, {data: {relation: node(cardOf(A, "Ada"))}}, vars)
@@ -724,7 +801,7 @@ describe("relation facets shadow", () => {
 		[RELATION_FACET_PROPERTIES.verified, "true"],
 	]
 
-	function facetSetup(claims: [string, string][], on = true) {
+	function facetSetup(claims: [string, string][], on = true, extra: {shadowPointReadTimeoutMs?: number} = {}) {
 		const log = {info: vi.fn(), warn: vi.fn()}
 		const readCard = vi.fn(async ({entityId}: {geoSpaceId: string; entityId: string}) =>
 			rowsFromGeoDbOutput(entityId === hex(B) ? edgeRows.join("\n") : "", entityId),
@@ -737,6 +814,7 @@ describe("relation facets shadow", () => {
 			geoSpaceOf: async (space) => (space === hex(SPACE) ? GEO_SPACE : null),
 			log,
 			...(on ? {relationFacets: true} : {}),
+			...extra,
 		})
 		return {shadows, log, readRelationClaims}
 	}
@@ -746,6 +824,12 @@ describe("relation facets shadow", () => {
 		await run(shadows, "relation", FACETS, {data: {relation: node()}}, vars)
 		expect(totals("relation")).toEqual({match: 1})
 		expect(readRelationClaims).toHaveBeenCalledWith(expect.objectContaining({entityId: hex(B)}))
+	})
+
+	it("gives the facet-claims read the shadow point-read timeout when one is set", async () => {
+		const {shadows, readRelationClaims} = facetSetup(both, true, {shadowPointReadTimeoutMs: 1500})
+		await run(shadows, "relation", FACETS, {data: {relation: node()}}, vars)
+		expect(readRelationClaims).toHaveBeenCalledWith(expect.objectContaining({entityId: hex(B), timeoutMs: 1500}))
 	})
 
 	it("reads a Postgres Space id with dashes against geo-db's compact one", async () => {
@@ -1358,5 +1442,240 @@ fragment R on Query {
 			expect(totals("relationsConnection")).toEqual({match: 1})
 			expect(entityShadow).not.toHaveBeenCalled()
 		})
+	})
+})
+
+describe("batched per-space card reads in relation, relations, and relationsConnection shadows", () => {
+	const SPACE2 = "33333333-3333-4333-8333-333333333333"
+	const GEO_SPACE2 = "44444444444444448444444444444444"
+	const D = "0d0d0d0d-0d0d-4d0d-8d0d-0d0d0d0d0d0d"
+	const E = "0e0e0e0e-0e0e-4e0e-8e0e-0e0e0e0e0e0e"
+	const F = "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f"
+
+	function batchSetup(
+		bySpace: Record<string, Record<string, string[]>>,
+		extra: {shadowPointReadTimeoutMs?: number; failCards?: boolean} = {},
+	) {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const readCard = vi.fn(async ({geoSpaceId, entityId}: {geoSpaceId: string; entityId: string}) =>
+			rowsFromGeoDbOutput((bySpace[geoSpaceId]?.[entityId] ?? []).join("\n"), entityId),
+		)
+		const readCards = vi.fn(
+			async ({
+				geoSpaceIds,
+				entityIds,
+				names,
+			}: {
+				geoSpaceIds: string[]
+				entityIds: string[]
+				names?: boolean
+				timeoutMs?: number
+			}) => {
+				if (extra.failCards) throw new GeoDbError("timeout", "slow")
+				const geoSpaceId = geoSpaceIds[0] ?? ""
+				const spaceRows = bySpace[geoSpaceId] ?? {}
+				const lines = entityIds.flatMap((id) => spaceRows[id] ?? [])
+				return rowsFromGeoDbOutput(lines.join("\n"), null, {names})
+			},
+		)
+		const shadows = createPointReadShadows({
+			geoDb: {readCard, readCards},
+			geoSpaceOf: async (space) => (space === hex(SPACE) ? GEO_SPACE : space === hex(SPACE2) ? GEO_SPACE2 : null),
+			log,
+			...(extra.shadowPointReadTimeoutMs ? {shadowPointReadTimeoutMs: extra.shadowPointReadTimeoutMs} : {}),
+		})
+		return {log, readCard, readCards, shadows}
+	}
+
+	const runField = (
+		shadows: ReturnType<typeof batchSetup>["shadows"],
+		field: "relation" | "relations" | "relationsConnection",
+		query: string,
+		body: unknown,
+		vars: Record<string, unknown>,
+	) =>
+		shadows.get(field)?.({
+			classification: {operationName: null, operationType: "query", rootFields: [field]},
+			params: {query, operationName: null, variables: vars},
+			document: parse(query),
+			response: Response.json(body),
+		})
+
+	it("relation shadow: batches edge + entity card in the same space into 1 geo-db read and preserves match/mismatch", async () => {
+		const bySpace = {
+			[GEO_SPACE]: {
+				[hex(A)]: geoRows(A, "Ada"),
+				[hex(B)]: [`${REL_TYPE}\t${PERSON}\ts9\t${hex(B)}\t1`],
+			},
+		}
+		const relNode = (name: string, toEntityId = PERSON) => ({
+			id: A,
+			spaceId: SPACE,
+			fromEntityId: B,
+			typeId: REL_TYPE,
+			toEntityId,
+			entityId: A,
+			entity: cardOf(A, name),
+		})
+
+		const ok = batchSetup(bySpace, {shadowPointReadTimeoutMs: 1500})
+		await runField(ok.shadows, "relation", RELATION, {data: {relation: relNode("Ada")}}, {id: A, spaceId: SPACE})
+		expect(totals("relation")).toEqual({match: 1})
+		expect(ok.readCard).toHaveBeenCalledTimes(0)
+		expect(ok.readCards).toHaveBeenCalledTimes(1)
+		expect(ok.readCards).toHaveBeenCalledWith(
+			expect.objectContaining({
+				geoSpaceIds: [GEO_SPACE],
+				entityIds: expect.arrayContaining([hex(B), hex(A)]),
+				names: true,
+				timeoutMs: 1500,
+			}),
+		)
+
+		// Mismatch on entity card still caught identically in 1 read
+		__resetGatewayMetricsForTests()
+		const badCard = batchSetup(bySpace)
+		await runField(
+			badCard.shadows,
+			"relation",
+			RELATION,
+			{data: {relation: relNode("Other")}},
+			{id: A, spaceId: SPACE},
+		)
+		expect(totals("relation")).toEqual({mismatch: 1})
+		expect(badCard.readCard.mock.calls.length + badCard.readCards.mock.calls.length).toBe(1)
+
+		// Mismatch on missing edge still caught identically in 1 read
+		__resetGatewayMetricsForTests()
+		const badEdge = batchSetup(bySpace)
+		await runField(
+			badEdge.shadows,
+			"relation",
+			RELATION,
+			{data: {relation: relNode("Ada", C)}},
+			{id: A, spaceId: SPACE},
+		)
+		expect(totals("relation")).toEqual({mismatch: 1})
+		expect(badEdge.readCard.mock.calls.length + badEdge.readCards.mock.calls.length).toBe(1)
+	})
+
+	it("relations shadow: batches all distinct from-entities and entity cards in one space into 1 geo-db read", async () => {
+		const bySpace = {
+			[GEO_SPACE]: {
+				[hex(A)]: geoRows(A, "Ada"),
+				[hex(B)]: geoRows(B, "Bob"),
+				[hex(C)]: geoRows(C, "Cee"),
+				[hex(D)]: [`${REL_TYPE}\t${PERSON}\ts1\t${hex(D)}\t1`],
+				[hex(E)]: [`${REL_TYPE}\t${PERSON}\ts2\t${hex(E)}\t1`],
+				[hex(F)]: [`${REL_TYPE}\t${PERSON}\ts3\t${hex(F)}\t1`],
+			},
+		}
+		const row = (id: string, from: string, name: string) => ({
+			id,
+			spaceId: SPACE,
+			fromEntityId: from,
+			typeId: REL_TYPE,
+			toEntityId: PERSON,
+			entityId: id,
+			entity: cardOf(id, name),
+		})
+		const {shadows, readCard, readCards} = batchSetup(bySpace)
+		await runField(
+			shadows,
+			"relations",
+			RELATIONS,
+			{data: {relations: [row(A, D, "Ada"), row(B, E, "Bob"), row(C, F, "Cee")]}},
+			{ids: [A, B, C], spaceId: SPACE},
+		)
+		expect(totals("relations")).toEqual({match: 1})
+		expect(readCard).toHaveBeenCalledTimes(0)
+		expect(readCards).toHaveBeenCalledTimes(1)
+		expect(readCards.mock.calls[0]?.[0].entityIds).toHaveLength(6)
+		expect(readCards.mock.calls[0]?.[0].names).toBe(true)
+	})
+
+	it("relationsConnection shadow: batches all distinct from-entities in one space into 1 read without names, and 1 per space across spaces", async () => {
+		const query = `query T($types: [UUID!], $first: Int!) {
+  relationsConnection(first: $first, filter: {typeId: {in: $types}}) {
+    nodes { spaceId fromEntityId typeId toEntityId }
+  }
+}`
+		const bySpace = {
+			[GEO_SPACE]: {
+				[hex(A)]: [`${REL_TYPE}\t${PERSON}\ts1\t${hex(A)}\t1`],
+				[hex(B)]: [`${REL_TYPE}\t${PERSON}\ts2\t${hex(B)}\t1`],
+				[hex(C)]: [`${REL_TYPE}\t${PERSON}\ts3\t${hex(C)}\t1`],
+			},
+			[GEO_SPACE2]: {
+				[hex(D)]: [`${REL_TYPE}\t${PERSON}\ts4\t${hex(D)}\t1`],
+				[hex(E)]: [`${REL_TYPE}\t${PERSON}\ts5\t${hex(E)}\t1`],
+			},
+		}
+		// Single-space: 3 distinct from-entities -> 1 readCards call (names: false)
+		const oneSpace = batchSetup(bySpace)
+		await runField(
+			oneSpace.shadows,
+			"relationsConnection",
+			query,
+			{
+				data: {
+					relationsConnection: {
+						nodes: [
+							{spaceId: SPACE, fromEntityId: A, typeId: REL_TYPE, toEntityId: PERSON},
+							{spaceId: SPACE, fromEntityId: B, typeId: REL_TYPE, toEntityId: PERSON},
+							{spaceId: SPACE, fromEntityId: C, typeId: REL_TYPE, toEntityId: PERSON},
+						],
+					},
+				},
+			},
+			{types: [REL_TYPE], first: 100},
+		)
+		expect(totals("relationsConnection")).toEqual({match: 1})
+		expect(oneSpace.readCard).toHaveBeenCalledTimes(0)
+		expect(oneSpace.readCards).toHaveBeenCalledTimes(1)
+		expect(oneSpace.readCards.mock.calls[0]?.[0].names).toBeFalsy()
+
+		// Two spaces (3 entities in SPACE, 2 in SPACE2) -> 2 readCards calls total (1 per space)
+		__resetGatewayMetricsForTests()
+		const twoSpaces = batchSetup(bySpace)
+		await runField(
+			twoSpaces.shadows,
+			"relationsConnection",
+			query,
+			{
+				data: {
+					relationsConnection: {
+						nodes: [
+							{spaceId: SPACE, fromEntityId: A, typeId: REL_TYPE, toEntityId: PERSON},
+							{spaceId: SPACE, fromEntityId: B, typeId: REL_TYPE, toEntityId: PERSON},
+							{spaceId: SPACE, fromEntityId: C, typeId: REL_TYPE, toEntityId: PERSON},
+							{spaceId: SPACE2, fromEntityId: D, typeId: REL_TYPE, toEntityId: PERSON},
+							{spaceId: SPACE2, fromEntityId: E, typeId: REL_TYPE, toEntityId: PERSON},
+						],
+					},
+				},
+			},
+			{types: [REL_TYPE], first: 100},
+		)
+		expect(totals("relationsConnection")).toEqual({match: 1})
+		expect(twoSpaces.readCard).toHaveBeenCalledTimes(0)
+		expect(twoSpaces.readCards).toHaveBeenCalledTimes(2)
+	})
+
+	it("records failed without throwing when the batched readCards call fails", async () => {
+		const failing = batchSetup({}, {failCards: true})
+		const relNode = {
+			id: A,
+			spaceId: SPACE,
+			fromEntityId: B,
+			typeId: REL_TYPE,
+			toEntityId: PERSON,
+			entityId: A,
+			entity: cardOf(A, "Ada"),
+		}
+		await expect(
+			runField(failing.shadows, "relation", RELATION, {data: {relation: relNode}}, {id: A, spaceId: SPACE}),
+		).resolves.toBeUndefined()
+		expect(totals("relation")).toEqual({failed: 1})
 	})
 })

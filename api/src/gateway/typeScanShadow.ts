@@ -96,6 +96,7 @@ export async function checkTypeScan(
 			geoSpaceIds: [...new Set(geoSpaceIds)],
 			typeIds: [...new Set(shape.typeIds.map((id) => conformingId("entity", id)))],
 			first: ask,
+			...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
 		})
 		observeGeoDbRead((performance.now() - started) / 1000, "ok")
 	} catch (error) {

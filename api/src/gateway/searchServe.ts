@@ -13,7 +13,15 @@ import {
 import type {CardDeps} from "../geodb/service"
 import {argsOf, fieldsOf, isPlainField, parseOperation, responseKeyOf, Unsupported, uuidArg} from "./entityShadow"
 import type {FieldResolver, ResolveResult} from "./gateway"
-import {rankAsServed, SEARCH_FIELD, type SearchField, withoutExcludedTypes} from "./searchShadow"
+import {
+	parseSearchFilter,
+	rankAsServed,
+	SEARCH_FIELD,
+	type SearchField,
+	type SearchTypeFilter,
+	type TieKeys,
+	withoutExcludedTypes,
+} from "./searchShadow"
 
 /**
  * The geo-db resolver for the `search` and `searchConnection` root fields (GRAPHQL_GATEWAY_FIELDS `search=on`,
@@ -34,13 +42,15 @@ import {rankAsServed, SEARCH_FIELD, type SearchField, withoutExcludedTypes} from
  *   - not_single_root, directives: the field is not alone, or carries a directive.
  *   - args: anything beside query, spaceId and first (offset, cursors, similarityThreshold); no `first`, or one past
  *     100 (what one geo-db search returns); a query the lexical search cannot take (under two characters, over 250,
- *     starting with `-`); a spaceId that is not a UUID. `filter` declines `filter`.
+ *     starting with `-`); a spaceId that is not a UUID. A `filter` on Types only (`typeIds` with `in`, `overlaps`, `anyEqualTo` or
+ *     `contains`) is served; any other filter key declines `filter`, any other typeIds operator `filter_operator`.
  *   - selection: anything beside `id` and `__typename` (a card needs a read this resolver does not make), or on a
  *     connection anything beside `nodes`.
  *   - not_enabled: GEODB_SEARCH_SERVE is off, or the card read that applies the type exclusion is missing.
  *   - every_space: the search names no Space and GEODB_SEARCH_SERVE_EVERY_SPACE is not on (see SearchServeDeps.everySpaceServe).
  *   - no_space, many_spaces, unmapped_space: the space map names no Space, more than geo-db searches in one request,
  *     or not the named one.
+ *   - underfill: a type-filtered serve returned fewer than `first` rows (not an error class).
  *   - empty: geo-db found nothing; PostgreSQL's similarity search may still.
  *   - legacy_id: a hit the reverse id map (geodb/idMap.ts) cannot place; without the map nothing is served.
  *   - definite_refusal: geo-db refused the query text by design (`DefiniteRefusal`, e.g. folds under 2 code points).
@@ -68,6 +78,8 @@ export type SearchServeDeps = Pick<CardDeps, "geoSpaceOf"> & {
 	 * the 250 ms serve timeout and auto-revert latency bar, while a one-Space read answers in about 10 ms.
 	 */
 	everySpaceServe?: boolean | (() => boolean)
+	/** Global score and id per entity for the equal-score tie-break (searchShadow.ts `orderLikePostgres`). Absent: ties keep geo-db's order. */
+	tieKeys?: TieKeys
 }
 
 type SearchPlan = {
@@ -80,6 +92,8 @@ type SearchPlan = {
 	/** gaia space id, normalized; null when the search names none and ranks every Space. */
 	spaceId: string | null
 	first: number
+	/** The connection `filter` on Types (parseSearchFilter); absent without one. */
+	typeFilter?: SearchTypeFilter
 }
 
 const MAX_FIRST = 100
@@ -116,9 +130,12 @@ export function planSearchServe(
 	const [root] = parsed.roots
 	if (parsed.roots.length !== 1 || !root || root.name.value !== field) throw new Unsupported("not_single_root")
 	const args = argsOf(root, parsed.variables)
-	if (given(args.filter)) throw new Unsupported("filter")
+	const typeFilter = parseSearchFilter(args.filter)
+	// PostgreSQL's `in` with two or more ids matches nothing (overlaps/anyEqualTo are any-of), while geo-db would serve any-of.
+	const typeOp = (args.filter as {typeIds?: {in?: unknown}} | null | undefined)?.typeIds?.in
+	if (typeFilter && Array.isArray(typeOp) && typeOp.length > 1) throw new Unsupported("filter_operator")
 	for (const [name, value] of Object.entries(args))
-		if (given(value) && !["query", "spaceId", "first"].includes(name)) throw new Unsupported("args")
+		if (given(value) && !["query", "spaceId", "first", "filter"].includes(name)) throw new Unsupported("args")
 	const first = args.first
 	if (typeof first !== "number" || !Number.isInteger(first) || first < 1 || first > MAX_FIRST)
 		throw new Unsupported("args")
@@ -144,7 +161,16 @@ export function planSearchServe(
 		nodesKey = responseKeyOf(nodes)
 		fields = leafFields(nodes.selectionSet, parsed.fragments)
 	}
-	return {field, key: responseKeyOf(root), nodesKey, fields, query, spaceId, first}
+	return {
+		field,
+		key: responseKeyOf(root),
+		nodesKey,
+		fields,
+		query,
+		spaceId,
+		first,
+		...(typeFilter ? {typeFilter} : {}),
+	}
 }
 
 export function createSearchResolver(field: SearchField, deps: SearchServeDeps): FieldResolver {
@@ -179,10 +205,18 @@ export function createSearchResolver(field: SearchField, deps: SearchServeDeps):
 		try {
 			hits = await rankAsServed(
 				deps.search,
-				{geoSpaceIds, text: plan.query, first: plan.first, everySpace},
 				{
-					exclude: (found, limit) => withoutExcludedTypes(readCards, geoSpaceIds, found, limit),
+					geoSpaceIds,
+					text: plan.query,
+					first: plan.first,
+					everySpace,
+					...(plan.typeFilter ? {filtered: true} : {}),
+				},
+				{
+					exclude: (found, limit) =>
+						withoutExcludedTypes(readCards, geoSpaceIds, found, limit, undefined, plan.typeFilter),
 					aborted: () => signal.aborted,
+					...(deps.tieKeys ? {tieKeys: deps.tieKeys} : {}),
 				},
 			)
 		} catch (error) {
@@ -194,6 +228,9 @@ export function createSearchResolver(field: SearchField, deps: SearchServeDeps):
 		}
 		if (hits === null) return decline("timeout")
 		if (hits.length === 0) return decline("empty")
+		// geo-db filters only its bm25 top 100, so a type filter can leave a short page where PostgreSQL (type-restricted
+		// candidates) fills it. Any short page declines; a genuinely short result is then answered by PostgreSQL too.
+		if (plan.typeFilter && hits.length < plan.first) return decline("underfill")
 		const gaia = await gaiaIdsOf(hits)
 		if (signal.aborted) return decline("timeout")
 		const ids: string[] = []
