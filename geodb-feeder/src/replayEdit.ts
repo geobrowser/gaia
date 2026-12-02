@@ -28,7 +28,8 @@ import type {EntityReader} from "./geodbPipe.js"
 import {readWithRetry} from "./geodbPipe.js"
 import {log} from "./log.js"
 import {type ChunkPlan, deadLetteredIntents, planChunks} from "./replayHazard.js"
-import {Overlay} from "./state.js"
+import {Overlay, type Store} from "./state.js"
+import {cid} from "./ids.js"
 import type {Decode} from "./handle.js"
 import {type GrcOp, translateOps} from "./translate.js"
 
@@ -141,6 +142,46 @@ export async function findConflicts(
 	return {conflicts, checked: entities.length, absent}
 }
 
+/**
+ * Seed `overlay` with the relation statements geo-db already holds in the Space, for the entities `ops` add relations
+ * to. The per-Space statement journal (`known-space-statements.log`) starts empty where a Space was journaled before it
+ * existed, so without this a replay re-emits an add for every relation the Space holds. One read-only card read per
+ * distinct from-entity that the entity journal holds (an entity it does not hold has nothing in geo-db to find), so the
+ * cost is bounded by the edit, not by the Space. A reader without `entityStatementIds` seeds nothing.
+ */
+export async function seedHeldStatements(
+	reader: EntityReader,
+	store: Pick<Store, "hasEntity">,
+	overlay: Pick<Overlay, "markStmt">,
+	space: {gaia: string; geo: string},
+	ops: readonly GrcOp[],
+	sleep: (ms: number) => Promise<void>,
+): Promise<{read: number; held: number}> {
+	if (!reader.entityStatementIds) return {read: 0, held: 0}
+	const entities = new Set<string>()
+	for (const op of ops) {
+		if (op.type !== "createRelation") continue
+		const from = cid("entity", op.from as string | Uint8Array)
+		if (store.hasEntity(space.gaia, from)) entities.add(from)
+	}
+	let held = 0
+	for (const entity of entities) {
+		let ids: string[] | undefined
+		for (let attempt = 0; ids === undefined; attempt++) {
+			try {
+				ids = await reader.entityStatementIds(space.geo, entity)
+			} catch (e) {
+				reader.reset()
+				if (attempt >= 3) throw e
+				await sleep(1000 * 2 ** attempt)
+			}
+		}
+		for (const s of ids) overlay.markStmt(s)
+		held += ids.length
+	}
+	return {read: entities.size, held}
+}
+
 export type ReplayEditDeps = Omit<ApplyDeps, "allowPut"> & {
 	decode: Decode
 	reader: EntityReader
@@ -185,6 +226,8 @@ export async function runReplayEdit(deps: ReplayEditDeps, args: ReplayEditArgs, 
 	const space = record as typeof record & {geo: string}
 
 	const overlay = new Overlay(overlayStore, args.space)
+	const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
+	const seeded = await seedHeldStatements(deps.reader, overlayStore, overlay, {gaia: args.space, geo: space.geo}, ops, sleep)
 	const {intents, touched, stats} = translateOps(ops, overlay, {
 		positions: deps.positions,
 		facets: deps.facets,
@@ -192,7 +235,6 @@ export async function runReplayEdit(deps: ReplayEditDeps, args: ReplayEditArgs, 
 		valueClaims: deps.valueClaims,
 		blockSeconds: deps.entityTimes ? args.createdAt : undefined,
 	})
-	const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
 	const {conflicts, checked, absent} = await findConflicts(deps.reader, space.geo, touched, editMicros, sleep)
 	const dead = args.edit === undefined ? null : deadLetteredIntents(deps.deadLetters ?? "", {space: args.space, edit: args.edit})
 	const plans = planChunks(intents, deps.chunk, dead)
@@ -213,6 +255,7 @@ export async function runReplayEdit(deps: ReplayEditDeps, args: ReplayEditArgs, 
 		absent,
 		conflicts: conflicts.length,
 		stats,
+		seeded,
 		edit: args.edit ?? null,
 		chunks: {...chunks, withPairs: chunks.withPairs.length},
 	})

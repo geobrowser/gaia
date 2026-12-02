@@ -23,6 +23,10 @@ export function parseRows(output: string): GeoDbRow[] {
 export const cardDocument = (entity: string) =>
 	`.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${entity}" } } } }`
 
+/** The card read asking for the entity's relations (`.relations = true`), no claims: the statement ids it holds. */
+export const relationsDocument = (entity: string) =>
+	`.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${entity}", .relations = true } } } }`
+
 /** The same card read asking for each relation's claims (`.relations = true, .claims = true`, as the api's facet read does). */
 export const claimsDocument = (entity: string) =>
 	`.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${entity}", .relations = true, .claims = true } } } }`
@@ -67,6 +71,11 @@ export type ValueClaimReader = {
 export type EntityReader = {
 	/** The rows geo-db holds for `entity` itself (a card query also answers the entities its backlinks name). */
 	entityRows(geoSpace: string, entity: string): Promise<GeoDbRow[]>
+	/**
+	 * The ids of the relation statements `entity` holds in the Space (active ones, as a card shows). Optional: a reader
+	 * without it cannot seed the per-Space statement journal (replay-edit then runs as before).
+	 */
+	entityStatementIds?(geoSpace: string, entity: string): Promise<string[]>
 	reset(): void
 }
 
@@ -158,6 +167,12 @@ export class PipeReader implements EntityReader, RelationReader, ValueClaimReade
 
 	async entityRows(geoSpace: string, entity: string): Promise<GeoDbRow[]> {
 		return parseRows(await this.ask(geoSpace, cardDocument(entity))).filter((r) => r.entity === entity)
+	}
+
+	async entityStatementIds(geoSpace: string, entity: string): Promise<string[]> {
+		return parseClaimRows(await this.ask(geoSpace, relationsDocument(entity)))
+			.filter((r) => r.entity === entity && r.statement !== "")
+			.map((r) => r.statement)
 	}
 
 	async entityClaimRows(geoSpace: string, entity: string): Promise<GeoDbClaimRow[]> {
