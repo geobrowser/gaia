@@ -77,9 +77,17 @@ export type GovernanceShadowConfig = {
 	 * Off whenever GEODB_GOVERNANCE_SERVE is on, whose match ledger needs every sample.
 	 */
 	dedupeMs?: number
+	/**
+	 * GEODB_GOVERNANCE_SHADOW_LIST_PER_S: most list-surface comparisons one pod starts per second (a token bucket holding
+	 * one second's worth); the rest are dropped, counted unsupported{rate_limited}. maxInFlight and dedupe are per pod and
+	 * per distinct input, so a burst of list traffic across N pods still sent N x maxInFlight x ~4 reads at once (12-02:
+	 * geo-db reads 40/s -> 1.7k/s). This makes the fleet's list shadow load rate x pods, not burst x pods. Absent or 0: off.
+	 * Off whenever GEODB_GOVERNANCE_SERVE is on, whose match ledger needs every sample. Shadow only: a response is built first.
+	 */
+	listPerSecond?: number
 }
 
-const DEFAULTS = {listMax: 5, voterMax: 25, maxInFlight: 8, rereadMs: 1500, dedupeMs: 30_000}
+const DEFAULTS = {listMax: 5, voterMax: 25, maxInFlight: 8, rereadMs: 1500, dedupeMs: 30_000, listPerSecond: 4}
 /** Most version records one proposal is read with; a proposal has one per settings-bearing event, a handful at most. */
 const VERSION_MAX = 64
 const wholeNumber = (raw: string | undefined, fallback: number, max: number) => {
@@ -102,6 +110,10 @@ export function readGovernanceShadowConfig(env: Record<string, string | undefine
 			env.GEODB_GOVERNANCE_SHADOW_DEDUPE_MS?.trim() === "0"
 				? 0
 				: wholeNumber(env.GEODB_GOVERNANCE_SHADOW_DEDUPE_MS, DEFAULTS.dedupeMs, 3_600_000),
+		listPerSecond:
+			env.GEODB_GOVERNANCE_SHADOW_LIST_PER_S?.trim() === "0"
+				? 0
+				: wholeNumber(env.GEODB_GOVERNANCE_SHADOW_LIST_PER_S, DEFAULTS.listPerSecond, 1000),
 		escalations: ["1", "on", "true"].includes(env.GEODB_GOVERNANCE_SHADOW_ESCALATIONS?.trim().toLowerCase() ?? ""),
 	}
 }
@@ -206,6 +218,20 @@ export function createGovernanceShadow(deps: {
 		if (recent.size >= 4096) recent.clear()
 		recent.set(key, at)
 		return false
+	}
+
+	const listPerSecond = serve ? 0 : (config.listPerSecond ?? 0)
+	let tokens = listPerSecond
+	let refilledAt = nowMs()
+	/** Takes one list-comparison token (refilled continuously, capped at one second's worth); false = over the rate. */
+	function takeListToken(): boolean {
+		if (listPerSecond <= 0) return true
+		const at = nowMs()
+		tokens = Math.min(listPerSecond, tokens + ((at - refilledAt) / 1000) * listPerSecond)
+		refilledAt = at
+		if (tokens < 1) return false
+		tokens -= 1
+		return true
 	}
 
 	const readRecord = async (family: "governance" | "votes", entityId: string) => {
@@ -355,6 +381,11 @@ export function createGovernanceShadow(deps: {
 		if (!config.enabled) return
 		for (const p of proposals) {
 			if (recentlyCompared(surface, p)) continue
+			if (surface === "list" && !takeListToken()) {
+				recordGovernanceShadow(surface, "unsupported")
+				recordGovernanceUnsupported(surface, "rate_limited")
+				continue
+			}
 			if (inFlight >= config.maxInFlight || deps.shed?.()) {
 				recordGovernanceShadow(surface, "unsupported")
 				recordGovernanceUnsupported(surface, "busy")

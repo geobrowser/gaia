@@ -104,3 +104,4 @@ GEODB_NODE_CARDS_SERVE  serve flags default off by design (unset = Postgres/curr
 GEODB_ENTITY_LISTS_SERVE default off: the entity resolver declines membership-only relationsList/valuesList and the filtered valuesList with property_info to Postgres until set to on
 GEODB_READY_HOLD_MS geodb-feeder ready-gate hold between two serve answers; code default 3000 (0 disables)
 GEODB_WAIT_READY_TIMEOUT_MS geodb-feeder ready-gate timeout; code default 300000
+GEODB_GOVERNANCE_SHADOW_LIST_PER_S  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
