@@ -173,7 +173,7 @@ export async function checkCountOnly(
 ): Promise<LightOutcome> {
 	const postgres = totalCountsOf(body, plan)
 	if (!postgres) return {result: "skip"}
-	const differing: {root: number; postgres: number; geoDb: number; scanned: number}[] = []
+	const differing: {root: number; postgres: number; geoDb: number; scanned: number; scope: "every" | "spaces"}[] = []
 	let unread: LightOutcome | null = null
 	for (const [at, root] of plan.roots.entries()) {
 		const read = await readRoot(deps, root, label, plan.roots.length)
@@ -187,7 +187,14 @@ export async function checkCountOnly(
 		}
 		const expected = postgres.get(root.key) as number
 		if (read.count.members !== expected)
-			differing.push({root: at, postgres: expected, geoDb: read.count.members, scanned: read.count.scanned})
+			differing.push({
+				root: at,
+				postgres: expected,
+				geoDb: read.count.members,
+				scanned: read.count.scanned,
+				// Which reading answered: every Space (a `*` line) or the named ones, so a mismatch class can be told by scope.
+				scope: root.spaceIds === null ? "every" : "spaces",
+			})
 	}
 	if (differing.length > 0)
 		return {result: "mismatch", uncompared: [], detail: {countOnly: true, roots: plan.roots.length, differing}}

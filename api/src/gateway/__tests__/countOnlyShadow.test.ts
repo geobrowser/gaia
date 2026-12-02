@@ -247,6 +247,16 @@ describe("checkCountOnly", () => {
 		expect(JSON.stringify(out)).toContain('"geoDb":6')
 	})
 
+	it("says whether a differing root was read over every Space or over named Spaces, still with no ids", async () => {
+		const read = vi.fn(async () => ({members: 0, scanned: 90, complete: true}))
+		const open: CountOnlyPlan = {roots: [{...(ONE.roots[0] as object), spaceIds: null} as never]}
+		const every = await checkCountOnly(deps(read), open, body(7), "t")
+		expect(every).toMatchObject({detail: {differing: [{scope: "every"}]}})
+		const named = await checkCountOnly(deps(read), ONE, body(7), "t")
+		expect(named).toMatchObject({detail: {differing: [{scope: "spaces"}]}})
+		expect(JSON.stringify([every, named])).not.toContain(TYPE)
+	})
+
 	it("leaves an unfinished walk, a refusal, an unmapped Space and a throttle unsupported", async () => {
 		const unfinished = vi.fn(async () => ({members: 1, scanned: 1, complete: false}))
 		expect(await checkCountOnly(deps(unfinished), ONE, body(1), "t")).toEqual({

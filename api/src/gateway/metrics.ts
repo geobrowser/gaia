@@ -207,6 +207,8 @@ export const MISMATCH_PARTS = [
 	"page_cursor",
 	/** A value geo-db's datatype renders as one thing (text, boolean, reference) and PostGraphile holds as another (a text that reads as an id against a relation, a column of another type). */
 	"datatype",
+	/** A totalCount-only `entitiesConnection` (the topic page's counters): a root's count differed from geo-db's count form. */
+	"count_total",
 	"other",
 ] as const
 

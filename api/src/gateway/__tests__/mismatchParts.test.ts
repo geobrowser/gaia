@@ -24,6 +24,15 @@ const series = (name: string) =>
 beforeEach(() => __resetGatewayMetricsForTests())
 
 describe("mismatchPartsOf", () => {
+	it("names a totalCount-only entitiesConnection mismatch count_total, not other", () => {
+		const detail = {
+			countOnly: true,
+			roots: 1,
+			differing: [{root: 0, postgres: 5, geoDb: 0, scanned: 9, scope: "every"}],
+		}
+		expect(mismatchPartsOf(detail)).toEqual(["count_total"])
+	})
+
 	it("names statements only one side holds", () => {
 		expect(mismatchPartsOf({onlyPostgres: 1, onlyGeoDb: 0, derivedMismatches: []})).toEqual(["statements_missing"])
 		expect(mismatchPartsOf({onlyPostgres: 0, onlyGeoDb: 2})).toEqual(["statements_extra"])
