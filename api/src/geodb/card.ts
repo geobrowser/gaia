@@ -688,7 +688,6 @@ export function typeCountFromGeoDbOutput(output: string): {members: number; scan
 			!cells.every((cell) => /^\d+$/.test(cell)) ||
 			(cells[2] !== "0" && cells[2] !== "1")
 		)
-
 			throw new Error(`a count row is not three integers: ${line.slice(0, 60)}`)
 		members += Number(cells[0])
 		scanned += Number(cells[1])
