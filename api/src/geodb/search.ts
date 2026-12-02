@@ -84,6 +84,8 @@ export type GeoDbSearchClient = {
 		mode: GeoDbSearchMode
 		limit: number
 		everySpace?: boolean
+		/** Search only the statements of this property (32 hex digits), `--prop`. */
+		prop?: string
 	}): Promise<string[]>
 	/**
 	 * Same search as `searchLexical`, but each hit keeps the score geo-db printed (best first). Lets a caller order
@@ -95,6 +97,7 @@ export type GeoDbSearchClient = {
 		mode: GeoDbSearchMode
 		limit: number
 		everySpace?: boolean
+		prop?: string
 	}): Promise<SearchHit[]>
 }
 
@@ -279,7 +282,10 @@ export function createCliGeoDbSearchClient(
 		mode,
 		limit,
 		everySpace,
+		prop,
 	}) => {
+		if (prop !== undefined && !HEX32.test(prop))
+			throw new GeoDbError("bad_request", "property id must be 32 hex digits")
 		const bound = everySpace ? MAX_EVERY_SPACE_SEARCH : MAX_LISTED_SPACES
 		if (geoSpaceIds.length === 0 || geoSpaceIds.length > bound)
 			throw new GeoDbError("bad_request", `a search takes 1 to ${bound} spaces`)
@@ -296,6 +302,7 @@ export function createCliGeoDbSearchClient(
 				[
 					"search",
 					...(everySpace ? ["--space", "*"] : [...new Set(geoSpaceIds)].flatMap((id) => ["--space", id])),
+					...(prop === undefined ? [] : ["--prop", prop]),
 					...["--mode", mode, "--limit", n, "--first", n, "--pages", "1", text],
 				],
 				timeoutMs,

@@ -189,3 +189,17 @@ describe("createCliGeoDbSearchClient concurrency cap and bounded queue", () => {
 		expect(await after).toEqual([ENTITY_2])
 	})
 })
+
+describe("createCliGeoDbSearchClient prop filter", () => {
+	it("passes --prop to the tool only when a property is named", async () => {
+		const run = vi.fn(async () => "")
+		const client = createCliGeoDbSearchClient(config, {run})
+		const prop = "a126ca530c8e48d5b88882c734c38935"
+		await client.searchLexical({geoSpaceIds: [GEO_SPACE], text: "apple", mode: "typeahead", limit: 5, prop})
+		await client.searchLexical({geoSpaceIds: [GEO_SPACE], text: "apple", mode: "typeahead", limit: 5})
+		const [named, plain] = run.mock.calls.map((c) => (c as unknown as [unknown, string[]])[1])
+		expect(named).toContain("--prop")
+		expect(named?.[(named?.indexOf("--prop") ?? 0) + 1]).toBe(prop)
+		expect(plain).not.toContain("--prop")
+	})
+})

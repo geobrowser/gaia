@@ -208,6 +208,25 @@ export async function orderLikePostgres(
 	return rows.map((r) => r.hit.entity)
 }
 
+/** The typeahead hits whose matched text is the query itself, folded (case, whitespace, apostrophes). */
+export function exactNameHits(found: SearchHit[], text: string): SearchHit[] {
+	const want = foldName(text)
+	return want === "" ? [] : found.filter((h) => h.texts.some((t) => foldName(t) === want))
+}
+
+/**
+ * Puts exact-name hits bm25 did not return ahead of the window. They take the best bm25 score so they tie among
+ * themselves and with bm25's exact hits (typeahead scores are not on bm25's scale), and `orderLikePostgres` then orders
+ * them by global score and id. A hit bm25 returned keeps its own score.
+ */
+export function mergeExact(bm25: SearchHit[], exact: SearchHit[]): SearchHit[] {
+	const seen = new Set(bm25.map((h) => h.entity))
+	const extra = exact.filter((h) => !seen.has(h.entity))
+	if (extra.length === 0) return bm25
+	const top = bm25.find((h) => !Number.isNaN(h.score))?.score ?? Number.NaN
+	return [...extra.map((h) => ({...h, score: Number.isNaN(top) ? h.score : top})), ...bm25]
+}
+
 /**
  * The ranking the geo-db serve answers a search with, shared by the resolver and the shadow so the shadow measures
  * what would be served: bm25 over the Spaces, ordered like Postgres (`orderLikePostgres`: exact name, score, global
@@ -233,9 +252,19 @@ export async function rankAsServed(
 	const keep = hooks.exclude ?? (async (hits: string[], limit: number) => hits.slice(0, limit))
 	let bm25: string[]
 	if (search.searchLexicalScored) {
-		const scored = await search.searchLexicalScored({...base, text, mode: "bm25"})
+		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())
+		// The exact-name leg runs beside bm25: when hundreds of hits tie, the entity named like the query can sit
+		// outside bm25's window, and the typeahead of the whole text finds it by its Name. A failed leg adds nothing.
+		const exactLeg = leg(
+			() =>
+				search.searchLexicalScored?.({...base, text, mode: "typeahead", prop: NAME_PROPERTY}) ??
+				Promise.resolve([]),
+		)
+			.then((found) => exactNameHits(found, text))
+			.catch((): SearchHit[] => [])
+		const [scored, exact] = await Promise.all([search.searchLexicalScored({...base, text, mode: "bm25"}), exactLeg])
 		if (hooks.aborted?.()) return null
-		bm25 = await orderLikePostgres(scored, text, first, hooks.tieKeys)
+		bm25 = await orderLikePostgres(mergeExact(scored, exact), text, first, hooks.tieKeys)
 	} else bm25 = await search.searchLexical({...base, text, mode: "bm25"})
 	if (hooks.aborted?.()) return null
 	const hits = await keep(bm25, first)

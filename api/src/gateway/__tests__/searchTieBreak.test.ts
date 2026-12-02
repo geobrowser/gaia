@@ -1,5 +1,6 @@
 import {describe, expect, it} from "vitest"
 import type {GeoDbSearchClient, SearchHit} from "../../geodb/search"
+import {NAME_PROPERTY} from "../entityShadow"
 import {rankAsServed} from "../searchShadow"
 
 const id = (n: number) => `${String(n).padStart(8, "0")}00004000800000000000${String(n).padStart(4, "0")}`
@@ -77,5 +78,67 @@ describe("rankAsServed equal-score tie-break", () => {
 		}
 		await rankAsServed(search, {...args, first: 2}, {tieKeys})
 		expect(asked).toEqual([])
+	})
+})
+
+describe("rankAsServed exact-name leg", () => {
+	const byMode = (bm25: SearchHit[], typeahead: SearchHit[] | Error): GeoDbSearchClient => {
+		const scoredAsk = async ({mode}: {mode: string}) => {
+			if (mode === "bm25") return bm25
+			if (typeahead instanceof Error) throw typeahead
+			return typeahead
+		}
+		return {
+			searchLexical: async (a) => (await scoredAsk(a)).map((h) => h.entity),
+			searchLexicalScored: scoredAsk,
+		}
+	}
+	// 100 equal-score bm25 hits that fill the window, none of them named exactly "apple".
+	const crowd = Array.from({length: 100}, (_, n) => hit(id(100 + n), 42.7, `Apple thing ${n}`))
+
+	it("returns the entity named like the query first when bm25 ties fill the window without it", async () => {
+		const search = byMode(crowd, [hit(B, 9, "Apple pie"), hit(A, 7, "  APPLE ")])
+		const out = await rankAsServed(search, args)
+		expect(out?.[0]).toBe(A)
+	})
+
+	it("does not double an exact entity bm25 already found, and still orders exact ties by global score", async () => {
+		const search = byMode([hit(C, 42, "apple"), ...crowd], [hit(A, 7, "Apple"), hit(C, 6, "apple")])
+		const tieKeys = keys({[A]: {score: 0.9, id: "a"}, [C]: {score: 0.2, id: "c"}})
+		const out = await rankAsServed(search, args, {tieKeys})
+		expect(out?.slice(0, 2)).toEqual([A, C])
+		expect(out?.filter((x) => x === C)).toHaveLength(1)
+	})
+
+	it("folds apostrophes and whitespace when matching the name", async () => {
+		const search = byMode(crowd, [hit(A, 7, "Rock \u2019n  Roll")])
+		const out = await rankAsServed(search, {...args, text: "rock 'n roll"})
+		expect(out?.[0]).toBe(A)
+	})
+
+	it("ignores typeahead hits whose name only starts with the query", async () => {
+		const search = byMode(crowd, [hit(B, 9, "Apple pie")])
+		const out = await rankAsServed(search, args)
+		expect(out).not.toContain(B)
+	})
+
+	it("asks the typeahead leg for the Name property only", async () => {
+		const asked: {mode: string; prop?: string}[] = []
+		const search: GeoDbSearchClient = {
+			searchLexical: async () => [],
+			searchLexicalScored: async (a) => {
+				asked.push({mode: a.mode, ...(a.prop ? {prop: a.prop} : {})})
+				return []
+			},
+		}
+		await rankAsServed(search, args)
+		expect(asked.find((a) => a.mode === "typeahead")?.prop).toBe(NAME_PROPERTY)
+		expect(asked.find((a) => a.mode === "bm25")?.prop).toBeUndefined()
+	})
+
+	it("keeps the bm25 answer when the exact leg fails", async () => {
+		const search = byMode(crowd, new Error("typeahead down"))
+		const out = await rankAsServed(search, args)
+		expect(out?.[0]).toBe(crowd[0]?.entity)
 	})
 })
