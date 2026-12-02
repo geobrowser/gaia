@@ -2,6 +2,7 @@ import {type FieldNode, Kind, type OperationDefinitionNode} from "graphql"
 import {conformingId, ENTITY_TIME_PROPERTIES} from "../geodb/card"
 import {GeoDbError, MAX_LINE_SPACES, MAX_TYPE_SCAN, MAX_TYPE_SCAN_TYPES} from "../geodb/client"
 import {type NodeCardsDeps, readNodeCards} from "./cardFieldsServe"
+import {COUNT_WHERE_GUARD} from "./countOnlyShadow"
 import {planCreatedAtServe, serveCreatedAt} from "./entitiesConnectionCreatedAtServe"
 import {ENTITIES_CONNECTION_FIELD} from "./entitiesConnectionShadow"
 import type {EntitiesServeDeps} from "./entitiesServe"
@@ -210,6 +211,7 @@ async function serveCountOnly(
 	if (!analysis.ok) return null
 	const {plan} = analysis
 	if (!deps.countOnly) return decline("not_enabled")
+	if (COUNT_WHERE_GUARD.declined && plan.roots.some((r) => r.edge)) return decline("count_where_declined")
 	// A `metas` (or other) root beside the counters is not ours to answer.
 	if (classification.rootFields.some((f) => f !== ENTITIES_CONNECTION_FIELD)) return decline("not_single_root")
 	const readTypeCount = deps.geoDb.readTypeCount?.bind(deps.geoDb)

@@ -22,6 +22,13 @@ import {observeGeoDbRead} from "../geodb/metrics"
 import type {EntityShadowDeps} from "./entityShadow"
 import type {CountOnlyPlan, CountOnlyRoot, LightOutcome} from "./lightShadow"
 
+/**
+ * geo-db's count form with a reference-term `.where` answers `members: 0, complete: true` where Postgres has rows (W-ZBDA:
+ * `*` 0 against Postgres 4504). Until its count fix is rolled, serve and shadow both decline every count that carries one,
+ * so the shadow judges exactly what serving answers. Set `declined` to `false` (or delete this object and its three uses) when the fix rolls.
+ */
+export const COUNT_WHERE_GUARD = {declined: true}
+
 /** Minimum gap between lowered-document logs on `client_failed`: one line per minute per pod. */
 export const CLIENT_FAILED_LOG_WINDOW_MS = 60_000
 /** Upper bound on the logged lowered document string. */
@@ -119,6 +126,8 @@ async function readRoot(
 ): Promise<{ok: true; count: TypeCount} | {ok: false; outcome: LightOutcome}> {
 	const readTypeCount = deps.geoDb.readTypeCount?.bind(deps.geoDb)
 	if (!readTypeCount) return {ok: false, outcome: {result: "skip"}}
+	if (COUNT_WHERE_GUARD.declined && root.edge)
+		return {ok: false, outcome: {result: "unsupported", reason: "count_where_declined"}}
 	const scope = await geoScopeOf(deps, root.spaceIds)
 	if (!scope.ok) return scope
 	const geoSpaceIds = scope.geoSpaceIds

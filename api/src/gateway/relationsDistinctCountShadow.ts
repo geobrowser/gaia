@@ -28,7 +28,7 @@ import {conformingId, DERIVED_PROPERTIES} from "../geodb/card"
 import {GeoDbError, MAX_COUNT_TARGETS, type TypeCount} from "../geodb/client"
 import {observeGeoDbRead} from "../geodb/metrics"
 import {askGeoDb} from "../geodb/service"
-import {geoScopeOf, isCountRefusal} from "./countOnlyShadow"
+import {COUNT_WHERE_GUARD, geoScopeOf, isCountRefusal} from "./countOnlyShadow"
 import {type EntityShadowDeps, fieldsOf, parseOperation, TYPES_PROPERTY, Unsupported} from "./entityShadow"
 import type {LightOutcome} from "./lightShadow"
 import type {UnsupportedReason} from "./metrics"
@@ -217,6 +217,7 @@ type RootRead = {ok: true; count: number; members: number} | {ok: false; outcome
 async function readRoot(deps: EntityShadowDeps, root: RelationsDistinctRoot, label: string): Promise<RootRead> {
 	const readTypeCount = deps.geoDb.readTypeCount?.bind(deps.geoDb)
 	if (!readTypeCount) return {ok: false, outcome: {result: "skip"}}
+	if (COUNT_WHERE_GUARD.declined) return {ok: false, outcome: {result: "unsupported", reason: "count_where_declined"}}
 	const scope = await geoScopeOf(deps, [root.spaceId])
 	if (!scope.ok) return scope
 	if (deps.budget && !deps.budget.tryAcquire(1))

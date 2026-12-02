@@ -1,9 +1,9 @@
 import {parse} from "graphql"
-import {describe, expect, it, vi} from "vitest"
+import {afterEach, beforeEach, describe, expect, it, vi} from "vitest"
 import {conformingId} from "../../geodb/card"
 import {GeoDbError, MAX_TYPE_SCAN} from "../../geodb/client"
 import {readGatewayConfig} from "../config"
-import {checkCountOnly} from "../countOnlyShadow"
+import {COUNT_WHERE_GUARD, checkCountOnly} from "../countOnlyShadow"
 import {
 	createEntitiesConnectionResolver,
 	type EntitiesConnectionServeDeps as EntitiesConnectionDeps,
@@ -43,6 +43,14 @@ const make = (scanned: string[], overrides: Partial<EntitiesServeDeps> = {}) => 
 }
 
 const Q = `{ entitiesConnection(spaceId: "${SPACE}", typeId: "${TYPE}", first: 10) { nodes { id __typename } } }`
+
+// The suites below test the count machinery itself; the guard that declines a count with `.where` is tested at the end.
+beforeEach(() => {
+	COUNT_WHERE_GUARD.declined = false
+})
+afterEach(() => {
+	COUNT_WHERE_GUARD.declined = true
+})
 
 describe("planEntitiesConnectionServe", () => {
 	const reason = (query: string, variables: Record<string, unknown> = {}) => {
@@ -586,5 +594,45 @@ describe("node spacesIn and relationsList { spaceId }", () => {
 			ok: false,
 			reason: "client_failed",
 		})
+	})
+})
+
+describe("totalCount-only serve declines a count with a reference-term where until geo-db's count fix rolls", () => {
+	beforeEach(() => {
+		COUNT_WHERE_GUARD.declined = true
+	})
+	const REL = "5f151ba4de204e3c9cb499ddf96f48f1"
+	const TARGET = "6f151ba4de204e3c9cb499ddf96f48f1"
+	const run = (
+		query: string,
+		readTypeCount = vi.fn(async (_a: unknown) => ({members: 5, scanned: 5, complete: true})),
+	) =>
+		createEntitiesConnectionResolver({
+			geoDb: {readTypeCount} as unknown as EntitiesServeDeps["geoDb"],
+			geoSpaceOf: async (s: string) => s,
+			gaiaIdsOf: identity,
+			typeScan: true,
+			multiSpace: true,
+			countOnly: true,
+		})({
+			...context(query),
+			classification: {operationName: null, operationType: "query", rootFields: ["entitiesConnection"]},
+		}).then((out) => ({out, readTypeCount}))
+
+	it("declines a root carrying a relation edge, without reading geo-db", async () => {
+		const withWhere = `{ a: entitiesConnection(spaceId: "${SPACE}", filter: {and: [{typeIds: {overlaps: ["${TYPE}"]}}, {relations: {some: {typeId: {is: "${REL}"}, toEntityId: {in: ["${TARGET}"]}}}}]}) { totalCount } }`
+		const {out, readTypeCount} = await run(withWhere)
+		expect(out).toEqual({ok: false, reason: "count_where_declined"})
+		expect(readTypeCount).not.toHaveBeenCalled()
+	})
+
+	it("declines the whole operation when only one aliased root has the where", async () => {
+		const mixed = `{ a: entitiesConnection(spaceId: "${SPACE}", filter: {and: [{typeIds: {overlaps: ["${TYPE}"]}}, {relations: {some: {typeId: {is: "${REL}"}, toEntityId: {in: ["${TARGET}"]}}}}]}) { totalCount } b: entitiesConnection(spaceId: "${SPACE}", filter: {typeIds: {overlaps: ["${TYPE}"]}}) { totalCount } }`
+		expect((await run(mixed)).out).toEqual({ok: false, reason: "count_where_declined"})
+	})
+
+	it("still serves a count with no where", async () => {
+		const plain = `{ a: entitiesConnection(spaceId: "${SPACE}", filter: {typeIds: {overlaps: ["${TYPE}"]}}) { totalCount } }`
+		expect((await run(plain)).out).toEqual({ok: true, data: {a: {totalCount: 5}}})
 	})
 })
