@@ -173,7 +173,18 @@ describe("the count document and its output", () => {
 		expect(typeCountFromGeoDbOutput("3\t10\t0\n")).toEqual({members: 3, scanned: 10, complete: false})
 	})
 
+	it("takes the tool's trailing 1 after the three cells (geodb-client prints it on every row)", () => {
+		expect(typeCountFromGeoDbOutput("0\t498819\t1\t1\n")).toEqual({members: 0, scanned: 498819, complete: true})
+		expect(typeCountFromGeoDbOutput("# plan x\n3\t10\t0\t1\npartial: 1\n2\t5\t1\t1\n")).toEqual({
+			members: 5,
+			scanned: 15,
+			complete: true,
+		})
+	})
+
 	it("refuses no row and a bad row", () => {
+		expect(() => typeCountFromGeoDbOutput("1\t2\t1\t0\n")).toThrow()
+		expect(() => typeCountFromGeoDbOutput("1\t2\t1\t1\t1\n")).toThrow()
 		expect(() => typeCountFromGeoDbOutput("")).toThrow()
 		expect(() => typeCountFromGeoDbOutput("1\t2\n")).toThrow()
 		expect(() => typeCountFromGeoDbOutput("1\t2\t7\n")).toThrow()
