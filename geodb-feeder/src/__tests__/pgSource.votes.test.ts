@@ -37,21 +37,19 @@ describe.skipIf(!url)("readUserVoteRows on a real Postgres", () => {
 			vote_kind smallint NOT NULL, vote_type smallint NOT NULL, voted_at timestamptz NOT NULL,
 			PRIMARY KEY (user_id, object_id, object_type, space_id, vote_kind))`)
 		// A few users with many votes each, so pages break inside one user_id and the later key columns matter.
-		const users = Array.from({length: 12}, () => randomUUID())
+		// The first two ids are fixed: numeric collation sorts 9a... before 10... (9 < 10) while uuid byte order sorts
+		// 0x10 before 0x9a, so the text and uuid orders differ on every run. The rest are random.
+		const fixedUsers = ["9a000000-0000-4000-8000-000000000000", "10000000-0000-4000-8000-000000000000"]
+		const users = Array.from({length: 12}, (_, i) => fixedUsers[i] ?? randomUUID())
 		for (const u of users) {
 			for (let i = 0; i < 9; i++) {
 				const o = randomUUID()
 				const s = randomUUID()
 				for (const kind of [-1, 0, 3]) {
-					await c.query("INSERT INTO user_votes VALUES ($1, $2, $3, $4, $5, $6, to_timestamp($7))", [
-						u,
-						o,
-						i % 2,
-						s,
-						kind,
-						i % 3,
-						1_700_000_000 + i,
-					])
+					await c.query(
+						"INSERT INTO user_votes VALUES ($1, $2, $3, $4, $5, $6, to_timestamp($7))",
+						[u, o, i % 2, s, kind, i % 3, 1_700_000_000 + i],
+					)
 					inserted.push(`${u}|${o}|${i % 2}|${s}|${kind}`)
 				}
 			}

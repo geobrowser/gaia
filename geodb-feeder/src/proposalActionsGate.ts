@@ -16,37 +16,11 @@ import {type Cols, compare, type GateResult, readCol, type Side} from "./votesGa
 
 /** proposal, index, block, action_type, target, content_uri, metadata, content_id, quorum, duration, partial, universal, flat, disable_fast_path, grace. */
 export const PG_COLUMNS = [
-	"proposal",
-	"index",
-	"block",
-	"action_type",
-	"target",
-	"content_uri",
-	"metadata",
-	"content_id",
-	"quorum",
-	"duration",
-	"partial",
-	"universal",
-	"flat",
-	"disable_fast_path",
-	"grace",
+	"proposal", "index", "block", "action_type", "target", "content_uri", "metadata", "content_id", "quorum", "duration",
+	"partial", "universal", "flat", "disable_fast_path", "grace",
 ] as const
 
-const MUTABLE = [
-	"action_type",
-	"target",
-	"content_uri",
-	"metadata",
-	"content_id",
-	"quorum",
-	"duration",
-	"partial",
-	"universal",
-	"flat",
-	"disable_fast_path",
-	"grace",
-]
+const MUTABLE = ["action_type", "target", "content_uri", "metadata", "content_id", "quorum", "duration", "partial", "universal", "flat", "disable_fast_path", "grace"]
 const ABSENT = "\\N"
 
 export function gateProposalActions(pgTsv: string, dir: string): GateResult {
@@ -55,18 +29,12 @@ export function gateProposalActions(pgTsv: string, dir: string): GateResult {
 		if (!line) continue
 		const f = line.split("\t")
 		const row = Object.fromEntries(PG_COLUMNS.map((c, i) => [c, f[i] as string])) as Record<string, string>
-		const id = proposalActionRecordId({
-			proposal: row.proposal as string,
-			block: BigInt.asUintN(64, BigInt(row.block as string)),
-			index: Number(row.index),
-		})
+		const id = proposalActionRecordId({proposal: row.proposal as string, block: BigInt.asUintN(64, BigInt(row.block as string)), index: Number(row.index)})
 		pg.set(id, {
 			proposal: cid("entity", row.proposal as string),
 			index: row.index as string,
 			block: row.block as string,
-			...Object.fromEntries(
-				MUTABLE.map((c) => [c, c === "target" && row[c] !== ABSENT ? cid("entity", row[c] as string) : row[c]]),
-			),
+			...Object.fromEntries(MUTABLE.map((c) => [c, c === "target" && row[c] !== ABSENT ? cid("entity", row[c] as string) : row[c]])),
 		})
 	}
 	const names = ["proposal", "index", "block", ...MUTABLE]
@@ -88,23 +56,6 @@ if (import.meta.main) {
 	}
 	const r = gateProposalActions(pgTsv, dir)
 	const head = (a: unknown[]) => a.slice(0, 20)
-	console.log(
-		JSON.stringify(
-			{
-				...r,
-				geoOnly: head(r.geoOnly),
-				pgOnly: head(r.pgOnly),
-				valueDiffs: head(r.valueDiffs),
-				counts: {
-					geoOnly: r.geoOnly.length,
-					pgOnly: r.pgOnly.length,
-					valueDiffs: r.valueDiffs.length,
-					refCountViolations: r.refCountViolations.length,
-				},
-			},
-			null,
-			2,
-		),
-	)
+	console.log(JSON.stringify({...r, geoOnly: head(r.geoOnly), pgOnly: head(r.pgOnly), valueDiffs: head(r.valueDiffs), counts: {geoOnly: r.geoOnly.length, pgOnly: r.pgOnly.length, valueDiffs: r.valueDiffs.length, refCountViolations: r.refCountViolations.length}}, null, 2))
 	process.exit(r.pgOnly.length === 0 && r.valueDiffs.length === 0 && r.refCountViolations.length === 0 ? 0 : 1)
 }

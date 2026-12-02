@@ -27,33 +27,10 @@ import {type Cols, compare, type GateResult, readCol, type Side} from "./votesGa
 
 /** proposal, version, block, voting_mode, start_time, end_time, quorum, partial, universal, flat, execute_by, name, created_at. */
 export const PG_COLUMNS = [
-	"proposal",
-	"version",
-	"block",
-	"voting_mode",
-	"start_time",
-	"end_time",
-	"quorum",
-	"partial",
-	"universal",
-	"flat",
-	"execute_by",
-	"name",
-	"created_at",
+	"proposal", "version", "block", "voting_mode", "start_time", "end_time", "quorum", "partial", "universal", "flat", "execute_by", "name", "created_at",
 ] as const
 
-const MUTABLE = [
-	"voting_mode",
-	"start_time",
-	"end_time",
-	"quorum",
-	"partial",
-	"universal",
-	"flat",
-	"execute_by",
-	"name",
-	"created_at",
-]
+const MUTABLE = ["voting_mode", "start_time", "end_time", "quorum", "partial", "universal", "flat", "execute_by", "name", "created_at"]
 /** The columns a settings escalation rewrites. */
 const SETTINGS = ["voting_mode", "start_time", "end_time", "quorum", "partial", "universal", "flat", "execute_by"]
 const ABSENT = "\\N"
@@ -67,9 +44,7 @@ export type ProposalVersionsGateResult = GateResult & {
 function overlayEscalations(geo: Side, dir: string): string[] {
 	const names = ["proposal", "block", ...SETTINGS]
 	if (!existsSync(`${dir}/pe-proposal.tsv`)) return []
-	const cols: Cols = Object.fromEntries(
-		names.map((n) => [n, existsSync(`${dir}/pe-${n}.tsv`) ? readCol(`${dir}/pe-${n}.tsv`) : new Map()]),
-	)
+	const cols: Cols = Object.fromEntries(names.map((n) => [n, existsSync(`${dir}/pe-${n}.tsv`) ? readCol(`${dir}/pe-${n}.tsv`) : new Map()]))
 	type Esc = {id: string; block: bigint; settings: Record<string, string>}
 	type Ver = {id: string; block: bigint}
 	const escByProposal = new Map<string, Esc[]>()
@@ -119,8 +94,7 @@ export function gateProposalVersions(pgTsv: string, dir: string): ProposalVersio
 	for (const [proposal, l] of perProposal) {
 		l.sort((a, b) => (a.block < b.block ? -1 : a.block > b.block ? 1 : 0))
 		l.forEach((v, i) => {
-			if (v.version !== i + 1)
-				ordinalViolations.push(`${proposal}:block ${v.block}:version ${v.version}:rank ${i + 1}`)
+			if (v.version !== i + 1) ordinalViolations.push(`${proposal}:block ${v.block}:version ${v.version}:rank ${i + 1}`)
 		})
 	}
 	const names = ["proposal", "block", ...MUTABLE]
@@ -166,12 +140,5 @@ if (import.meta.main) {
 			2,
 		),
 	)
-	process.exit(
-		r.pgOnly.length === 0 &&
-			r.valueDiffs.length === 0 &&
-			r.refCountViolations.length === 0 &&
-			r.ordinalViolations.length === 0
-			? 0
-			: 1,
-	)
+	process.exit(r.pgOnly.length === 0 && r.valueDiffs.length === 0 && r.refCountViolations.length === 0 && r.ordinalViolations.length === 0 ? 0 : 1)
 }

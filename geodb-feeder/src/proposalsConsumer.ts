@@ -5,10 +5,10 @@
  */
 import type kafkajs from "kafkajs"
 import type {Config} from "./config.js"
-import {createGroupCommitter} from "./groupCommit.js"
 import {errorFields, log} from "./log.js"
 import {observeFreshness} from "./metrics.js"
-import {handleProposalMessage, type ProposalDeps, type ProposalOffsets} from "./proposals.js"
+import {handleProposalMessage, ProposalOffsets, type ProposalDeps} from "./proposals.js"
+import {createGroupCommitter} from "./groupCommit.js"
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
@@ -35,14 +35,10 @@ export async function startProposalConsumer(opts: {
 	await consumer.subscribe({topic, fromBeginning: true})
 	consumer.on(consumer.events.CRASH, (e) => {
 		deps.metrics.proposalsUp.set({}, 0)
-		log("error", "proposals consumer crashed (edits consumer unaffected)", {
-			error: String(e.payload?.error).slice(0, 300),
-		})
+		log("error", "proposals consumer crashed (edits consumer unaffected)", {error: String(e.payload?.error).slice(0, 300)})
 	})
 	const commits = createGroupCommitter((partition, offset) =>
-		consumer
-			.commitOffsets([{topic, partition, offset}])
-			.catch((e) => log("warn", "proposals group commit failed", errorFields(e))),
+		consumer.commitOffsets([{topic, partition, offset}]).catch((e) => log("warn", "proposals group commit failed", errorFields(e))),
 	)
 	await consumer.run({
 		autoCommit: false,
@@ -60,19 +56,11 @@ export async function startProposalConsumer(opts: {
 				let outcome: string
 				for (;;) {
 					try {
-						outcome = await handleProposalMessage(
-							{...deps, beat: heartbeat, signal: abort.signal},
-							batch.partition,
-							m,
-						)
+						outcome = await handleProposalMessage({...deps, beat: heartbeat, signal: abort.signal}, batch.partition, m)
 						break
 					} catch (e) {
 						if (abort.signal.aborted) return
-						log("error", "proposal message failed, retrying (never skipped)", {
-							partition: batch.partition,
-							offset,
-							...errorFields(e),
-						})
+						log("error", "proposal message failed, retrying (never skipped)", {partition: batch.partition, offset, ...errorFields(e)})
 						await sleep(5000)
 						await heartbeat()
 					}

@@ -23,10 +23,7 @@ export function gateEntityRankingConfig(pgTsv: string, dir: string): GateResult 
 		if (!line) continue
 		const f = line.split("\t")
 		const row = Object.fromEntries(PG_COLUMNS.map((c, i) => [c, canon(f[i] as string)])) as Record<string, string>
-		pg.set(entityRankingConfigRecordId(), {
-			id: "1",
-			...Object.fromEntries(MUTABLE.map((c) => [c, row[c] as string])),
-		})
+		pg.set(entityRankingConfigRecordId(), {id: "1", ...Object.fromEntries(MUTABLE.map((c) => [c, row[c] as string]))})
 	}
 	const names = ["id", ...MUTABLE]
 	const cols: Cols = Object.fromEntries(names.map((n) => [n, readCol(`${dir}/erc-${n}.tsv`)]))

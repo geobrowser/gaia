@@ -83,9 +83,7 @@ class HeldRepairState {
 		this.dir = `${store.dir}/held-repair`
 		if (persist) mkdirSync(this.dir, {recursive: true})
 		const path = `${this.dir}/cursor.json`
-		this.cursor = existsSync(path)
-			? {done: {}, inflight: null, ...JSON.parse(readFileSync(path, "utf8"))}
-			: {done: {}, inflight: null}
+		this.cursor = existsSync(path) ? {done: {}, inflight: null, ...JSON.parse(readFileSync(path, "utf8"))} : {done: {}, inflight: null}
 	}
 
 	save(): void {
@@ -131,14 +129,7 @@ export async function runHeldRepair(deps: HeldRepairDeps, opts: HeldRepairOption
 			return r
 		},
 	}
-	const applyDeps: ApplyDeps = {
-		db: pacedDb,
-		store: deps.store,
-		metrics: deps.metrics,
-		beat: async () => {},
-		sleep,
-		signal: deps.signal,
-	}
+	const applyDeps: ApplyDeps = {db: pacedDb, store: deps.store, metrics: deps.metrics, beat: async () => {}, sleep, signal: deps.signal}
 
 	const pairs = await deps.source.listCandidates()
 	stats.candidatePairs = pairs.length
@@ -146,10 +137,7 @@ export async function runHeldRepair(deps: HeldRepairDeps, opts: HeldRepairOption
 	for (const p of pairs) {
 		const s = compactId(p.space)
 		let set = bySpace.get(s)
-		if (!set) {
-			set = new Set()
-			bySpace.set(s, set)
-		}
+		if (!set) bySpace.set(s, (set = new Set()))
 		set.add(p.entity)
 	}
 	const plan = [...bySpace.keys()].sort()
@@ -199,9 +187,7 @@ export async function runHeldRepair(deps: HeldRepairDeps, opts: HeldRepairOption
 				const k = compactId(entity)
 				const rels = relsBy.get(k) ?? []
 				const types = new Set(rels.map((r) => compactId(r.type_id)))
-				const sharing = (valuesBy.get(k) ?? []).filter(
-					(v) => types.has(compactId(v.property_id)) && !opts.exclude.has(compactId(v.property_id)),
-				)
+				const sharing = (valuesBy.get(k) ?? []).filter((v) => types.has(compactId(v.property_id)) && !opts.exclude.has(compactId(v.property_id)))
 				const e = cid("entity", k)
 				stats.entities++
 				stats.valuesSharing += sharing.length
@@ -227,10 +213,7 @@ export async function runHeldRepair(deps: HeldRepairDeps, opts: HeldRepairOption
 				ops.push(...r.ops)
 			}
 			if (!opts.dryRun) {
-				const {intents, stats: tstats} = translateOps(ops, overlay, {
-					positions: opts.positions,
-					facets: opts.facets,
-				})
+				const {intents, stats: tstats} = translateOps(ops, overlay, {positions: opts.positions, facets: opts.facets})
 				const result = await applyIntents(
 					applyDeps,
 					geoSpace,

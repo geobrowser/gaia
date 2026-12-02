@@ -36,13 +36,7 @@ export const valueClaimsDocument = (entity: string) =>
 	`.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${entity}", .claims = true } } } }`
 
 /** A card row with its claim columns: `claimProp` and `claimRaw` are null where the row's statement has no claim. */
-export type GeoDbClaimRow = {
-	prop: string
-	statement: string
-	entity: string
-	claimProp: string | null
-	claimRaw: string | null
-}
+export type GeoDbClaimRow = {prop: string; statement: string; entity: string; claimProp: string | null; claimRaw: string | null}
 
 /** geodb-client output of a `claimsDocument` read: cells (property, value, statement id, entity, claim property, claim value). */
 export function parseClaimRows(output: string): GeoDbClaimRow[] {
@@ -93,7 +87,9 @@ export class PipeReader implements EntityReader, RelationReader, ValueClaimReade
 	private ready: Promise<void> | null = null
 	private pending: Pending | null = null
 
-	constructor(private readonly opts: {clientBin: string; keyPath: string; bindingPath: string; timeoutMs?: number}) {}
+	constructor(
+		private readonly opts: {clientBin: string; keyPath: string; bindingPath: string; timeoutMs?: number},
+	) {}
 
 	reset(): void {
 		const c = this.child
@@ -108,13 +104,9 @@ export class PipeReader implements EntityReader, RelationReader, ValueClaimReade
 
 	private start(): Promise<void> {
 		if (this.ready) return this.ready
-		const child = spawn(
-			this.opts.clientBin,
-			["--key", this.opts.keyPath, "--binding", this.opts.bindingPath, "pipe"],
-			{
-				stdio: ["pipe", "pipe", "pipe"],
-			},
-		)
+		const child = spawn(this.opts.clientBin, ["--key", this.opts.keyPath, "--binding", this.opts.bindingPath, "pipe"], {
+			stdio: ["pipe", "pipe", "pipe"],
+		})
 		this.child = child
 		let stderr = ""
 		child.stderr.on("data", (d: Buffer) => {

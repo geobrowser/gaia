@@ -84,15 +84,7 @@ describe("applied block writer", () => {
 			now: () => now,
 			onResult: (ok) => results.push(ok),
 		})
-		return {
-			w,
-			calls,
-			results,
-			advance: (ms: number) => {
-				now += ms
-				return now
-			},
-		}
+		return {w, calls, results, advance: (ms: number) => (now += ms)}
 	}
 
 	it("puts one cursors row keyed by the writer id, after an edit", async () => {

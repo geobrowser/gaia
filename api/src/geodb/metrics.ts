@@ -106,6 +106,14 @@ export function observeReadStage(stage: ReadStage, shape: ReadShape, seconds: nu
 	observe(stageBuckets, stageSums, seconds, `stage="${stage}",shape="${shape}"`)
 }
 
+const queueWaitBuckets = new Map<string, number[]>()
+const queueWaitSums = new Map<string, number>()
+
+/** Time a read spent in the client pool queue before a worker took it (0 when one was idle), by read class. */
+export function observeQueueWait(readClass: "served" | "shadow", seconds: number): void {
+	observe(queueWaitBuckets, queueWaitSums, seconds, `class="${readClass}"`)
+}
+
 const callerReads = new Map<string, number>()
 const callerSeconds = new Map<string, number>()
 
@@ -304,6 +312,13 @@ export function renderGeoDbCardMetrics(): string {
 			stageBuckets,
 			stageSums,
 		),
+		...keyedHistogram(
+			"gaia_api_geodb_queue_wait_seconds",
+			"Seconds a geo-db pipe read waited in the client pool queue before a worker took it, by class (served reads jump shadow reads).",
+			["served", "shadow"].map((c) => `class="${c}"`),
+			queueWaitBuckets,
+			queueWaitSums,
+		),
 		...keyedCounter(
 			"gaia_api_geodb_reads_by_caller_total",
 			"Finished geo-db pipe reads by the gateway field (or serve, or other) that asked, and shape.",
@@ -358,6 +373,8 @@ export function __resetGeoDbMetricsForTests(): void {
 		rowSkips,
 		stageBuckets,
 		stageSums,
+		queueWaitBuckets,
+		queueWaitSums,
 		callerReads,
 		callerSeconds,
 		lagBuckets,

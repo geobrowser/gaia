@@ -20,11 +20,7 @@ const OPTS: TimesOptions = {spaces: [], batch: 2, chunk: 200, pauseMs: 0, maxEnt
 
 type Times = Record<string, {created_at: string | null; updated_at: string | null}>
 
-function setup(
-	times: Times,
-	held: Record<string, GeoDbRow[]>,
-	spaces: Record<string, string[]> = {[SPACE]: [1, 2, 3, 4, 5].map(ent)},
-) {
+function setup(times: Times, held: Record<string, GeoDbRow[]>, spaces: Record<string, string[]> = {[SPACE]: [1, 2, 3, 4, 5].map(ent)}) {
 	const store = new Store(mkdtempSync(join(tmpdir(), "times-")))
 	store.spaces[SPACE] = {geo: GEO, nonce: "n", keyed: true}
 	store.spaces[SPACE2] = {geo: GEO2, nonce: "n", keyed: true}
@@ -49,30 +45,12 @@ function setup(
 			return {rc: 0, out: "", err: ""}
 		},
 	}
-	const deps: TimesDeps = {
-		source,
-		reader,
-		db,
-		store,
-		metrics: createMetrics(),
-		guard: async () => {},
-		sleep: async () => {},
-	}
+	const deps: TimesDeps = {source, reader, db, store, metrics: createMetrics(), guard: async () => {}, sleep: async () => {}}
 	return {deps, applied, reader, store}
 }
 
-const row = (e: string, prop: string): GeoDbRow => ({
-	prop,
-	value: "instant:1.000000000",
-	statement: `s${e}${prop}`,
-	entity: e,
-})
-const name = (n: number): GeoDbRow => ({
-	prop: cid("entity", "11111111111141118111111111111111"),
-	value: "x",
-	statement: `n${n}`,
-	entity: cid("entity", hex(n)),
-})
+const row = (e: string, prop: string): GeoDbRow => ({prop, value: "instant:1.000000000", statement: `s${e}${prop}`, entity: e})
+const name = (n: number): GeoDbRow => ({prop: cid("entity", "11111111111141118111111111111111"), value: "x", statement: `n${n}`, entity: cid("entity", hex(n))})
 const heldName = (n: number) => ({[`${GEO}|${cid("entity", hex(n))}`]: [name(n)]})
 
 describe("secondsFromText", () => {
@@ -87,29 +65,19 @@ describe("secondsFromText", () => {
 
 describe("runTimesBackfill", () => {
 	it("stamps both times, in microseconds, on an entity geo-db holds", async () => {
-		const w = setup({[ent(1)]: {created_at: "1700000000", updated_at: "1793337008"}}, heldName(1), {
-			[SPACE]: [ent(1)],
-		})
+		const w = setup({[ent(1)]: {created_at: "1700000000", updated_at: "1793337008"}}, heldName(1), {[SPACE]: [ent(1)]})
 		const stats = await runTimesBackfill(w.deps, OPTS)
 		expect(stats).toMatchObject({entities: 1, createdWritten: 1, updatedWritten: 1, absent: 0})
 		const e = cid("entity", hex(1))
 		const all = w.applied.map((a) => a.zon).join("\n")
-		expect(all).toContain(
-			`.set = .{ .entity = "${e}", .property = "${CREATED_AT_PROPERTY}", .value = .{ .instant = "1700000000000000" } }`,
-		)
-		expect(all).toContain(
-			`.set = .{ .entity = "${e}", .property = "${UPDATED_AT_PROPERTY}", .value = .{ .instant = "1793337008000000" } }`,
-		)
+		expect(all).toContain(`.set = .{ .entity = "${e}", .property = "${CREATED_AT_PROPERTY}", .value = .{ .instant = "1700000000000000" } }`)
+		expect(all).toContain(`.set = .{ .entity = "${e}", .property = "${UPDATED_AT_PROPERTY}", .value = .{ .instant = "1793337008000000" } }`)
 		expect(w.applied[0]?.geo).toBe(GEO)
 	})
 
 	it("never overwrites a time geo-db holds, and writes only the missing one", async () => {
 		const e = cid("entity", hex(1))
-		const w = setup(
-			{[ent(1)]: {created_at: "1700000000", updated_at: "1793337008"}},
-			{[`${GEO}|${e}`]: [name(1), row(e, UPDATED_AT_PROPERTY)]},
-			{[SPACE]: [ent(1)]},
-		)
+		const w = setup({[ent(1)]: {created_at: "1700000000", updated_at: "1793337008"}}, {[`${GEO}|${e}`]: [name(1), row(e, UPDATED_AT_PROPERTY)]}, {[SPACE]: [ent(1)]})
 		const stats = await runTimesBackfill(w.deps, OPTS)
 		expect(stats).toMatchObject({createdWritten: 1, updatedWritten: 0, alreadyHeld: 1})
 		const all = w.applied.map((a) => a.zon).join("\n")
@@ -118,11 +86,7 @@ describe("runTimesBackfill", () => {
 	})
 
 	it("skips an entity geo-db has no rows for, and one Postgres has no time for", async () => {
-		const w = setup(
-			{[ent(1)]: {created_at: "1", updated_at: "2"}, [ent(2)]: {created_at: null, updated_at: "bad"}},
-			heldName(2),
-			{[SPACE]: [ent(1), ent(2), ent(3)]},
-		)
+		const w = setup({[ent(1)]: {created_at: "1", updated_at: "2"}, [ent(2)]: {created_at: null, updated_at: "bad"}}, heldName(2), {[SPACE]: [ent(1), ent(2), ent(3)]})
 		const stats = await runTimesBackfill(w.deps, OPTS)
 		expect(stats).toMatchObject({entities: 3, absent: 1, noTime: 2, createdWritten: 0, updatedWritten: 0})
 		expect(w.applied).toEqual([])
@@ -179,10 +143,7 @@ describe("runTimesBackfill", () => {
 		const limited = await runTimesBackfill(w.deps, {...OPTS, maxEntities: 2})
 		expect(limited.stoppedAtLimit).toBe(true)
 		expect(limited.entities).toBe(2)
-		const none = await runTimesBackfill(setup(times, held).deps, {
-			...OPTS,
-			spaces: ["c39c345a-b986-6679-b001-d7d2138d88a3"],
-		})
+		const none = await runTimesBackfill(setup(times, held).deps, {...OPTS, spaces: ["c39c345a-b986-6679-b001-d7d2138d88a3"]})
 		expect(none.spaces).toBe(0)
 	})
 
@@ -200,9 +161,7 @@ describe("runTimesBackfill", () => {
 		expect(first.deadLettered).toBeGreaterThan(0)
 		expect(first.entities).toBe(2) // stopped at the first batch (batch 2)
 		const cp = `${w.store.dir}/times-backfill/cursor.json`
-		const cursor = existsSync(cp)
-			? (JSON.parse(readFileSync(cp, "utf8")) as {done: Record<string, number>})
-			: {done: {}}
+		const cursor = existsSync(cp) ? (JSON.parse(readFileSync(cp, "utf8")) as {done: Record<string, number>}) : {done: {}}
 		expect(cursor.done[SPACE] ?? 0).toBe(0)
 		refuse = false
 		const again = await runTimesBackfill(w.deps, OPTS)
@@ -212,11 +171,7 @@ describe("runTimesBackfill", () => {
 
 	it("fresh discards the cursor and the entity list; without it a rerun resumes them", async () => {
 		const e = cid("entity", hex(1))
-		const w = setup(
-			{[ent(1)]: {created_at: "10", updated_at: "20"}},
-			{[`${GEO}|${e}`]: [name(1)]},
-			{[SPACE]: [ent(1)]},
-		)
+		const w = setup({[ent(1)]: {created_at: "10", updated_at: "20"}}, {[`${GEO}|${e}`]: [name(1)]}, {[SPACE]: [ent(1)]})
 		await runTimesBackfill(w.deps, OPTS)
 		expect((await runTimesBackfill(w.deps, OPTS)).entities).toBe(0)
 		expect((await runTimesBackfill(w.deps, {...OPTS, fresh: true})).entities).toBe(1)

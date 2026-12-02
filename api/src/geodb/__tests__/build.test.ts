@@ -8,7 +8,7 @@ import {
 import {geodbBuild} from "../build"
 import {__resetGeoDbMetricsForTests, activateGeoDbMetrics, recordShadow, renderGeoDbCardMetrics} from "../metrics"
 
-const PIN = "24a777ece5"
+const PIN = "73e7093303"
 
 describe("geodb_build label on the shadow counters", () => {
 	const saved = process.env.GEODB_BUILD

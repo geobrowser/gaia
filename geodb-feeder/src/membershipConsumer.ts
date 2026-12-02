@@ -5,11 +5,11 @@
  */
 import type kafkajs from "kafkajs"
 import type {Config} from "./config.js"
-import {createGroupCommitter} from "./groupCommit.js"
 import {errorFields, log} from "./log.js"
+import {observeFreshness} from "./metrics.js"
 import {handleMembershipMessage, type MembershipDeps} from "./membership.js"
 import {handleKeyedMembershipMessage, type KeyedMembershipDeps} from "./membershipKeyed.js"
-import {observeFreshness} from "./metrics.js"
+import {createGroupCommitter} from "./groupCommit.js"
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
@@ -49,14 +49,10 @@ export async function startMembershipConsumer(
 	await consumer.subscribe({topic, fromBeginning: true})
 	consumer.on(consumer.events.CRASH, (e) => {
 		deps.metrics.membershipUp.set({}, 0)
-		log("error", "membership consumer crashed (edits consumer unaffected)", {
-			error: String(e.payload?.error).slice(0, 300),
-		})
+		log("error", "membership consumer crashed (edits consumer unaffected)", {error: String(e.payload?.error).slice(0, 300)})
 	})
 	const commits = createGroupCommitter((partition, offset) =>
-		consumer
-			.commitOffsets([{topic, partition, offset}])
-			.catch((e) => log("warn", "membership group commit failed", errorFields(e))),
+		consumer.commitOffsets([{topic, partition, offset}]).catch((e) => log("warn", "membership group commit failed", errorFields(e))),
 	)
 	await consumer.run({
 		autoCommit: false,
@@ -78,11 +74,7 @@ export async function startMembershipConsumer(
 						break
 					} catch (e) {
 						if (abort.signal.aborted) return
-						log("error", "membership message failed, retrying (never skipped)", {
-							partition: batch.partition,
-							offset,
-							...errorFields(e),
-						})
+						log("error", "membership message failed, retrying (never skipped)", {partition: batch.partition, offset, ...errorFields(e)})
 						await sleep(5000)
 						await heartbeat()
 					}

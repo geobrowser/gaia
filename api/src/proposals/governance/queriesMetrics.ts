@@ -14,7 +14,8 @@ export const QUERY_UNSUPPORTED_REASONS = [
 	"too_many_candidates",
 	"ambiguous_record",
 	"status_inputs_not_read",
-	"busy",
+	"cap",
+	"shed",
 ] as const
 export const QUERY_UNCOMPARED_INPUTS = [
 	"list_membership_from_postgres",

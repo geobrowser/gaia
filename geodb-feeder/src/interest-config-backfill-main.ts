@@ -8,8 +8,8 @@
  * keyedBackfillJob.ts's.
  */
 
-import {backfillInterest, interestConfigKeyedEnabled, interestConfigOffsetsDir} from "./interestConfigKeyed.js"
 import {mainKeyedBackfill} from "./keyedBackfillJob.js"
+import {backfillInterest, interestConfigKeyedEnabled, interestConfigOffsetsDir} from "./interestConfigKeyed.js"
 import {readInterestConfigRows, readInterestSignalWeightRows} from "./pgSource.js"
 
 mainKeyedBackfill({
@@ -18,9 +18,5 @@ mainKeyedBackfill({
 		interestConfigKeyedEnabled(config) ? null : "GEODB_RECORD_KEYS=1 and GEODB_INTEREST_CONFIG=1 are both required",
 	offsetsDir: interestConfigOffsetsDir,
 	run: (deps, pg, progress) =>
-		backfillInterest(
-			deps,
-			{config: readInterestConfigRows(pg), weights: readInterestSignalWeightRows(pg)},
-			progress,
-		),
+		backfillInterest(deps, {config: readInterestConfigRows(pg), weights: readInterestSignalWeightRows(pg)}, progress),
 })

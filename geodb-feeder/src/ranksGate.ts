@@ -19,13 +19,7 @@ import {rankingBlockRecordId, rankingItemRecordId, rankingRecordId} from "./rank
 import {type Cols, compare, type GateResult, readCol, type Side} from "./votesGate.js"
 
 type Kind = "instant" | "text" | "int" | "decimal" | "ref"
-type Table = {
-	prefix: string
-	family: string
-	keys: string[]
-	cols: Record<string, Kind>
-	id: (row: Record<string, string>) => string
-}
+type Table = {prefix: string; family: string; keys: string[]; cols: Record<string, Kind>; id: (row: Record<string, string>) => string}
 
 /** The columns of each table, in `\copy` order, with how each is normalised. Keys first. */
 export const TABLES = {
@@ -33,32 +27,14 @@ export const TABLES = {
 		prefix: "rb",
 		family: "ranking_blocks",
 		keys: ["block", "space"],
-		cols: {
-			block: "ref",
-			space: "ref",
-			name: "text",
-			filter: "text",
-			start_date: "instant",
-			end_date: "instant",
-			restriction: "ref",
-			ranking_type: "ref",
-			submission_frequency: "int",
-		},
+		cols: {block: "ref", space: "ref", name: "text", filter: "text", start_date: "instant", end_date: "instant", restriction: "ref", ranking_type: "ref", submission_frequency: "int"},
 		id: (r) => rankingBlockRecordId(r.block as string, r.space as string),
 	},
 	rankings: {
 		prefix: "rk",
 		family: "rankings",
 		keys: ["ranking", "space"],
-		cols: {
-			ranking: "ref",
-			space: "ref",
-			block: "ref",
-			rank_type: "text",
-			submitted_at: "instant",
-			updated_at_block: "int",
-			update_index: "int",
-		},
+		cols: {ranking: "ref", space: "ref", block: "ref", rank_type: "text", submitted_at: "instant", updated_at_block: "int", update_index: "int"},
 		id: (r) => rankingRecordId(r.ranking as string, r.space as string),
 	},
 	items: {
@@ -89,8 +65,7 @@ const pgValue = (kind: Kind, v: string): string => {
 	if (kind === "ref") return cid("entity", v)
 	return kind === "decimal" ? decimal(v) : v
 }
-const geoValue = (kind: Kind, v: string): string =>
-	kind === "instant" ? instantSeconds(v) : kind === "decimal" ? decimal(v) : v
+const geoValue = (kind: Kind, v: string): string => (kind === "instant" ? instantSeconds(v) : kind === "decimal" ? decimal(v) : v)
 
 export function gateRanks(table: RanksTable, pgTsv: string, dir: string): GateResult {
 	const t: Table = TABLES[table]
@@ -106,10 +81,7 @@ export function gateRanks(table: RanksTable, pgTsv: string, dir: string): GateRe
 	const cols: Cols = Object.fromEntries(names.map((n) => [n, readCol(`${dir}/${t.prefix}-${n}.tsv`)]))
 	const geo: Side = new Map()
 	for (const id of cols[t.keys[0] as string]!.keys()) {
-		geo.set(
-			id,
-			Object.fromEntries(names.map((n) => [n, geoValue(t.cols[n] as Kind, cols[n]!.get(id)?.value ?? ABSENT)])),
-		)
+		geo.set(id, Object.fromEntries(names.map((n) => [n, geoValue(t.cols[n] as Kind, cols[n]!.get(id)?.value ?? ABSENT)])))
 	}
 	return compare(`ranks.${t.family}`, pg, geo, t.keys, mutable, cols, t.keys)
 }
@@ -122,23 +94,6 @@ if (import.meta.main) {
 	}
 	const r = gateRanks(table, pgTsv, dir)
 	const head = (a: unknown[]) => a.slice(0, 20)
-	console.log(
-		JSON.stringify(
-			{
-				...r,
-				geoOnly: head(r.geoOnly),
-				pgOnly: head(r.pgOnly),
-				valueDiffs: head(r.valueDiffs),
-				counts: {
-					geoOnly: r.geoOnly.length,
-					pgOnly: r.pgOnly.length,
-					valueDiffs: r.valueDiffs.length,
-					refCountViolations: r.refCountViolations.length,
-				},
-			},
-			null,
-			2,
-		),
-	)
+	console.log(JSON.stringify({...r, geoOnly: head(r.geoOnly), pgOnly: head(r.pgOnly), valueDiffs: head(r.valueDiffs), counts: {geoOnly: r.geoOnly.length, pgOnly: r.pgOnly.length, valueDiffs: r.valueDiffs.length, refCountViolations: r.refCountViolations.length}}, null, 2))
 	process.exit(r.pgOnly.length === 0 && r.valueDiffs.length === 0 && r.refCountViolations.length === 0 ? 0 : 1)
 }

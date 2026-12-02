@@ -23,9 +23,9 @@ import type {KeyedBackfillResult, KeyedRecordDeps} from "./keyedRecord.js"
 import {errorFields, log} from "./log.js"
 import {keyedBackfillGate} from "./membershipKeyed.js"
 import {createMetrics} from "./metrics.js"
-import {pgConfig, ReadOnlyPg} from "./pgSource.js"
+import {ReadOnlyPg, pgConfig} from "./pgSource.js"
 import {ProposalOffsets} from "./proposals.js"
-import {kubeConfigMapPut, SpaceMapPublisher} from "./publish.js"
+import {SpaceMapPublisher, kubeConfigMapPut} from "./publish.js"
 import {startServer} from "./server.js"
 import {readSealer} from "./spaces.js"
 import {Store} from "./state.js"
@@ -51,11 +51,7 @@ export type KeyedBackfillJob = {
 }
 
 /** A pacer that holds a write rate of `rate` rows a second: it sleeps to the next slot, never ahead of it. Rate <= 0: none. */
-export function makePacer(
-	rate: number,
-	now: () => number = Date.now,
-	wait: (ms: number) => Promise<void> = sleep,
-): (() => Promise<void>) | undefined {
+export function makePacer(rate: number, now: () => number = Date.now, wait: (ms: number) => Promise<void> = sleep): (() => Promise<void>) | undefined {
 	if (!Number.isFinite(rate) || rate <= 0) return undefined
 	const gap = 1000 / rate
 	let next = now()
@@ -75,10 +71,7 @@ async function dryRun(job: KeyedBackfillJob, env: NodeJS.ProcessEnv): Promise<vo
 	const pg = new ReadOnlyPg(pgConfig(databaseUrl, env.DATABASE_SSL_CA))
 	try {
 		const counts = await job.count(pg)
-		log("info", `${job.name} backfill dry run: nothing written`, {
-			...counts,
-			total: Object.values(counts).reduce((a, b) => a + b, 0),
-		})
+		log("info", `${job.name} backfill dry run: nothing written`, {...counts, total: Object.values(counts).reduce((a, b) => a + b, 0)})
 	} finally {
 		await pg.close()
 	}
@@ -111,8 +104,7 @@ async function runJob(job: KeyedBackfillJob): Promise<void> {
 	if (env.BACKFILL_SKIP_GROUP_CHECK !== "1") {
 		const groups = feederGroupIds(config)
 		for (const g of (await admin.describeGroups(groups)).groups) {
-			if (g.members.length > 0)
-				throw new Error(`group ${g.groupId} has ${g.members.length} members: scale the feeder to 0 first`)
+			if (g.members.length > 0) throw new Error(`group ${g.groupId} has ${g.members.length} members: scale the feeder to 0 first`)
 		}
 	}
 	const gate = keyedBackfillGate(job.offsetsDir(config.dataDir), env.BACKFILL_KEYED_RESET_CONSUMER === "1")
@@ -121,12 +113,7 @@ async function runJob(job: KeyedBackfillJob): Promise<void> {
 	const pg = new ReadOnlyPg(pgConfig(databaseUrl, env.DATABASE_SSL_CA))
 	const db = new GeoDb(
 		{runDir: config.runDir},
-		spawnRunner({
-			clientBin: config.clientBin,
-			keyPath: config.keyPath,
-			bindingPath: config.bindingPath,
-			cwd: config.runDir,
-		}),
+		spawnRunner({clientBin: config.clientBin, keyPath: config.keyPath, bindingPath: config.bindingPath, cwd: config.runDir}),
 	)
 	const systemSpaces = new SystemSpaces(`${config.dataDir}/feeder`)
 	const systemPublisher = new SpaceMapPublisher(
@@ -169,12 +156,8 @@ async function runJob(job: KeyedBackfillJob): Promise<void> {
 			},
 			config,
 		)
-		log(result.deadLetter ? "error" : "info", `${job.name} backfill done`, {
-			...result,
-			seconds: Math.round((Date.now() - t0) / 1000),
-		})
-		if (result.deadLetter > 0)
-			throw new Error(`${result.deadLetter} rows were refused (see errors.jsonl); fix and rerun`)
+		log(result.deadLetter ? "error" : "info", `${job.name} backfill done`, {...result, seconds: Math.round((Date.now() - t0) / 1000)})
+		if (result.deadLetter > 0) throw new Error(`${result.deadLetter} rows were refused (see errors.jsonl); fix and rerun`)
 	} catch (e) {
 		failure = e
 	}

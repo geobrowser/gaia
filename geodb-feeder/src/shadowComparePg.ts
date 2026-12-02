@@ -5,7 +5,7 @@
  * `DATABASE_SSL_CA` once the compare is switched off or retired.
  */
 import {log} from "./log.js"
-import {pgConfig, ReadOnlyPg} from "./pgSource.js"
+import {ReadOnlyPg, pgConfig} from "./pgSource.js"
 
 /** A read-only Postgres handle for the compare, or null (after an error log) when `DATABASE_URL` is unset. */
 export function shadowComparePg(env: NodeJS.ProcessEnv = process.env): ReadOnlyPg | null {

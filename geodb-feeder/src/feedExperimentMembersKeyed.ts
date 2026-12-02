@@ -14,14 +14,7 @@
  * column `interleaved` (boolean, a `put`; a flip closes the old value and A -> B -> A ends on A). `added_at` is not
  * mirrored. A membership deleted from Postgres is not cleared in geo-db; the gate reports it.
  */
-import {
-	applyKeyedRecord,
-	backfillKeyedRows,
-	type KeyedBackfillResult,
-	type KeyedOutcome,
-	type KeyedRecordDeps,
-	keyColumn,
-} from "./keyedRecord.js"
+import {applyKeyedRecord, backfillKeyedRows, type KeyedBackfillResult, type KeyedOutcome, type KeyedRecordDeps, keyColumn} from "./keyedRecord.js"
 import {idPart, intPart, recordEntityId, recordStatementId, textPart} from "./recordKey.js"
 import {RECORD_COLUMNS, RECORD_KINDS} from "./recordKinds.js"
 import {putIntent, zigString} from "./translate.js"
@@ -75,10 +68,8 @@ export const applyFeedExperimentMember = (
 	applyKeyedRecord(deps, FAMILY, feedExperimentMemberIntents(m), {...meta, space: "feed_experiment_members"})
 
 /** Whether the keyed writer runs: GEODB_FEED_EXPERIMENT_MEMBERS only takes effect with GEODB_RECORD_KEYS. */
-export const feedExperimentMembersKeyedEnabled = (c: {
-	recordKeys: boolean
-	feedExperimentMembers: {enabled: boolean}
-}): boolean => c.feedExperimentMembers.enabled && c.recordKeys
+export const feedExperimentMembersKeyedEnabled = (c: {recordKeys: boolean; feedExperimentMembers: {enabled: boolean}}): boolean =>
+	c.feedExperimentMembers.enabled && c.recordKeys
 
 /** The backfill gate's offsets directory under DATA_DIR (there is no consumer, so it stays empty). */
 export const feedExperimentMembersOffsetsDir = (dataDir: string) => `${dataDir}/feeder/feed-experiment-members-keyed`

@@ -20,12 +20,7 @@ import {fixture, ModelStore} from "./keyedHarness.js"
 const C = RECORD_COLUMNS.feedExperimentMember
 const U1 = "550e8400-e29b-41d4-a716-446655440000"
 const U2 = "550e8400-e29b-41d4-a716-446655440001"
-const row = (o: Partial<FeedExperimentMemberRow> = {}): FeedExperimentMemberRow => ({
-	experiment_id: "exp-1",
-	user_id: U1,
-	interleaved: true,
-	...o,
-})
+const row = (o: Partial<FeedExperimentMemberRow> = {}): FeedExperimentMemberRow => ({experiment_id: "exp-1", user_id: U1, interleaved: true, ...o})
 const meta = {partition: -1, offset: "backfill"}
 
 describe("feed_experiment_members record", () => {
@@ -34,9 +29,7 @@ describe("feed_experiment_members record", () => {
 		expect(feedExperimentMemberRecordId("exp-1", U1)).toBe(
 			recordEntityId(RECORD_KINDS.feedExperimentMember.id, [textPart("exp-1"), idPart(U1)]),
 		)
-		expect(feedExperimentMemberRecordId("exp-1", U1.replaceAll("-", ""))).toBe(
-			feedExperimentMemberRecordId("exp-1", U1),
-		)
+		expect(feedExperimentMemberRecordId("exp-1", U1.replaceAll("-", ""))).toBe(feedExperimentMemberRecordId("exp-1", U1))
 		expect(feedExperimentMemberRecordId("exp-1", U1)).not.toBe(feedExperimentMemberRecordId("exp-1", U2))
 		expect(feedExperimentMemberRecordId("exp-1", U1)).not.toBe(feedExperimentMemberRecordId("exp-2", U1))
 		expect(new Set(Object.values(C)).size).toBe(3)
@@ -67,48 +60,26 @@ describe("backfill", () => {
 	it("writes every row, and dead-letters one the table could not hold", async () => {
 		const f = fixture({model: new ModelStore(), offsetsDir: (d) => `${d}/x`})
 		const bad = [row({experiment_id: ""}), row({user_id: "nope"}), row({interleaved: "t" as unknown as boolean})]
-		expect(await backfillFeedExperimentMembers(f.deps, [row(), row({user_id: U2}), ...bad])).toEqual({
-			rows: 5,
-			applied: 2,
-			deadLetter: 3,
-		})
+		expect(await backfillFeedExperimentMembers(f.deps, [row(), row({user_id: U2}), ...bad])).toEqual({rows: 5, applied: 2, deadLetter: 3})
 	})
 })
 
 describe("flag", () => {
-	const base = {
-		KAFKA_BROKER: "b",
-		KAFKA_USERNAME: "u",
-		KAFKA_PASSWORD: "p",
-		KAFKA_SSL_CA_PEM: "c",
-		GEODB_KEY_PATH: "k",
-		GEODB_BINDING_PATH: "b",
-	}
+	const base = {KAFKA_BROKER: "b", KAFKA_USERNAME: "u", KAFKA_PASSWORD: "p", KAFKA_SSL_CA_PEM: "c", GEODB_KEY_PATH: "k", GEODB_BINDING_PATH: "b"}
 	it("is off by default and needs GEODB_RECORD_KEYS", () => {
 		expect(loadConfig(base).feedExperimentMembers).toEqual({enabled: false})
 		expect(feedExperimentMembersKeyedEnabled(loadConfig({...base, GEODB_FEED_EXPERIMENT_MEMBERS: "1"}))).toBe(false)
-		expect(
-			feedExperimentMembersKeyedEnabled(
-				loadConfig({...base, GEODB_FEED_EXPERIMENTS: "1", GEODB_RECORD_KEYS: "1"}),
-			),
-		).toBe(false)
-		expect(
-			feedExperimentMembersKeyedEnabled(
-				loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_FEED_EXPERIMENT_MEMBERS: "1"}),
-			),
-		).toBe(true)
+		expect(feedExperimentMembersKeyedEnabled(loadConfig({...base, GEODB_FEED_EXPERIMENTS: "1", GEODB_RECORD_KEYS: "1"}))).toBe(false)
+		expect(feedExperimentMembersKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_FEED_EXPERIMENT_MEMBERS: "1"}))).toBe(true)
 	})
 })
 
 describe("members gate", () => {
 	function dir(geoInterleaved: string, extra = false) {
 		const d = mkdtempSync(join(tmpdir(), "fem-gate-"))
-		const members = [["exp-1", U1], ...(extra ? [["exp-1", U2]] : [])] as [string, string][]
+		const members = [[ "exp-1", U1], ...(extra ? [["exp-1", U2]] : [])] as [string, string][]
 		const file = (n: string, f: (e: string, u: string) => string) =>
-			writeFileSync(
-				join(d, `fem-${n}.tsv`),
-				members.map(([e, u]) => `${feedExperimentMemberRecordId(e, u)}\t${f(e, u)}\t1\n`).join(""),
-			)
+			writeFileSync(join(d, `fem-${n}.tsv`), members.map(([e, u]) => `${feedExperimentMemberRecordId(e, u)}\t${f(e, u)}\t1\n`).join(""))
 		file("experiment_id", (e) => e)
 		file("user_id", (_e, u) => u)
 		file("interleaved", () => geoInterleaved)

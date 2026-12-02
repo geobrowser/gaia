@@ -13,7 +13,11 @@
  * Each geo-db line is `record<TAB>value<TAB>count`. A kind removed from Postgres shows as geo-db-only (not a failure).
  */
 import {readFileSync} from "node:fs"
-import {INTEREST_CONFIG_COLUMNS, interestConfigRecordId, interestSignalWeightRecordId} from "./interestConfigKeyed.js"
+import {
+	INTEREST_CONFIG_COLUMNS,
+	interestConfigRecordId,
+	interestSignalWeightRecordId,
+} from "./interestConfigKeyed.js"
 import {type Cols, compare, type GateResult, readCol, type Side} from "./votesGate.js"
 
 const CONFIG_MUTABLE: string[] = INTEREST_CONFIG_COLUMNS.map((c) => c.pg)

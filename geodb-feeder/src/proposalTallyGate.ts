@@ -64,25 +64,14 @@ export function gateProposalTallies(pgTsv: string, derivedTsv: string): TallyGat
 		const [proposal, version, yes, no, abstain] = line.split("\t") as string[]
 		const tally = {yes: Number(yes), no: Number(no), abstain: Number(abstain)}
 		if (sum(tally) === 0) continue
-		pg.set(tallyKey(proposal as string, Number(version)), {
-			proposal: proposal as string,
-			version: Number(version),
-			tally,
-		})
+		pg.set(tallyKey(proposal as string, Number(version)), {proposal: proposal as string, version: Number(version), tally})
 	}
 	const geo = new Map<string, Tally>()
 	for (const line of readFileSync(derivedTsv, "utf8").split("\n")) {
 		const row = parseTallyRow(line)
 		if (row) geo.set(row.key, row.tally)
 	}
-	const result: TallyGateResult = {
-		pgVersions: pg.size,
-		geoVersions: geo.size,
-		matched: 0,
-		geoOnly: [],
-		pgOnly: [],
-		countDiffs: [],
-	}
+	const result: TallyGateResult = {pgVersions: pg.size, geoVersions: geo.size, matched: 0, geoOnly: [], pgOnly: [], countDiffs: []}
 	for (const [key, g] of geo) {
 		const p = pg.get(key)
 		if (!p) {
@@ -106,13 +95,7 @@ if (import.meta.main) {
 	const head = (a: unknown[]) => a.slice(0, 20)
 	console.log(
 		JSON.stringify(
-			{
-				...r,
-				geoOnly: head(r.geoOnly),
-				pgOnly: head(r.pgOnly),
-				countDiffs: head(r.countDiffs),
-				counts: {geoOnly: r.geoOnly.length, pgOnly: r.pgOnly.length, countDiffs: r.countDiffs.length},
-			},
+			{...r, geoOnly: head(r.geoOnly), pgOnly: head(r.pgOnly), countDiffs: head(r.countDiffs), counts: {geoOnly: r.geoOnly.length, pgOnly: r.pgOnly.length, countDiffs: r.countDiffs.length}},
 			null,
 			2,
 		),

@@ -14,19 +14,7 @@
  *   on; a position move needs it, and it is written under the same rule as the other journals.
  * - `spaces.json`: gaia Space -> geo-db Space (`geo` is null while a founding is in flight).
  */
-import {
-	appendFileSync,
-	closeSync,
-	existsSync,
-	fsyncSync,
-	mkdirSync,
-	openSync,
-	readdirSync,
-	readFileSync,
-	readSync,
-	renameSync,
-	writeSync,
-} from "node:fs"
+import {appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, writeSync} from "node:fs"
 import type {RelationRecord, TranslateContext} from "./translate.js"
 
 /**
@@ -143,12 +131,7 @@ export class Store {
 	}
 
 	/** Journal what a fully applied message added. */
-	commitMarks(
-		entities: string[],
-		statements: string[],
-		relations: ReadonlyMap<string, RelationRecord> = new Map(),
-		space?: string,
-	): void {
+	commitMarks(entities: string[], statements: string[], relations: ReadonlyMap<string, RelationRecord> = new Map(), space?: string): void {
 		if (space !== undefined) {
 			const scoped = statements.map((s) => `${space}|${s}`).filter((s) => !this.spaceStatements.has(s))
 			appendDurable(`${this.dir}/known-space-statements.log`, scoped.map((s) => `${s}\n`).join(""))
@@ -156,10 +139,7 @@ export class Store {
 		}
 		appendDurable(`${this.dir}/known-entities.log`, entities.map((e) => `${e}\n`).join(""))
 		appendDurable(`${this.dir}/known-statements.log`, statements.map((s) => `${s}\n`).join(""))
-		appendDurable(
-			`${this.dir}/known-relations.log`,
-			[...relations].map(([s, r]) => `${JSON.stringify({s, r})}\n`).join(""),
-		)
+		appendDurable(`${this.dir}/known-relations.log`, [...relations].map(([s, r]) => `${JSON.stringify({s, r})}\n`).join(""))
 		for (const [s, r] of relations) this.relations.set(s, r)
 		for (const e of entities) this.entities.add(e)
 		for (const s of statements) this.statements.add(s)
@@ -234,12 +214,7 @@ export class Overlay implements TranslateContext {
 	}
 
 	commit(): void {
-		this.store.commitMarks(
-			[...this.entities].map((e) => `${this.space}|${e}`),
-			[...this.statements],
-			this.relations,
-			this.space,
-		)
+		this.store.commitMarks([...this.entities].map((e) => `${this.space}|${e}`), [...this.statements], this.relations, this.space)
 	}
 }
 
