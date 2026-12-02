@@ -34,7 +34,7 @@ export function failReason(error: unknown): FailReason {
 	return "other"
 }
 
-const scope = new AsyncLocalStorage<{reason?: FailReason}>()
+const scope = new AsyncLocalStorage<{reason?: FailReason; error?: unknown}>()
 
 /**
  * Runs one shadow so the pool's read failures inside it can be noted without every call site carrying the error
@@ -47,10 +47,36 @@ export function withFailureScope<T>(run: () => T): T {
 /** Called by the pool when a read rejects; a no-op outside a `withFailureScope`. */
 export function noteReadFailure(error: unknown): void {
 	const store = scope.getStore()
-	if (store && store.reason === undefined) store.reason = failReason(error)
+	if (store && store.reason === undefined) {
+		store.reason = failReason(error)
+		store.error = error
+	}
 }
 
 /** The reason noted in the running shadow, `other` when no pool read failed (or there is no scope). */
 export function notedFailReason(): FailReason {
 	return scope.getStore()?.reason ?? "other"
+}
+
+/** The longest error message a failure log carries. */
+export const ERROR_LOG_MAX = 300
+
+/**
+ * What a failure log says about an error, and nothing else: the message cut to {@link ERROR_LOG_MAX}, the class
+ * (`name`) and, when it has one, the string `code`. Log-only; never a metric label.
+ */
+export function errorLogFields(error: unknown): {errorMessage: string; errorClass: string; errorCode?: string} {
+	const message = error instanceof Error ? error.message : String(error)
+	const code = (error as {code?: unknown} | null)?.code
+	return {
+		errorMessage: message.slice(0, ERROR_LOG_MAX),
+		errorClass: error instanceof Error ? error.name : typeof error,
+		...(typeof code === "string" ? {errorCode: code} : {}),
+	}
+}
+
+/** {@link errorLogFields} of the first read failure noted in the running shadow; empty when none was noted. */
+export function notedFailErrorFields(): Partial<ReturnType<typeof errorLogFields>> {
+	const store = scope.getStore()
+	return store && store.error !== undefined ? errorLogFields(store.error) : {}
 }

@@ -52,6 +52,7 @@ import {
 } from "./metrics"
 import {
 	membershipKeyedRead,
+	PAGE_TYPE,
 	pickMembershipRows,
 	type Role,
 	rolesOf,
@@ -80,7 +81,8 @@ const MEMBERS = new Set(["members", "editors", "membersList", "editorsList"])
 /** Space-to-Space links (`subspaceTopics`): a Space read no entity card holds. */
 const SUBSPACES = new Set(["subspaceTopics"])
 
-type EntityPart = {key: string; idKey: string}
+/** `idKey` is null when the client selected no `id` there: the shadow then resolves the entity from geo-db. */
+type EntityPart = {key: string; idKey: string | null}
 export type SpacesSettingsPlan = {
 	typeKey?: string
 	addressKey?: string
@@ -190,10 +192,13 @@ export function analyzeSpaces(
 					else if (innerName === "id" && !inner.arguments?.length) idSelected = true
 					else uncompared.add("nested_entity")
 				}
-				// The comparison reads the entity's card, so the entity's id is needed from the answer.
-				if (nameSelected && !idSelected) return {ok: false, reason: "selection"}
+				// The comparison reads the entity's card. Without `id` in the answer the shadow resolves the entity itself
+				// (the topic from the Space's governance record, the page from the Space's one Space-typed entity).
 				if (nameSelected)
-					parts[name] = {key: responseKeyOf(field), idKey: innerKey(field.selectionSet, fragments, "id")}
+					parts[name] = {
+						key: responseKeyOf(field),
+						idKey: idSelected ? innerKey(field.selectionSet, fragments, "id") : null,
+					}
 				else uncompared.add("nested_entity")
 			} else return {ok: false, reason: "selection"}
 		}
@@ -298,6 +303,38 @@ type Outcome =
 			detail: Record<string, number>
 	  }
 
+/**
+ * The compact gaia id of a Space's `topic` / `page` entity when the client did not select it: the topic is the
+ * governance record's reference, the page the one entity typed Space in that Space (`spaces_page` is LIMIT 1 with no
+ * ORDER BY, so none or several have no single answer). Null when geo-db cannot say; the part stays uncompared.
+ */
+async function resolveEntityId(
+	deps: SpacesShadowDeps,
+	kind: "page" | "topic",
+	spaceId: string,
+	governance: string | null,
+): Promise<string | null> {
+	if (!deps.gaiaIdsOf) return null
+	let geoId: string | null | undefined
+	if (kind === "topic") {
+		if (!governance) return null
+		const rows = await deps.geoDb.readCard({
+			geoSpaceId: governance,
+			entityId: recordEntityId(SPACE_TOPIC_KIND, [idPart(spaceId)]),
+			...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
+		})
+		geoId = recordColumn(rows, SPACE_TOPIC_COLUMNS.space, spaceId, SPACE_TOPIC_COLUMNS.topic)
+	} else {
+		const readTypeScan = deps.geoDb.readTypeScan?.bind(deps.geoDb)
+		const geoSpace = await deps.geoSpaceOf(spaceId)
+		if (!readTypeScan || !geoSpace) return null
+		const found = await readTypeScan({geoSpaceIds: [geoSpace], typeIds: [PAGE_TYPE], first: 2})
+		geoId = found.length === 1 ? found[0] : null
+	}
+	if (!geoId) return null
+	return compact((await deps.gaiaIdsOf([geoId])).get(geoId) ?? null)
+}
+
 /** Compares up to MAX_SAMPLED_SPACES Spaces of PostGraphile's answer with geo-db. Never throws. */
 export type SpacesRunTiming = {
 	/** Summed seconds of the run's geo-db card reads (each read's own wait, so overlapping reads add up). */
@@ -372,7 +409,11 @@ export async function runSpaces(
 	}
 	try {
 		const needGov = Boolean(
-			plan.settings.addressKey || plan.settings.topicIdKey || plan.voting || plan.roles.length > 0,
+			plan.settings.addressKey ||
+				plan.settings.topicIdKey ||
+				plan.parts.topic?.idKey === null ||
+				plan.voting ||
+				plan.roles.length > 0,
 		)
 		const governance = needGov ? ((await deps.systemSpaceOf?.("governance")) ?? null) : null
 		const timeout = deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}
@@ -412,7 +453,8 @@ export async function runSpaces(
 				const part = plan.parts[kind]
 				if (!part) continue
 				const entity = record?.[part.key] as Record<string, unknown> | null | undefined
-				const entityId = compact(entity?.[part.idKey])
+				// Without an id in the selection the id is resolved later (resolveEntityId) and the read made on demand.
+				const entityId = part.idKey === null ? null : compact(entity?.[part.idKey])
 				if (entity && entityId)
 					out.parts[kind] = gated(() => askGeoDb(deps, conformingId("entity", entityId), spaceId, timeout))
 			}
@@ -595,14 +637,23 @@ export async function runSpaces(
 				const part = plan.parts[kind]
 				if (!part) continue
 				const entity = record?.[part.key] as Record<string, unknown> | null | undefined
-				const entityId = compact(entity?.[part.idKey])
+				let entityId: string | null
+				if (part.idKey !== null) entityId = compact(entity?.[part.idKey])
+				else if (!entity) entityId = null
+				else {
+					entityId = await resolveEntityId(deps, kind, spaceId, governance)
+				}
 				if (!entity || !entityId) {
 					uncompared.add("nested_entity")
 					continue
 				}
 				let rows: GeoCardRow[]
 				try {
-					rows = (await pf.parts[kind]) as GeoCardRow[]
+					const early = pf.parts[kind]
+					rows = (await (early ??
+						timed("cards", () =>
+							askGeoDb(deps, conformingId("entity", entityId as string), spaceId, timeout),
+						))) as GeoCardRow[]
 				} catch (error) {
 					if (error instanceof GeoDbError && error.reason === "unmapped_space") {
 						notHeld++

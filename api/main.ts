@@ -149,6 +149,7 @@ import {createProfileRouter} from "./src/profile"
 import {createProfileShadow, readProfileShadowConfig} from "./src/profile/shadow"
 import {createProposalsRouter} from "./src/proposals"
 import {createFastPathFacts} from "./src/proposals/fastPathFact"
+import {createActiveSampler, readActiveSamplerConfig} from "./src/proposals/governance/activeSampler"
 import {createGovernanceQueriesShadow, readQueriesShadowConfig} from "./src/proposals/governance/queriesShadow"
 import {createGovernanceSampler, readGovernanceSamplerConfig} from "./src/proposals/governance/sampler"
 import {
@@ -580,12 +581,6 @@ const governanceShadow = governanceShadowConfig.enabled
 			shed: governanceShed,
 		})
 	: null
-// GEODB_GOVERNANCE_SHADOW_SAMPLER (off by default) also feeds that shadow proposals sampled from Postgres on a timer, so it
-// compares without proposal traffic. Needs GEODB_GOVERNANCE_SHADOW on.
-const governanceSamplerConfig = readGovernanceSamplerConfig(process.env)
-if (governanceShadow && governanceSamplerConfig.enabled) {
-	createGovernanceSampler({config: governanceSamplerConfig, db, shadow: governanceShadow, log}).start()
-}
 // GEODB_GOVERNANCE_QUERIES_SHADOW (off by default) twins the proposal list, detail (actions, votes) and active-check reads
 // from the same records and counts them (gaia_api_governance_queries_shadow_total). Never changes a response.
 const queriesShadowConfig = readQueriesShadowConfig(process.env)
@@ -598,6 +593,18 @@ const queriesShadow = queriesShadowConfig.enabled
 			shed: governanceShed,
 		})
 	: null
+// GEODB_GOVERNANCE_SHADOW_SAMPLER (off by default) also feeds that shadow, and the queries shadow below, proposals sampled from Postgres on a timer, so it
+// compares without proposal traffic. Needs GEODB_GOVERNANCE_SHADOW on.
+const governanceSamplerConfig = readGovernanceSamplerConfig(process.env)
+if (governanceShadow && governanceSamplerConfig.enabled) {
+	createGovernanceSampler({config: governanceSamplerConfig, db, shadow: governanceShadow, queriesShadow, log}).start()
+}
+// GEODB_GOVERNANCE_ACTIVE_SAMPLER (off by default) drives the queries shadow's active_member / active_editor comparisons from
+// Postgres on a timer: nothing calls the /active routes, so they otherwise never compare. Counts only; never a response.
+const activeSamplerConfig = readActiveSamplerConfig(process.env)
+if (queriesShadow && activeSamplerConfig.enabled) {
+	createActiveSampler({config: activeSamplerConfig, db, shadow: queriesShadow, log}).start()
+}
 // PROPOSAL_EXECUTED_AT_FROM_GEODB (off by default) fills a Fast proposal's missing executedAt from geo-db's fast-path
 // execution fact (collection 31). Postgres' value always wins and a failed read keeps it.
 const fastPathFacts = isFastPathFactReadEnabled()

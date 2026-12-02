@@ -493,12 +493,21 @@ spec:
             # repeat list comparisons behind `busy` and the geo-db read queue pressure behind `failed`.
             - name: GEODB_GOVERNANCE_SHADOW_DEDUPE_MS
               value: "30000"
-            # Background samplers that feed the shadows above without waiting for traffic. All off until flipped.
+            # Background sampler that feeds both governance shadows (status and queries) a Postgres proposal's detail
+            # without waiting for traffic: 1 proposal per 120 s per pod. Shadow only; never changes a response. "0" turns it off.
             - name: GEODB_GOVERNANCE_SHADOW_SAMPLER
-              value: "0"
+              value: "1"
+            - name: GEODB_GOVERNANCE_SHADOW_SAMPLER_SAMPLE
+              value: "1"
+            - name: GEODB_GOVERNANCE_SHADOW_SAMPLER_INTERVAL_MS
+              value: "120000"
             # Twins the proposal list, detail (actions, votes) and active-check reads from the same records
             # (gaia_api_governance_queries_shadow_total). ON; never changes a response; counts only.
             - name: GEODB_GOVERNANCE_QUERIES_SHADOW
+              value: "1"
+            # Drives the queries shadow's active_member / active_editor comparisons from Postgres on a timer (nothing calls the
+            # /active routes, so they otherwise stay at 0 compared). 2 targets per kind per 30 s per pod. Shadow only; "0" turns it off.
+            - name: GEODB_GOVERNANCE_ACTIVE_SAMPLER
               value: "1"
             # Comparisons running at once per pod (code default 8, set here so it is visible); one past it is dropped
             # (counted unsupported{cap}). Each list comparison is several parallel reads of the geo-db client's shared queue.
