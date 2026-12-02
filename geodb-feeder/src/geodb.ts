@@ -11,7 +11,9 @@ export type Runner = (args: string[], opts?: {timeoutMs?: number}) => Promise<Ru
 export function spawnRunner(opts: {clientBin: string; keyPath: string; bindingPath: string; cwd: string}): Runner {
 	return (args, o = {}) =>
 		new Promise((resolve) => {
-			const p = spawn(opts.clientBin, ["--key", opts.keyPath, "--binding", opts.bindingPath, ...args], {cwd: opts.cwd})
+			const p = spawn(opts.clientBin, ["--key", opts.keyPath, "--binding", opts.bindingPath, ...args], {
+				cwd: opts.cwd,
+			})
 			let out = ""
 			let err = ""
 			const timer = setTimeout(() => p.kill("SIGKILL"), o.timeoutMs ?? 300_000)
@@ -40,7 +42,11 @@ export type Failure = "exhausted" | "transient" | "permanent"
  */
 export function classify(message: string): Failure {
 	if (/ResourceExhausted/.test(message)) return "exhausted"
-	if (/ConnectionRefused|connection refused|ConnectionResetByPeer|BrokenPipe|FileNotFound|Timeout|timed out|Unavailable|AddressNotAvailable|NetworkUnreachable|SessionExpired|\bkilled\b/i.test(message))
+	if (
+		/ConnectionRefused|connection refused|ConnectionResetByPeer|BrokenPipe|FileNotFound|Timeout|timed out|Unavailable|AddressNotAvailable|NetworkUnreachable|SessionExpired|\bkilled\b/i.test(
+			message,
+		)
+	)
 		return "transient"
 	// geodb-client reports a failed connect as `--binding <file>: connect: IoError` (serve restarting: the binding's
 	// address is gone or not listening yet). Nothing was sent, so the apply is safe to repeat.
@@ -53,9 +59,17 @@ export function classify(message: string): Failure {
 	// key). Enumerated against the pinned client in __tests__/errorTable.test.ts, which fails on any name it lacks:
 	// a connection that dropped or timed out mid-apply, and geo-db's own retryable refusals (`refused: <category>
 	// <code>`: facade `retryable`, plus OutcomeUnknown, which its callers resolve by re-sending the transaction).
-	if (/TransportFailed|TransportClosed|DeadlineExceeded|TimedOut|EndOfStream|UnknownHostName|TemporaryNameServerFailure/.test(message))
+	if (
+		/TransportFailed|TransportClosed|DeadlineExceeded|TimedOut|EndOfStream|UnknownHostName|TemporaryNameServerFailure/.test(
+			message,
+		)
+	)
 		return "transient"
-	if (/StoreLocked|PredecessorVersionMismatch|WatermarkNotYetReached|OutcomeUnknown|refused: \w+ IoError/.test(message))
+	if (
+		/StoreLocked|PredecessorVersionMismatch|WatermarkNotYetReached|OutcomeUnknown|refused: \w+ IoError/.test(
+			message,
+		)
+	)
 		return "transient"
 	// The serve and this client disagree on a grammar row's revision (a wire_payload bump, geo-db ISS-706-381). The
 	// handshake refuses before any intent is sent, so it is no verdict on the edit: it lasts until the serve and the
@@ -127,7 +141,10 @@ export class GeoDb {
 	 * Same listing as before; a healthy serve is passed after one extra probe `holdMs` (default 3 s) later.
 	 * Throws when `timeoutMs` (default `GEODB_WAIT_READY_TIMEOUT_MS`, else 300 s) passes without two answers in a row.
 	 */
-	async waitReady(timeoutMs = envMs("GEODB_WAIT_READY_TIMEOUT_MS", 300_000), holdMs = envMs("GEODB_READY_HOLD_MS", 3_000)): Promise<string[]> {
+	async waitReady(
+		timeoutMs = envMs("GEODB_WAIT_READY_TIMEOUT_MS", 300_000),
+		holdMs = envMs("GEODB_READY_HOLD_MS", 3_000),
+	): Promise<string[]> {
 		const deadline = Date.now() + timeoutMs
 		for (;;) {
 			const s = await this.spaces()
@@ -158,7 +175,9 @@ export class GeoDb {
 		if (typeof first !== "object") return first
 		if (classify(first.message) !== "exhausted") throw first
 		if ((await this.spaces()) === null) {
-			throw new NodeOpeningError(`found ${nonce}: geo-db is not answering yet (still opening its store); not the Space cap`)
+			throw new NodeOpeningError(
+				`found ${nonce}: geo-db is not answering yet (still opening its store); not the Space cap`,
+			)
 		}
 		const second = await this.foundOnce(sealer, nonce)
 		if (typeof second !== "object") return second

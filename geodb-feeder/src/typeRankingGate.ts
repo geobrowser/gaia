@@ -52,14 +52,25 @@ export function gateTypeRanking(pgTsv: string, derivedTsv: string): TypeRankingG
 	for (const line of readFileSync(pgTsv, "utf8").split("\n")) {
 		if (!line) continue
 		const [type, entity, score] = line.split("\t") as string[]
-		pg.set(typeRankingKey(type as string, entity as string), {type: hex(type as string), entity: hex(entity as string), score: Number(score)})
+		pg.set(typeRankingKey(type as string, entity as string), {
+			type: hex(type as string),
+			entity: hex(entity as string),
+			score: Number(score),
+		})
 	}
 	const geo = new Map<string, number>()
 	for (const line of readFileSync(derivedTsv, "utf8").split("\n")) {
 		const row = parseTypeRankingRow(line)
 		if (row) geo.set(row.key, row.score)
 	}
-	const r: TypeRankingGateResult = {pgRows: pg.size, geoRows: geo.size, matched: 0, geoOnly: [], pgOnly: [], scoreDiffs: []}
+	const r: TypeRankingGateResult = {
+		pgRows: pg.size,
+		geoRows: geo.size,
+		matched: 0,
+		geoOnly: [],
+		pgOnly: [],
+		scoreDiffs: [],
+	}
 	for (const [key, g] of geo) {
 		const p = pg.get(key)
 		if (!p) r.geoOnly.push(`${key.slice(0, 32)}:${key.slice(32)}`)
@@ -80,7 +91,13 @@ if (import.meta.main) {
 	const head = (a: unknown[]) => a.slice(0, 20)
 	console.log(
 		JSON.stringify(
-			{...r, geoOnly: head(r.geoOnly), pgOnly: head(r.pgOnly), scoreDiffs: head(r.scoreDiffs), counts: {geoOnly: r.geoOnly.length, pgOnly: r.pgOnly.length, scoreDiffs: r.scoreDiffs.length}},
+			{
+				...r,
+				geoOnly: head(r.geoOnly),
+				pgOnly: head(r.pgOnly),
+				scoreDiffs: head(r.scoreDiffs),
+				counts: {geoOnly: r.geoOnly.length, pgOnly: r.pgOnly.length, scoreDiffs: r.scoreDiffs.length},
+			},
 			null,
 			2,
 		),

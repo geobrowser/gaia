@@ -24,7 +24,13 @@ import {idPart, recordStatementId} from "../recordKey.js"
 import {RECORD_KINDS} from "../recordKinds.js"
 import {Store} from "../state.js"
 import {putIntent} from "../translate.js"
-import {ensureSystemSpace, SYSTEM_SPACE_MAP_KEY, SystemSpaceCapError, SystemSpaces, systemSpaceNonce} from "../systemSpaces.js"
+import {
+	ensureSystemSpace,
+	SYSTEM_SPACE_MAP_KEY,
+	SystemSpaceCapError,
+	SystemSpaces,
+	systemSpaceNonce,
+} from "../systemSpaces.js"
 import {SpaceMapPublisher} from "../publish.js"
 
 const SPACE = "a19c345ab9866679b001d7d2138d88a1"
@@ -35,8 +41,18 @@ const GOV = "f00dbc83ca744e1a9ee0377967846846"
 const SEALER = "5".repeat(64)
 const tmp = () => mkdtempSync(join(tmpdir(), "membership-keyed-"))
 
-const grant = (member: string, role: "member" | "editor" = "member", space = SPACE): RoleEvent => ({kind: "grant", space, member, role})
-const revoke = (member: string, role: "member" | "editor" = "member", space = SPACE): RoleEvent => ({kind: "revoke", space, member, role})
+const grant = (member: string, role: "member" | "editor" = "member", space = SPACE): RoleEvent => ({
+	kind: "grant",
+	space,
+	member,
+	role,
+})
+const revoke = (member: string, role: "member" | "editor" = "member", space = SPACE): RoleEvent => ({
+	kind: "revoke",
+	space,
+	member,
+	role,
+})
 
 function roleMessage(space: string, member: string, role: 0 | 1): Uint8Array {
 	const field = (n: number, b: Buffer) => Buffer.concat([Buffer.from([(n << 3) | 2, b.length]), b])
@@ -77,7 +93,10 @@ class ModelStore {
 		}
 	}
 	active(): string[] {
-		return [...this.statements].filter(([, s]) => s.active && s.body).map(([id]) => id).sort()
+		return [...this.statements]
+			.filter(([, s]) => s.active && s.body)
+			.map(([id]) => id)
+			.sort()
 	}
 }
 
@@ -154,7 +173,9 @@ describe("keyedRoleIntents", () => {
 			`.{ .add = .{ .id = "${sid}", .entity = "${subject}", .property = "${ROLE_PROPERTY.editor}", .value = .{ .reference = "${cid("entity", ALICE)}" } } }`,
 			`.{ .set_active = .{ .statement = "${sid}", .active = true } }`,
 		])
-		expect(keyedRoleIntents(revoke(ALICE, "editor"))).toEqual([`.{ .set_active = .{ .statement = "${sid}", .active = false } }`])
+		expect(keyedRoleIntents(revoke(ALICE, "editor"))).toEqual([
+			`.{ .set_active = .{ .statement = "${sid}", .active = false } }`,
+		])
 	})
 	it("never sends put", () => {
 		for (const ev of [grant(ALICE), revoke(ALICE)]) expect(keyedRoleIntents(ev).some(isPutIntent)).toBe(false)
@@ -166,11 +187,19 @@ describe("handleKeyedMembershipMessage", () => {
 		const f = fixture()
 		const h = (t: string) => ({"event-type": Buffer.from(t)})
 		const m = (value: Uint8Array | null, headers?: Record<string, unknown>) => ({offset: "5", value, headers})
-		expect(await handleKeyedMembershipMessage(f.deps, 0, m(roleMessage(SPACE, BOB, 1), h("ROLE_GRANTED")))).toBe("applied")
-		expect(await handleKeyedMembershipMessage(f.deps, 0, m(roleMessage(SPACE2, BOB, 0), h("ROLE_REVOKED")))).toBe("applied")
-		expect(await handleKeyedMembershipMessage(f.deps, 0, m(roleMessage(SPACE, BOB, 1), h("SPACE_LEFT")))).toBe("ignored")
+		expect(await handleKeyedMembershipMessage(f.deps, 0, m(roleMessage(SPACE, BOB, 1), h("ROLE_GRANTED")))).toBe(
+			"applied",
+		)
+		expect(await handleKeyedMembershipMessage(f.deps, 0, m(roleMessage(SPACE2, BOB, 0), h("ROLE_REVOKED")))).toBe(
+			"applied",
+		)
+		expect(await handleKeyedMembershipMessage(f.deps, 0, m(roleMessage(SPACE, BOB, 1), h("SPACE_LEFT")))).toBe(
+			"ignored",
+		)
 		expect(await handleKeyedMembershipMessage(f.deps, 0, m(null))).toBe("ignored")
-		expect(await handleKeyedMembershipMessage(f.deps, 0, m(Buffer.from([1]), h("ROLE_GRANTED")))).toBe("dead_letter")
+		expect(await handleKeyedMembershipMessage(f.deps, 0, m(Buffer.from([1]), h("ROLE_GRANTED")))).toBe(
+			"dead_letter",
+		)
 
 		const nonce = systemSpaceNonce("governance")
 		expect(f.founds).toEqual([nonce])
@@ -181,7 +210,9 @@ describe("handleKeyedMembershipMessage", () => {
 
 		// Recorded apart from the gaia Space map, keyed bit included, and published under its own key.
 		expect(f.store.spaces).toEqual({})
-		expect(JSON.parse(readFileSync(f.systemSpaces.path, "utf8"))).toEqual({governance: {geo: GOV, nonce, keyed: true}})
+		expect(JSON.parse(readFileSync(f.systemSpaces.path, "utf8"))).toEqual({
+			governance: {geo: GOV, nonce, keyed: true},
+		})
 		expect(f.published).toHaveLength(1)
 		expect(JSON.parse(f.published[0] as string)).toEqual({governance: {geo: GOV, nonce}})
 		expect(new SystemSpaces(f.store.dir).records.governance).toEqual({geo: GOV, nonce, keyed: true})
@@ -258,7 +289,9 @@ describe("system space founding", () => {
 			{offset: "2", value: roleMessage(SPACE2, BOB, 0), headers: h},
 		]
 		// The consumer's loop retries a thrown message without marking it done.
-		await expect(handleKeyedMembershipMessage(f.deps, 0, msgs[0] as (typeof msgs)[0])).rejects.toBeInstanceOf(SystemSpaceCapError)
+		await expect(handleKeyedMembershipMessage(f.deps, 0, msgs[0] as (typeof msgs)[0])).rejects.toBeInstanceOf(
+			SystemSpaceCapError,
+		)
 		expect(f.applied).toEqual([])
 		for (const m of msgs) expect(await handleKeyedMembershipMessage(f.deps, 0, m)).toBe("applied")
 		expect(f.founds).toEqual([systemSpaceNonce("governance"), systemSpaceNonce("governance")])
@@ -300,7 +333,9 @@ describe("put guard", () => {
 	it("putIntent builds the client's form, with the id it requires", () => {
 		const [id, entity, property] = ["1".repeat(32), "2".repeat(32), "3".repeat(32)]
 		expect(putIntent({id, entity, property, value: `.{ .text = "x" }`})).toBe(PUT)
-		expect(putIntent({id, entity, property, value: `.{ .text = "x" }`, language: "en"})).toContain(`, .language = "en" } }`)
+		expect(putIntent({id, entity, property, value: `.{ .text = "x" }`, language: "en"})).toContain(
+			`, .language = "en" } }`,
+		)
 		expect(isPutIntent(putIntent({id, entity, property, value: `.{ .text = "x" }`}))).toBe(true)
 		expect(() => putIntent({id: "", entity, property, value: `.{ .text = "x" }`})).toThrow(/\.id/)
 		expect(() => putIntent({id, entity: "x", property, value: `.{ .text = "x" }`})).toThrow(/\.entity/)
@@ -310,7 +345,9 @@ describe("put guard", () => {
 	it("recognises the put tag only", () => {
 		expect(isPutIntent(PUT)).toBe(true)
 		expect(isPutIntent(`.{ .add = .{ .id = "x" } }`)).toBe(false)
-		expect(isPutIntent(`.{ .set = .{ .entity = "e", .property = "p", .value = .{ .text = ".{ .put = " } } }`)).toBe(false)
+		expect(isPutIntent(`.{ .set = .{ .entity = "e", .property = "p", .value = .{ .text = ".{ .put = " } } }`)).toBe(
+			false,
+		)
 	})
 
 	it("refuses to send put unless allowed, before anything reaches geo-db", async () => {
@@ -338,7 +375,14 @@ describe("keyed shadow compare", () => {
 				reset: () => {},
 				entityRows: async (geo: string, entity: string) => {
 					reads.push([geo, entity])
-					return [{prop: ROLE_PROPERTY.member, value: "v", statement: keyedStatementId(SPACE, ALICE, "member"), entity}]
+					return [
+						{
+							prop: ROLE_PROPERTY.member,
+							value: "v",
+							statement: keyedStatementId(SPACE, ALICE, "member"),
+							entity,
+						},
+					]
 				},
 			},
 			spaces: () => ({}),
@@ -390,11 +434,18 @@ describe("system space publishing", () => {
 	it("writes the ConfigMap under system-spaces.json only, leaving space-map.json alone", async () => {
 		const puts: Record<string, string>[] = []
 		const metrics = createMetrics()
-		const p = new SpaceMapPublisher(join(tmp(), "system-spaces.published.json"), async (d) => void puts.push(d), metrics, SYSTEM_SPACE_MAP_KEY)
+		const p = new SpaceMapPublisher(
+			join(tmp(), "system-spaces.published.json"),
+			async (d) => void puts.push(d),
+			metrics,
+			SYSTEM_SPACE_MAP_KEY,
+		)
 		p.publish("{}\n")
 		await p.flush()
 		expect(puts).toEqual([{"system-spaces.json": "{}\n"}])
-		expect(metrics.render()).toContain('geodb_feeder_space_map_publish_total{key="system-spaces.json",result="ok"} 1')
+		expect(metrics.render()).toContain(
+			'geodb_feeder_space_map_publish_total{key="system-spaces.json",result="ok"} 1',
+		)
 	})
 
 	it("labels publishes by ConfigMap key, so a failing system publisher is told apart from the gaia map", async () => {
@@ -421,7 +472,14 @@ describe("system space publishing", () => {
 })
 
 describe("config", () => {
-	const base = {KAFKA_BROKER: "b", KAFKA_USERNAME: "u", KAFKA_PASSWORD: "p", KAFKA_SSL_CA_PEM: "c", GEODB_KEY_PATH: "k", GEODB_BINDING_PATH: "b"}
+	const base = {
+		KAFKA_BROKER: "b",
+		KAFKA_USERNAME: "u",
+		KAFKA_PASSWORD: "p",
+		KAFKA_SSL_CA_PEM: "c",
+		GEODB_KEY_PATH: "k",
+		GEODB_BINDING_PATH: "b",
+	}
 	it("GEODB_RECORD_KEYS defaults off, with its own membership group", () => {
 		const c = loadConfig(base)
 		expect(c.recordKeys).toBe(false)
@@ -435,6 +493,8 @@ describe("config", () => {
 	it("the keyed writer, and so the shadow compare's keyed target, needs the dual write on as well", () => {
 		expect(keyedMembershipEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1"}))).toBe(false)
 		expect(keyedMembershipEnabled(loadConfig({...base, GEODB_MEMBERSHIP_DUAL_WRITE: "1"}))).toBe(false)
-		expect(keyedMembershipEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_MEMBERSHIP_DUAL_WRITE: "1"}))).toBe(true)
+		expect(
+			keyedMembershipEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_MEMBERSHIP_DUAL_WRITE: "1"})),
+		).toBe(true)
 	})
 })

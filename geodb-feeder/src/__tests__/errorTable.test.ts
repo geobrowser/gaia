@@ -219,7 +219,11 @@ const STD: Record<string, Failure> = {
 }
 
 const codeCategory = (code: string) =>
-	code === "ResourceExhausted" ? "ResourceExhausted" : code === "OutcomeUnknown" ? "OutcomeUnknown" : "DefiniteRefusal"
+	code === "ResourceExhausted"
+		? "ResourceExhausted"
+		: code === "OutcomeUnknown"
+			? "OutcomeUnknown"
+			: "DefiniteRefusal"
 
 describe("geodb-client error table: coverage", () => {
 	it("names every error the vendored client enumeration lists, and nothing else", () => {

@@ -106,7 +106,12 @@ export type RankingFacts = {
 	updateIndex: bigint | null
 }
 export type ItemFacts = {ranking: string; entity: string; space: string; position: string | null; weight: number | null}
-export type DetectedRanks = {blocks: BlockFacts[]; rankings: RankingFacts[]; items: ItemFacts[]; links: {ranking: string; block: string}[]}
+export type DetectedRanks = {
+	blocks: BlockFacts[]
+	rankings: RankingFacts[]
+	items: ItemFacts[]
+	links: {ranking: string; block: string}[]
+}
 export type EditMeta = {space: string; block: number | bigint; timestamp: number | bigint}
 
 const idOf = (x: unknown): string => hexId(x as string | Uint8Array).toLowerCase()
@@ -147,7 +152,9 @@ export function parseDate(s: string): bigint | null {
 }
 
 const dateOf = (values: readonly GrcPropertyValue[] | undefined, property: string): bigint | null => {
-	const v = values?.find((pv) => idOf(pv.property) === property && (pv.value?.type === "date" || pv.value?.type === "datetime"))?.value
+	const v = values?.find(
+		(pv) => idOf(pv.property) === property && (pv.value?.type === "date" || pv.value?.type === "datetime"),
+	)?.value
 	return v === undefined ? null : parseDate(String(v.value))
 }
 
@@ -200,7 +207,10 @@ export function detectRanks(ops: readonly GrcOp[], meta: EditMeta): DetectedRank
 			const from = idOf(op.from)
 			if (t === ID.votesRelation) {
 				if (op.toSpace === undefined || op.toSpace === null) return
-				const reified = op.entity !== undefined && op.entity !== null ? idOf(op.entity) : hexId(relationEntityId(op.id as never))
+				const reified =
+					op.entity !== undefined && op.entity !== null
+						? idOf(op.entity)
+						: hexId(relationEntityId(op.id as never))
 				const w = find(entityValues.get(reified), ID.weight, "float")
 				const item: ItemFacts = {
 					ranking: from,
@@ -213,12 +223,19 @@ export function detectRanks(ops: readonly GrcOp[], meta: EditMeta): DetectedRank
 			} else if (t === ID.blockRelation) links.set(`${from}/${idOf(op.to)}`, {ranking: from, block: idOf(op.to)})
 		}
 	})
-	return {blocks: [...blocks.values()], rankings: [...rankings.values()], items: [...items.values()], links: [...links.values()]}
+	return {
+		blocks: [...blocks.values()],
+		rankings: [...rankings.values()],
+		items: [...items.values()],
+		links: [...links.values()],
+	}
 }
 
 /** The record entities. */
-export const rankingBlockRecordId = (block: string, space: string): string => recordEntityId(K.block.id, [idPart(block), idPart(space)])
-export const rankingRecordId = (ranking: string, space: string): string => recordEntityId(K.ranking.id, [idPart(ranking), idPart(space)])
+export const rankingBlockRecordId = (block: string, space: string): string =>
+	recordEntityId(K.block.id, [idPart(block), idPart(space)])
+export const rankingRecordId = (ranking: string, space: string): string =>
+	recordEntityId(K.ranking.id, [idPart(ranking), idPart(space)])
 export const rankingItemRecordId = (ranking: string, entity: string, space: string): string =>
 	recordEntityId(K.item.id, [idPart(ranking), idPart(entity), idPart(space)])
 
@@ -235,11 +252,25 @@ class RecordBuilder {
 	}
 	key(property: string, target: string): this {
 		const ref = cid("entity", target)
-		this.out.push(...keyColumn(recordStatementId(this.kind, [idPart(this.id), idPart(property), idPart(ref)]), this.id, property, `.{ .reference = "${ref}" }`))
+		this.out.push(
+			...keyColumn(
+				recordStatementId(this.kind, [idPart(this.id), idPart(property), idPart(ref)]),
+				this.id,
+				property,
+				`.{ .reference = "${ref}" }`,
+			),
+		)
 		return this
 	}
 	private put(property: string, part: RecordKeyPart, value: string): this {
-		this.out.push(putIntent({id: recordStatementId(this.kind, [idPart(this.id), idPart(property), part]), entity: this.id, property, value}))
+		this.out.push(
+			putIntent({
+				id: recordStatementId(this.kind, [idPart(this.id), idPart(property), part]),
+				entity: this.id,
+				property,
+				value,
+			}),
+		)
 		return this
 	}
 	text(property: string, v: string | null): this {
@@ -258,7 +289,9 @@ class RecordBuilder {
 	}
 	decimal(property: string, v: number | null): this {
 		const dec = v === null ? null : floatToDecimal(v)
-		return dec === null ? this : this.put(property, textPart(`${dec[0]},${dec[1]}`), `.{ .decimal = "${dec[0]},${dec[1]}" }`)
+		return dec === null
+			? this
+			: this.put(property, textPart(`${dec[0]},${dec[1]}`), `.{ .decimal = "${dec[0]},${dec[1]}" }`)
 	}
 }
 
@@ -304,14 +337,28 @@ const GROUP = 500
  * rankings' key); each item's own space is its key. Items carry `generation`. A ranking linked to a block, but not
  * created in the edit, still gets its record, as the link alone is a fact (see the header).
  */
-export function ranksIntentGroups(r: DetectedRanks, space: string, generation: bigint = r.rankings[0]?.updatedAtBlock ?? 0n): string[][] {
+export function ranksIntentGroups(
+	r: DetectedRanks,
+	space: string,
+	generation: bigint = r.rankings[0]?.updatedAtBlock ?? 0n,
+): string[][] {
 	const groups: string[][] = []
 	const push = (records: string[][]) => {
 		for (let i = 0; i < records.length; i += GROUP) groups.push(records.slice(i, i + GROUP).flat())
 	}
 	push(r.blocks.map((b) => blockIntents(b, space)))
 	const rankings = new Map<string, RankingRecord>(r.rankings.map((x) => [x.ranking, x]))
-	for (const l of r.links) rankings.set(l.ranking, {...(rankings.get(l.ranking) ?? {ranking: l.ranking, rankType: null, submittedAt: null, updatedAtBlock: null, updateIndex: null}), block: l.block})
+	for (const l of r.links)
+		rankings.set(l.ranking, {
+			...(rankings.get(l.ranking) ?? {
+				ranking: l.ranking,
+				rankType: null,
+				submittedAt: null,
+				updatedAtBlock: null,
+				updateIndex: null,
+			}),
+			block: l.block,
+		})
 	push([...rankings.values()].map((x) => rankingIntents(x, space)))
 	push(r.items.map((i) => itemIntents(i, generation)))
 	return groups
@@ -319,10 +366,15 @@ export function ranksIntentGroups(r: DetectedRanks, space: string, generation: b
 
 export type KeyedRanksDeps = KeyedRecordDeps & {decode: Decode}
 
-async function applyGroups(deps: KeyedRecordDeps, groups: string[][], meta: {partition: number; offset: string; space: string}): Promise<KeyedOutcome> {
+async function applyGroups(
+	deps: KeyedRecordDeps,
+	groups: string[][],
+	meta: {partition: number; offset: string; space: string},
+): Promise<KeyedOutcome> {
 	let outcome: KeyedOutcome = "applied"
 	// Each group is idempotent, so a retry after a thrown founding failure rewrites the earlier ones to the same ids.
-	for (const g of groups) if ((await applyKeyedRecord(deps, FAMILY, g, meta)) === "dead_letter") outcome = "dead_letter"
+	for (const g of groups)
+		if ((await applyKeyedRecord(deps, FAMILY, g, meta)) === "dead_letter") outcome = "dead_letter"
 	return outcome
 }
 
@@ -345,12 +397,14 @@ export async function handleRanksMessage(
 	} catch (e) {
 		return deadLetterDecode(deps, "knowledge.edits", partition, message.offset, e)
 	}
-	if (!detected.blocks.length && !detected.rankings.length && !detected.items.length && !detected.links.length) return "ignored"
+	if (!detected.blocks.length && !detected.rankings.length && !detected.items.length && !detected.links.length)
+		return "ignored"
 	return applyGroups(deps, ranksIntentGroups(detected, space, block), {partition, offset: message.offset, space})
 }
 
 /** Whether the keyed ranks writer runs: GEODB_RANKS only takes effect with GEODB_RECORD_KEYS. */
-export const ranksKeyedEnabled = (c: {recordKeys: boolean; ranks: {enabled: boolean}}): boolean => c.ranks.enabled && c.recordKeys
+export const ranksKeyedEnabled = (c: {recordKeys: boolean; ranks: {enabled: boolean}}): boolean =>
+	c.ranks.enabled && c.recordKeys
 
 /** The consumer's offsets directory under DATA_DIR; the backfill gates on it (keyedBackfillGate). */
 export const ranksOffsetsDir = (dataDir: string) => `${dataDir}/feeder/ranks-keyed`
@@ -403,7 +457,10 @@ const big = (k: string, v: string | number | null): bigint | null => {
 	return BigInt(s)
 }
 
-type Snapshot = {kind: "block"; space: string; facts: BlockFacts} | {kind: "ranking"; space: string; facts: RankingRecord} | {kind: "item"; facts: ItemFacts}
+type Snapshot =
+	| {kind: "block"; space: string; facts: BlockFacts}
+	| {kind: "ranking"; space: string; facts: RankingRecord}
+	| {kind: "item"; facts: ItemFacts}
 
 export function rankingBlockFromRow(r: RankingBlockRow): Snapshot {
 	return {
@@ -441,13 +498,24 @@ export function rankingFromRow(r: RankingRow): Snapshot {
 export function rankingItemFromRow(r: RankingItemRow): Snapshot {
 	const weight = r.weight === null ? null : Number(r.weight)
 	if (weight !== null && !Number.isFinite(weight)) throw new Error(`ranks: weight ${JSON.stringify(r.weight)}`)
-	return {kind: "item", facts: {ranking: hex(r.ranking_id), entity: hex(r.entity_id), space: hex(r.space_id), position: r.position, weight}}
+	return {
+		kind: "item",
+		facts: {
+			ranking: hex(r.ranking_id),
+			entity: hex(r.entity_id),
+			space: hex(r.space_id),
+			position: r.position,
+			weight,
+		},
+	}
 }
 
 const applySnapshot = (deps: KeyedRecordDeps, s: Snapshot): Promise<KeyedOutcome> => {
 	const meta = {partition: -1, offset: "backfill"}
-	if (s.kind === "block") return applyKeyedRecord(deps, FAMILY, blockIntents(s.facts, s.space), {...meta, space: s.space})
-	if (s.kind === "ranking") return applyKeyedRecord(deps, FAMILY, rankingIntents(s.facts, s.space), {...meta, space: s.space})
+	if (s.kind === "block")
+		return applyKeyedRecord(deps, FAMILY, blockIntents(s.facts, s.space), {...meta, space: s.space})
+	if (s.kind === "ranking")
+		return applyKeyedRecord(deps, FAMILY, rankingIntents(s.facts, s.space), {...meta, space: s.space})
 	return applyKeyedRecord(deps, FAMILY, itemIntents(s.facts, 0n), {...meta, space: s.facts.space})
 }
 
@@ -464,7 +532,12 @@ export async function backfillRanks(
 ): Promise<KeyedBackfillResult> {
 	const total: KeyedBackfillResult = {rows: 0, applied: 0, deadLetter: 0}
 	const run = async <R>(rows: Rows<R>, fromRow: (r: R) => Snapshot) => {
-		const r = await backfillKeyedRows(deps, rows, {topic: "ranks", fromRow, apply: applySnapshot}, progress && ((n) => progress(total.rows + n)))
+		const r = await backfillKeyedRows(
+			deps,
+			rows,
+			{topic: "ranks", fromRow, apply: applySnapshot},
+			progress && ((n) => progress(total.rows + n)),
+		)
 		total.rows += r.rows
 		total.applied += r.applied
 		total.deadLetter += r.deadLetter

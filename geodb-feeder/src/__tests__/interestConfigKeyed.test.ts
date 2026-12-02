@@ -42,7 +42,7 @@ const row = (o: Record<string, string> = {}): InterestConfigRow => ({...PG, ...o
 /** The live weights (0100 seeds, 0106/0107 retunes). */
 const WEIGHTS: InterestSignalWeightRow[] = [
 	{kind: "vote", weight: "1", decays: true, note: "Any vote on an entity."},
-	{kind: "follow", weight: "3", decays: false, note: "Follows the topic. \"Fixed\": does not decay."},
+	{kind: "follow", weight: "3", decays: false, note: 'Follows the topic. "Fixed": does not decay.'},
 	{kind: "not_interested", weight: "-3", decays: true, note: null},
 ]
 
@@ -54,7 +54,11 @@ describe("interest_config record", () => {
 
 	it("mirrors every column once, each with its own pinned id; the three integers are numbers", () => {
 		expect(INTEREST_CONFIG_COLUMNS).toHaveLength(6)
-		expect(INTEREST_CONFIG_COLUMNS.map((c) => c.key).sort()).toEqual(Object.keys(CFG).filter((k) => k !== "id").sort())
+		expect(INTEREST_CONFIG_COLUMNS.map((c) => c.key).sort()).toEqual(
+			Object.keys(CFG)
+				.filter((k) => k !== "id")
+				.sort(),
+		)
 		expect(new Set(Object.values(CFG)).size).toBe(7)
 		expect(INTEREST_CONFIG_COLUMNS.filter((c) => c.int).map((c) => c.pg)).toEqual([
 			"spread_max_neighbours",
@@ -66,8 +70,12 @@ describe("interest_config record", () => {
 	it("sends the same intents for the same values, and different ones for a changed value", () => {
 		const base = interestConfigFromRow(row())
 		expect(interestConfigIntents(base)).toEqual(interestConfigIntents(interestConfigFromRow(row())))
-		expect(interestConfigIntents(interestConfigFromRow(row({half_life_days: "14"})))).not.toEqual(interestConfigIntents(base))
-		expect(interestConfigIntents(interestConfigFromRow(row({spread_max_neighbours: "5"})))).not.toEqual(interestConfigIntents(base))
+		expect(interestConfigIntents(interestConfigFromRow(row({half_life_days: "14"})))).not.toEqual(
+			interestConfigIntents(base),
+		)
+		expect(interestConfigIntents(interestConfigFromRow(row({spread_max_neighbours: "5"})))).not.toEqual(
+			interestConfigIntents(base),
+		)
 	})
 
 	it("writes decimals as canonical decimals and integers as numbers, A -> B -> A ending on A", async () => {
@@ -93,7 +101,9 @@ describe("interest_config record", () => {
 describe("interest_signal_weights records", () => {
 	it("is one record per kind, keyed by the kind text", () => {
 		expect(RECORD_KINDS.interestSignalWeight.family).toBe("config")
-		expect(interestSignalWeightRecordId("vote")).toBe(recordEntityId(RECORD_KINDS.interestSignalWeight.id, [textPart("vote")]))
+		expect(interestSignalWeightRecordId("vote")).toBe(
+			recordEntityId(RECORD_KINDS.interestSignalWeight.id, [textPart("vote")]),
+		)
 		expect(interestSignalWeightRecordId("vote")).not.toBe(interestSignalWeightRecordId("follow"))
 		expect(new Set(Object.values(W)).size).toBe(4)
 	})
@@ -102,7 +112,8 @@ describe("interest_signal_weights records", () => {
 		const model = new ModelStore()
 		const f = fixture({model, offsetsDir: (d) => `${d}/x`})
 		const meta = {partition: -1, offset: "backfill"}
-		for (const w of WEIGHTS) expect(await applyInterestSignalWeight(f.deps, interestSignalWeightFromRow(w), meta)).toBe("applied")
+		for (const w of WEIGHTS)
+			expect(await applyInterestSignalWeight(f.deps, interestSignalWeightFromRow(w), meta)).toBe("applied")
 		const follow = interestSignalWeightRecordId("follow")
 		expect(model.cell(follow, W.kind)).toEqual(['.{ .text = "follow" }'])
 		expect(model.cell(follow, W.weight)).toEqual(['.{ .decimal = "3,0" }'])
@@ -147,12 +158,21 @@ describe("backfill", () => {
 		async function* b() {
 			yield* WEIGHTS
 		}
-		expect(await backfillInterest(f.deps, {config: a(), weights: b()})).toEqual({rows: 4, applied: 4, deadLetter: 0})
+		expect(await backfillInterest(f.deps, {config: a(), weights: b()})).toEqual({
+			rows: 4,
+			applied: 4,
+			deadLetter: 0,
+		})
 	})
 	it("dead-letters a row the tables could not hold", async () => {
 		const f = fixture({offsetsDir: (d) => `${d}/x`})
 		const {half_life_days: _omitted, ...missing} = PG
-		const bad = [row({spread_max_neighbours: "1.5"}), row({half_life_days: "x"}), row({spread_fraction: ""}), missing]
+		const bad = [
+			row({spread_max_neighbours: "1.5"}),
+			row({half_life_days: "x"}),
+			row({spread_fraction: ""}),
+			missing,
+		]
 		expect(await backfillInterestConfig(f.deps, [...bad, row()])).toEqual({rows: 5, applied: 1, deadLetter: 4})
 		const badW = [
 			{kind: "", weight: "1", decays: true, note: null},
@@ -181,7 +201,9 @@ describe("flag", () => {
 		expect(interestConfigKeyedEnabled(loadConfig(base))).toBe(false)
 		expect(interestConfigKeyedEnabled(loadConfig({...base, GEODB_INTEREST_CONFIG: "1"}))).toBe(false)
 		expect(interestConfigKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1"}))).toBe(false)
-		expect(interestConfigKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_INTEREST_CONFIG: "1"}))).toBe(true)
+		expect(
+			interestConfigKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_INTEREST_CONFIG: "1"})),
+		).toBe(true)
 	})
 })
 
@@ -214,7 +236,9 @@ describe("interest gates", () => {
 		const file = (n: string, f: (k: string) => string | undefined) =>
 			writeFileSync(
 				join(dir, `isw-${n}.tsv`),
-				[...kinds, ...(extra ? [extra] : [])].flatMap((k) => (f(k) === undefined ? [] : [`${rec(k)}\t${f(k)}\t1\n`])).join(""),
+				[...kinds, ...(extra ? [extra] : [])]
+					.flatMap((k) => (f(k) === undefined ? [] : [`${rec(k)}\t${f(k)}\t1\n`]))
+					.join(""),
 			)
 		file("kind", (k) => k)
 		file("weight", (k) => (k === "vote" ? geoVote : "3.0"))

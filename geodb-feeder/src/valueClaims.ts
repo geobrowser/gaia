@@ -116,7 +116,9 @@ class ValueClaimsState {
 		this.dir = `${store.dir}/value-claims`
 		if (persist) mkdirSync(this.dir, {recursive: true})
 		const path = `${this.dir}/cursor.json`
-		this.cursor = existsSync(path) ? {done: {}, inflight: null, ...JSON.parse(readFileSync(path, "utf8"))} : {done: {}, inflight: null}
+		this.cursor = existsSync(path)
+			? {done: {}, inflight: null, ...JSON.parse(readFileSync(path, "utf8"))}
+			: {done: {}, inflight: null}
 	}
 
 	save(): void {
@@ -172,9 +174,17 @@ export async function runValueClaims(deps: ValueClaimsDeps, opts: ValueClaimsOpt
 			return r
 		},
 	}
-	const applyDeps: ApplyDeps = {db: pacedDb, store: deps.store, metrics: deps.metrics, beat: async () => {}, sleep, signal: deps.signal}
+	const applyDeps: ApplyDeps = {
+		db: pacedDb,
+		store: deps.store,
+		metrics: deps.metrics,
+		beat: async () => {},
+		sleep,
+		signal: deps.signal,
+	}
 
-	if (opts.scope.kind === "all") throw new Error('value-claims does not found Spaces: BACKFILL_SPACES must be "mapped" or a list')
+	if (opts.scope.kind === "all")
+		throw new Error('value-claims does not found Spaces: BACKFILL_SPACES must be "mapped" or a list')
 	const plan = await planSpaces(opts.scope, deps.store, deps.source as BackfillSource)
 	log("info", "value-claims plan", {dryRun: opts.dryRun, spaces: plan.length})
 
@@ -294,7 +304,11 @@ export async function runValueClaims(deps: ValueClaimsDeps, opts: ValueClaimsOpt
 				if (fixes > 0) stats.entitiesToFix++
 			}
 			if (!opts.dryRun) {
-				const translated = translateOps(ops, overlay, {positions: opts.positions, facets: opts.facets, valueClaims: true})
+				const translated = translateOps(ops, overlay, {
+					positions: opts.positions,
+					facets: opts.facets,
+					valueClaims: true,
+				})
 				const result = await applyIntents(
 					applyDeps,
 					geoSpace,
@@ -321,7 +335,13 @@ export async function runValueClaims(deps: ValueClaimsDeps, opts: ValueClaimsOpt
 	return stats
 }
 
-async function readClaimRows(reader: ValueClaimReader, geoSpace: string, entity: string, sleep: (ms: number) => Promise<void>, attempts = 4): Promise<GeoDbClaimRow[]> {
+async function readClaimRows(
+	reader: ValueClaimReader,
+	geoSpace: string,
+	entity: string,
+	sleep: (ms: number) => Promise<void>,
+	attempts = 4,
+): Promise<GeoDbClaimRow[]> {
 	let last: unknown
 	for (let i = 0; i < attempts; i++) {
 		try {

@@ -8,6 +8,7 @@ import {fileURLToPath} from "node:url"
 import {beforeEach, describe, expect, it, vi} from "vitest"
 import {FOR_YOU_CONFIG_COLUMNS, forYouConfigRecordId} from "../../forYou/configShadow"
 import type {Database} from "../../forYou/queries"
+import {stripWhitespace} from "../../test-support/stripWhitespace"
 import type {GeoCardRow} from "../card"
 import {GeoDbError} from "../client"
 import {INTEREST_SIGNAL_KINDS, interestConfigRecordId, interestSignalWeightRecordId} from "../configRevisionShadow"
@@ -156,7 +157,7 @@ describe("pins", () => {
 	it("use the feeder's column ids", () => {
 		const file = join(here, "../../../../geodb-feeder/src/recordKinds.ts")
 		if (!existsSync(file)) return
-		const src = readFileSync(file, "utf8")
+		const src = stripWhitespace(readFileSync(file, "utf8"))
 		for (const id of [...Object.values(INTEREST_CONFIG_COLUMNS), ...Object.values(INTEREST_SIGNAL_WEIGHT_COLUMNS)])
 			expect(src).toContain(`"${id}"`)
 	})

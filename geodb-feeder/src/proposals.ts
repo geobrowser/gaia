@@ -40,7 +40,11 @@ export const hyphenated = (compact: string) =>
 
 /** RFC 4122 version 5 UUID, as Rust's `Uuid::new_v5`. */
 export function uuidV5(namespace: string, name: string): string {
-	const h = createHash("sha1").update(Buffer.from(compactId(namespace), "hex")).update(name).digest().subarray(0, 16)
+	const h = createHash("sha1")
+		.update(Buffer.from(compactId(namespace), "hex"))
+		.update(name)
+		.digest()
+		.subarray(0, 16)
 	h[6] = ((h[6] ?? 0) & 0x0f) | 0x50
 	h[8] = ((h[8] ?? 0) & 0x3f) | 0x80
 	return h.toString("hex")
@@ -69,14 +73,30 @@ export function parseProposalCreated(eventType: string | undefined, payload: Uin
 			for (const [k, x] of parseFields(v)) if (k === 3 && typeof x === "bigint") block = x
 		}
 	}
-	if (space?.length !== 32 || proposal?.length !== 32) throw new Error("proposal event without a 16-byte space and proposal id")
+	if (space?.length !== 32 || proposal?.length !== 32)
+		throw new Error("proposal event without a 16-byte space and proposal id")
 	return {space, proposal, votingMode: mode === 0n ? 0 : 1, block}
 }
 
 /** The Postgres rows `map_proposal_created` writes for this event. */
 export function proposalRows(ev: ProposalCreated): {values: PgValueRow[]; relations: PgRelationRow[]} {
-	const blank = {language: null, text: null, integer: null, float: null, decimal: null, boolean: null, datetime: null, date: null, point: null}
-	const value = (property_id: string, v: Partial<PgValueRow>): PgValueRow => ({entity_id: ev.proposal, property_id, ...blank, ...v})
+	const blank = {
+		language: null,
+		text: null,
+		integer: null,
+		float: null,
+		decimal: null,
+		boolean: null,
+		datetime: null,
+		date: null,
+		point: null,
+	}
+	const value = (property_id: string, v: Partial<PgValueRow>): PgValueRow => ({
+		entity_id: ev.proposal,
+		property_id,
+		...blank,
+		...v,
+	})
 	const space = hyphenated(ev.space)
 	const id = hyphenated(ev.proposal)
 	const relation = (name: string, to: string): PgRelationRow => ({
@@ -134,7 +154,15 @@ export async function applyProposal(
 	const {ops} = entityOps(ev.proposal, values, relations, null, new Set())
 	const overlay = new Overlay(deps.store, ev.space)
 	const {intents} = translateOps(ops, overlay)
-	const r = await applyIntents(deps, space as typeof space & {geo: string}, {...meta, space: ev.space}, intents, chunk, 0, () => {})
+	const r = await applyIntents(
+		deps,
+		space as typeof space & {geo: string},
+		{...meta, space: ev.space},
+		intents,
+		chunk,
+		0,
+		() => {},
+	)
 	// A refused intent was dead-lettered by applyIntents; leave the journal alone so a rerun plans it again.
 	if (r.deadLettered > 0) return "dead_letter"
 	overlay.commit()
@@ -153,7 +181,12 @@ export async function handleProposalMessage(
 	try {
 		ev = parseProposalCreated(eventType, message.value)
 	} catch (e) {
-		deps.store.deadLetter({partition, offset: message.offset, topic: "governance", decode: String(e instanceof Error ? e.message : e)})
+		deps.store.deadLetter({
+			partition,
+			offset: message.offset,
+			topic: "governance",
+			decode: String(e instanceof Error ? e.message : e),
+		})
 		deps.metrics.deadLetters.inc({kind: "message"})
 		return "dead_letter"
 	}

@@ -15,7 +15,8 @@ import {backfillProposalStatus, proposalStatusKeyedEnabled, proposalStatusOffset
 
 mainKeyedBackfill({
 	name: "proposal_status",
-	refuse: (config) => (proposalStatusKeyedEnabled(config) ? null : "GEODB_RECORD_KEYS=1 and GEODB_PROPOSAL_STATUS=1 are both required"),
+	refuse: (config) =>
+		proposalStatusKeyedEnabled(config) ? null : "GEODB_RECORD_KEYS=1 and GEODB_PROPOSAL_STATUS=1 are both required",
 	offsetsDir: proposalStatusOffsetsDir,
 	run: (deps, pg, progress) => backfillProposalStatus(deps, readProposalStatusRows(pg), progress),
 })

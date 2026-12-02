@@ -47,14 +47,16 @@ const pvote = (o: Partial<ProposalVote> = {}): ProposalVote => ({
 })
 
 /** HermesProposalVoted bytes (hermes-schema/proto/governance.proto). Omits fields the caller sets to null. */
-function voted(o: {
-	voter?: string | null
-	space?: string | null
-	proposal?: string | null
-	vote?: bigint
-	meta?: {createdAt: bigint; block: bigint} | null
-	version?: bigint
-} = {}): Uint8Array {
+function voted(
+	o: {
+		voter?: string | null
+		space?: string | null
+		proposal?: string | null
+		vote?: bigint
+		meta?: {createdAt: bigint; block: bigint} | null
+		version?: bigint
+	} = {},
+): Uint8Array {
 	const varint = (n: bigint) => {
 		const out: number[] = []
 		let v = BigInt.asUintN(64, n)
@@ -153,7 +155,9 @@ describe("proposalVoteIntents", () => {
 			[COL.space, cid("entity", SPACE)],
 		] as const) {
 			const sid = recordStatementId(KIND, [idPart(record), idPart(p), idPart(t)])
-			expect(all).toContain(`.add = .{ .id = "${sid}", .entity = "${record}", .property = "${p}", .value = .{ .reference = "${t}" } }`)
+			expect(all).toContain(
+				`.add = .{ .id = "${sid}", .entity = "${record}", .property = "${p}", .value = .{ .reference = "${t}" } }`,
+			)
 		}
 		expect(all).toContain(`.property = "${COL.version}", .value = .{ .number = 1 }`)
 		expect(all).toContain(`.property = "${COL.vote}", .value = .{ .number = 1 }`)
@@ -170,12 +174,16 @@ describe("replace on change (put)", () => {
 	const run = async (votes: ProposalVote[]) => {
 		const model = new ModelStore()
 		const f = pfixture({model})
-		for (const [i, v] of votes.entries()) expect(await handleProposalVoteMessage(f.deps, 0, msg(voted(votedOf(v)), i))).toBe("applied")
+		for (const [i, v] of votes.entries())
+			expect(await handleProposalVoteMessage(f.deps, 0, msg(voted(votedOf(v)), i))).toBe("applied")
 		return {model, f}
 	}
 
 	it("a changed vote leaves exactly one active value per mutable column: the last, as ON CONFLICT DO UPDATE does", async () => {
-		const {model} = await run([pvote({vote: 1, createdAtSeconds: 10n, createdAtBlock: 1n}), pvote({vote: 2, createdAtSeconds: 20n, createdAtBlock: 2n})])
+		const {model} = await run([
+			pvote({vote: 1, createdAtSeconds: 10n, createdAtBlock: 1n}),
+			pvote({vote: 2, createdAtSeconds: 20n, createdAtBlock: 2n}),
+		])
 		const record = proposalVoteRecordId(pvote())
 		expect(model.cell(record, COL.vote)).toEqual([".{ .number = 2 }"])
 		expect(model.cell(record, COL.createdAt)).toEqual(['.{ .instant = "20000000" }'])
@@ -204,8 +212,14 @@ describe("replace on change (put)", () => {
 	})
 
 	it("a backfill row and the event that wrote it send the same intents", async () => {
-		for (const v of [pvote(), pvote({vote: 3, version: 4, createdAtSeconds: 0n, createdAtBlock: 0n}), pvote({version: -(2 ** 31)})]) {
-			expect(proposalVoteIntents(proposalVoteFromRow(rowOf(v)))).toEqual(proposalVoteIntents(parseProposalVoted(voted(votedOf(v)))))
+		for (const v of [
+			pvote(),
+			pvote({vote: 3, version: 4, createdAtSeconds: 0n, createdAtBlock: 0n}),
+			pvote({version: -(2 ** 31)}),
+		]) {
+			expect(proposalVoteIntents(proposalVoteFromRow(rowOf(v)))).toEqual(
+				proposalVoteIntents(parseProposalVoted(voted(votedOf(v)))),
+			)
 		}
 	})
 })
@@ -222,7 +236,9 @@ describe("parseProposalVoted (kg-indexer's handle_proposal_voted)", () => {
 	})
 
 	it("reads an unset version as 1, and missing metadata as time 0, block 0", () => {
-		expect(parseProposalVoted(voted({version: 0n, meta: null}))).toEqual(pvote({version: 1, createdAtSeconds: 0n, createdAtBlock: 0n}))
+		expect(parseProposalVoted(voted({version: 0n, meta: null}))).toEqual(
+			pvote({version: 1, createdAtSeconds: 0n, createdAtBlock: 0n}),
+		)
 	})
 
 	it("refuses an id that is not 16 bytes, as Uuid::from_slice does", () => {
@@ -236,9 +252,15 @@ describe("parseProposalVoted (kg-indexer's handle_proposal_voted)", () => {
 		const lenField = (n: number, b: Buffer) => Buffer.concat([varint((n << 3) | 2), varint(b.length), b])
 		const base = voted({vote: 0n, meta: null})
 		expect(() => parseProposalVoted(Buffer.concat([base, lenField(4, Buffer.from([1]))]))).toThrow(/vote wire type/)
-		expect(() => parseProposalVoted(Buffer.concat([base, Buffer.from([(5 << 3) | 0, 7])]))).toThrow(/metadata wire type/)
-		expect(() => parseProposalVoted(Buffer.concat([base, lenField(5, lenField(1, Buffer.from([1])))]))).toThrow(/metadata field 1/)
-		expect(() => parseProposalVoted(Buffer.concat([base, lenField(5, lenField(3, Buffer.from([1])))]))).toThrow(/metadata field 3/)
+		expect(() => parseProposalVoted(Buffer.concat([base, Buffer.from([(5 << 3) | 0, 7])]))).toThrow(
+			/metadata wire type/,
+		)
+		expect(() => parseProposalVoted(Buffer.concat([base, lenField(5, lenField(1, Buffer.from([1])))]))).toThrow(
+			/metadata field 1/,
+		)
+		expect(() => parseProposalVoted(Buffer.concat([base, lenField(5, lenField(3, Buffer.from([1])))]))).toThrow(
+			/metadata field 3/,
+		)
 	})
 })
 
@@ -257,7 +279,13 @@ describe("handleProposalVoteMessage", () => {
 		for (const t of ["PROPOSAL_CREATED", "PROPOSAL_EXECUTED", "PROPOSAL_UPDATED", null]) {
 			expect(await handleProposalVoteMessage(f.deps, 0, msg(voted(), 0, t))).toBe("ignored")
 		}
-		expect(await handleProposalVoteMessage(f.deps, 0, {offset: "0", value: null, headers: {"event-type": "PROPOSAL_VOTED"}})).toBe("ignored")
+		expect(
+			await handleProposalVoteMessage(f.deps, 0, {
+				offset: "0",
+				value: null,
+				headers: {"event-type": "PROPOSAL_VOTED"},
+			}),
+		).toBe("ignored")
 		expect(f.applied).toEqual([])
 		expect(deadLetters(f.store)).toEqual([])
 	})
@@ -265,7 +293,9 @@ describe("handleProposalVoteMessage", () => {
 	it("reads the header as kafkajs hands it: a Buffer, a string or an array", async () => {
 		const f = pfixture()
 		for (const h of [Buffer.from("PROPOSAL_VOTED"), "PROPOSAL_VOTED", [Buffer.from("PROPOSAL_VOTED")]]) {
-			expect(await handleProposalVoteMessage(f.deps, 0, {offset: "0", value: voted(), headers: {"event-type": h}})).toBe("applied")
+			expect(
+				await handleProposalVoteMessage(f.deps, 0, {offset: "0", value: voted(), headers: {"event-type": h}}),
+			).toBe("applied")
 		}
 	})
 
@@ -325,14 +355,20 @@ describe("stall, never skip", () => {
 
 	it("refuses to send put while not allowed", async () => {
 		const f = pfixture()
-		await expect(handleProposalVoteMessage({...f.deps, allowPut: false}, 0, msg(voted(), 0))).rejects.toThrow(/GEODB_RECORD_KEYS is off/)
+		await expect(handleProposalVoteMessage({...f.deps, allowPut: false}, 0, msg(voted(), 0))).rejects.toThrow(
+			/GEODB_RECORD_KEYS is off/,
+		)
 	})
 
 	it("the batch loop retries a failing message in place and counts outcomes on the proposal-votes series", async () => {
 		const done = new Map<number, number>()
 		const deps = {
 			metrics: createMetrics(),
-			offsets: {hadOffsets: false, lastDone: (p: number) => done.get(p) ?? null, markDone: (p: number, o: number) => void done.set(p, o)},
+			offsets: {
+				hadOffsets: false,
+				lastDone: (p: number) => done.get(p) ?? null,
+				markDone: (p: number, o: number) => void done.set(p, o),
+			},
 		} as unknown as KeyedProposalVotesDeps
 		const tries: string[] = []
 		let failures = 1
@@ -348,13 +384,21 @@ describe("stall, never skip", () => {
 			},
 		})
 		await run({
-			batch: {partition: 0, messages: ["5", "6"].map((offset) => ({offset, value: Buffer.from([1]), timestamp: "0"}))},
+			batch: {
+				partition: 0,
+				messages: ["5", "6"].map((offset) => ({offset, value: Buffer.from([1]), timestamp: "0"})),
+			},
 			resolveOffset: () => {},
 			heartbeat: async () => {},
 		})
 		expect(tries).toEqual(["5", "5", "6"])
 		expect(done.get(0)).toBe(6)
-		expect(deps.metrics.proposalVoteEvents.values).toEqual(new Map([['outcome="applied"', 1], ['outcome="ignored"', 1]]))
+		expect(deps.metrics.proposalVoteEvents.values).toEqual(
+			new Map([
+				['outcome="applied"', 1],
+				['outcome="ignored"', 1],
+			]),
+		)
 		expect(deps.metrics.voteEvents.values.size).toBe(0)
 	})
 })
@@ -379,19 +423,32 @@ describe("backfillProposalVotes", () => {
 			{...rowOf(pvote()), created_at: "1.5"},
 			{...rowOf(pvote()), created_at_block: "99999999999999999999"},
 		]
-		expect(await backfillProposalVotes(f.deps, [...bad, rowOf(pvote())])).toEqual({rows: 5, applied: 1, deadLetter: 4})
+		expect(await backfillProposalVotes(f.deps, [...bad, rowOf(pvote())])).toEqual({
+			rows: 5,
+			applied: 1,
+			deadLetter: 4,
+		})
 	})
 
 	it("stops when aborted", async () => {
 		const f = pfixture()
 		const abort = new AbortController()
 		abort.abort()
-		await expect(backfillProposalVotes({...f.deps, signal: abort.signal}, [rowOf(pvote())])).rejects.toThrow(/aborted|shutting down/)
+		await expect(backfillProposalVotes({...f.deps, signal: abort.signal}, [rowOf(pvote())])).rejects.toThrow(
+			/aborted|shutting down/,
+		)
 	})
 })
 
 describe("flag and gate", () => {
-	const base = {KAFKA_BROKER: "b", KAFKA_USERNAME: "u", KAFKA_PASSWORD: "p", KAFKA_SSL_CA_PEM: "c", GEODB_KEY_PATH: "k", GEODB_BINDING_PATH: "b"}
+	const base = {
+		KAFKA_BROKER: "b",
+		KAFKA_USERNAME: "u",
+		KAFKA_PASSWORD: "p",
+		KAFKA_SSL_CA_PEM: "c",
+		GEODB_KEY_PATH: "k",
+		GEODB_BINDING_PATH: "b",
+	}
 	it("is off by default, needs GEODB_RECORD_KEYS, and GEODB_VOTES does not turn it on", () => {
 		const off = loadConfig(base)
 		expect(off.proposalVotes).toEqual({
@@ -402,7 +459,9 @@ describe("flag and gate", () => {
 		expect(proposalVotesKeyedEnabled(off)).toBe(false)
 		expect(proposalVotesKeyedEnabled(loadConfig({...base, GEODB_PROPOSAL_VOTES: "1"}))).toBe(false)
 		expect(proposalVotesKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_VOTES: "1"}))).toBe(false)
-		expect(proposalVotesKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_PROPOSAL_VOTES: "1"}))).toBe(true)
+		expect(
+			proposalVotesKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_PROPOSAL_VOTES: "1"})),
+		).toBe(true)
 	})
 
 	it("has its own group, apart from the proposals consumer's on the same topic, and is in the backfill group check", () => {

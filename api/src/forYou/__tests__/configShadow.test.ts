@@ -6,6 +6,7 @@ import {beforeEach, describe, expect, it, vi} from "vitest"
 
 import type {GeoCardRow} from "../../geodb/card"
 import {type GeoDbCardClient, GeoDbError} from "../../geodb/client"
+import {stripWhitespace} from "../../test-support/stripWhitespace"
 import {
 	__resetForYouConfigMetricsForTests,
 	FOR_YOU_CONFIG_COLUMNS as COL,
@@ -60,7 +61,7 @@ describe("pins", () => {
 	it("match the feeder's recordKinds", () => {
 		const file = join(here, "../../../../geodb-feeder/src/recordKinds.ts")
 		if (!existsSync(file)) return
-		const text = readFileSync(file, "utf8")
+		const text = stripWhitespace(readFileSync(file, "utf8"))
 		expect(text).toContain(FOR_YOU_CONFIG_KIND)
 		for (const id of Object.values(COL)) expect(text).toContain(id)
 	})

@@ -12,7 +12,8 @@ import type {GrcOp} from "../translate.js"
 
 const GAIA = "a19c345ab9866679b001d7d2138d88a1"
 const GEO = "daf0bc83ca744e1a9ee0377967846846"
-const id = (n: number) => new Uint8Array(Array.from({length: 16}, (_, i) => (i === 0 ? n : i === 6 ? 0x40 : i === 8 ? 0x80 : i)))
+const id = (n: number) =>
+	new Uint8Array(Array.from({length: 16}, (_, i) => (i === 0 ? n : i === 6 ? 0x40 : i === 8 ? 0x80 : i)))
 const SECONDS = 1_752_781_200
 const FROM = cid("entity", id(1))
 const HELD = id(10) // relation geo-db already holds in this Space
@@ -30,7 +31,14 @@ const ops: GrcOp[] = [
 function world(withStatementReader = true) {
 	const reads: string[] = []
 	const reader: EntityReader = {
-		entityRows: async () => [{prop: UPDATED_AT_PROPERTY, value: String(BigInt(SECONDS - 60) * 1_000_000n), statement: "s0", entity: FROM}],
+		entityRows: async () => [
+			{
+				prop: UPDATED_AT_PROPERTY,
+				value: String(BigInt(SECONDS - 60) * 1_000_000n),
+				statement: "s0",
+				entity: FROM,
+			},
+		],
 		...(withStatementReader
 			? {
 					entityStatementIds: async (_g: string, e: string) => {
@@ -68,7 +76,15 @@ function world(withStatementReader = true) {
 	return {deps, store, applied, reads}
 }
 
-const args = (over: Partial<ReplayEditArgs> = {}): ReplayEditArgs => ({uri: "ipfs://x", space: GAIA, block: 1, sequence: 0, createdAt: SECONDS, apply: true, ...over})
+const args = (over: Partial<ReplayEditArgs> = {}): ReplayEditArgs => ({
+	uri: "ipfs://x",
+	space: GAIA,
+	block: 1,
+	sequence: 0,
+	createdAt: SECONDS,
+	apply: true,
+	...over,
+})
 
 describe("replay-edit on a Space with no per-Space statement journal", () => {
 	it("emits no add for a statement the Space already holds, and still adds the one it does not", async () => {
@@ -89,7 +105,9 @@ describe("replay-edit on a Space with no per-Space statement journal", () => {
 
 	it("does not read an entity the journal does not hold (geo-db has nothing to seed from)", async () => {
 		const w = world()
-		w.deps.decode = async () => ({ops: [{type: "createRelation", id: HELD, from: id(50), to: id(2), relationType: id(3)}]})
+		w.deps.decode = async () => ({
+			ops: [{type: "createRelation", id: HELD, from: id(50), to: id(2), relationType: id(3)}],
+		})
 		await runReplayEdit(w.deps, args({apply: false}), w.store)
 		expect(w.reads).toEqual([])
 	})

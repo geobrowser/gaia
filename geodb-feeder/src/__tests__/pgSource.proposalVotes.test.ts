@@ -81,7 +81,8 @@ describe.skipIf(!url)("readProposalVoteRows on a real Postgres", () => {
 	it("pages every row exactly once, at small page sizes", async () => {
 		for (const pageSize of [1, 7, 16, 1000]) {
 			const seen: string[] = []
-			for await (const r of readProposalVoteRows(ro, pageSize)) seen.push(`${r.proposal_id}|${r.proposal_version}|${r.voter_id}`)
+			for await (const r of readProposalVoteRows(ro, pageSize))
+				seen.push(`${r.proposal_id}|${r.proposal_version}|${r.voter_id}`)
 			expect(seen.length).toBe(inserted.length)
 			expect(new Set(seen)).toEqual(new Set(inserted))
 		}

@@ -10,11 +10,18 @@
  */
 import {mainKeyedBackfill} from "./keyedBackfillJob.js"
 import {readProposalActionRows} from "./pgSource.js"
-import {backfillProposalActions, proposalActionsKeyedEnabled, proposalActionsOffsetsDir} from "./proposalActionsKeyed.js"
+import {
+	backfillProposalActions,
+	proposalActionsKeyedEnabled,
+	proposalActionsOffsetsDir,
+} from "./proposalActionsKeyed.js"
 
 mainKeyedBackfill({
 	name: "proposal_actions",
-	refuse: (config) => (proposalActionsKeyedEnabled(config) ? null : "GEODB_RECORD_KEYS=1 and GEODB_PROPOSAL_ACTIONS=1 are both required"),
+	refuse: (config) =>
+		proposalActionsKeyedEnabled(config)
+			? null
+			: "GEODB_RECORD_KEYS=1 and GEODB_PROPOSAL_ACTIONS=1 are both required",
 	offsetsDir: proposalActionsOffsetsDir,
 	run: (deps, pg, progress) => backfillProposalActions(deps, readProposalActionRows(pg), progress),
 })

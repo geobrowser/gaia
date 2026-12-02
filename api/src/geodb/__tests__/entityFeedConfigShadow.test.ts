@@ -5,6 +5,7 @@ import {fileURLToPath} from "node:url"
 import {beforeEach, describe, expect, it, vi} from "vitest"
 
 import type {Database} from "../../forYou/queries"
+import {stripWhitespace} from "../../test-support/stripWhitespace"
 import type {GeoCardRow} from "../card"
 import {GeoDbError} from "../client"
 import {
@@ -42,18 +43,20 @@ describe("pins", () => {
 	it("match the feeder's recordKinds (kinds and columns)", () => {
 		const file = join(here, "../../../../geodb-feeder/src/recordKinds.ts")
 		if (!existsSync(file)) return
-		const src = readFileSync(file, "utf8")
-		const kind = (name: string) => src.slice(src.indexOf(`\t${name}: {id: "`))
-		expect(kind("entityTypeWeight")).toContain(`id: "${ENTITY_TYPE_WEIGHT_KIND}"`)
-		expect(kind("entityTypeExclusion")).toContain(`id: "${ENTITY_TYPE_EXCLUSION_KIND}"`)
-		expect(kind("entityFeedBlock")).toContain(`id: "${ENTITY_FEED_BLOCK_KIND}"`)
-		const cols = (name: string) => src.slice(src.indexOf(`\t${name}: {\n`))
+		const src = stripWhitespace(readFileSync(file, "utf8"))
+		const kind = (name: string) => src.slice(src.indexOf(`${name}:{id:"`))
+		expect(kind("entityTypeWeight")).toContain(stripWhitespace(`id: "${ENTITY_TYPE_WEIGHT_KIND}"`))
+		expect(kind("entityTypeExclusion")).toContain(stripWhitespace(`id: "${ENTITY_TYPE_EXCLUSION_KIND}"`))
+		expect(kind("entityFeedBlock")).toContain(stripWhitespace(`id: "${ENTITY_FEED_BLOCK_KIND}"`))
+		const columns = src.slice(src.indexOf("RECORD_COLUMNS={"))
+		const cols = (name: string) => columns.slice(columns.indexOf(`${name}:{`))
 		for (const [name, c] of [
 			["entityTypeWeight", WC],
 			["entityTypeExclusion", XC],
 			["entityFeedBlock", BC],
 		] as const)
-			for (const [prop, id] of Object.entries(c)) expect(cols(name)).toContain(`${prop}: "${id}"`)
+			for (const [prop, id] of Object.entries(c))
+				expect(cols(name)).toContain(stripWhitespace(`${prop}: "${id}"`))
 	})
 	// Golden: the ids the feeder's entityFeedConfigKeyed.ts derives for T (bun, 2026-11-08).
 	it("derive the same record ids as the feeder", () => {

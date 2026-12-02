@@ -38,7 +38,8 @@ describe("legacy map statement ids (byte for byte against geo-db's derivation)",
 		})
 	}
 	it("the gaia cases' keyed ids are the feeder's own conformingId", () => {
-		for (const c of vectors.cases.filter((x) => x.source === "gaia")) expect(conformingId("entity", c.original)).toBe(c.keyed)
+		for (const c of vectors.cases.filter((x) => x.source === "gaia"))
+			expect(conformingId("entity", c.original)).toBe(c.keyed)
 	})
 	it("the upstream cases' keyed ids are the record key of the kind over the original", () => {
 		for (const c of vectors.cases.filter((x) => x.source === "upstream")) {
@@ -46,7 +47,9 @@ describe("legacy map statement ids (byte for byte against geo-db's derivation)",
 		}
 	})
 	it("takes a dashed original as its compact bytes", () => {
-		expect(legacyStatementId("a7f79f68ecd64763867f42bfc4387c95", "01234567-89ab-cdef-0123-456789abcdef")).toBe("8d01169123404f6486a4d969ba49c828")
+		expect(legacyStatementId("a7f79f68ecd64763867f42bfc4387c95", "01234567-89ab-cdef-0123-456789abcdef")).toBe(
+			"8d01169123404f6486a4d969ba49c828",
+		)
 	})
 	it("refuses an id that is not 16 bytes", () => {
 		expect(() => legacyStatementId("a7f79f68ecd64763867f42bfc4387c95", "abc")).toThrow()
@@ -73,7 +76,13 @@ describe("translateOps legacyMap flag", () => {
 		{type: "createEntity", id: bytesOf(NON_V4), values: []},
 		{type: "createEntity", id: bytesOf(V4), values: []},
 		{type: "updateEntity", id: bytesOf("00000000000000000000000000000001"), set: [], unset: []},
-		{type: "createRelation", id: bytesOf(V4), from: bytesOf("ffffffffffffffffffffffffffffffff"), to: bytesOf(V4), relationType: bytesOf(V4)},
+		{
+			type: "createRelation",
+			id: bytesOf(V4),
+			from: bytesOf("ffffffffffffffffffffffffffffffff"),
+			to: bytesOf(V4),
+			relationType: bytesOf(V4),
+		},
 	]
 	const mapLines = (t: {intents: string[]}) => t.intents.filter((i) => i.includes(LEGACY_ID_PROPERTY))
 
@@ -128,7 +137,8 @@ describe("relation legacy map (statement subject)", () => {
 		relationType: bytesOf(V4),
 		...extra,
 	})
-	const relMaps = (t: {intents: string[]}) => t.intents.filter((i) => i.includes(LEGACY_ID_PROPERTY) && i.includes(".statement ="))
+	const relMaps = (t: {intents: string[]}) =>
+		t.intents.filter((i) => i.includes(LEGACY_ID_PROPERTY) && i.includes(".statement ="))
 
 	it("legacyMapIntent with a statement subject names .statement, with the same id derivation", () => {
 		const sid = conformingId("statement", NON_V4)

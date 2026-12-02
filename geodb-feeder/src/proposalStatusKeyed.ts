@@ -83,12 +83,15 @@ export function parseProposalExecuted(b: Uint8Array): ProposalStatusFacts {
 	const f = new Map<number, bigint | Uint8Array>()
 	for (const [n, v] of parseFields(b)) f.set(n, v)
 	const space = f.get(1) ?? new Uint8Array(0)
-	if (!(space instanceof Uint8Array) || space.length !== 16) throw new Error("proposal executed: space_id is not 16 bytes")
+	if (!(space instanceof Uint8Array) || space.length !== 16)
+		throw new Error("proposal executed: space_id is not 16 bytes")
 	const id = f.get(2) ?? new Uint8Array(0)
-	if (!(id instanceof Uint8Array) || id.length !== 16) throw new Error("proposal executed: proposal_id is not 16 bytes")
+	if (!(id instanceof Uint8Array) || id.length !== 16)
+		throw new Error("proposal executed: proposal_id is not 16 bytes")
 	let createdAt = 0n
 	const meta = f.get(3)
-	if (meta !== undefined && !(meta instanceof Uint8Array)) throw new Error("proposal executed: invalid metadata wire type")
+	if (meta !== undefined && !(meta instanceof Uint8Array))
+		throw new Error("proposal executed: invalid metadata wire type")
 	if (meta !== undefined) {
 		for (const [n, v] of parseFields(meta)) {
 			if (n === 1) {
@@ -113,10 +116,23 @@ export function proposalStatusIntents(s: ProposalStatusFacts): string[] {
 	const proposal = cid("entity", s.proposal)
 	const out = [
 		`.{ .create_entity = "${record}" }`,
-		...keyColumn(recordStatementId(KIND, [idPart(record), idPart(COL.proposal), idPart(proposal)]), record, COL.proposal, `.{ .reference = "${proposal}" }`),
+		...keyColumn(
+			recordStatementId(KIND, [idPart(record), idPart(COL.proposal), idPart(proposal)]),
+			record,
+			COL.proposal,
+			`.{ .reference = "${proposal}" }`,
+		),
 	]
 	const instant = (property: string, v: bigint | null) => {
-		if (v !== null) out.push(putIntent({id: valueStatementId(record, property, v), entity: record, property, value: `.{ .instant = "${v * 1_000_000n}" }`}))
+		if (v !== null)
+			out.push(
+				putIntent({
+					id: valueStatementId(record, property, v),
+					entity: record,
+					property,
+					value: `.{ .instant = "${v * 1_000_000n}" }`,
+				}),
+			)
 	}
 	instant(COL.executedAt, s.executedAt)
 	instant(COL.unexecutableAt, s.unexecutableAt)
@@ -173,7 +189,8 @@ export type ProposalStatusRow = {
 const I64 = /^-?\d+$/
 const big = (k: string, v: string | null): bigint | null => {
 	if (v === null) return null
-	if (!I64.test(v) || BigInt.asIntN(64, BigInt(v)) !== BigInt(v)) throw new Error(`proposals: ${k} ${JSON.stringify(v)}`)
+	if (!I64.test(v) || BigInt.asIntN(64, BigInt(v)) !== BigInt(v))
+		throw new Error(`proposals: ${k} ${JSON.stringify(v)}`)
 	return BigInt(v)
 }
 
@@ -181,7 +198,8 @@ const big = (k: string, v: string | null): bigint | null => {
 export function proposalStatusFromRow(r: ProposalStatusRow): ProposalStatusFacts {
 	const executedAt = big("executed_at", r.executed_at)
 	const unexecutableAt = big("unexecutable_at", r.unexecutable_at)
-	if (executedAt === null && unexecutableAt === null) throw new Error("proposals: neither executed_at nor unexecutable_at is set")
+	if (executedAt === null && unexecutableAt === null)
+		throw new Error("proposals: neither executed_at nor unexecutable_at is set")
 	return {proposal: r.id.replaceAll("-", "").toLowerCase(), executedAt, unexecutableAt}
 }
 
@@ -197,6 +215,10 @@ export const backfillProposalStatus = (
 	backfillKeyedRows(
 		deps,
 		rows,
-		{topic: "space.governance", fromRow: proposalStatusFromRow, apply: (d, s) => applyProposalStatus(d, s, {partition: -1, offset: "backfill"})},
+		{
+			topic: "space.governance",
+			fromRow: proposalStatusFromRow,
+			apply: (d, s) => applyProposalStatus(d, s, {partition: -1, offset: "backfill"}),
+		},
 		progress,
 	)

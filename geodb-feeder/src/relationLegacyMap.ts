@@ -82,7 +82,9 @@ class MapState {
 		this.dir = `${store.dir}/relation-legacy-map`
 		if (persist) mkdirSync(this.dir, {recursive: true})
 		const path = `${this.dir}/cursor.json`
-		this.cursor = existsSync(path) ? {done: {}, inflight: null, ...JSON.parse(readFileSync(path, "utf8"))} : {done: {}, inflight: null}
+		this.cursor = existsSync(path)
+			? {done: {}, inflight: null, ...JSON.parse(readFileSync(path, "utf8"))}
+			: {done: {}, inflight: null}
 	}
 
 	save(): void {
@@ -99,7 +101,10 @@ class MapState {
 	}
 }
 
-export async function runRelationLegacyMap(deps: RelationLegacyMapDeps, opts: RelationLegacyMapOptions): Promise<RelationLegacyMapStats> {
+export async function runRelationLegacyMap(
+	deps: RelationLegacyMapDeps,
+	opts: RelationLegacyMapOptions,
+): Promise<RelationLegacyMapStats> {
 	const sleep = deps.sleep ?? defaultSleep
 	const state = new MapState(deps.store, !opts.dryRun)
 	const stats: RelationLegacyMapStats = {
@@ -124,7 +129,14 @@ export async function runRelationLegacyMap(deps: RelationLegacyMapDeps, opts: Re
 			return r
 		},
 	}
-	const applyDeps: ApplyDeps = {db: pacedDb, store: deps.store, metrics: deps.metrics, beat: async () => {}, sleep, signal: deps.signal}
+	const applyDeps: ApplyDeps = {
+		db: pacedDb,
+		store: deps.store,
+		metrics: deps.metrics,
+		beat: async () => {},
+		sleep,
+		signal: deps.signal,
+	}
 	const plan = Object.keys(deps.store.spaces).sort()
 	log("info", "relation-legacy-map plan", {dryRun: opts.dryRun, spaces: plan.length})
 
@@ -153,7 +165,9 @@ export async function runRelationLegacyMap(deps: RelationLegacyMapDeps, opts: Re
 			state.save()
 
 			const batchIds = ids.slice(from, to)
-			const relations = (await deps.source.readLegacyRelations(space, batchIds)).filter((r) => !isUuidV4(compactId(r.id)))
+			const relations = (await deps.source.readLegacyRelations(space, batchIds)).filter(
+				(r) => !isUuidV4(compactId(r.id)),
+			)
 			const relsBy = new Map<string, PgRelationRow[]>()
 			for (const r of relations) {
 				const k = compactId(r.from_entity_id)
@@ -209,7 +223,13 @@ export async function runRelationLegacyMap(deps: RelationLegacyMapDeps, opts: Re
 	return stats
 }
 
-async function claimsWithRetry(reader: RelationReader, geoSpace: string, entity: string, sleep: (ms: number) => Promise<void>, attempts = 4) {
+async function claimsWithRetry(
+	reader: RelationReader,
+	geoSpace: string,
+	entity: string,
+	sleep: (ms: number) => Promise<void>,
+	attempts = 4,
+) {
 	let last: unknown
 	for (let i = 0; i < attempts; i++) {
 		try {

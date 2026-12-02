@@ -6,6 +6,7 @@ import {beforeEach, describe, expect, it, vi} from "vitest"
 
 import type {GeoCardRow} from "../../geodb/card"
 import {type GeoDbCardClient, GeoDbError} from "../../geodb/client"
+import {stripWhitespace} from "../../test-support/stripWhitespace"
 import {__resetGovernanceMetricsForTests, renderGovernanceMetrics} from "../governance/metrics"
 import {entityRef, recordEntityId} from "../governance/recordKey"
 import {
@@ -72,7 +73,7 @@ describe("record ids", () => {
 	it("hold the copied pins to the feeder's recordKinds", () => {
 		const file = join(here, "../../../../geodb-feeder/src/recordKinds.ts")
 		if (!existsSync(file)) return
-		const text = readFileSync(file, "utf8")
+		const text = stripWhitespace(readFileSync(file, "utf8"))
 		expect(text).toContain(PROPOSAL_VOTE_KIND)
 		expect(text).toContain(PROPOSAL_VOTE_COLUMNS.vote)
 		// proposalStatus is pinned by the PROPOSAL-STATUS change; once the feeder carries it the ids must agree.
@@ -548,7 +549,7 @@ describe("shadow", () => {
 		it("pins the copied escalation ids to the feeder's recordKinds", () => {
 			const file = join(here, "../../../../geodb-feeder/src/recordKinds.ts")
 			if (!existsSync(file)) return
-			const text = readFileSync(file, "utf8")
+			const text = stripWhitespace(readFileSync(file, "utf8"))
 			for (const id of Object.values(PROPOSAL_ESCALATION_COLUMNS)) expect(text).toContain(id)
 			expect(text).toContain("69352153d76946afa5d926c13c3613e9")
 		})

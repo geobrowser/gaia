@@ -46,7 +46,11 @@ const hexb = (h: string) => Buffer.from(h, "hex")
 
 const addMember = len(10, len(1, hexb(TARGET)))
 const flag = len(16, len(1, Buffer.from([0xab])))
-const publish = (name?: string) => len(15, Buffer.concat([len(1, Buffer.from("ipfs://Qm1")), ...(name === undefined ? [] : [len(3, Buffer.from(name))])]))
+const publish = (name?: string) =>
+	len(
+		15,
+		Buffer.concat([len(1, Buffer.from("ipfs://Qm1")), ...(name === undefined ? [] : [len(3, Buffer.from(name))])]),
+	)
 const none = Buffer.alloc(0)
 
 type Opts = {
@@ -65,7 +69,20 @@ const message = (o: Opts = {}): Buffer => {
 	if (o.mode !== null) parts.push(vi(4, o.mode ?? 1n))
 	for (const a of o.actions ?? []) parts.push(len(5, a))
 	if (o.settings !== false) {
-		parts.push(len(6, Buffer.concat([vi(8, 500_000n), vi(9, 750_000n), vi(10, 5n), vi(11, 10n), vi(12, 1000n), vi(13, 2000n), vi(14, o.executeBy ?? 0n)])))
+		parts.push(
+			len(
+				6,
+				Buffer.concat([
+					vi(8, 500_000n),
+					vi(9, 750_000n),
+					vi(10, 5n),
+					vi(11, 10n),
+					vi(12, 1000n),
+					vi(13, 2000n),
+					vi(14, o.executeBy ?? 0n),
+				]),
+			),
+		)
 	}
 	const block = o.block === undefined ? 123n : o.block
 	if (block !== null) parts.push(len(10, Buffer.concat([vi(1, o.createdAt ?? 1_700_000_000n), vi(3, block)])))
@@ -98,7 +115,8 @@ describe("parseProposalVersion (kg-indexer's map_proposal_message)", () => {
 		})
 	})
 	it("reads any mode but 0 as Slow, as kg-indexer maps it", () => {
-		for (const mode of [1n, 7n, null]) expect(parseProposalVersion(message({mode})).votingMode).toBe(mode === null ? "Fast" : "Slow")
+		for (const mode of [1n, 7n, null])
+			expect(parseProposalVersion(message({mode})).votingMode).toBe(mode === null ? "Fast" : "Slow")
 	})
 	it("leaves execute_by 0 and an action-less message without those columns", () => {
 		const v = parseProposalVersion(message({actions: []}))
@@ -118,7 +136,9 @@ describe("parseProposalVersion (kg-indexer's map_proposal_message)", () => {
 
 describe("deriveProposalName", () => {
 	it("labels each action, a Publish by its name, and joins with a comma", () => {
-		expect(deriveProposalName([addMember, flag, publish("My edit"), publish(), none])).toBe("Add Member, Flag, My edit, Publish, Unknown Action")
+		expect(deriveProposalName([addMember, flag, publish("My edit"), publish(), none])).toBe(
+			"Add Member, Flag, My edit, Publish, Unknown Action",
+		)
 		expect(deriveProposalName([])).toBeUndefined()
 	})
 	it("truncates at 500 bytes to the last comma, then adds an ellipsis", () => {
@@ -147,7 +167,10 @@ describe("record key", () => {
 	it("moves with each key part and with nothing else", () => {
 		const id = proposalVersionRecordId(v)
 		expect(proposalVersionRecordId({...v, quorum: 99n, name: "x", votingMode: "Fast"} as ProposalVersion)).toBe(id)
-		const moved = [{...v, proposal: TARGET}, {...v, block: 124n}].map(proposalVersionRecordId)
+		const moved = [
+			{...v, proposal: TARGET},
+			{...v, block: 124n},
+		].map(proposalVersionRecordId)
 		expect(new Set([id, ...moved]).size).toBe(3)
 	})
 })
@@ -155,7 +178,9 @@ const PINNED = "95702cf8f5fd4de9837c1a06d4e2ece8"
 
 describe("proposalVersionIntents", () => {
 	it("writes two key columns once and puts every other column the version has", () => {
-		const intents = proposalVersionIntents(parseProposalVersion(message({mode: 0n, executeBy: 9n, actions: [flag]})))
+		const intents = proposalVersionIntents(
+			parseProposalVersion(message({mode: 0n, executeBy: 9n, actions: [flag]})),
+		)
 		expect(intents[0]).toBe(`.{ .create_entity = "${proposalVersionRecordId(parseProposalVersion(message()))}" }`)
 		expect(intents.filter((i) => i.includes(".add = ")).length).toBe(2)
 		expect(intents.filter((i) => i.includes(".set_active = ")).length).toBe(2)
@@ -165,7 +190,16 @@ describe("proposalVersionIntents", () => {
 		expect(all).toContain(`.property = "${COL.block}", .value = .{ .number = 123 }`)
 		expect(all).toContain(`.property = "${COL.votingMode}", .value = .{ .text = "Fast" }`)
 		expect(all).toContain(`.property = "${COL.name}", .value = .{ .text = "Flag" }`)
-		for (const [c, x] of [[COL.startTime, "1000"], [COL.endTime, "2000"], [COL.quorum, "10"], [COL.partial, "500000"], [COL.universal, "750000"], [COL.flat, "5"], [COL.executeBy, "9"], [COL.createdAt, "1700000000"]] as const) {
+		for (const [c, x] of [
+			[COL.startTime, "1000"],
+			[COL.endTime, "2000"],
+			[COL.quorum, "10"],
+			[COL.partial, "500000"],
+			[COL.universal, "750000"],
+			[COL.flat, "5"],
+			[COL.executeBy, "9"],
+			[COL.createdAt, "1700000000"],
+		] as const) {
 			expect(all).toContain(`.property = "${c}", .value = .{ .number = ${x} }`)
 		}
 	})
@@ -175,7 +209,22 @@ describe("proposalVersionIntents", () => {
 		expect(all).not.toContain(COL.name)
 	})
 	it("never writes the dropped columns: the ordinal, the threshold, the counts", () => {
-		expect(Object.keys(COL).sort()).toEqual(["block", "createdAt", "endTime", "executeBy", "flat", "name", "partial", "proposal", "proposer", "quorum", "space", "startTime", "universal", "votingMode"])
+		expect(Object.keys(COL).sort()).toEqual([
+			"block",
+			"createdAt",
+			"endTime",
+			"executeBy",
+			"flat",
+			"name",
+			"partial",
+			"proposal",
+			"proposer",
+			"quorum",
+			"space",
+			"startTime",
+			"universal",
+			"votingMode",
+		])
 	})
 	it("with the flag off, the proposer and Space are not written, and the intents are what they were", () => {
 		const v = parseProposalVersion(message({mode: 0n, executeBy: 9n, actions: [flag]}))
@@ -192,18 +241,32 @@ describe("proposalVersionIntents", () => {
 		expect(on.slice(0, off.length)).toEqual(off)
 		expect(on).toHaveLength(off.length + 2)
 		const record = proposalVersionRecordId(v)
-		const stmt = (property: string, id: string) => recordStatementId(KIND, [idPart(record), idPart(property), idPart(cid("entity", id))])
+		const stmt = (property: string, id: string) =>
+			recordStatementId(KIND, [idPart(record), idPart(property), idPart(cid("entity", id))])
 		expect(on[off.length]).toContain(`.id = "${stmt(COL.proposer, PROPOSER)}"`)
-		expect(on[off.length]).toContain(`.property = "${COL.proposer}", .value = .{ .reference = "${cid("entity", PROPOSER)}" }`)
+		expect(on[off.length]).toContain(
+			`.property = "${COL.proposer}", .value = .{ .reference = "${cid("entity", PROPOSER)}" }`,
+		)
 		expect(on[off.length + 1]).toContain(`.id = "${stmt(COL.space, SPACE)}"`)
-		expect(on[off.length + 1]).toContain(`.property = "${COL.space}", .value = .{ .reference = "${cid("entity", SPACE)}" }`)
-		expect(on.every((i) => i.startsWith(".{ .create_entity") || i.includes(".add = ") || i.includes(".set_active = ") || i.includes(".put = "))).toBe(true)
+		expect(on[off.length + 1]).toContain(
+			`.property = "${COL.space}", .value = .{ .reference = "${cid("entity", SPACE)}" }`,
+		)
+		expect(
+			on.every(
+				(i) =>
+					i.startsWith(".{ .create_entity") ||
+					i.includes(".add = ") ||
+					i.includes(".set_active = ") ||
+					i.includes(".put = "),
+			),
+		).toBe(true)
 	})
 })
 
 describe("rows and events agree", () => {
 	const rowOf = (v: ProposalVersion): ProposalVersionRow => ({
-		proposal_id: `${v.proposal.slice(0, 8)}-${v.proposal.slice(8, 12)}-${v.proposal.slice(12, 16)}-${v.proposal.slice(16, 20)}-${v.proposal.slice(20)}`.toUpperCase(),
+		proposal_id:
+			`${v.proposal.slice(0, 8)}-${v.proposal.slice(8, 12)}-${v.proposal.slice(12, 16)}-${v.proposal.slice(16, 20)}-${v.proposal.slice(20)}`.toUpperCase(),
 		block: String(BigInt.asIntN(64, v.block)),
 		voting_mode: v.votingMode,
 		start_time: v.startTime.toString(),
@@ -218,7 +281,10 @@ describe("rows and events agree", () => {
 	})
 	it("a backfill row and the event that wrote it send the same intents", () => {
 		for (const block of [123n, 0n, 0xffff_ffff_ffff_fff0n]) {
-			for (const o of [{mode: 0n, executeBy: 5n, actions: [addMember, publish("x")]}, {mode: 1n, actions: []}]) {
+			for (const o of [
+				{mode: 0n, executeBy: 5n, actions: [addMember, publish("x")]},
+				{mode: 1n, actions: []},
+			]) {
 				const v = parseProposalVersion(message({...o, block}))
 				expect(proposalVersionIntents(proposalVersionFromRow(rowOf(v)))).toEqual(proposalVersionIntents(v))
 			}
@@ -226,12 +292,15 @@ describe("rows and events agree", () => {
 	})
 	it("a backfill row with the proposal's proposer and Space sends the event's intents with the flag on", () => {
 		const v = parseProposalVersion(message({mode: 0n, actions: [addMember]}))
-		const dashed = (h: string) => `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`.toUpperCase()
+		const dashed = (h: string) =>
+			`${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`.toUpperCase()
 		const row = {...rowOf(v), proposer_id: dashed(PROPOSER), space_id: dashed(SPACE)}
 		expect(proposalVersionIntents(proposalVersionFromRow(row), true)).toEqual(proposalVersionIntents(v, true))
 		// A row read without the proposals join, or whose proposal is missing, has none and writes none.
 		expect(proposalVersionFromRow({...rowOf(v), proposer_id: null, space_id: null})).not.toHaveProperty("proposer")
-		expect(proposalVersionIntents(proposalVersionFromRow(rowOf(v)), true)).toEqual(proposalVersionIntents(proposalVersionFromRow(rowOf(v))))
+		expect(proposalVersionIntents(proposalVersionFromRow(rowOf(v)), true)).toEqual(
+			proposalVersionIntents(proposalVersionFromRow(rowOf(v))),
+		)
 	})
 	it("refuses a row no event could have written", () => {
 		const r = rowOf(parseProposalVersion(message()))
@@ -246,7 +315,8 @@ describe("handleProposalVersionMessage", () => {
 		const v = message({actions: [addMember]})
 		expect(await handleProposalVersionMessage(f.deps, 0, msg(v, 0, "PROPOSAL_CREATED"))).toBe("applied")
 		expect(await handleProposalVersionMessage(f.deps, 0, msg(v, 1, "PROPOSAL_UPDATED"))).toBe("applied")
-		for (const t of ["PROPOSAL_VOTED", "PROPOSAL_EXECUTED", null]) expect(await handleProposalVersionMessage(f.deps, 0, msg(v, 2, t))).toBe("ignored")
+		for (const t of ["PROPOSAL_VOTED", "PROPOSAL_EXECUTED", null])
+			expect(await handleProposalVersionMessage(f.deps, 0, msg(v, 2, t))).toBe("ignored")
 		expect(await handleProposalVersionMessage(f.deps, 0, msg(null, 3))).toBe("ignored")
 	})
 	it("dead-letters what kg-indexer rejects, writing nothing", async () => {
@@ -270,13 +340,24 @@ describe("handleProposalVersionMessage", () => {
 	})
 	it("a founding cap error throws, and the backfill aborts on it", async () => {
 		const f = pfixture({foundFailsOnce: "error: ResourceExhausted (space cap)"})
-		await expect(handleProposalVersionMessage(f.deps, 0, msg(message(), 0))).rejects.toBeInstanceOf(SystemSpaceCapError)
+		await expect(handleProposalVersionMessage(f.deps, 0, msg(message(), 0))).rejects.toBeInstanceOf(
+			SystemSpaceCapError,
+		)
 		expect(deadLetters(f.store)).toEqual([])
 		const g = pfixture({foundFails: "error: ResourceExhausted (space cap)"})
 		const row: ProposalVersionRow = {
-			proposal_id: PROPOSAL, block: "1", voting_mode: "Slow", start_time: "1", end_time: "2", quorum: "3",
-			partial_percentage_support_threshold: "4", universal_percentage_support_threshold: "5", flat_support_threshold: "6",
-			execute_by: null, name: null, version_created_at: "7",
+			proposal_id: PROPOSAL,
+			block: "1",
+			voting_mode: "Slow",
+			start_time: "1",
+			end_time: "2",
+			quorum: "3",
+			partial_percentage_support_threshold: "4",
+			universal_percentage_support_threshold: "5",
+			flat_support_threshold: "6",
+			execute_by: null,
+			name: null,
+			version_created_at: "7",
 		}
 		await expect(backfillProposalVersions(g.deps, [row])).rejects.toBeInstanceOf(SystemSpaceCapError)
 		expect(typeof applyProposalVersion).toBe("function")
@@ -290,7 +371,11 @@ describe("storeProposerSpace through the consumer and the backfill", () => {
 		await handleProposalVersionMessage(pfixture({model: off}).deps, 0, msg(message({actions: [addMember]}), 0))
 		expect(record(off)).toBe(0)
 		const on = new ModelStore()
-		await handleProposalVersionMessage({...pfixture({model: on}).deps, storeProposerSpace: true}, 0, msg(message({actions: [addMember]}), 0))
+		await handleProposalVersionMessage(
+			{...pfixture({model: on}).deps, storeProposerSpace: true},
+			0,
+			msg(message({actions: [addMember]}), 0),
+		)
 		expect(record(on)).toBeGreaterThan(0)
 		expect(on.snapshot()).toContain(cid("entity", PROPOSER))
 		expect(on.snapshot()).toContain(cid("entity", SPACE))
@@ -302,9 +387,20 @@ describe("storeProposerSpace through the consumer and the backfill", () => {
 		await handleProposalVersionMessage(f.deps, 0, msg(message({actions: [addMember]}), 0))
 		const without = model.snapshot()
 		const row: ProposalVersionRow = {
-			proposal_id: PROPOSAL, block: "123", voting_mode: "Slow", start_time: "1000", end_time: "2000", quorum: "10",
-			partial_percentage_support_threshold: "500000", universal_percentage_support_threshold: "750000", flat_support_threshold: "5",
-			execute_by: null, name: "Add Member", version_created_at: "1700000000", proposer_id: PROPOSER, space_id: SPACE,
+			proposal_id: PROPOSAL,
+			block: "123",
+			voting_mode: "Slow",
+			start_time: "1000",
+			end_time: "2000",
+			quorum: "10",
+			partial_percentage_support_threshold: "500000",
+			universal_percentage_support_threshold: "750000",
+			flat_support_threshold: "5",
+			execute_by: null,
+			name: "Add Member",
+			version_created_at: "1700000000",
+			proposer_id: PROPOSER,
+			space_id: SPACE,
 		}
 		const deps = {...f.deps, storeProposerSpace: true}
 		expect(await backfillProposalVersions(deps, [row])).toEqual({rows: 1, applied: 1, deadLetter: 0})
@@ -319,11 +415,26 @@ describe("storeProposerSpace through the consumer and the backfill", () => {
 	it("with the flag on, a row whose proposal has no proposals row is dead-lettered, not written without a proposer", async () => {
 		const f = pfixture()
 		const row: ProposalVersionRow = {
-			proposal_id: PROPOSAL, block: "1", voting_mode: "Slow", start_time: "1", end_time: "2", quorum: "3",
-			partial_percentage_support_threshold: "4", universal_percentage_support_threshold: "5", flat_support_threshold: "6",
-			execute_by: null, name: null, version_created_at: "7", proposer_id: null, space_id: null,
+			proposal_id: PROPOSAL,
+			block: "1",
+			voting_mode: "Slow",
+			start_time: "1",
+			end_time: "2",
+			quorum: "3",
+			partial_percentage_support_threshold: "4",
+			universal_percentage_support_threshold: "5",
+			flat_support_threshold: "6",
+			execute_by: null,
+			name: null,
+			version_created_at: "7",
+			proposer_id: null,
+			space_id: null,
 		}
-		expect(await backfillProposalVersions({...f.deps, storeProposerSpace: true}, [row])).toEqual({rows: 1, applied: 0, deadLetter: 1})
+		expect(await backfillProposalVersions({...f.deps, storeProposerSpace: true}, [row])).toEqual({
+			rows: 1,
+			applied: 0,
+			deadLetter: 1,
+		})
 		expect(f.applied).toEqual([])
 		expect(await backfillProposalVersions(f.deps, [row])).toEqual({rows: 1, applied: 1, deadLetter: 0})
 	})
