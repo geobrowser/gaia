@@ -8,6 +8,7 @@ import {
 	DEFAULT_SHADOW_MAX_IN_FLIGHT,
 	parseFieldModes,
 	parseGatewayMode,
+	parseSampleRateByField,
 	parseServeTimeoutMs,
 	parseShadowMaxInFlight,
 	readGatewayConfig,
@@ -520,5 +521,72 @@ describe("a read the pool never tried is not a failed shadow", () => {
 		expect(out).toContain('gaia_api_gateway_shadow_unsupported_total{field="entity",reason="cooling_down"} 1')
 		expect(out).toContain('gaia_api_gateway_shadow_failed_total{field="entity",reason="cooling_down"} 0')
 		expect(out).toContain('gaia_api_gateway_shadow_failed_total{field="entity",reason="timeout"} 1')
+	})
+})
+
+describe("per-field shadow sample override", () => {
+	const post = (query: string) =>
+		new Request("http://x/graphql", {
+			method: "POST",
+			headers: {"content-type": "application/json"},
+			body: JSON.stringify({query}),
+		})
+	const delegate = async () =>
+		new Response(JSON.stringify({data: {}}), {headers: {"content-type": "application/json"}})
+	const wait = () => new Promise((resolve) => setTimeout(resolve, 5))
+
+	it("parses field=fraction pairs and ignores bad entries with a warning", () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+		const parsed = parseSampleRateByField(
+			"relations=0.25, relationsConnection=0.5,bad name=0.1,entity=2,entities=abc,x,y=",
+		)
+		expect([...parsed]).toEqual([
+			["relations", 0.25],
+			["relationsConnection", 0.5],
+		])
+		expect(warn).toHaveBeenCalled()
+		warn.mockRestore()
+		expect(parseSampleRateByField(undefined).size).toBe(0)
+		expect(parseSampleRateByField("").size).toBe(0)
+		expect(parseSampleRateByField("a=0").get("a")).toBe(0)
+		expect(
+			readGatewayConfig({GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD: "relations=0.3"}).shadowSampleRateByField?.get(
+				"relations",
+			),
+		).toBe(0.3)
+	})
+
+	it("samples an overridden field at its own rate and every other field at the global rate", async () => {
+		const metas = vi.fn(async () => {})
+		const relations = vi.fn(async () => {})
+		const make = (byField: string | undefined) =>
+			createGateway({
+				config: readGatewayConfig({
+					GRAPHQL_GATEWAY: "on",
+					GRAPHQL_GATEWAY_FIELDS: "metas=shadow,relations=shadow",
+					GRAPHQL_GATEWAY_SHADOW_SAMPLE: "0.05",
+					GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD: byField,
+				}),
+				delegate,
+				shadows: new Map([
+					["metas", metas],
+					["relations", relations],
+				]),
+				random: () => 0.2,
+			})
+		// Without the override both fields use 0.05, and a draw of 0.2 skips both.
+		const plain = make(undefined)
+		await plain(post("{ metas { nodes { id } } }"), {})
+		await plain(post("{ relations { id } }"), {})
+		await wait()
+		expect(metas).not.toHaveBeenCalled()
+		expect(relations).not.toHaveBeenCalled()
+		// With relations=0.25 the same draw samples relations only.
+		const overridden = make("relations=0.25")
+		await overridden(post("{ metas { nodes { id } } }"), {})
+		await overridden(post("{ relations { id } }"), {})
+		await wait()
+		expect(metas).not.toHaveBeenCalled()
+		expect(relations).toHaveBeenCalledTimes(1)
 	})
 })
