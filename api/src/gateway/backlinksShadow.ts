@@ -43,12 +43,18 @@ export const BACKLINKS_LIMIT = 1024
 const SAMPLE = 5
 
 /** Properties only geo-db holds as backlink rows: the feeder's keyed-record reference columns (see recordColumns.ts). */
-const RECORD_COLUMN_SET: ReadonlySet<string> = new Set(
-	[
-		...RECORD_REFERENCE_COLUMNS,
-		...[SPACE_TOPIC_COLUMNS, SPACE_ADDRESS_COLUMNS, SPACE_BY_ADDRESS_COLUMNS].flatMap((c) => Object.values(c)),
-	].map((id) => conformingId("entity", id)),
-)
+// Built on first use: spaceServe and entityShadow import this module in a cycle, so spaceServe's column maps are not
+// yet initialised when this module evaluates.
+let recordColumnSet: ReadonlySet<string> | undefined
+function recordColumns(): ReadonlySet<string> {
+	recordColumnSet ??= new Set(
+		[
+			...RECORD_REFERENCE_COLUMNS,
+			...[SPACE_TOPIC_COLUMNS, SPACE_ADDRESS_COLUMNS, SPACE_BY_ADDRESS_COLUMNS].flatMap((c) => Object.values(c)),
+		].map((id) => conformingId("entity", id)),
+	)
+	return recordColumnSet
+}
 
 /** One relation row from Postgres `relations`, used to check whether an unmatched backlink referrer is derived-only. */
 export type BacklinkTypeRow = {spaceId: string; fromEntityId: string; typeId: string}
@@ -520,7 +526,7 @@ export async function compareBacklinks(
 	// PostGraphile lists (and PostGraphile's derived relation rows are not ones geo-db can hold).
 	// The feeder's record columns (Space topic/address, by-address) are geo-db-only too: PostGraphile keeps them in
 	// spaces.topic_id / spaces.address, never as a relation.
-	const record = RECORD_COLUMN_SET
+	const record = recordColumns()
 	const foreign = (prop: string) =>
 		MEMBERSHIP_PROPERTIES.has(prop) || DERIVED_PROPERTIES.has(prop) || record.has(prop)
 
@@ -737,7 +743,7 @@ export async function compareBacklinkCount(
 	}
 
 	const typeSet = new Set(types.map((id) => conformingId("entity", id)))
-	const record = RECORD_COLUMN_SET
+	const record = recordColumns()
 	const foreign = (prop: string) =>
 		MEMBERSHIP_PROPERTIES.has(prop) || DERIVED_PROPERTIES.has(prop) || record.has(prop)
 
