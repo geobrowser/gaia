@@ -1,0 +1,327 @@
+import {existsSync, mkdtempSync, rmSync} from "node:fs"
+import {tmpdir} from "node:os"
+import {join} from "node:path"
+import {blake3} from "@noble/hashes/blake3"
+import {describe, expect, it} from "vitest"
+import {conformingId, cid} from "../ids.js"
+import {grcValue} from "../pgAdapter.js"
+import {translateOps} from "../translate.js"
+import {type GeoDbClaimRow, valueClaimsDocument} from "../geodbPipe.js"
+import {createMetrics} from "../metrics.js"
+import type {PgValueRow} from "../pgAdapter.js"
+import {Store} from "../state.js"
+import {
+	VALUE_CLAIM_PROPERTY,
+	type ValueClaimReader,
+	type ValueClaimsDeps,
+	type ValueClaimsOptions,
+	type ValueClaimsSource,
+	runValueClaims,
+} from "../valueClaims.js"
+
+const SPACE = "a19c345ab9866679b001d7d2138d88a1"
+const GEO = "daf0bc83ca744e1a9ee0377967846846"
+const OTHER = "b29c345ab9866679b001d7d2138d88a2"
+const UNIT = "55555555-5555-4555-8555-555555555555"
+const ent = (n: number) => `${n.toString(16).padStart(8, "0")}-0000-4000-8000-000000000000`
+const hex = (n: number) => ent(n).replaceAll("-", "")
+const P = (n: number) => `1111111${n}-1111-4111-8111-111111111111`
+const pk = (n: number) => cid("entity", P(n).replaceAll("-", ""))
+const sid = (n: number, p: number) => `${(0xa0000000 + n * 16 + p).toString(16)}${"0".repeat(24)}`.slice(0, 32)
+
+const row = (entity: string, property: string, f: Partial<PgValueRow>): PgValueRow => ({
+	entity_id: entity,
+	property_id: property,
+	text: null,
+	language: null,
+	integer: null,
+	float: null,
+	decimal: null,
+	boolean: null,
+	datetime: null,
+	date: null,
+	point: null,
+	...f,
+})
+
+// entity 1: integer with a unit (P1), float (P2), decimal 1.50 (P3), datetime (P4), plain text (P5)
+// entity 2: the same integer with a unit, but the claim is already there
+// entity 3: a time value geo-db lacks (P6) beside a held integer (P1)
+const values: PgValueRow[] = [
+	row(ent(1), P(1), {integer: "5", unit: UNIT}),
+	row(ent(1), P(2), {float: "2.5"}),
+	row(ent(1), P(3), {decimal: "1.50"}),
+	row(ent(1), P(4), {datetime: "2020-01-02T03:04:05Z"}),
+	row(ent(1), P(5), {text: "hello"}),
+	row(ent(2), P(1), {integer: "7", unit: UNIT}),
+	row(ent(3), P(1), {integer: "9"}),
+	row(ent(3), P(6), {time: "12:00"}),
+]
+
+const claim = (n: number, p: number, prop: string | null, raw: string | null): GeoDbClaimRow => ({
+	prop: pk(p),
+	statement: sid(n, p),
+	entity: hex(n),
+	claimProp: prop,
+	claimRaw: raw,
+})
+
+function world() {
+	const rows = new Map<string, GeoDbClaimRow[]>([
+		[`${GEO}|${hex(1)}`, [1, 2, 3, 4, 5].map((p) => claim(1, p, null, null))],
+		[`${GEO}|${hex(2)}`, [claim(2, 1, VALUE_CLAIM_PROPERTY.unit, cid("entity", UNIT))]],
+		[`${GEO}|${hex(3)}`, [claim(3, 1, null, null)]],
+	])
+	const applied: string[] = []
+	const reader: ValueClaimReader = {entityValueClaimRows: async (g, e) => rows.get(`${g}|${e}`) ?? [], reset: () => {}}
+	const db = {
+		apply: async (zon: string) => {
+			applied.push(zon)
+			return {rc: 0, out: "", err: ""}
+		},
+		waitReady: async () => [GEO],
+	}
+	return {rows, reader, db, applied}
+}
+
+function source(spaceEntities: Record<string, string[]> = {[SPACE]: [ent(1), ent(2), ent(3)]}): ValueClaimsSource & {reads: number; lists: number} {
+	const src = {
+		reads: 0,
+		lists: 0,
+		listEntities: async (s: string) => {
+			src.lists++
+			return spaceEntities[s] ?? []
+		},
+		readBatch: async (_s: string, ids: string[]) => {
+			src.reads++
+			const want = new Set(ids)
+			return {values: values.filter((v) => want.has(v.entity_id)), relations: []}
+		},
+	}
+	return src
+}
+
+const store = (journaled = [1, 2, 3]) => {
+	const s = new Store(mkdtempSync(join(tmpdir(), "vclaims-")))
+	s.spaces[SPACE] = {geo: GEO, nonce: "n", keyed: true}
+	s.saveSpaces()
+	s.commitMarks(
+		journaled.map((n) => `${SPACE}|${hex(n)}`),
+		[],
+	)
+	return s
+}
+
+const OPTS: ValueClaimsOptions = {scope: {kind: "list", spaces: [SPACE]}, batch: 2, chunk: 200, pauseMs: 0, exclude: new Set(), maxEntities: 0, dryRun: false}
+const mk = (s: Store, src: ValueClaimsSource, w: ReturnType<typeof world>): ValueClaimsDeps => ({
+	source: src,
+	reader: w.reader,
+	db: w.db,
+	store: s,
+	metrics: createMetrics(),
+	guard: async () => {},
+	sleep: async () => {},
+})
+const all = (w: ReturnType<typeof world>) => w.applied.join("\n")
+
+describe("value claim property ids", () => {
+	it("are the sys atoms' digests, pinned against geo-db's derivation (BLAKE3 'geodb.v1.sys', v4 stamped)", () => {
+		const atom = (name: string) => {
+			const d = blake3(new TextEncoder().encode(name), {context: "geodb.v1.sys"}).slice(0, 16)
+			d[6] = ((d[6] ?? 0) & 0x0f) | 0x40
+			d[8] = ((d[8] ?? 0) & 0x3f) | 0x80
+			return Buffer.from(d).toString("hex")
+		}
+		// The ids geo-db itself computes: `sys_ids.of(.unit | .value_kind | .value_original)` printed from
+		// src/format/crypto/sys_ids.zig at geo-db origin/final 24a777ece5 (zig 0.16.0, Mac Pro, 2026-12-01).
+		// tools/client.zig bodyClaimProperty maps .unit -> db.sys_unit, .kind -> db.sys_value_kind,
+		// .original -> db.sys_value_original, the same three table entries.
+		expect(VALUE_CLAIM_PROPERTY).toEqual({
+			unit: "289bdcc75dc045f7bcaf76b42d4446b7",
+			kind: "472ffd006cd0460eb636a16c4e54b1d9",
+			original: "8a33e594bd804d6ca55a905d692f1e4f",
+		})
+		expect(atom("sys.legacy.Id")).toBe("735016d93bbc4127b128a98e725c0762") // the derivation is the one legacyMap.ts vectors pin
+		expect(VALUE_CLAIM_PROPERTY).toEqual({unit: atom("sys.Unit"), kind: atom("sys.ValueKind"), original: atom("sys.ValueOriginal")})
+	})
+
+	it("the claims read asks for claims on the card, not the relations-only form", () => {
+		const doc = valueClaimsDocument(hex(1))
+		expect(doc).toContain("claims = true")
+		expect(doc).not.toContain("relations = true")
+	})
+})
+
+describe("the same claims as the live feeder's set", () => {
+	// For each value, translate.ts's `set` (with .unit/.kind/.original) and this mode must carry the same claims:
+	// the same property (via the claim name) and the same value text.
+	const claimsOfSet = (zon: string) => {
+		const out: Record<string, string> = {}
+		for (const [key, name] of [["unit", "unit"], ["kind", "kind"], ["original", "original"]] as const) {
+			const m = zon.match(new RegExp(`\\.${key} = "((?:[^"\\\\]|\\\\.)*)"`))
+			if (m) out[name] = m[1] as string
+		}
+		return out
+	}
+	const claimsOfAdds = (zon: string) => {
+		const out: Record<string, string> = {}
+		for (const m of zon.matchAll(/\.property = "([0-9a-f]{32})", \.value = \.\{ \.(?:reference|text) = "((?:[^"\\]|\\.)*)" \}/g)) {
+			const name = (Object.keys(VALUE_CLAIM_PROPERTY) as (keyof typeof VALUE_CLAIM_PROPERTY)[]).find((k) => VALUE_CLAIM_PROPERTY[k] === m[1])
+			if (name) out[name] = m[2] as string
+		}
+		return out
+	}
+	const live = (r: PgValueRow) => {
+		const gv = grcValue(r)
+		if (!gv) throw new Error("no value")
+		const ctx = {knownEntity: () => true, markEntity: () => {}, knownStmt: () => false, markStmt: () => {}}
+		const t = translateOps([{type: "updateEntity", id: ent(9), set: [{property: P(1), value: gv}]}], ctx, {valueClaims: true})
+		return claimsOfSet(t.intents.filter((i) => i.includes(".set = ")).join("\n"))
+	}
+	const cases: [string, PgValueRow][] = [
+		["integer with a unit", row(ent(1), P(1), {integer: "5", unit: UNIT})],
+		["float kind", row(ent(1), P(2), {float: "2.5"})],
+		["decimal original", row(ent(1), P(3), {decimal: "1.50"})],
+		["datetime original", row(ent(1), P(4), {datetime: "2020-01-02T03:04:05Z"})],
+		["time (written whole)", row(ent(3), P(6), {time: "12:00"})],
+	]
+	for (const [label, r] of cases) {
+		it(label, async () => {
+			const expected = live(r)
+			expect(Object.keys(expected).length).toBeGreaterThan(0)
+			const n = parseInt(r.entity_id.slice(0, 8), 16)
+			const only = r.property_id
+			const held = r.time == null
+			const w = world()
+			w.rows.set(`${GEO}|${hex(n)}`, held ? [claim(n, parseInt(only.slice(7, 8), 10), null, null)] : [])
+			const src = source({[SPACE]: [r.entity_id]})
+			src.readBatch = async () => ({values: [r], relations: []})
+			await runValueClaims(mk(store([n]), src, w), OPTS)
+			const zon = all(w)
+			expect(claimsOfAdds(zon)).toEqual(held ? expected : {})
+			if (!held) expect(claimsOfSet(zon)).toEqual(expected)
+		})
+	}
+})
+
+describe("runValueClaims", () => {
+	it("adds the missing claims on held statements and never sets, unsets or creates a held cell", async () => {
+		const s = store()
+		const w = world()
+		const stats = await runValueClaims(mk(s, source(), w), OPTS)
+		const zon = all(w)
+		// entity 1: unit on the integer, kind on the float, original on the 1.50 decimal and on the datetime; nothing on the text
+		expect(zon).toContain(`.statement = "${sid(1, 1)}", .property = "${VALUE_CLAIM_PROPERTY.unit}", .value = .{ .reference = "${cid("entity", UNIT)}" }`)
+		expect(zon).toContain(`.statement = "${sid(1, 2)}", .property = "${VALUE_CLAIM_PROPERTY.kind}", .value = .{ .text = "float" }`)
+		expect(zon).toContain(`.statement = "${sid(1, 3)}", .property = "${VALUE_CLAIM_PROPERTY.original}", .value = .{ .text = "1.50" }`)
+		expect(zon).toContain(`.statement = "${sid(1, 4)}", .property = "${VALUE_CLAIM_PROPERTY.original}", .value = .{ .text = "2020-01-02T03:04:05Z" }`)
+		expect(zon).not.toContain(sid(1, 5))
+		// entity 3: unit absent in Postgres, nothing to add for the integer
+		expect(zon).not.toContain(sid(3, 1))
+		// a held cell is never rewritten: the only set is the missing time value
+		const sets = w.applied.flatMap((z) => z.match(/\.set = /g) ?? [])
+		expect(sets.length).toBe(1)
+		expect(zon).not.toContain("create_entity")
+		expect(zon).not.toContain(".unset = .{ .entity = \"" + hex(1))
+		expect(stats).toMatchObject({entities: 3, claimsToWrite: 4, claimsAlreadyHeld: 1, valuesMissing: 1, deadLettered: 0})
+	})
+
+	it("each claim has an id derived from its statement and property, so a replay names the same claim", async () => {
+		const w = world()
+		await runValueClaims(mk(store(), source(), w), OPTS)
+		const id = conformingId("value-claim", `${sid(1, 2)}${VALUE_CLAIM_PROPERTY.kind}`)
+		expect(all(w)).toContain(`.id = "${id}", .statement = "${sid(1, 2)}"`)
+	})
+
+	it("writes a time value geo-db lacks with its kind, beside a held value it leaves alone", async () => {
+		const w = world()
+		await runValueClaims(mk(store(), source(), w), OPTS)
+		const zon = all(w)
+		expect(zon).toContain(`.property = "${pk(6)}", .value = .{ .text = "12:00" }, .kind = "time"`)
+		expect(zon).not.toContain(`.property = "${pk(1)}", .value = .{ .number = 9 }`)
+	})
+
+	it("a dry run counts and writes nothing: no apply, no cursor, no list file, no journal mark", async () => {
+		const s = store([2])
+		const w = world()
+		const stats = await runValueClaims(mk(s, source(), w), {...OPTS, dryRun: true})
+		expect(stats).toMatchObject({dryRun: true, claimsToWrite: 4, claimsWritten: 0, valuesMissing: 1})
+		expect(w.applied).toEqual([])
+		expect(existsSync(`${s.dir}/value-claims`)).toBe(false)
+		expect(existsSync(`${s.dir}/backfill`)).toBe(false)
+		expect(s.hasEntity(SPACE, cid("entity", hex(1)))).toBe(false)
+	})
+
+	it("is idempotent: a rerun on the cursor writes nothing, and with the cursor gone it finds every claim held", async () => {
+		const s = store()
+		const w = world()
+		await runValueClaims(mk(s, source(), w), OPTS)
+		const n = w.applied.length
+		const again = await runValueClaims(mk(new Store(s.dir), source(), w), OPTS)
+		expect(again.entities).toBe(0)
+		// the claims and the time value are now geo-db rows
+		const add = (e: number, p: number, prop: string) => claim(e, p, prop, "x")
+		w.rows.set(`${GEO}|${hex(1)}`, [
+			add(1, 1, VALUE_CLAIM_PROPERTY.unit),
+			add(1, 2, VALUE_CLAIM_PROPERTY.kind),
+			add(1, 3, VALUE_CLAIM_PROPERTY.original),
+			add(1, 4, VALUE_CLAIM_PROPERTY.original),
+			claim(1, 5, null, null),
+		])
+		w.rows.set(`${GEO}|${hex(3)}`, [claim(3, 1, null, null), claim(3, 6, VALUE_CLAIM_PROPERTY.kind, "time")])
+		rmSync(`${s.dir}/value-claims`, {recursive: true})
+		const third = await runValueClaims(mk(new Store(s.dir), source(), w), OPTS)
+		expect(third).toMatchObject({claimsToWrite: 0, valuesMissing: 0, claimsWritten: 0})
+		expect(w.applied.length).toBe(n)
+	})
+
+	it("leaves an entity geo-db lacks, an unmapped Space and an ambiguous cell alone", async () => {
+		const s = store([1, 3])
+		const w = world()
+		w.rows.delete(`${GEO}|${hex(2)}`)
+		// entity 1 has two statements on its unit property: which one the value is cannot be told
+		w.rows.set(`${GEO}|${hex(1)}`, [claim(1, 1, null, null), {...claim(1, 1, null, null), statement: sid(1, 9)}])
+		const src = source({[SPACE]: [ent(1), ent(2), ent(3)], [OTHER]: [ent(7)]})
+		const stats = await runValueClaims(mk(s, src, w), {...OPTS, scope: {kind: "list", spaces: [SPACE, OTHER]}})
+		expect(stats).toMatchObject({spacesUnmapped: 1, entitiesAbsent: 1, cellsAmbiguous: 1})
+		expect(all(w)).not.toContain(hex(2))
+		expect(all(w)).not.toContain(sid(1, 9))
+		expect(all(w)).not.toContain(sid(1, 1))
+	})
+
+	it("keeps its own cursor, resumes per Space after a cap, and reuses the Space backfill's frozen list", async () => {
+		const s = store()
+		const w = world()
+		const src = source()
+		const capped = await runValueClaims(mk(s, src, w), {...OPTS, batch: 1, maxEntities: 1})
+		expect(capped).toMatchObject({stoppedAtLimit: true, entities: 1})
+		expect(existsSync(`${s.dir}/value-claims/cursor.json`)).toBe(true)
+		expect(existsSync(`${s.dir}/backfill/cursor.json`)).toBe(false)
+		const rest = await runValueClaims(mk(new Store(s.dir), src, w), {...OPTS, batch: 1})
+		expect(rest.entities).toBe(2)
+		expect(src.lists).toBe(1)
+	})
+
+	it("does not mistake a relation's statement for the value's when they share the property", async () => {
+		const w = world()
+		const src = source()
+		const rid = "71111111-0000-4000-8000-000000000000"
+		const base = src.readBatch
+		src.readBatch = async (sp, ids) => {
+			const r = await base(sp, ids)
+			return {values: r.values, relations: ids.includes(ent(1)) ? [{id: rid, from_entity_id: ent(1), to_entity_id: ent(9), type_id: P(1)}] : []}
+		}
+		// entity 1's only geo-db row on P1 is the relation's statement: the integer is missing, so it is written whole, not claimed
+		w.rows.set(`${GEO}|${hex(1)}`, [{...claim(1, 1, null, null), statement: cid("statement", rid.replaceAll("-", ""))}])
+		await runValueClaims(mk(store(), src, w), OPTS)
+		expect(all(w)).not.toContain(`.statement = "${cid("statement", rid.replaceAll("-", ""))}"`)
+		expect(all(w)).toContain(`.property = "${pk(1)}", .value = .{ .number = 5 }, .unit = "${cid("entity", UNIT)}"`)
+	})
+
+	it("never writes a property the exclude set names", async () => {
+		const w = world()
+		await runValueClaims(mk(store(), source(), w), {...OPTS, exclude: new Set([P(1).replaceAll("-", ""), P(6).replaceAll("-", "")])})
+		expect(all(w)).not.toContain(sid(1, 1))
+		expect(all(w)).not.toContain("12:00")
+	})
+})

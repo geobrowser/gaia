@@ -27,6 +27,10 @@ export const cardDocument = (entity: string) =>
 export const claimsDocument = (entity: string) =>
 	`.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${entity}", .relations = true, .claims = true } } } }`
 
+/** The card read asking for every statement's claims (`.claims = true` alone, so value rows come back with relation rows). */
+export const valueClaimsDocument = (entity: string) =>
+	`.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${entity}", .claims = true } } } }`
+
 /** A card row with its claim columns: `claimProp` and `claimRaw` are null where the row's statement has no claim. */
 export type GeoDbClaimRow = {prop: string; statement: string; entity: string; claimProp: string | null; claimRaw: string | null}
 
@@ -54,6 +58,12 @@ export type RelationReader = {
 	reset(): void
 }
 
+/** What the value-claims pass reads: an entity's statements (values and relations) with their claims. */
+export type ValueClaimReader = {
+	entityValueClaimRows(geoSpace: string, entity: string): Promise<GeoDbClaimRow[]>
+	reset(): void
+}
+
 export type EntityReader = {
 	/** The rows geo-db holds for `entity` itself (a card query also answers the entities its backlinks name). */
 	entityRows(geoSpace: string, entity: string): Promise<GeoDbRow[]>
@@ -62,7 +72,7 @@ export type EntityReader = {
 
 type Pending = {resolve: (s: string) => void; reject: (e: Error) => void}
 
-export class PipeReader implements EntityReader, RelationReader {
+export class PipeReader implements EntityReader, RelationReader, ValueClaimReader {
 	private child: ChildProcessWithoutNullStreams | null = null
 	private buffer: Buffer = Buffer.alloc(0)
 	private ready: Promise<void> | null = null
@@ -152,6 +162,10 @@ export class PipeReader implements EntityReader, RelationReader {
 
 	async entityClaimRows(geoSpace: string, entity: string): Promise<GeoDbClaimRow[]> {
 		return parseClaimRows(await this.ask(geoSpace, claimsDocument(entity))).filter((r) => r.entity === entity)
+	}
+
+	async entityValueClaimRows(geoSpace: string, entity: string): Promise<GeoDbClaimRow[]> {
+		return parseClaimRows(await this.ask(geoSpace, valueClaimsDocument(entity))).filter((r) => r.entity === entity)
 	}
 
 	private async ask(geoSpace: string, document: string): Promise<string> {
