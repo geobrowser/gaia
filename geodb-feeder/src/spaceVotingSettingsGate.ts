@@ -14,18 +14,7 @@ import {spaceVotingSettingsRecordId} from "./spaceVotingSettingsKeyed.js"
 import {type Cols, compare, type GateResult, readCol, type Side} from "./votesGate.js"
 
 /** space, partial, universal, flat, quorum, duration, disable_fast_path (t/f), grace, updated_at, updated_at_block. */
-export const PG_COLUMNS = [
-	"space",
-	"partial",
-	"universal",
-	"flat",
-	"quorum",
-	"duration",
-	"disable_fast_path",
-	"grace",
-	"updated_at",
-	"updated_at_block",
-] as const
+export const PG_COLUMNS = ["space", "partial", "universal", "flat", "quorum", "duration", "disable_fast_path", "grace", "updated_at", "updated_at_block"] as const
 
 const MUTABLE = PG_COLUMNS.filter((c) => c !== "space")
 
@@ -39,16 +28,7 @@ export function gateSpaceVotingSettings(pgTsv: string, dir: string): GateResult 
 		const row = Object.fromEntries(PG_COLUMNS.map((c, i) => [c, f[i] as string])) as Record<string, string>
 		pg.set(spaceVotingSettingsRecordId(row.space as string), {
 			space: cid("entity", row.space as string),
-			...Object.fromEntries(
-				MUTABLE.map((c) => [
-					c,
-					c === "disable_fast_path"
-						? row[c] === "t" || row[c] === "true"
-							? "true"
-							: "false"
-						: (row[c] as string),
-				]),
-			),
+			...Object.fromEntries(MUTABLE.map((c) => [c, c === "disable_fast_path" ? (row[c] === "t" || row[c] === "true" ? "true" : "false") : (row[c] as string)])),
 		})
 	}
 	const names = ["space", ...MUTABLE]
@@ -73,23 +53,6 @@ if (import.meta.main) {
 	}
 	const r = gateSpaceVotingSettings(pgTsv, dir)
 	const head = (a: unknown[]) => a.slice(0, 20)
-	console.log(
-		JSON.stringify(
-			{
-				...r,
-				geoOnly: head(r.geoOnly),
-				pgOnly: head(r.pgOnly),
-				valueDiffs: head(r.valueDiffs),
-				counts: {
-					geoOnly: r.geoOnly.length,
-					pgOnly: r.pgOnly.length,
-					valueDiffs: r.valueDiffs.length,
-					refCountViolations: r.refCountViolations.length,
-				},
-			},
-			null,
-			2,
-		),
-	)
+	console.log(JSON.stringify({...r, geoOnly: head(r.geoOnly), pgOnly: head(r.pgOnly), valueDiffs: head(r.valueDiffs), counts: {geoOnly: r.geoOnly.length, pgOnly: r.pgOnly.length, valueDiffs: r.valueDiffs.length, refCountViolations: r.refCountViolations.length}}, null, 2))
 	process.exit(r.pgOnly.length === 0 && r.valueDiffs.length === 0 && r.refCountViolations.length === 0 ? 0 : 1)
 }

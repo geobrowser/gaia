@@ -38,10 +38,7 @@ describe("type ranking gate", () => {
 	})
 
 	it("classifies a missing, an extra and a changed row", () => {
-		const [pg, g] = files(
-			[`${T}\t${E1}\t2.5`, `${T}\t${E2}\t1`],
-			[geo(T, E1, 9), geo("44444444444444448444444444444444", E2, 1)],
-		)
+		const [pg, g] = files([`${T}\t${E1}\t2.5`, `${T}\t${E2}\t1`], [geo(T, E1, 9), geo("44444444444444448444444444444444", E2, 1)])
 		const r = gateTypeRanking(pg, g)
 		expect(r.matched).toBe(0)
 		expect(r.scoreDiffs).toEqual([{type: T.replaceAll("-", ""), entity: E1, pg: 2.5, geo: 9}])

@@ -102,8 +102,7 @@ export async function handleEditMetaMessage(
 }
 
 /** Whether the keyed edit-meta writer runs: GEODB_EDIT_META only takes effect with GEODB_RECORD_KEYS. */
-export const editMetaKeyedEnabled = (c: {recordKeys: boolean; editMeta: {enabled: boolean}}): boolean =>
-	c.editMeta.enabled && c.recordKeys
+export const editMetaKeyedEnabled = (c: {recordKeys: boolean; editMeta: {enabled: boolean}}): boolean => c.editMeta.enabled && c.recordKeys
 
 /** The consumer's offsets directory under DATA_DIR. */
 export const editMetaOffsetsDir = (dataDir: string) => `${dataDir}/feeder/edit-meta-keyed`

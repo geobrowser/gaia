@@ -11,11 +11,7 @@ const varint = (n: number) => {
 	out.push(v)
 	return out
 }
-const bytes = (field: number, data: Uint8Array | number[]) => [
-	...varint((field << 3) | 2),
-	...varint(data.length),
-	...data,
-]
+const bytes = (field: number, data: Uint8Array | number[]) => [...varint((field << 3) | 2), ...varint(data.length), ...data]
 
 describe("parseHermesEdit", () => {
 	it("reads id, payload, authors, space, canonical flag and creation time", () => {

@@ -4,6 +4,9 @@ import {feederGroupIds, loadConfig} from "../config.js"
 import {cid} from "../ids.js"
 import {keyedBackfillGate} from "../membershipKeyed.js"
 import {ProposalOffsets} from "../proposals.js"
+import {idPart, recordEntityId, recordStatementId} from "../recordKey.js"
+import {RECORD_COLUMNS, RECORD_KINDS} from "../recordKinds.js"
+import type {GrcOp, GrcPropertyValue} from "../translate.js"
 import {
 	backfillRanks,
 	detectRanks,
@@ -11,16 +14,13 @@ import {
 	type RankingBlockRow,
 	type RankingItemRow,
 	type RankingRow,
-	rankingBlockRecordId,
-	rankingItemRecordId,
-	rankingRecordId,
 	ranksIntentGroups,
 	ranksKeyedEnabled,
 	ranksOffsetsDir,
+	rankingBlockRecordId,
+	rankingItemRecordId,
+	rankingRecordId,
 } from "../ranksKeyed.js"
-import {idPart, recordEntityId, recordStatementId} from "../recordKey.js"
-import {RECORD_COLUMNS, RECORD_KINDS} from "../recordKinds.js"
-import type {GrcOp, GrcPropertyValue} from "../translate.js"
 import {deadLetters, fixture, ModelStore} from "./keyedHarness.js"
 
 const hexBytes = (h: string) => Uint8Array.from(Buffer.from(h, "hex"))
@@ -56,17 +56,8 @@ const CB = RECORD_COLUMNS.rankingBlock
 const CR = RECORD_COLUMNS.ranking
 const CI = RECORD_COLUMNS.rankingItem
 
-const text = (property: string, value: string): GrcPropertyValue => ({
-	property: hexBytes(property),
-	value: {type: "text", value},
-})
-const rel = (
-	id: string,
-	relationType: string,
-	from: string,
-	to: string,
-	extra: Record<string, unknown> = {},
-): GrcOp => ({
+const text = (property: string, value: string): GrcPropertyValue => ({property: hexBytes(property), value: {type: "text", value}})
+const rel = (id: string, relationType: string, from: string, to: string, extra: Record<string, unknown> = {}): GrcOp => ({
 	type: "createRelation",
 	id: hexBytes(id),
 	relationType: hexBytes(relationType),
@@ -78,28 +69,14 @@ const ent = (id: string, values: GrcPropertyValue[] = []): GrcOp => ({type: "cre
 const META = {space: SPACE, block: 1234, timestamp: 1_700_000_000}
 
 /** An edit: a ranking with a rank type, two voted items (one weighted), and a block link. */
-const rankingOps = (
-	ranking = RANK,
-	items: [string, string, string?][] = [
-		[ENT_A, "a0"],
-		[ENT_B, "b0", "2.5"],
-	],
-): GrcOp[] => [
+const rankingOps = (ranking = RANK, items: [string, string, string?][] = [[ENT_A, "a0"], [ENT_B, "b0", "2.5"]]): GrcOp[] => [
 	ent(ranking, [text(RANK_TYPE_PROP, "ordinal")]),
 	rel("90000000000040008000000000000001", TYPE_REL, ranking, RANK_TYPE),
 	...items.flatMap(([e, pos, weight], i): GrcOp[] => {
 		const id = `9100000000004000800000000000000${i}`
 		return [
 			rel(id, VOTES_REL, ranking, e, {toSpace: hexBytes(ITEM_SPACE), position: pos}),
-			...(weight === undefined
-				? []
-				: [
-						{
-							type: "createEntity",
-							id: relationEntityId(hexBytes(id) as never),
-							values: [{property: hexBytes(WEIGHT), value: {type: "float", value: Number(weight)}}],
-						} as GrcOp,
-					]),
+			...(weight === undefined ? [] : [{type: "createEntity", id: relationEntityId(hexBytes(id) as never), values: [{property: hexBytes(WEIGHT), value: {type: "float", value: Number(weight)}}]} as GrcOp]),
 		]
 	}),
 ]
@@ -113,9 +90,7 @@ describe("record kinds", () => {
 	it("key on the primary key of each table", () => {
 		expect(rankingBlockRecordId(BLOCK, SPACE)).toBe(recordEntityId(KB, [idPart(BLOCK), idPart(SPACE)]))
 		expect(rankingRecordId(RANK, SPACE)).toBe(recordEntityId(KR, [idPart(RANK), idPart(SPACE)]))
-		expect(rankingItemRecordId(RANK, ENT_A, ITEM_SPACE)).toBe(
-			recordEntityId(KI, [idPart(RANK), idPart(ENT_A), idPart(ITEM_SPACE)]),
-		)
+		expect(rankingItemRecordId(RANK, ENT_A, ITEM_SPACE)).toBe(recordEntityId(KI, [idPart(RANK), idPart(ENT_A), idPart(ITEM_SPACE)]))
 		expect(rankingRecordId(RANK, SPACE)).not.toBe(rankingRecordId(RANK, ITEM_SPACE))
 	})
 })
@@ -123,27 +98,15 @@ describe("record kinds", () => {
 describe("detectRanks (ranking-indexer detect.rs)", () => {
 	it("a Rank-typed entity is a ranking with its rank type, block, timestamp and op index", () => {
 		const r = detectRanks(rankingOps(), META)
-		expect(r.rankings).toEqual([
-			{ranking: RANK, rankType: "ordinal", submittedAt: 1_700_000_000n, updatedAtBlock: 1234n, updateIndex: 0n},
-		])
+		expect(r.rankings).toEqual([{ranking: RANK, rankType: "ordinal", submittedAt: 1_700_000_000n, updatedAtBlock: 1234n, updateIndex: 0n}])
 	})
 	it("an untyped entity, or one typed only in another edit, is nothing", () => {
 		expect(detectRanks([ent(RANK, [text(RANK_TYPE_PROP, "x")])], META).rankings).toEqual([])
 	})
 	it("RANK_VOTES with to_space is an item with position and the reified entity's weight; without to_space it is skipped", () => {
-		const votes = rel("91000000000040008000000000000009", VOTES_REL, RANK, ENT_A, {
-			toSpace: hexBytes(ITEM_SPACE),
-			position: "a0",
-		})
-		const weightEnt = {
-			type: "createEntity",
-			id: relationEntityId(hexBytes("91000000000040008000000000000009") as never),
-			values: [{property: hexBytes(WEIGHT), value: {type: "float", value: 0.75}}],
-		}
-		const r = detectRanks(
-			[votes, weightEnt, rel("91000000000040008000000000000008", VOTES_REL, RANK, ENT_B, {position: "b0"})],
-			META,
-		)
+		const votes = rel("91000000000040008000000000000009", VOTES_REL, RANK, ENT_A, {toSpace: hexBytes(ITEM_SPACE), position: "a0"})
+		const weightEnt = {type: "createEntity", id: relationEntityId(hexBytes("91000000000040008000000000000009") as never), values: [{property: hexBytes(WEIGHT), value: {type: "float", value: 0.75}}]}
+		const r = detectRanks([votes, weightEnt, rel("91000000000040008000000000000008", VOTES_REL, RANK, ENT_B, {position: "b0"})], META)
 		expect(r.items).toEqual([{ranking: RANK, entity: ENT_A, space: ITEM_SPACE, position: "a0", weight: 0.75}])
 	})
 	it("a block: name, filter, datetime wins over legacy date, rolling type, restriction, frequency", () => {
@@ -174,9 +137,7 @@ describe("detectRanks (ranking-indexer detect.rs)", () => {
 		])
 	})
 	it("a RANK_BLOCK relation is a link", () => {
-		expect(detectRanks([rel("90000000000040008000000000000005", BLOCK_REL, RANK, BLOCK)], META).links).toEqual([
-			{ranking: RANK, block: BLOCK},
-		])
+		expect(detectRanks([rel("90000000000040008000000000000005", BLOCK_REL, RANK, BLOCK)], META).links).toEqual([{ranking: RANK, block: BLOCK}])
 	})
 	it("a later duplicate of a ranking or item within the edit wins", () => {
 		const ops = [...rankingOps(), ...rankingOps(RANK, [[ENT_A, "zz"]])]
@@ -207,12 +168,7 @@ describe("intents", () => {
 		expect(all.match(new RegExp(`\\.property = "${CI.weight}"`, "g"))?.length).toBe(1)
 	})
 	it("a link writes the ranking record's block reference", () => {
-		const all = ranksIntentGroups(
-			detectRanks([rel("90000000000040008000000000000005", BLOCK_REL, RANK, BLOCK)], META),
-			META.space,
-		)
-			.flat()
-			.join("\n")
+		const all = ranksIntentGroups(detectRanks([rel("90000000000040008000000000000005", BLOCK_REL, RANK, BLOCK)], META), META.space).flat().join("\n")
 		expect(all).toContain(`.property = "${CR.block}", .value = .{ .reference = "${cid("entity", BLOCK)}" }`)
 	})
 })
@@ -258,15 +214,13 @@ describe("handleRanksMessage", () => {
 	it("a message with no value is ignored; an undecodable or spaceless one is dead-lettered", async () => {
 		const f = rfixture([])
 		expect(await handleRanksMessage(f.deps, 0, {offset: "1", value: null, headers: {}})).toBe("ignored")
-		expect(
-			await handleRanksMessage(f.deps, 0, {offset: "2", value: Uint8Array.from([0x1a, 0x05, 1]), headers: {}}),
-		).toBe("dead_letter")
+		expect(await handleRanksMessage(f.deps, 0, {offset: "2", value: Uint8Array.from([0x1a, 0x05, 1]), headers: {}})).toBe("dead_letter")
 		expect(deadLetters(f.store).length).toBe(1)
 	})
 	it("a later edit replaces the whole ranking: only the newest generation's items are current", async () => {
 		const f = rfixture(rankingOps())
 		await handleRanksMessage(f.deps, 0, msg())
-		const f2 = {...f.deps, decode: async () => ({ops: rankingOps(RANK, [[ENT_A, "a1"]])})}
+		const f2 = {...f.deps, decode: async () => ({ops: rankingOps(RANK, [[ENT_A, "a1"]]) })}
 		const later = {...msg(1), value: editBytesAt(1300)}
 		await handleRanksMessage(f2, 0, later)
 		const gens = (entity: string) => f.model.cell(rankingItemRecordId(RANK, entity, ITEM_SPACE), CI.generation)
@@ -277,7 +231,7 @@ describe("handleRanksMessage", () => {
 		const f = rfixture(rankingOps())
 		const older = {...msg(0)}
 		const newer = {...msg(1), value: editBytesAt(1300)}
-		const newerDeps = {...f.deps, decode: async () => ({ops: rankingOps(RANK, [[ENT_A, "a1"]])})}
+		const newerDeps = {...f.deps, decode: async () => ({ops: rankingOps(RANK, [[ENT_A, "a1"]]) })}
 		const pass = async () => {
 			await handleRanksMessage(f.deps, 0, older)
 			await handleRanksMessage(newerDeps, 0, newer)
@@ -311,36 +265,10 @@ function editBytesAt(block: number): Uint8Array {
 }
 
 describe("backfill", () => {
-	const dashed = (h: string) =>
-		`${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
-	const blocks: RankingBlockRow[] = [
-		{
-			id: dashed(BLOCK),
-			space_id: dashed(SPACE),
-			name: "Top",
-			filter: null,
-			start_date: "1704153600000000",
-			end_date: null,
-			restriction_id: null,
-			ranking_type: null,
-			submission_frequency: 3,
-		},
-	]
-	const rankings: RankingRow[] = [
-		{
-			id: dashed(RANK),
-			space_id: dashed(SPACE),
-			block_id: dashed(BLOCK),
-			author_address: "0xabc",
-			rank_type: "ordinal",
-			submitted_at: "1700000000000000",
-			updated_at_block: "1234",
-			update_index: "0",
-		},
-	]
-	const items: RankingItemRow[] = [
-		{ranking_id: dashed(RANK), entity_id: dashed(ENT_A), space_id: dashed(ITEM_SPACE), position: "a0", weight: 0.5},
-	]
+	const dashed = (h: string) => `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
+	const blocks: RankingBlockRow[] = [{id: dashed(BLOCK), space_id: dashed(SPACE), name: "Top", filter: null, start_date: "1704153600000000", end_date: null, restriction_id: null, ranking_type: null, submission_frequency: 3}]
+	const rankings: RankingRow[] = [{id: dashed(RANK), space_id: dashed(SPACE), block_id: dashed(BLOCK), author_address: "0xabc", rank_type: "ordinal", submitted_at: "1700000000000000", updated_at_block: "1234", update_index: "0"}]
+	const items: RankingItemRow[] = [{ranking_id: dashed(RANK), entity_id: dashed(ENT_A), space_id: dashed(ITEM_SPACE), position: "a0", weight: 0.5}]
 	it("writes the three tables at generation 0 and is rerunnable", async () => {
 		const model = new ModelStore()
 		const f = fixture({model, offsetsDir: ranksOffsetsDir})
@@ -350,41 +278,25 @@ describe("backfill", () => {
 		await backfillRanks(f.deps, {blocks, rankings, items})
 		expect(model.snapshot()).toBe(once)
 		expect(model.cell(rankingItemRecordId(RANK, ENT_A, ITEM_SPACE), CI.generation)).toEqual([".{ .number = 0 }"])
-		expect(model.cell(rankingRecordId(RANK, SPACE), CR.block)).toEqual([
-			`.{ .reference = "${cid("entity", BLOCK)}" }`,
-		])
+		expect(model.cell(rankingRecordId(RANK, SPACE), CR.block)).toEqual([`.{ .reference = "${cid("entity", BLOCK)}" }`])
 		expect(model.cell(rankingRecordId(RANK, SPACE), CR.author)).toEqual([`.{ .text = "0xabc" }`])
 	})
 	it("a stream replay supersedes the backfill's items", async () => {
 		const model = new ModelStore()
 		const f = fixture({model, offsetsDir: ranksOffsetsDir})
 		await backfillRanks(f.deps, {blocks, rankings, items})
-		await handleRanksMessage({...f.deps, decode: async () => ({ops: rankingOps(RANK, [[ENT_B, "b1"]])})}, 0, msg())
+		await handleRanksMessage({...f.deps, decode: async () => ({ops: rankingOps(RANK, [[ENT_B, "b1"]]) })}, 0, msg())
 		expect(model.cell(rankingItemRecordId(RANK, ENT_B, ITEM_SPACE), CI.generation)).toEqual([".{ .number = 1234 }"])
 	})
 	it("a row no writer could have written is dead-lettered", async () => {
 		const f = fixture({offsetsDir: ranksOffsetsDir})
-		const r = await backfillRanks(f.deps, {
-			blocks: [],
-			rankings: [{...rankings[0]!, updated_at_block: "x"}],
-			items: [],
-		})
+		const r = await backfillRanks(f.deps, {blocks: [], rankings: [{...rankings[0]!, updated_at_block: "x"}], items: []})
 		expect(r.deadLetter).toBe(1)
 	})
 })
 
 describe("flag and group", () => {
-	const env = {
-		KAFKA_BROKER: "b",
-		KAFKA_USERNAME: "u",
-		KAFKA_PASSWORD: "p",
-		KAFKA_SSL_CA_PEM: "c",
-		GEODB_KEY_PATH: "k",
-		GEODB_BINDING_PATH: "b",
-		ENVIRONMENT: "t",
-		GEODB_RANKS: "1",
-		GEODB_RECORD_KEYS: "1",
-	}
+	const env = {KAFKA_BROKER: "b", KAFKA_USERNAME: "u", KAFKA_PASSWORD: "p", KAFKA_SSL_CA_PEM: "c", GEODB_KEY_PATH: "k", GEODB_BINDING_PATH: "b", ENVIRONMENT: "t", GEODB_RANKS: "1", GEODB_RECORD_KEYS: "1"}
 	it("is on only with GEODB_RANKS and GEODB_RECORD_KEYS", () => {
 		const c = loadConfig(env)
 		expect(ranksKeyedEnabled(c)).toBe(true)

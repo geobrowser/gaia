@@ -18,20 +18,9 @@ const hex = (n: number) => ent(n).replaceAll("-", "")
 // v4 relation ids are filtered out; the rest are not v4 (version nibble 1).
 const V4REL = "70000001-0000-4000-8000-000000000000"
 const legacyRel = (n: number) => `${(0x10000000 + n).toString(16)}-0000-1000-8000-000000000000`
-const relRow = (id: string, from: number): PgRelationRow => ({
-	id,
-	from_entity_id: ent(from),
-	to_entity_id: ent(99),
-	type_id: ent(98),
-})
+const relRow = (id: string, from: number): PgRelationRow => ({id, from_entity_id: ent(from), to_entity_id: ent(99), type_id: ent(98)})
 const stmt = (id: string) => cid("statement", id.replaceAll("-", ""))
-const open = (id: string, entity: number): GeoDbClaimRow => ({
-	prop: "p",
-	statement: stmt(id),
-	entity: hex(entity),
-	claimProp: null,
-	claimRaw: null,
-})
+const open = (id: string, entity: number): GeoDbClaimRow => ({prop: "p", statement: stmt(id), entity: hex(entity), claimProp: null, claimRaw: null})
 
 // 1: one open unmapped legacy relation. 2: open and already mapped. 3: not open in geo-db. 4: a v4 relation only.
 const relations = [relRow(legacyRel(1), 1), relRow(legacyRel(2), 2), relRow(legacyRel(3), 3), relRow(V4REL, 4)]
@@ -81,19 +70,10 @@ describe("runRelationLegacyMap", () => {
 	it("maps only the open, unmapped, non-v4 relation, with the statement subject", async () => {
 		const w = world()
 		const stats = await runRelationLegacyMap(mk(store(), w), OPTS)
-		expect(stats).toMatchObject({
-			relations: 3,
-			alreadyMapped: 1,
-			notOpen: 1,
-			toWrite: 1,
-			written: 1,
-			deadLettered: 0,
-		})
+		expect(stats).toMatchObject({relations: 3, alreadyMapped: 1, notOpen: 1, toWrite: 1, written: 1, deadLettered: 0})
 		const all = w.applied.join("\n")
 		const sid = stmt(legacyRel(1))
-		expect(all).toContain(
-			`.id = "${legacyStatementId(sid, legacyRel(1))}", .statement = "${sid}", .property = "${LEGACY_ID_PROPERTY}"`,
-		)
+		expect(all).toContain(`.id = "${legacyStatementId(sid, legacyRel(1))}", .statement = "${sid}", .property = "${LEGACY_ID_PROPERTY}"`)
 		expect(all).toContain(`.bytes = "${legacyRel(1).replaceAll("-", "")}"`)
 		expect(all).not.toContain(stmt(legacyRel(2)))
 		expect(all).not.toContain(stmt(legacyRel(3)))

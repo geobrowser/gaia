@@ -33,9 +33,7 @@ const meta = {partition: -1, offset: "backfill"}
 describe("feed_experiments record", () => {
 	it("is one record per experiment id in the config family", () => {
 		expect(RECORD_KINDS.feedExperiment.family).toBe("config")
-		expect(feedExperimentRecordId("exp-1")).toBe(
-			recordEntityId(RECORD_KINDS.feedExperiment.id, [textPart("exp-1")]),
-		)
+		expect(feedExperimentRecordId("exp-1")).toBe(recordEntityId(RECORD_KINDS.feedExperiment.id, [textPart("exp-1")]))
 		expect(feedExperimentRecordId("exp-1")).not.toBe(feedExperimentRecordId("exp-2"))
 		expect(new Set(Object.values(C)).size).toBe(7)
 	})
@@ -107,9 +105,7 @@ describe("flag", () => {
 		expect(loadConfig(base).feedExperiments).toEqual({enabled: false})
 		expect(feedExperimentsKeyedEnabled(loadConfig({...base, GEODB_FEED_EXPERIMENTS: "1"}))).toBe(false)
 		expect(feedExperimentsKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1"}))).toBe(false)
-		expect(
-			feedExperimentsKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_FEED_EXPERIMENTS: "1"})),
-		).toBe(true)
+		expect(feedExperimentsKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_FEED_EXPERIMENTS: "1"}))).toBe(true)
 	})
 })
 
@@ -120,9 +116,7 @@ describe("feed experiments gate", () => {
 		const file = (n: string, f: (id: string) => string | undefined) =>
 			writeFileSync(
 				join(d, `fe-${n}.tsv`),
-				ids
-					.flatMap((id) => (f(id) === undefined ? [] : [`${feedExperimentRecordId(id)}\t${f(id)}\t1\n`]))
-					.join(""),
+				ids.flatMap((id) => (f(id) === undefined ? [] : [`${feedExperimentRecordId(id)}\t${f(id)}\t1\n`])).join(""),
 			)
 		file("id", (id) => id)
 		file("active", () => "true")
