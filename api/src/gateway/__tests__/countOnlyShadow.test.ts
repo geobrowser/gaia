@@ -239,22 +239,23 @@ describe("checkCountOnly", () => {
 		expect(read.mock.calls[2]?.[0]).not.toHaveProperty("timeoutMs")
 	})
 
-	it("flags a differing count with the counts and no ids", async () => {
+	it("flags a differing count with the counts", async () => {
 		const read = vi.fn(async () => ({members: 6, scanned: 90, complete: true}))
 		const out = await checkCountOnly(deps(read), ONE, body(7), "t")
 		expect(out.result).toBe("mismatch")
-		expect(JSON.stringify(out)).not.toContain(TYPE)
 		expect(JSON.stringify(out)).toContain('"geoDb":6')
 	})
 
-	it("says whether a differing root was read over every Space or over named Spaces, still with no ids", async () => {
+	it("says whether a differing root was read over every Space or over named Spaces, and names its type, property and targets", async () => {
 		const read = vi.fn(async () => ({members: 0, scanned: 90, complete: true}))
 		const open: CountOnlyPlan = {roots: [{...(ONE.roots[0] as object), spaceIds: null} as never]}
 		const every = await checkCountOnly(deps(read), open, body(7), "t")
 		expect(every).toMatchObject({detail: {differing: [{scope: "every"}]}})
 		const named = await checkCountOnly(deps(read), ONE, body(7), "t")
 		expect(named).toMatchObject({detail: {differing: [{scope: "spaces"}]}})
-		expect(JSON.stringify([every, named])).not.toContain(TYPE)
+		expect(named).toMatchObject({
+			detail: {differing: [{typeId: TYPE, propertyId: EDGE, targets: [T1]}]},
+		})
 	})
 
 	it("leaves an unfinished walk, a refusal, an unmapped Space and a throttle unsupported", async () => {
