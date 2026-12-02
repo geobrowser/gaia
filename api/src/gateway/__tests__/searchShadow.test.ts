@@ -14,6 +14,7 @@ import {
 	classifyDegraded,
 	compareRanked,
 	judgeCompared,
+	normalizeName,
 	overlapBucket,
 	resultCountBucket,
 } from "../searchMetrics"
@@ -920,8 +921,14 @@ describe("type exclusion", () => {
 	it("forwards everySpaceTimeoutMs only to an every-Space type-filter card read", async () => {
 		const manySpaces = Array.from({length: 1580}, (_, i) => i.toString(16).padStart(32, "0"))
 		const readCards = vi.fn(
-			async (_args: {geoSpaceIds: string[] | "every"; entityIds: string[]; timeoutMs?: number}) => [],
+			async (_args: {
+				geoSpaceIds: string[] | "every"
+				entityIds: string[]
+				property?: string
+				timeoutMs?: number
+			}) => [],
 		)
+		const typeReads = () => readCards.mock.calls.map(([a]) => a).filter((a) => a.property === TYPES_PROPERTY)
 		const shadows = createSearchShadows({
 			mode: "typeahead",
 			search: {searchLexical: vi.fn(async () => ids(4).map(geo))},
@@ -935,10 +942,10 @@ describe("type exclusion", () => {
 		await run(shadows, "search", `query S($q: String!) { search(query: $q, first: 10) { id } }`, {
 			data: {search: ids(4).map((id) => ({id}))},
 		})
-		expect(readCards).toHaveBeenLastCalledWith(expect.objectContaining({geoSpaceIds: "every", timeoutMs: 1500}))
+		expect(typeReads()[0]).toMatchObject({geoSpaceIds: "every", timeoutMs: 1500})
 		await compare(shadows)
-		expect(readCards.mock.calls[1]?.[0]).toMatchObject({geoSpaceIds: [GEO_SPACE]})
-		expect(readCards.mock.calls[1]?.[0]).not.toHaveProperty("timeoutMs")
+		expect(typeReads()[1]).toMatchObject({geoSpaceIds: [GEO_SPACE]})
+		expect(typeReads()[1]).not.toHaveProperty("timeoutMs")
 		expect(typeMetric()["field=search,result=applied"]).toBe(2)
 	})
 
@@ -1607,5 +1614,71 @@ describe("a Type filter on search and searchConnection", () => {
 		expect(metric("gaia_api_gateway_shadow_unsupported_shape_total")).toEqual({
 			"field=searchConnection,reason=filter_operator,shape=args=filter,first,query;filter=typeIds(isNull);sel=nodes": 1,
 		})
+	})
+})
+
+describe("top1 by normalized name", () => {
+	it("folds case, collapses whitespace and trims", () => {
+		expect(normalizeName("  Bitcoin \n\t CORE ")).toBe("bitcoin core")
+		expect(normalizeName("   ")).toBe("")
+	})
+
+	function setupNames(names: Record<string, string>, readCards?: () => Promise<never>) {
+		const pg = ids(10)
+		const geoHits = [geo(ids(11)[10] as string), ...pg.slice(1).map(geo)]
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const reader = vi.fn(async (args: {entityIds: string[]}) =>
+			args.entityIds.flatMap((entity) =>
+				names[entity] === undefined ? [] : [{prop: NAME_PROPERTY, raw: names[entity] as string, entity}],
+			),
+		)
+		const shadows = createSearchShadows({
+			search: {searchLexical: vi.fn(async () => geoHits)},
+			mode: "typeahead",
+			allGeoSpaces: async () => [GEO_SPACE],
+			geoSpaceOf: async () => GEO_SPACE,
+			log,
+			readCards: readCards ?? reader,
+		})
+		return {pg, geoHits, log, shadows, reader}
+	}
+	const go = (s: ReturnType<typeof setupNames>) =>
+		run(s.shadows, "search", SEARCH, {data: {search: s.pg.map((id) => ({id}))}})
+	const nameMetric = () => metric("gaia_api_gateway_shadow_search_top1_name_total")
+
+	it("counts a different id with the same normalized name as same by name, and keeps the id verdict different", async () => {
+		const s = setupNames({})
+		s.reader.mockImplementation(async () => [
+			{prop: NAME_PROPERTY, raw: "Bitcoin", entity: geo(s.pg[0] as string)},
+			{prop: NAME_PROPERTY, raw: "  bitcoin ", entity: s.geoHits[0] as string},
+		])
+		await go(s)
+		expect(metric("gaia_api_gateway_shadow_search_top1_total")).toEqual({"field=search,result=different": 1})
+		expect(nameMetric()).toEqual({"field=search,result=same": 1})
+		const compared = s.log.info.mock.calls.find(([m]) => String(m).includes("compared"))
+		expect(compared?.[1]).toMatchObject({top1Same: false, top1NameSame: true})
+	})
+
+	it("counts different names as different, and an unread name as unresolved", async () => {
+		const s = setupNames({})
+		s.reader.mockImplementation(async () => [
+			{prop: NAME_PROPERTY, raw: "Bitcoin", entity: geo(s.pg[0] as string)},
+			{prop: NAME_PROPERTY, raw: "Bitcoin Cash", entity: s.geoHits[0] as string},
+		])
+		await go(s)
+		expect(nameMetric()).toEqual({"field=search,result=different": 1})
+		__resetGatewayMetricsForTests()
+		const u = setupNames({})
+		await go(u)
+		expect(nameMetric()).toEqual({"field=search,result=unresolved": 1})
+	})
+
+	it("a failed name read is unresolved and does not stop the id verdict", async () => {
+		const s = setupNames({}, async () => {
+			throw new GeoDbError("client_failed", "boom")
+		})
+		await go(s)
+		expect(nameMetric()).toEqual({"field=search,result=unresolved": 1})
+		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({"field=search,outcome=compared": 1})
 	})
 })
