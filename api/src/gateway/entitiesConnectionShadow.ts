@@ -16,6 +16,8 @@
  * It only runs when GRAPHQL_GATEWAY_FIELDS names `entitiesConnection=shadow`; off by default. It never changes a response.
  */
 
+import {type DocumentNode, Kind, valueFromASTUntyped} from "graphql"
+import {errorLogFields} from "../geodb/failReason"
 import {checkCountOnly} from "./countOnlyShadow"
 import {checkCreatedAtPage, createdAtPageShadowPlan} from "./createdAtPageShadow"
 import {countLight, type EntityShadowDeps} from "./entityShadow"
@@ -69,6 +71,7 @@ function createLightListShadow(
 	const label = `gateway ${field} shadow`
 	const isEntitiesConnection = mode.connection === true && !mode.ordered
 	const shadow: FieldShadow = async ({params, document, classification, response}) => {
+		const shape = () => requestShape(document, field, params.variables)
 		try {
 			const opts = {
 				...mode,
@@ -89,6 +92,7 @@ function createLightListShadow(
 				}
 				countLight(deps, field, await checkCreatedAtPage(deps, createdAt, pageBody, label), {
 					operationName: classification.operationName,
+					...shape(),
 				})
 				return
 			}
@@ -107,6 +111,7 @@ function createLightListShadow(
 					}
 					countLight(deps, field, await checkCountOnly(deps, counted.plan, countBody, label), {
 						operationName: classification.operationName,
+						...shape(),
 					})
 					return
 				}
@@ -139,16 +144,67 @@ function createLightListShadow(
 					: await runLight(deps, analysis.plan, body, label)
 			countLight(deps, field, outcome, {
 				operationName: classification.operationName,
+				...shape(),
 			})
 		} catch (error) {
 			// The response is already gone; count it and move on.
 			try {
 				recordGatewayShadow(field, "failed")
-				deps.log.warn(`${label} errored`, {error: String(error)})
+				deps.log.warn(`${label} errored`, {
+					operationName: classification.operationName,
+					...shape(),
+					...errorLogFields(error),
+				})
 			} catch {}
 		}
 	}
 	// Multi-root documents holding `entitiesConnection` (beside `metas` or any other root field) are shadowed independently.
 	if (isEntitiesConnection) shadow.tolerates = "*"
 	return shadow
+}
+
+/** What a failure log says of the request: names and counts only, never a value. */
+export type RequestShape = {
+	op: string
+	filterKeys: string[]
+	hasFirst: boolean
+	hasAfter: boolean
+	spaces: number
+	ids: number
+}
+
+const countOf = (value: unknown): number => (Array.isArray(value) ? value.length : value == null ? 0 : 1)
+
+/** The shape of the first `field` root in `document`; never throws (a failure log must not fail). */
+export function requestShape(document: DocumentNode, field: string, variables: unknown): {request: RequestShape} | {} {
+	try {
+		const vars = (variables ?? {}) as Record<string, unknown>
+		for (const def of document.definitions) {
+			if (def.kind !== Kind.OPERATION_DEFINITION) continue
+			for (const sel of def.selectionSet.selections) {
+				if (sel.kind !== Kind.FIELD || sel.name.value !== field) continue
+				const args: Record<string, unknown> = {}
+				for (const arg of sel.arguments ?? [])
+					args[arg.name.value] =
+						arg.value.kind === Kind.VARIABLE
+							? vars[arg.value.name.value]
+							: valueFromASTUntyped(arg.value, vars)
+				const filter =
+					args.filter && typeof args.filter === "object" ? (args.filter as Record<string, unknown>) : {}
+				const idFilter =
+					filter.id && typeof filter.id === "object" ? (filter.id as Record<string, unknown>) : {}
+				return {
+					request: {
+						op: def.operation,
+						filterKeys: Object.keys(filter).sort(),
+						hasFirst: args.first != null,
+						hasAfter: args.after != null,
+						spaces: countOf(args.spaceIds ?? filter.spaceIds),
+						ids: countOf(idFilter.in ?? filter.ids ?? args.ids),
+					},
+				}
+			}
+		}
+	} catch {}
+	return {}
 }
