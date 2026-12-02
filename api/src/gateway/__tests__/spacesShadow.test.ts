@@ -193,11 +193,11 @@ describe("createSpacesShadow", () => {
 		expect(metric("gaia_api_gateway_shadow_total", 'field="spaces",result="mismatch"')).toBe(1)
 	})
 
-	it("never logs an id or a name on a mismatch", async () => {
+	it("names the differing Space by id on a mismatch, and never logs a name", async () => {
 		const d = deps({name: "Beta"})
-		await run(d, QUERY, answer([space(SPACE_A, null)]))
+		await run(d, QUERY, answer([space(SPACE_B), space(SPACE_A, null)]))
 		const logged = JSON.stringify(d.log.warn.mock.calls)
-		expect(logged).not.toContain(SPACE_A)
+		expect(d.log.warn.mock.calls[0]?.[1]).toMatchObject({spaceIds: SPACE_A})
 		expect(logged).not.toContain("Alpha")
 		expect(logged).not.toContain("Beta")
 	})
@@ -391,7 +391,7 @@ describe("space / spaces settings comparison (type, address, topicId)", () => {
 		expect(metric("gaia_api_gateway_shadow_mismatch_total", 'field="space",part="space_address"')).toBe(1)
 		expect(metric("gaia_api_gateway_shadow_mismatch_total", 'field="space",part="space_topic_id"')).toBe(1)
 		const logged = JSON.stringify(d.log.warn.mock.calls)
-		expect(logged).not.toContain(SPACE_A)
+		expect(d.log.warn.mock.calls[0]?.[1]).toMatchObject({spaceIds: SPACE_A})
 		expect(logged).not.toContain(ADDRESS)
 		expect(logged).not.toContain(TOPIC_GAIA)
 	})
@@ -602,7 +602,7 @@ describe("space / spaces members, editors and voting settings", () => {
 		expect(m('part="space_editors"')).toBe(1)
 		expect(m('part="space_voting"')).toBe(1)
 		const logged = JSON.stringify(d.log.warn.mock.calls)
-		for (const v of [SPACE_A, M1, M2, M3]) expect(logged).not.toContain(v)
+		for (const v of [M1, M2, M3]) expect(logged).not.toContain(v)
 	})
 	it("reports how many members PostgreSQL holds that geo-db lacks and the reverse, counts only", async () => {
 		const d = make({
