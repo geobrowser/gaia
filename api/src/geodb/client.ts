@@ -844,6 +844,8 @@ type Request = {
 	caller?: ReadCaller
 	/** Shadow reads wait in their own queue, behind every served read. */
 	shadow?: boolean
+	/** Whether its queue wait is already observed (a retry is assigned twice). */
+	waitObserved?: boolean
 }
 
 type Slot = {
@@ -928,6 +930,7 @@ export function createPipeGeoDbClient(
 	const queued = () => queue.length + shadowQueue.length
 
 	function nextQueued(): Request | undefined {
+		if (shadowQueue.length === 0) servedStreak = 0
 		if (shadowQueue.length > 0 && (queue.length === 0 || servedStreak >= SHADOW_EVERY - 1)) {
 			servedStreak = 0
 			return shadowQueue.shift()
@@ -1207,8 +1210,10 @@ export function createPipeGeoDbClient(
 
 	function assign(slot: Slot, request: Request) {
 		slot.request = request
-		if (!request.keepWarm)
+		if (!request.keepWarm && !request.waitObserved) {
+			request.waitObserved = true
 			observeQueueWait(request.shadow ? "shadow" : "served", (performance.now() - request.submittedAt) / 1000)
+		}
 		// An every-Space line (`*`) names no Space the keep-warm read could repeat.
 		if (!request.keepWarm && !request.line.startsWith("*\t")) {
 			slot.lastSpace = request.line.slice(0, request.line.indexOf("\t")).split(",")[0] ?? null
