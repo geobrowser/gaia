@@ -56,6 +56,8 @@ export type HeldRepairStats = {
 	entities: number
 	entitiesUnmapped: number
 	entitiesAbsent: number
+	/** Journaled entities geo-db holds no row for: deleted by the live stream, so left alone. */
+	entitiesKnownEmpty: number
 	entitiesToRepair: number
 	valuesSharing: number
 	valuesAlreadyHeld: number
@@ -109,6 +111,7 @@ export async function runHeldRepair(deps: HeldRepairDeps, opts: HeldRepairOption
 		entities: 0,
 		entitiesUnmapped: 0,
 		entitiesAbsent: 0,
+		entitiesKnownEmpty: 0,
 		entitiesToRepair: 0,
 		valuesSharing: 0,
 		valuesAlreadyHeld: 0,
@@ -193,6 +196,11 @@ export async function runHeldRepair(deps: HeldRepairDeps, opts: HeldRepairOption
 				if (!known && geo.length === 0) {
 					// geo-db has nothing for it: the Space backfill creates it, with every value; this pass never creates.
 					stats.entitiesAbsent++
+					continue
+				}
+				if (geo.length === 0) {
+					// Journaled but geo-db holds nothing: a DeleteEntity closed it, and Postgres keeps a deleted entity's values.
+					stats.entitiesKnownEmpty++
 					continue
 				}
 				if (!known) overlay.markEntity(e)
