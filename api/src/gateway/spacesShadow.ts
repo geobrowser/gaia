@@ -22,8 +22,8 @@
  * `space(id)` is the same comparison on one Space (SPACE_FIELD). It names its Space in the argument, so a selection
  * that omits `id` (`space(id) { type }`, `{ topicId }`, `{ membersList .. }`, `{ subspaceTopics .. }`) is still compared:
  * geo-db is asked whether it holds that Space. `subspaceTopics` is counted `space_subspace_topics`. Each runs only when GRAPHQL_GATEWAY_FIELDS names
- * `spaces=shadow` / `space=shadow`; off by default. It never changes a response and
- * logs counts only, never an id or a name.
+ * `spaces=shadow` / `space=shadow`; off by default. It never changes a response. It logs counts, and for a
+ * mismatch the ids of the Spaces that differ (`spaceIds`, public chain ids) so cases can be itemised; never a name.
  */
 
 import {SystemIds} from "@geoprotocol/geo-sdk"
@@ -286,6 +286,8 @@ type Outcome =
 			result: "match" | "mismatch"
 			uncompared: UncomparedReason[]
 			parts: MismatchPart[]
+			/** The compact ids of the sampled Spaces that differ in any part. */
+			spaceIds: string[]
 			detail: Record<string, number>
 	  }
 
@@ -311,6 +313,21 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 	let editorsMismatch = 0
 	let votingMismatch = 0
 	const listDiff = {member: {missing: 0, extra: 0}, editor: {missing: 0, extra: 0}}
+	const total = () =>
+		nameMismatch +
+		typeMismatch +
+		addressMismatch +
+		topicIdMismatch +
+		membersMismatch +
+		editorsMismatch +
+		votingMismatch
+	// The Spaces that differ: each iteration's tally is compared with the one before it (the loop has many `continue`s).
+	const differing: string[] = []
+	let open: {id: string; before: number} | null = null
+	const closeSpace = () => {
+		if (open && total() > open.before) differing.push(open.id)
+		open = null
+	}
 	try {
 		const needGov = Boolean(
 			plan.settings.addressKey || plan.settings.topicIdKey || plan.voting || plan.roles.length > 0,
@@ -319,7 +336,9 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 		for (const space of spaces) {
 			const record = space as Record<string, unknown> | null
 			const spaceId = plan.idKey === null ? plan.spaceId : compact(record?.[plan.idKey])
+			closeSpace()
 			if (!spaceId) return {result: "failed"}
+			open = {id: spaceId, before: total()}
 			if (!(await deps.geoSpaceOf(spaceId))) {
 				notHeld++
 				continue
@@ -504,6 +523,7 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 				}
 			}
 		}
+		closeSpace()
 	} catch (error) {
 		if (!(error instanceof GeoDbError))
 			deps.log.warn(`gateway ${plan.single ? SPACE_FIELD : SPACES_FIELD} shadow errored`, {error: String(error)})
@@ -512,18 +532,11 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 	if (notHeld > 0) uncompared.add("space_not_held")
 	if (held === 0) return {result: "unsupported", reason: "unmapped_space"}
 	if (list.length > spaces.length) uncompared.add("sampled_rows")
-	const totalMismatch =
-		nameMismatch +
-		typeMismatch +
-		addressMismatch +
-		topicIdMismatch +
-		membersMismatch +
-		editorsMismatch +
-		votingMismatch
 	return {
-		result: totalMismatch === 0 ? "match" : "mismatch",
+		result: total() === 0 ? "match" : "mismatch",
 		uncompared: [...uncompared],
 		parts: [...mismatchParts],
+		spaceIds: differing,
 		detail: {
 			sampled: spaces.length,
 			held,
@@ -577,6 +590,7 @@ function createSpaceRootShadow(field: typeof SPACES_FIELD | typeof SPACE_FIELD, 
 				recordGatewayMismatchParts(field, outcome.parts)
 				deps.log.warn(`gateway ${field} shadow mismatch`, {
 					operationName: classification.operationName,
+					spaceIds: outcome.spaceIds.join(","),
 					...outcome.detail,
 				})
 			}
