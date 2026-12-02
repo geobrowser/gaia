@@ -2,7 +2,7 @@ import {readFileSync} from "node:fs"
 import {parse} from "graphql"
 import {beforeEach, describe, expect, it, vi} from "vitest"
 import {backlinkRowsFromGeoDbOutput, conformingId} from "../../geodb/card"
-import {analyzeBacklinks, BACKLINKS_LIMIT} from "../backlinksShadow"
+import {analyzeBacklinks, BACKLINKS_LIMIT, createBacklinkTypesReader} from "../backlinksShadow"
 import {createEntityShadow} from "../entityShadow"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
 import {createReadBudget} from "../readBudget"
@@ -26,6 +26,7 @@ const UNMAPPED = "0123456789ab4bcd8ef0123456789abc"
 const geoSpace = (s: string) => `${s.slice(0, 12)}4${s.slice(13, 16)}8${s.slice(17)}`
 const HEX = conformingId("entity", ENTITY)
 const RELATED = conformingId("entity", "8f151ba4-de20-4e3c-9cb4-99ddf96f48f1")
+const RANK_POSITION = "890deffb384349fa826974000e3dcef6"
 const MEMBER = "dbe3bdf637a5458d9206d737fb104793"
 
 /** A backlink row as geodb-client prints it: `from` holds `prop` with the entity as value. */
@@ -58,6 +59,11 @@ function setup(
 		budget?: ReturnType<typeof createReadBudget>
 		spaces?: string[]
 		chunks?: boolean
+		backlinkTypesOf?: (args: {
+			entityId: string
+			fromEntityIds: string[]
+			spaceIds: string[] | null
+		}) => Promise<{spaceId: string; fromEntityId: string; typeId: string}[]>
 		everySpaceTimeoutMs?: number
 	} = {},
 ) {
@@ -105,6 +111,7 @@ function setup(
 		log,
 		...(options.every === false ? {} : {allGeoSpaces}),
 		...(options.budget ? {budget: options.budget, everySpaceBudget: options.budget} : {}),
+		...(options.backlinkTypesOf ? {backlinkTypesOf: options.backlinkTypesOf} : {}),
 	})
 	return {log, readBacklinks, allGeoSpaces, shadow}
 }
@@ -250,6 +257,93 @@ describe("entity shadow, backlinks", () => {
 		const s = setup({[geoSpace(SPACE)]: fixtureRefs() + ref("9b1f76ff-9711-404c-861e-59dc3fa7d037", MEMBER, 9)})
 		await call(s.shadow as never, FIXTURE.request.variables)
 		expect(results()).toEqual({match: 1})
+	})
+
+	it("skips a PG-only referrer reached solely via a derived relation type (38a216be shape) while real missing referrers still mismatch", async () => {
+		const derivedReferrer = "79a6a2100000400080000000074d5556"
+		const rowsWithThird: Row[] = [
+			...ROWS,
+			{spaceId: SPACE, fromEntity: {id: derivedReferrer, name: "Top crypto podcasts"}},
+		]
+
+		// 3 PG referrers, 2 geo-db, 3rd reached only via Rank position (890deffb..., in DERIVED_PROPERTIES): match + derived_referrer_skipped.
+		const lookupDerived = vi.fn(async () => [
+			{spaceId: SPACE, fromEntityId: derivedReferrer, typeId: RANK_POSITION},
+		])
+		const s = setup({[geoSpace(SPACE)]: fixtureRefs()}, {backlinkTypesOf: lookupDerived})
+		await call(s.shadow as never, FIXTURE.request.variables, withRows(rowsWithThird))
+		expect(results()).toEqual({match: 1})
+		expect(uncompared()).toMatchObject({nested_entity: 1, derived_referrer_skipped: 1})
+		expect(lookupDerived).toHaveBeenCalledTimes(1)
+
+		// A real missing referrer (non-derived relation type) still mismatches.
+		const lookupReal = vi.fn(async () => [{spaceId: SPACE, fromEntityId: derivedReferrer, typeId: RELATED}])
+		const realMissing = setup({[geoSpace(SPACE)]: fixtureRefs()}, {backlinkTypesOf: lookupReal})
+		await call(realMissing.shadow as never, FIXTURE.request.variables, withRows(rowsWithThird))
+		expect(results()).toEqual({match: 1, mismatch: 1})
+
+		// A referrer holding both a derived and a non-derived relation still mismatches.
+		const lookupMixed = vi.fn(async () => [
+			{spaceId: SPACE, fromEntityId: derivedReferrer, typeId: RANK_POSITION},
+			{spaceId: SPACE, fromEntityId: derivedReferrer, typeId: RELATED},
+		])
+		const mixed = setup({[geoSpace(SPACE)]: fixtureRefs()}, {backlinkTypesOf: lookupMixed})
+		await call(mixed.shadow as never, FIXTURE.request.variables, withRows(rowsWithThird))
+		expect(results()).toEqual({match: 1, mismatch: 2})
+
+		// On a clean match (no PG-only referrers), the PG lookup is never called.
+		const lookupUnused = vi.fn(async () => [])
+		const clean = setup({[geoSpace(SPACE)]: fixtureRefs()}, {backlinkTypesOf: lookupUnused})
+		await call(clean.shadow as never, FIXTURE.request.variables)
+		expect(results()).toEqual({match: 2, mismatch: 2})
+		expect(lookupUnused).not.toHaveBeenCalled()
+
+		// If the Postgres lookup fails, fail closed: still mismatch and warn.
+		const lookupFails = vi.fn(async () => {
+			throw new Error("pg unavailable")
+		})
+		const failing = setup({[geoSpace(SPACE)]: fixtureRefs()}, {backlinkTypesOf: lookupFails})
+		await call(failing.shadow as never, FIXTURE.request.variables, withRows(rowsWithThird))
+		expect(results()).toEqual({match: 2, mismatch: 3})
+		expect(failing.log.warn).toHaveBeenCalledWith(
+			"gateway entity shadow backlinks derived-type lookup failed",
+			expect.objectContaining({entityId: ENTITY}),
+		)
+	})
+
+	it("createBacklinkTypesReader normalizes PG rows and main.ts wires it into createEntityShadow", async () => {
+		const execute = vi.fn(async () => ({
+			rows: [
+				{
+					space_id: SPACE,
+					from_entity_id: "79a6a210-0000-4000-8000-0000074d5556",
+					type_id: "890deffb-3843-49fa-8269-74000e3dcef6",
+				},
+			],
+		}))
+		const read = createBacklinkTypesReader({execute} as never)
+		expect(await read({entityId: ENTITY, fromEntityIds: [], spaceIds: null})).toEqual([])
+		expect(execute).not.toHaveBeenCalled()
+
+		const rows = await read({
+			entityId: ENTITY,
+			fromEntityIds: ["79a6a210-0000-4000-8000-0000074d5556"],
+			spaceIds: [SPACE],
+		})
+		expect(rows).toEqual([
+			{
+				spaceId: SPACE,
+				fromEntityId: "79a6a2100000400080000000074d5556",
+				typeId: RANK_POSITION,
+			},
+		])
+		expect(execute).toHaveBeenCalledTimes(1)
+
+		const main = readFileSync(new URL("../../../main.ts", import.meta.url), "utf8")
+		const start = main.indexOf("createEntityShadow({")
+		expect(start).toBeGreaterThan(0)
+		const block = main.slice(start, main.indexOf("createPointReadShadows(", start))
+		expect(block).toContain("backlinkTypesOf: createBacklinkTypesReader(db)")
 	})
 
 	it("ignores the feeder's record columns only geo-db holds (Space topic, address, by-address)", async () => {

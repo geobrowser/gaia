@@ -76,6 +76,7 @@ import {
 	analyzeBacklinks,
 	type BacklinkCountPlan,
 	type BacklinkRowsPlan,
+	type BacklinkTypesLookup,
 	readBacklinkFilter,
 	runBacklinks,
 } from "./backlinksShadow"
@@ -1574,6 +1575,12 @@ export type EntityShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	 * a filtered list reads its Space under `budget`, an unfiltered one every Space under `everySpaceBudget`.
 	 */
 	backlinks?: boolean
+	/**
+	 * Looks up Postgres relation types for unmatched backlink referrers when the GraphQL selection omitted `typeId`,
+	 * so referrers reached solely through derived relation types (`DERIVED_PROPERTIES`) are skipped instead of
+	 * counting as mismatches.
+	 */
+	backlinkTypesOf?: BacklinkTypesLookup
 	/** Accept the EntitiesBatch selection's membership-only `allRelationsList { spaceId }` in the light `entities` shadow (`GEODB_ENTITIES_BATCH_SHADOW`). */
 	entitiesBatch?: boolean
 	/** Accept the Postgres-computed vote scores (`upvotes` ..) in the light `entities` shadow, uncompared (`GEODB_DERIVED_FIELDS_SHADOW`). */
