@@ -5,6 +5,7 @@ import {GeoDbError} from "../../geodb/client"
 import type {GeoDbCardConfig} from "../../geodb/config"
 import {createCliGeoDbSearchClient} from "../../geodb/search"
 import {readGatewayConfig} from "../config"
+import {TYPES_PROPERTY} from "../entityShadow"
 import {createGateway, type ResolveContext} from "../gateway"
 import {createSearchResolver, planSearchServe, type SearchServeDeps} from "../searchServe"
 import {__resetServeMetricsForTests, renderServeMetrics} from "../serveMetrics"
@@ -89,6 +90,12 @@ describe("planSearchServe", () => {
 		expect(
 			reason("searchConnection", `{ searchConnection(query: "ada", first: 3, filter: {x: 1}) { nodes { id } } }`),
 		).toBe("filter")
+		expect(
+			reason(
+				"searchConnection",
+				`{ searchConnection(query: "ada", first: 3, filter: {typeIds: {isNull: true}}) { nodes { id } } }`,
+			),
+		).toBe("filter_operator")
 		expect(reason("search", `{ search(query: "ada", first: 3) { id } spaces { id } }`)).toBe("not_single_root")
 		expect(reason("search", `{ __typename search(query: "ada", first: 3) { id } }`)).toBe("not_single_root")
 		expect(reason("search", `{ search(query: "ada", first: 3) @skip(if: false) { id } }`)).toBe("directives")
@@ -410,5 +417,56 @@ describe("search=on through the gateway", () => {
 		releases[0]?.(`${A}\t1\ts\tAda\t1\n${B}\t1\ts\tBob\t1\n${C}\t1\ts\tCarol\t1\n`)
 		const res1 = await r1
 		expect(res1.headers.get("x-gaia-source")).toBe("geodb")
+	})
+})
+
+describe("serving a Type filter", () => {
+	const TYPE_A = "44444444-4444-4444-8444-444444444444"
+	const TYPE_B = "55555555-5555-4555-8555-555555555555"
+	const row = (entity: string, type: string) => ({
+		prop: TYPES_PROPERTY,
+		raw: conformingId("entity", type),
+		entity,
+	})
+	const q = (filter: string) =>
+		`{ searchConnection(query: "ada", spaceId: "${SPACE}", first: 20, filter: ${filter}) { nodes { id } } }`
+
+	it("plans typeIds in / overlaps / anyEqualTo / contains", () => {
+		for (const f of [
+			`{typeIds: {in: ["${TYPE_A}"]}}`,
+			`{typeIds: {overlaps: ["${TYPE_A}"]}}`,
+			`{typeIds: {anyEqualTo: "${TYPE_A}"}}`,
+			`{typeIds: {contains: ["${TYPE_A}", "${TYPE_B}"]}}`,
+		])
+			expect(planSearchServe("searchConnection", parse(q(f)), null, {})).toMatchObject({
+				field: "searchConnection",
+			})
+	})
+
+	it("serves only the hits that hold the Type, asking for the widest window", async () => {
+		const {deps, calls, readCards} = make([A, B, C, D])
+		readCards.mockResolvedValue([row(A, TYPE_B), row(B, TYPE_A), row(D, TYPE_A)] as never)
+		const result = await createSearchResolver(
+			"searchConnection",
+			deps,
+		)(context("searchConnection", q(`{typeIds: {in: ["${TYPE_A}"]}}`)))
+		expect(result).toEqual({ok: true, data: {searchConnection: {nodes: [{id: B}, {id: D}]}}})
+		expect(calls[0]).toMatchObject({mode: "bm25", limit: 100})
+	})
+
+	it("declines empty when no hit holds the Type, and declines other filters without a geo-db call", async () => {
+		const {deps, searchLexical, readCards} = make([A, B])
+		readCards.mockResolvedValue([row(A, TYPE_B)] as never)
+		const resolve = createSearchResolver("searchConnection", deps)
+		expect(await resolve(context("searchConnection", q(`{typeIds: {in: ["${TYPE_A}"]}}`)))).toEqual({
+			ok: false,
+			reason: "empty",
+		})
+		searchLexical.mockClear()
+		expect(await resolve(context("searchConnection", q(`{name: {is: "x"}}`)))).toEqual({
+			ok: false,
+			reason: "filter",
+		})
+		expect(searchLexical).not.toHaveBeenCalled()
 	})
 })

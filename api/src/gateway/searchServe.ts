@@ -13,7 +13,14 @@ import {
 import type {CardDeps} from "../geodb/service"
 import {argsOf, fieldsOf, isPlainField, parseOperation, responseKeyOf, Unsupported, uuidArg} from "./entityShadow"
 import type {FieldResolver, ResolveResult} from "./gateway"
-import {rankAsServed, SEARCH_FIELD, type SearchField, withoutExcludedTypes} from "./searchShadow"
+import {
+	parseSearchFilter,
+	rankAsServed,
+	SEARCH_FIELD,
+	type SearchField,
+	type SearchTypeFilter,
+	withoutExcludedTypes,
+} from "./searchShadow"
 
 /**
  * The geo-db resolver for the `search` and `searchConnection` root fields (GRAPHQL_GATEWAY_FIELDS `search=on`,
@@ -34,7 +41,8 @@ import {rankAsServed, SEARCH_FIELD, type SearchField, withoutExcludedTypes} from
  *   - not_single_root, directives: the field is not alone, or carries a directive.
  *   - args: anything beside query, spaceId and first (offset, cursors, similarityThreshold); no `first`, or one past
  *     100 (what one geo-db search returns); a query the lexical search cannot take (under two characters, over 250,
- *     starting with `-`); a spaceId that is not a UUID. `filter` declines `filter`.
+ *     starting with `-`); a spaceId that is not a UUID. A `filter` on Types only (`typeIds` with `in`, `overlaps`, `anyEqualTo` or
+ *     `contains`) is served; any other filter key declines `filter`, any other typeIds operator `filter_operator`.
  *   - selection: anything beside `id` and `__typename` (a card needs a read this resolver does not make), or on a
  *     connection anything beside `nodes`.
  *   - not_enabled: GEODB_SEARCH_SERVE is off, or the card read that applies the type exclusion is missing.
@@ -80,6 +88,8 @@ type SearchPlan = {
 	/** gaia space id, normalized; null when the search names none and ranks every Space. */
 	spaceId: string | null
 	first: number
+	/** The connection `filter` on Types (parseSearchFilter); absent without one. */
+	typeFilter?: SearchTypeFilter
 }
 
 const MAX_FIRST = 100
@@ -116,9 +126,9 @@ export function planSearchServe(
 	const [root] = parsed.roots
 	if (parsed.roots.length !== 1 || !root || root.name.value !== field) throw new Unsupported("not_single_root")
 	const args = argsOf(root, parsed.variables)
-	if (given(args.filter)) throw new Unsupported("filter")
+	const typeFilter = parseSearchFilter(args.filter)
 	for (const [name, value] of Object.entries(args))
-		if (given(value) && !["query", "spaceId", "first"].includes(name)) throw new Unsupported("args")
+		if (given(value) && !["query", "spaceId", "first", "filter"].includes(name)) throw new Unsupported("args")
 	const first = args.first
 	if (typeof first !== "number" || !Number.isInteger(first) || first < 1 || first > MAX_FIRST)
 		throw new Unsupported("args")
@@ -144,7 +154,16 @@ export function planSearchServe(
 		nodesKey = responseKeyOf(nodes)
 		fields = leafFields(nodes.selectionSet, parsed.fragments)
 	}
-	return {field, key: responseKeyOf(root), nodesKey, fields, query, spaceId, first}
+	return {
+		field,
+		key: responseKeyOf(root),
+		nodesKey,
+		fields,
+		query,
+		spaceId,
+		first,
+		...(typeFilter ? {typeFilter} : {}),
+	}
 }
 
 export function createSearchResolver(field: SearchField, deps: SearchServeDeps): FieldResolver {
@@ -179,9 +198,16 @@ export function createSearchResolver(field: SearchField, deps: SearchServeDeps):
 		try {
 			hits = await rankAsServed(
 				deps.search,
-				{geoSpaceIds, text: plan.query, first: plan.first, everySpace},
 				{
-					exclude: (found, limit) => withoutExcludedTypes(readCards, geoSpaceIds, found, limit),
+					geoSpaceIds,
+					text: plan.query,
+					first: plan.first,
+					everySpace,
+					...(plan.typeFilter ? {filtered: true} : {}),
+				},
+				{
+					exclude: (found, limit) =>
+						withoutExcludedTypes(readCards, geoSpaceIds, found, limit, undefined, plan.typeFilter),
 					aborted: () => signal.aborted,
 				},
 			)
