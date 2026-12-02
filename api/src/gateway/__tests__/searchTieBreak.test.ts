@@ -81,6 +81,49 @@ describe("rankAsServed equal-score tie-break", () => {
 	})
 })
 
+describe("rankAsServed global score among same-name hits with near-equal bm25", () => {
+	// The shape of the "openai", "tesla" and "donald trump" probes: geo-db's top same-name hit leads by a small bm25 gap
+	// (length norm, stems) and has the lower global score; Postgres adds the global score to its text score.
+	const shape = (name: string, gap: number, lowG: number, highG: number) => {
+		const search = scored([hit(A, 129 + gap, name), hit(B, 129, name), hit(C, 129 - 5, `${name} Inc`)])
+		const tieKeys = keys({[A]: {score: lowG, id: "a"}, [B]: {score: highG, id: "b"}, [C]: {score: 1, id: "c"}})
+		return rankAsServed(search, {...args, text: name}, {tieKeys})
+	}
+
+	it("openai: a 2.25 bm25 gap loses to a 0.84 against 0.44 global score", async () => {
+		expect(await shape("OpenAI", 2.25, 0.44, 0.84)).toEqual([B, A, C])
+	})
+
+	it("tesla: a 0.78 bm25 gap loses to a 1.16 (clamped to 1) against 0.4 global score", async () => {
+		expect(await shape("Tesla", 0.78, 0.4, 1.16)).toEqual([B, A, C])
+	})
+
+	it("donald trump: a 3.5 bm25 gap loses to a 1.92 (clamped to 1) against 0.395 global score", async () => {
+		expect(await shape("Donald Trump", 3.5, 0.395, 1.92)).toEqual([B, A, C])
+	})
+
+	it("keeps the higher bm25 when the global scores are equal, and breaks a full tie by id", async () => {
+		expect(await shape("OpenAI", 2, 0.5, 0.5)).toEqual([A, B, C])
+		const search = scored([hit(B, 42, "apple"), hit(A, 42, "apple")])
+		const tieKeys = keys({[A]: {score: 2, id: "0001"}, [B]: {score: 3, id: "0002"}})
+		expect(await rankAsServed(search, args, {tieKeys})).toEqual([A, B])
+	})
+
+	it("never lets a non-exact hit with a better global score pass an exact-name hit", async () => {
+		const search = scored([hit(A, 129, "apple"), hit(C, 140, "Apple Inc")])
+		const tieKeys = keys({[A]: {score: 0, id: "a"}, [C]: {score: 1, id: "c"}})
+		expect(await rankAsServed(search, args, {tieKeys})).toEqual([A, C])
+	})
+
+	it("keeps bm25 order among exact-name hits when the score read fails", async () => {
+		const search = scored([hit(A, 131, "apple"), hit(B, 129, "apple")])
+		const tieKeys = async () => {
+			throw new Error("derived down")
+		}
+		expect(await rankAsServed(search, args, {tieKeys})).toEqual([A, B])
+	})
+})
+
 describe("rankAsServed exact-name leg", () => {
 	const byMode = (bm25: SearchHit[], typeahead: SearchHit[] | Error): GeoDbSearchClient => {
 		const scoredAsk = async ({mode}: {mode: string}) => {
