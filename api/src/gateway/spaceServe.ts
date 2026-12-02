@@ -433,11 +433,29 @@ export async function votingOf(
 	type: "PERSONAL" | "DAO",
 	timeoutMs?: number,
 ): Promise<Record<VotingColumn, bigint | boolean> | null | undefined> {
-	const rows = await deps.geoDb.readCard({
+	return votingFromRows(await votingRead(deps, governance, space, timeoutMs), space, type)
+}
+
+/** The governance record card of a Space's voting settings: the read half of `votingOf`, for a caller that issues it early. */
+export function votingRead(
+	deps: Pick<SpaceServeDeps, "geoDb">,
+	governance: string,
+	space: string,
+	timeoutMs?: number,
+): Promise<GeoCardRow[]> {
+	return deps.geoDb.readCard({
 		geoSpaceId: governance,
 		entityId: recordEntityId(SPACE_VOTING_KIND, [idPart(space)]),
 		...(timeoutMs ? {timeoutMs} : {}),
 	})
+}
+
+/** The parse half of `votingOf`. */
+export function votingFromRows(
+	rows: readonly GeoCardRow[],
+	space: string,
+	type: "PERSONAL" | "DAO",
+): Record<VotingColumn, bigint | boolean> | null | undefined {
 	if (rows.length === 0) return type === "PERSONAL" ? null : undefined
 	const out: Partial<Record<VotingColumn, bigint | boolean>> = {}
 	try {
@@ -471,9 +489,28 @@ export async function membershipRowsOf(
 	governance: string | null,
 	space: string,
 	own: readonly GeoCardRow[],
+	timeoutMs?: number,
 ): Promise<readonly GeoCardRow[]> {
 	if (!governance) return own
-	const keyed = await deps.geoDb.readCard({geoSpaceId: governance, entityId: conformingId("entity", space)})
+	return pickMembershipRows(await membershipKeyedRead(deps, governance, space, timeoutMs), own)
+}
+
+/** The governance entity's card for a Space: the read half of `membershipRowsOf`, for a caller that issues it early. */
+export function membershipKeyedRead(
+	deps: Pick<SpaceServeDeps, "geoDb">,
+	governance: string,
+	space: string,
+	timeoutMs?: number,
+): Promise<GeoCardRow[]> {
+	return deps.geoDb.readCard({
+		geoSpaceId: governance,
+		entityId: conformingId("entity", space),
+		...(timeoutMs ? {timeoutMs} : {}),
+	})
+}
+
+/** Governance wins when its entity holds any row; otherwise the Space's own card (see `membershipRowsOf`). */
+export function pickMembershipRows(keyed: readonly GeoCardRow[], own: readonly GeoCardRow[]): readonly GeoCardRow[] {
 	return keyed.length > 0 ? keyed : own
 }
 
