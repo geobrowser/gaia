@@ -312,7 +312,10 @@ spec:
             # search/searchConnection: organic GraphQL search is ~0.2/s fleet-wide, each shadow is 2 every-Space legs, so 0.5 adds
             # ~0.2 reads/s cluster-wide (budget 1/s); the synthetic probe already forces sample 1 and is unaffected.
             - name: GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD
-              value: "entitiesOrderedByPropertyConnection=0.5,relations=0.25,relationsConnection=0.25,search=0.5,searchConnection=0.5"
+              value: "entitiesOrderedByProperty=1,entitiesOrderedByPropertyConnection=0.5,relations=1,relationsConnection=0.25,search=0.5,searchConnection=0.5"
+            # 12-02 (later): entitiesOrderedByProperty (5% -> 1) and relations (0.25 -> 1) projected under the 10k-compared
+            # bar over 48 h. Eligible ~540/h and ~190/h fleet-wide, so the added reads are ~0.2/s cluster-wide; pool_busy
+            # skips were ~14/h against ~1.2k shadows/h (about 1%) before this change.
             # space = spaces' comparison on one Space; metas (indexer cursors) has no geo-db home and is only counted unsupported.
             - name: GRAPHQL_GATEWAY_FIELDS
               value: "entity=shadow,entities=shadow,relation=shadow,relations=shadow,relationsConnection=shadow,search=shadow,searchConnection=shadow,entitiesConnection=shadow,entitiesOrderedByProperty=shadow,entitiesOrderedByPropertyConnection=shadow,spaces=shadow,space=shadow,metas=shadow"

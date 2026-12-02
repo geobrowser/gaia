@@ -35,3 +35,22 @@ describe("shipped search shadow sample", () => {
 		expect(extra).toBeLessThan(1)
 	})
 })
+
+/**
+ * 12-02: entitiesOrderedByProperty and relations projected under the 10k-compared bar over 48 h at the shipped
+ * rates (5% and 25%). Both are thin fields (eligible ~540/h and ~190/h fleet-wide), so they sample every eligible
+ * operation: the added geo-db reads (~0.2/s cluster-wide) stay far inside the per-pod shadow read buckets.
+ */
+describe("shipped sample for fields short of the compared bar", () => {
+	const apiYaml = readFileSync(path.resolve(__dirname, "../../../k8s/v2/api.yaml"), "utf8")
+	const raw = apiYaml.match(/name: GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD\s*\n\s*value: "([^"]*)"/)?.[1]
+	const config = readGatewayConfig({
+		GRAPHQL_GATEWAY_SHADOW_SAMPLE: "0.05",
+		GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD: raw,
+	})
+
+	it("samples entitiesOrderedByProperty and relations at 1", () => {
+		expect(config.shadowSampleRateByField?.get("entitiesOrderedByProperty")).toBe(1)
+		expect(config.shadowSampleRateByField?.get("relations")).toBe(1)
+	})
+})
