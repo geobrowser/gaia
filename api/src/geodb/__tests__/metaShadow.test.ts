@@ -108,9 +108,9 @@ describe("createMetaShadow pass", () => {
 		expect(failed[0]?.[1]).toEqual({path: "get", errorClass: "client_failed", errorMessage: "pipe closed"})
 		expect(failed[1]?.[1]).toEqual({path: "scan", errorClass: "timeout", errorMessage: "x".repeat(200)})
 		const failedBy = (reason: string) =>
-			new RegExp(`gaia_api_gateway_shadow_failed_total\\{field="metas",reason="${reason}"\\} (\\d+)`).exec(
-				renderGatewayMetrics(),
-			)?.[1]
+			new RegExp(
+				`gaia_api_gateway_shadow_failed_total\\{field="metas",reason="${reason}",scope="one"\\} (\\d+)`,
+			).exec(renderGatewayMetrics())?.[1]
 		expect(failedBy("client_failed")).toBe("1")
 		expect(failedBy("timeout")).toBe("1")
 	})

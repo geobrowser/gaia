@@ -19,7 +19,15 @@ import {
 } from "../../profile/shadow"
 import {createPipeGeoDbClient, GeoDbError} from "../client"
 import type {GeoDbCardConfig} from "../config"
-import {BACKING_OFF_MESSAGE, FAIL_REASONS, failReason, notedFailReason, withFailureScope} from "../failReason"
+import {
+	BACKING_OFF_MESSAGE,
+	ERROR_LOG_MAX,
+	errorLogFields,
+	FAIL_REASONS,
+	failReason,
+	notedFailReason,
+	withFailureScope,
+} from "../failReason"
 import {__resetGeoDbMetricsForTests, activateGeoDbMetrics, renderGeoDbCardMetrics} from "../metrics"
 import {type CardDeps, resolveCard} from "../service"
 
@@ -97,6 +105,33 @@ describe("failReason", () => {
 		const client = fakePipe(NEVER_ANSWERS, 300)
 		expect(await notedAfter(client)).toBe("timeout")
 		client.close()
+	})
+})
+
+describe("errorLogFields", () => {
+	it("bounds the message to ERROR_LOG_MAX by default and reports class and string code", () => {
+		const withCode = Object.assign(new GeoDbError("client_failed", "a".repeat(500)), {code: "Unavailable"})
+		expect(errorLogFields(withCode)).toEqual({
+			errorMessage: "a".repeat(ERROR_LOG_MAX),
+			errorClass: "GeoDbError",
+			errorCode: "Unavailable",
+		})
+		const withoutCode = Object.assign(new Error("short"), {code: 42})
+		expect(errorLogFields(withoutCode)).toEqual({
+			errorMessage: "short",
+			errorClass: "Error",
+		})
+	})
+
+	it("accepts a custom maxLength bound and handles non-Error values", () => {
+		expect(errorLogFields(new GeoDbError("timeout", "x".repeat(500)), 200)).toEqual({
+			errorMessage: "x".repeat(200),
+			errorClass: "GeoDbError",
+		})
+		expect(errorLogFields("plain failure".repeat(20), 10)).toEqual({
+			errorMessage: "plain fail",
+			errorClass: "string",
+		})
 	})
 })
 
