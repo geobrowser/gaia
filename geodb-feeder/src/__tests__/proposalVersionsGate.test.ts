@@ -20,22 +20,37 @@ function setup(rows: Row[], geoMode: Record<string, string> = {}, extraGeo = fal
 	for (const r of rows) {
 		const rec = proposalVersionRecordId({proposal: P, block: BigInt(r.block)})
 		const pg: Record<string, string> = {
-			proposal: P, version: r.version, block: r.block, voting_mode: r.mode, start_time: "10", end_time: "20", quorum: r.quorum ?? "5",
-			partial: "1", universal: "2", flat: "3", execute_by: "\\N", name: "Flag", created_at: "99",
+			proposal: P,
+			version: r.version,
+			block: r.block,
+			voting_mode: r.mode,
+			start_time: "10",
+			end_time: "20",
+			quorum: r.quorum ?? "5",
+			partial: "1",
+			universal: "2",
+			flat: "3",
+			execute_by: "\\N",
+			name: "Flag",
+			created_at: "99",
 		}
 		pgLines.push(PG_COLUMNS.map((c) => pg[c]).join("\t"))
 		const geo: Record<string, string> = {...pg, proposal: cid("entity", P), voting_mode: geoMode[r.block] ?? r.mode}
 		for (const [n, v] of Object.entries(geo)) if (n !== "version" && !(n === "execute_by")) put(n, rec, v)
 	}
 	if (extraGeo) for (const n of ["proposal", "block"]) put(n, "a".repeat(32), "1")
-	for (const n of ["proposal", "block", ...PG_COLUMNS.slice(3)]) writeFileSync(join(dir, `pv-${n}.tsv`), cols[n] ? `${cols[n].join("\n")}\n` : "")
+	for (const n of ["proposal", "block", ...PG_COLUMNS.slice(3)])
+		writeFileSync(join(dir, `pv-${n}.tsv`), cols[n] ? `${cols[n].join("\n")}\n` : "")
 	writeFileSync(join(dir, "pg.tsv"), `${pgLines.join("\n")}\n`)
 	return dir
 }
 
 describe("proposal versions gate", () => {
 	it("passes when Postgres and the records agree, null execute_by matching an absent column", () => {
-		const dir = setup([{block: "7", version: "1", mode: "Slow"}, {block: "9", version: "2", mode: "Slow"}])
+		const dir = setup([
+			{block: "7", version: "1", mode: "Slow"},
+			{block: "9", version: "2", mode: "Slow"},
+		])
 		const r = gateProposalVersions(join(dir, "pg.tsv"), dir)
 		expect(r.matched).toBe(2)
 		expect(r.pgOnly).toEqual([])
@@ -57,10 +72,31 @@ describe("proposal versions gate", () => {
 		const put = (n: string, rec: string, v: string) => (cols[n] ??= []).push(`${rec}\t${v}\t1`)
 		for (const e of escs) {
 			const rec = proposalEscalationRecordId({proposal: P, block: BigInt(e.block)})
-			const vals: Record<string, string> = {proposal: cid("entity", P), block: e.block, voting_mode: e.mode, start_time: "10", end_time: "20", quorum: e.quorum ?? "5", partial: "1", universal: "2", flat: "3"}
+			const vals: Record<string, string> = {
+				proposal: cid("entity", P),
+				block: e.block,
+				voting_mode: e.mode,
+				start_time: "10",
+				end_time: "20",
+				quorum: e.quorum ?? "5",
+				partial: "1",
+				universal: "2",
+				flat: "3",
+			}
 			for (const [n, v] of Object.entries(vals)) put(n, rec, v)
 		}
-		for (const n of ["proposal", "block", "voting_mode", "start_time", "end_time", "quorum", "partial", "universal", "flat", "execute_by"])
+		for (const n of [
+			"proposal",
+			"block",
+			"voting_mode",
+			"start_time",
+			"end_time",
+			"quorum",
+			"partial",
+			"universal",
+			"flat",
+			"execute_by",
+		])
 			writeFileSync(join(dir, `pe-${n}.tsv`), cols[n] ? `${cols[n].join("\n")}\n` : "")
 	}
 	it("overlays an escalation onto the version current at its block, so Fast in geo-db and Slow in Postgres passes", () => {
@@ -76,7 +112,13 @@ describe("proposal versions gate", () => {
 		expect(gateProposalVersions(join(dir, "pg.tsv"), dir).valueDiffs.map((d) => d.column)).toEqual(["voting_mode"])
 	})
 	it("hits only the latest version at or before the escalation's block", () => {
-		const dir = setup([{block: "7", version: "1", mode: "Fast"}, {block: "9", version: "2", mode: "Slow", quorum: "6"}], {"9": "Fast"})
+		const dir = setup(
+			[
+				{block: "7", version: "1", mode: "Fast"},
+				{block: "9", version: "2", mode: "Slow", quorum: "6"},
+			],
+			{"9": "Fast"},
+		)
 		escalate(dir, [{block: "10", mode: "Slow", quorum: "6"}])
 		const r = gateProposalVersions(join(dir, "pg.tsv"), dir)
 		expect(r.valueDiffs).toEqual([])
@@ -95,7 +137,10 @@ describe("proposal versions gate", () => {
 		expect(gateProposalVersions(join(dir, "pg.tsv"), dir).valueDiffs.map((d) => d.column)).toEqual(["name"])
 	})
 	it("flags a Postgres ordinal that is not the block's rank", () => {
-		const dir = setup([{block: "7", version: "1", mode: "Slow"}, {block: "9", version: "3", mode: "Slow"}])
+		const dir = setup([
+			{block: "7", version: "1", mode: "Slow"},
+			{block: "9", version: "3", mode: "Slow"},
+		])
 		const r = gateProposalVersions(join(dir, "pg.tsv"), dir)
 		expect(r.ordinalViolations).toHaveLength(1)
 		expect(r.ordinalViolations[0]).toContain("version 3:rank 2")

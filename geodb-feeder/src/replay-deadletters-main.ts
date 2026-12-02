@@ -22,7 +22,8 @@ import {type SpaceRecord, appendDurable} from "./state.js"
 
 const {Kafka, logLevel} = kafkajs
 
-const readJson = <T>(file: string, empty: T): T => (existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as T) : empty)
+const readJson = <T>(file: string, empty: T): T =>
+	existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as T) : empty
 
 async function main(): Promise<void> {
 	const env = process.env
@@ -36,7 +37,13 @@ async function main(): Promise<void> {
 	const done = existsSync(donePath) ? readFileSync(donePath, "utf8") : ""
 	const spaces = readJson<Record<string, SpaceRecord>>(`${dir}/spaces.json`, {})
 	const system = readJson<Partial<Record<SystemFamily, SpaceRecord>>>(`${dir}/system-spaces.json`, {})
-	log("info", "replay-deadletters starting", {...args, record: errorsPath, recordBytes: record.length, done: donePath, doneBytes: done.length})
+	log("info", "replay-deadletters starting", {
+		...args,
+		record: errorsPath,
+		recordBytes: record.length,
+		done: donePath,
+		doneBytes: done.length,
+	})
 
 	if (args.apply) {
 		if (config.recordKeys !== true) throw new Error("GEODB_RECORD_KEYS=1 is required, as for the live feeder")
@@ -51,7 +58,8 @@ async function main(): Promise<void> {
 		await admin.connect()
 		try {
 			for (const g of (await admin.describeGroups(feederGroupIds(config))).groups) {
-				if (g.members.length > 0) throw new Error(`group ${g.groupId} has ${g.members.length} members: scale the feeder to 0 first`)
+				if (g.members.length > 0)
+					throw new Error(`group ${g.groupId} has ${g.members.length} members: scale the feeder to 0 first`)
 			}
 		} finally {
 			await admin.disconnect().catch(() => {})
@@ -60,9 +68,18 @@ async function main(): Promise<void> {
 
 	const db = new GeoDb(
 		{runDir: config.runDir},
-		spawnRunner({clientBin: config.clientBin, keyPath: config.keyPath, bindingPath: config.bindingPath, cwd: config.runDir}),
+		spawnRunner({
+			clientBin: config.clientBin,
+			keyPath: config.keyPath,
+			bindingPath: config.bindingPath,
+			cwd: config.runDir,
+		}),
 	)
-	const reader = new PipeReader({clientBin: config.clientBin, keyPath: env.GEODB_READER_KEY_PATH ?? config.keyPath, bindingPath: config.bindingPath})
+	const reader = new PipeReader({
+		clientBin: config.clientBin,
+		keyPath: env.GEODB_READER_KEY_PATH ?? config.keyPath,
+		bindingPath: config.bindingPath,
+	})
 	await db.waitReady()
 	try {
 		const result = await runReplayDeadLetters(
@@ -80,10 +97,22 @@ async function main(): Promise<void> {
 			args,
 		)
 		const {docs, ...rest} = result
-		log(result.outcome === "refused" || result.outcome === "failed" ? "error" : "info", `replay-deadletters ${result.outcome}`, {
-			...rest,
-			documents: docs.map((d) => ({doc: d.doc, family: d.family, entries: d.entries, done: d.done, pending: d.pending, state: d.state, refuse: d.refuse})),
-		})
+		log(
+			result.outcome === "refused" || result.outcome === "failed" ? "error" : "info",
+			`replay-deadletters ${result.outcome}`,
+			{
+				...rest,
+				documents: docs.map((d) => ({
+					doc: d.doc,
+					family: d.family,
+					entries: d.entries,
+					done: d.done,
+					pending: d.pending,
+					state: d.state,
+					refuse: d.refuse,
+				})),
+			},
+		)
 		process.exitCode = result.outcome === "refused" ? 2 : result.outcome === "failed" ? 1 : 0
 	} finally {
 		reader.reset()

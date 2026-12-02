@@ -8,14 +8,20 @@
  * keyedBackfillJob.ts's.
  */
 
-import {backfillFeedExperiments, feedExperimentsKeyedEnabled, feedExperimentsOffsetsDir} from "./feedExperimentsKeyed.js"
+import {
+	backfillFeedExperiments,
+	feedExperimentsKeyedEnabled,
+	feedExperimentsOffsetsDir,
+} from "./feedExperimentsKeyed.js"
 import {mainKeyedBackfill} from "./keyedBackfillJob.js"
 import {readFeedExperimentRows} from "./pgSource.js"
 
 mainKeyedBackfill({
 	name: "feed_experiments",
 	refuse: (config) =>
-		feedExperimentsKeyedEnabled(config) ? null : "GEODB_RECORD_KEYS=1 and GEODB_FEED_EXPERIMENTS=1 are both required",
+		feedExperimentsKeyedEnabled(config)
+			? null
+			: "GEODB_RECORD_KEYS=1 and GEODB_FEED_EXPERIMENTS=1 are both required",
 	offsetsDir: feedExperimentsOffsetsDir,
 	run: (deps, pg, progress) => backfillFeedExperiments(deps, readFeedExperimentRows(pg), progress),
 })

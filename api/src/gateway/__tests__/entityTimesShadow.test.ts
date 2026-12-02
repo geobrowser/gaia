@@ -14,6 +14,7 @@ import {
 	type ValueRow,
 	valueKey,
 } from "../../geodb/card"
+import {stripWhitespace} from "../../test-support/stripWhitespace"
 import {
 	analyzeEntityOperation,
 	compareDerived,
@@ -129,9 +130,11 @@ describe("the reserved time properties", () => {
 	})
 
 	it("stay equal to the geodb-feeder constants", () => {
-		const src = readFileSync(
-			new URL("../../../../geodb-feeder/src/__tests__/entityTimes.test.ts", import.meta.url),
-			"utf8",
+		const src = stripWhitespace(
+			readFileSync(
+				new URL("../../../../geodb-feeder/src/__tests__/entityTimes.test.ts", import.meta.url),
+				"utf8",
+			),
 		)
 		expect(src).toContain(`"${CREATED_AT_PROPERTY}"`)
 		expect(src).toContain(`"${UPDATED_AT_PROPERTY}"`)

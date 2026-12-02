@@ -6,6 +6,7 @@ import {beforeEach, describe, expect, it, vi} from "vitest"
 
 import type {GeoCardRow} from "../../geodb/card"
 import {type GeoDbCardClient, GeoDbError} from "../../geodb/client"
+import {stripWhitespace} from "../../test-support/stripWhitespace"
 import {
 	__resetEntityRankingConfigMetricsForTests,
 	ENTITY_RANKING_CONFIG_COLUMNS as COL,
@@ -64,11 +65,11 @@ describe("pins", () => {
 	it("match the feeder's recordKinds (kind and the tau column)", () => {
 		const file = join(here, "../../../../geodb-feeder/src/recordKinds.ts")
 		if (!existsSync(file)) return
-		const text = readFileSync(file, "utf8")
+		const text = stripWhitespace(readFileSync(file, "utf8"))
 		expect(text).toContain(ENTITY_RANKING_CONFIG_KIND)
 		// The tau column sits under `tauSeconds` in the entityRankingConfig block, not just anywhere in the file.
-		const block = text.slice(text.indexOf("\tentityRankingConfig: {\n"))
-		expect(block).toContain(`tauSeconds: "${COL.tauSeconds}"`)
+		const block = text.slice(text.indexOf("entityRankingConfig:{"))
+		expect(block).toContain(stripWhitespace(`tauSeconds: "${COL.tauSeconds}"`))
 	})
 	it("key the record by the single row", () => {
 		expect(entityRankingConfigRecordId()).toMatch(/^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$/)

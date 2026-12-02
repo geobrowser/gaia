@@ -102,7 +102,8 @@ export class MembershipState {
 
 	commit(entities: [string, string][], statements: [string, boolean][]): void {
 		const text =
-			entities.map(([sp, e]) => `e ${sp}|${e}\n`).join("") + statements.map(([id, a]) => `s ${id} ${a ? 1 : 0}\n`).join("")
+			entities.map(([sp, e]) => `e ${sp}|${e}\n`).join("") +
+			statements.map(([id, a]) => `s ${id} ${a ? 1 : 0}\n`).join("")
 		if (text) appendFileSync(this.journalPath, text)
 		for (const [sp, e] of entities) this.entities.add(`${sp}|${e}`)
 		for (const [id, a] of statements) this.statements.set(id, a)
@@ -169,7 +170,15 @@ export async function applyRoleEvent(
 		deadLetterSpaceCap(deps, {...meta, topic: "membership"}, e)
 		return "dead_letter"
 	}
-	const r = await applyIntents(deps, space, {...meta, space: ev.space}, plan.intents, plan.intents.length, 0, () => {})
+	const r = await applyIntents(
+		deps,
+		space,
+		{...meta, space: ev.space},
+		plan.intents,
+		plan.intents.length,
+		0,
+		() => {},
+	)
 	// A refused intent was dead-lettered (errors.jsonl) by applyIntents. The journal is then left as it was, so
 	// the journal never claims a statement geo-db refused; a later event for the same role plans it again.
 	if (r.deadLettered > 0) return "dead_letter"
@@ -189,7 +198,12 @@ export async function handleMembershipMessage(
 	try {
 		ev = parseRoleEvent(eventType, message.value)
 	} catch (e) {
-		deps.store.deadLetter({partition, offset: message.offset, topic: "membership", decode: String(e instanceof Error ? e.message : e)})
+		deps.store.deadLetter({
+			partition,
+			offset: message.offset,
+			topic: "membership",
+			decode: String(e instanceof Error ? e.message : e),
+		})
 		deps.metrics.deadLetters.inc({kind: "message"})
 		return "dead_letter"
 	}

@@ -30,7 +30,15 @@ import {type EntityReader, readWithRetry} from "./geodbPipe.js"
 import {cid} from "./ids.js"
 import {log} from "./log.js"
 import type {Metrics} from "./metrics.js"
-import {DERIVED_PROPERTIES, compactId, entityOps, heldOf, type Held, type PgRelationRow, type PgValueRow} from "./pgAdapter.js"
+import {
+	DERIVED_PROPERTIES,
+	compactId,
+	entityOps,
+	heldOf,
+	type Held,
+	type PgRelationRow,
+	type PgValueRow,
+} from "./pgAdapter.js"
 import type {BackfillSource} from "./pgSource.js"
 import {ensureSpace, SpaceCapError, type SpaceDeps} from "./spaces.js"
 import {Overlay, type SpaceRecord, type Store, writeFileDurable} from "./state.js"
@@ -47,7 +55,9 @@ export function parseScope(text: string | undefined): Scope {
 		.map((s) => compactId(s.trim()))
 		.filter(Boolean)
 	if (spaces.length === 0 || spaces.some((s) => !/^[0-9a-f]{32}$/.test(s))) {
-		throw new Error(`BACKFILL_SPACES must be "mapped", "all" or a comma list of space ids, not ${JSON.stringify(t)}`)
+		throw new Error(
+			`BACKFILL_SPACES must be "mapped", "all" or a comma list of space ids, not ${JSON.stringify(t)}`,
+		)
 	}
 	return {kind: "list", spaces}
 }
@@ -138,7 +148,9 @@ class BackfillState {
 		this.dir = `${store.dir}/backfill`
 		mkdirSync(this.dir, {recursive: true})
 		const path = `${this.dir}/cursor.json`
-		this.cursor = existsSync(path) ? {done: {}, inflight: null, ...JSON.parse(readFileSync(path, "utf8"))} : {done: {}, inflight: null}
+		this.cursor = existsSync(path)
+			? {done: {}, inflight: null, ...JSON.parse(readFileSync(path, "utf8"))}
+			: {done: {}, inflight: null}
 	}
 
 	save(): void {
@@ -180,7 +192,10 @@ export async function planSpaces(scope: Scope, store: Store, source: BackfillSou
 	const size = (s: string) => sizes.get(s) ?? 0
 	const mappedSet = new Set(mapped)
 	const fresh = [...sizes.keys()].filter((s) => !mappedSet.has(s) && size(s) > 0)
-	return [...mapped.sort((a, b) => size(b) - size(a)), ...fresh.sort((a, b) => size(b) - size(a) || a.localeCompare(b))]
+	return [
+		...mapped.sort((a, b) => size(b) - size(a)),
+		...fresh.sort((a, b) => size(b) - size(a) || a.localeCompare(b)),
+	]
 }
 
 export async function runBackfill(deps: BackfillDeps, opts: BackfillOptions): Promise<BackfillStats> {
@@ -212,8 +227,21 @@ export async function runBackfill(deps: BackfillDeps, opts: BackfillOptions): Pr
 			return r
 		},
 	}
-	const applyDeps: ApplyDeps = {db: pacedDb, store: deps.store, metrics: deps.metrics, beat: async () => {}, sleep, signal: deps.signal}
-	const spaceDeps: SpaceDeps = {db: deps.db, store: deps.store, metrics: deps.metrics, sealer: deps.sealer, publish: deps.publish}
+	const applyDeps: ApplyDeps = {
+		db: pacedDb,
+		store: deps.store,
+		metrics: deps.metrics,
+		beat: async () => {},
+		sleep,
+		signal: deps.signal,
+	}
+	const spaceDeps: SpaceDeps = {
+		db: deps.db,
+		store: deps.store,
+		metrics: deps.metrics,
+		sealer: deps.sealer,
+		publish: deps.publish,
+	}
 	const founded = () => Object.values(deps.store.spaces).filter((s) => s.geo).length
 
 	const plan = await planSpaces(opts.scope, deps.store, deps.source)
@@ -226,7 +254,12 @@ export async function runBackfill(deps: BackfillDeps, opts: BackfillOptions): Pr
 			const r = await state.relist(deps.source, space, ids)
 			ids = r.ids
 			stats.entitiesRelisted += r.added
-			if (r.added > 0) log("warn", "backfill relist: Postgres holds entities the frozen list lacked", {space, added: r.added, entities: ids.length})
+			if (r.added > 0)
+				log("warn", "backfill relist: Postgres holds entities the frozen list lacked", {
+					space,
+					added: r.added,
+					entities: ids.length,
+				})
 		}
 		const start = state.cursor.done[space] ?? 0
 		if (start >= ids.length) continue
@@ -301,7 +334,12 @@ export async function runBackfill(deps: BackfillDeps, opts: BackfillOptions): Pr
 				stats.excludedRows += r.excluded
 				ops.push(...r.ops)
 			}
-			const {intents, stats: tstats} = translateOps(ops, overlay, {positions: opts.positions, facets: opts.facets, legacyMap: opts.legacyMap, valueClaims: opts.valueClaims})
+			const {intents, stats: tstats} = translateOps(ops, overlay, {
+				positions: opts.positions,
+				facets: opts.facets,
+				legacyMap: opts.legacyMap,
+				valueClaims: opts.valueClaims,
+			})
 			const result = await applyIntents(
 				applyDeps,
 				geoSpace,
@@ -314,7 +352,13 @@ export async function runBackfill(deps: BackfillDeps, opts: BackfillOptions): Pr
 			// Same rule as the live path (handle.ts): a journaled statement is skipped on every later pass, so journaling one
 			// geo-db refused would hide it from the backfill for good. The cursor still moves on; a rerun reads geo-db back.
 			if (result.deadLettered === 0) overlay.commit()
-			else log("warn", "overlay not committed: batch has dead-lettered intents", {space, from, to, deadLettered: result.deadLettered})
+			else
+				log("warn", "overlay not committed: batch has dead-lettered intents", {
+					space,
+					from,
+					to,
+					deadLettered: result.deadLettered,
+				})
 			state.cursor.done[space] = to
 			state.cursor.inflight = null
 			state.save()
@@ -324,7 +368,11 @@ export async function runBackfill(deps: BackfillDeps, opts: BackfillOptions): Pr
 			stats.intents += result.applied
 			stats.deadLettered += result.deadLettered
 		}
-		log("info", "backfill space done", {space, entities: ids.length, total: {...stats, spacesSkippedCap: stats.spacesSkippedCap.length}})
+		log("info", "backfill space done", {
+			space,
+			entities: ids.length,
+			total: {...stats, spacesSkippedCap: stats.spacesSkippedCap.length},
+		})
 	}
 	return stats
 }

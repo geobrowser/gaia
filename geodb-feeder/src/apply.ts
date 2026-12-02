@@ -40,7 +40,8 @@ export const isPutIntent = (intent: string): boolean => /^\.\{\s*\.put\s*=/.test
 export function assertPutAllowed(deps: Pick<ApplyDeps, "allowPut">, intents: readonly string[]): void {
 	if (deps.allowPut) return
 	const put = intents.find(isPutIntent)
-	if (put) throw new Error(`put intent built while GEODB_RECORD_KEYS is off; refusing to send it: ${put.slice(0, 120)}`)
+	if (put)
+		throw new Error(`put intent built while GEODB_RECORD_KEYS is off; refusing to send it: ${put.slice(0, 120)}`)
 }
 
 /** A FIFO async mutex. */
@@ -73,7 +74,9 @@ export type Meta = {
  */
 export function chunkKey(meta: Meta, lo: number, hi: number, slice: readonly string[]): string {
 	const h = createHash("sha256")
-		.update(`geodb-feeder:chunk:v1\0${meta.space}\0${meta.edit ?? `${meta.partition}:${meta.offset}`}\0${lo}\0${hi}\0`)
+		.update(
+			`geodb-feeder:chunk:v1\0${meta.space}\0${meta.edit ?? `${meta.partition}:${meta.offset}`}\0${lo}\0${hi}\0`,
+		)
 		.update(slice.join("\0"))
 		.digest()
 		.subarray(0, 16)

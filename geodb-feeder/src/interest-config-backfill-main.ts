@@ -18,5 +18,9 @@ mainKeyedBackfill({
 		interestConfigKeyedEnabled(config) ? null : "GEODB_RECORD_KEYS=1 and GEODB_INTEREST_CONFIG=1 are both required",
 	offsetsDir: interestConfigOffsetsDir,
 	run: (deps, pg, progress) =>
-		backfillInterest(deps, {config: readInterestConfigRows(pg), weights: readInterestSignalWeightRows(pg)}, progress),
+		backfillInterest(
+			deps,
+			{config: readInterestConfigRows(pg), weights: readInterestSignalWeightRows(pg)},
+			progress,
+		),
 })

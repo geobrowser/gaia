@@ -88,7 +88,9 @@ export async function runTimesBackfill(deps: TimesDeps, opts: TimesOptions): Pro
 		log("info", "times backfill fresh start: cursor and entity lists discarded")
 	}
 	const cursorPath = `${dir}/cursor.json`
-	const cursor: Cursor = existsSync(cursorPath) ? {done: {}, ...JSON.parse(readFileSync(cursorPath, "utf8"))} : {done: {}}
+	const cursor: Cursor = existsSync(cursorPath)
+		? {done: {}, ...JSON.parse(readFileSync(cursorPath, "utf8"))}
+		: {done: {}}
 	const stats: TimesStats = {
 		spaces: 0,
 		entities: 0,
@@ -185,7 +187,11 @@ export async function runTimesBackfill(deps: TimesDeps, opts: TimesOptions): Pro
 				// A refused batch is not done: leave the cursor where it was and stop, so a rerun after the cause is
 				// fixed retries it (it is idempotent: held cells are skipped) instead of skipping it for good.
 				if (r.deadLettered > 0) {
-					log("error", "times backfill stopped: a batch had refused intents, cursor not advanced", {space, from, to})
+					log("error", "times backfill stopped: a batch had refused intents, cursor not advanced", {
+						space,
+						from,
+						to,
+					})
 					return stats
 				}
 			}

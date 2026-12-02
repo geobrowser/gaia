@@ -11,7 +11,8 @@ const T = "33333333333343338333333333333333"
 
 function setup(geo: Record<string, string[]>, pg: string[]) {
 	const dir = mkdtempSync(join(tmpdir(), "ss-gate-"))
-	for (const t of ["verified", "related", "topic"]) writeFileSync(join(dir, `subspaces-${t}.tsv`), (geo[t] ?? []).map((l) => `${l}\n`).join(""))
+	for (const t of ["verified", "related", "topic"])
+		writeFileSync(join(dir, `subspaces-${t}.tsv`), (geo[t] ?? []).map((l) => `${l}\n`).join(""))
 	writeFileSync(join(dir, "pg.tsv"), pg.map((l) => `${l}\n`).join(""))
 	return dir
 }

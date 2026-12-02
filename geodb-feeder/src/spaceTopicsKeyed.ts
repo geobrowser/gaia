@@ -60,7 +60,8 @@ export function parseTopicEvent(kind: "declared" | "removed", b: Uint8Array): Sp
 /** The record entity of one Space's topic. */
 export const spaceTopicRecordId = (space: string): string => recordEntityId(KIND, [idPart(space)])
 
-const topicStatementId = (record: string, topic: string) => recordStatementId(KIND, [idPart(record), idPart(COL.topic), idPart(topic)])
+const topicStatementId = (record: string, topic: string) =>
+	recordStatementId(KIND, [idPart(record), idPart(COL.topic), idPart(topic)])
 
 /** The intents for one event. Pure, and depends on the event alone. */
 export function spaceTopicIntents(e: SpaceTopicEvent): string[] {
@@ -71,7 +72,12 @@ export function spaceTopicIntents(e: SpaceTopicEvent): string[] {
 	const space = cid("entity", e.space)
 	return [
 		`.{ .create_entity = "${record}" }`,
-		...keyColumn(recordStatementId(KIND, [idPart(record), idPart(COL.space), idPart(space)]), record, COL.space, `.{ .reference = "${space}" }`),
+		...keyColumn(
+			recordStatementId(KIND, [idPart(record), idPart(COL.space), idPart(space)]),
+			record,
+			COL.space,
+			`.{ .reference = "${space}" }`,
+		),
 		putIntent({id: sid, entity: record, property: COL.topic, value: `.{ .reference = "${topicRef}" }`}),
 	]
 }
@@ -111,7 +117,8 @@ export async function handleSpaceTopicMessage(
 }
 
 /** Whether the keyed topic writer runs: GEODB_SPACE_TOPICS only takes effect with GEODB_RECORD_KEYS. */
-export const spaceTopicsKeyedEnabled = (c: {recordKeys: boolean; spaceTopics: {enabled: boolean}}): boolean => c.spaceTopics.enabled && c.recordKeys
+export const spaceTopicsKeyedEnabled = (c: {recordKeys: boolean; spaceTopics: {enabled: boolean}}): boolean =>
+	c.spaceTopics.enabled && c.recordKeys
 
 /** The consumer's offsets directory under DATA_DIR; the backfill gates on it (keyedBackfillGate). */
 export const spaceTopicsOffsetsDir = (dataDir: string) => `${dataDir}/feeder/space-topics-keyed`
@@ -138,6 +145,10 @@ export const backfillSpaceTopics = (
 	backfillKeyedRows(
 		deps,
 		rows,
-		{topic: "space.topics", fromRow: spaceTopicFromRow, apply: (d, e) => applySpaceTopic(d, e, {partition: -1, offset: "backfill"})},
+		{
+			topic: "space.topics",
+			fromRow: spaceTopicFromRow,
+			apply: (d, e) => applySpaceTopic(d, e, {partition: -1, offset: "backfill"}),
+		},
 		progress,
 	)

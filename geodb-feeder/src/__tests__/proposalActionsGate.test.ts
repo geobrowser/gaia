@@ -13,7 +13,13 @@ function setup(geoType: string, extraGeo = false) {
 	const dir = mkdtempSync(join(tmpdir(), "pa-gate-"))
 	const rec = proposalActionRecordId({proposal: P, block: 7n, index: 0})
 	const pgRow: Record<string, string> = {proposal: P, index: "0", block: "7", action_type: "AddMember", target: T}
-	const geo: Record<string, string> = {proposal: cid("entity", P), index: "0", block: "7", action_type: geoType, target: cid("entity", T)}
+	const geo: Record<string, string> = {
+		proposal: cid("entity", P),
+		index: "0",
+		block: "7",
+		action_type: geoType,
+		target: cid("entity", T),
+	}
 	for (const [n, v] of Object.entries(geo)) {
 		const lines = [`${rec}\t${v}\t1`]
 		if (extraGeo && n === "proposal") lines.push(`${"a".repeat(32)}\t${v}\t1`)

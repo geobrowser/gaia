@@ -3,7 +3,11 @@ import type {KeyedRecordDeps} from "../keyedRecord.js"
 import {describeMessage, parseRange, replayKeyedMessages} from "../replayKeyed.js"
 
 const deps = {} as KeyedRecordDeps
-const m = (offset: number, type: string) => ({offset: String(offset), value: Buffer.from("x"), headers: {"event-type": Buffer.from(type)}})
+const m = (offset: number, type: string) => ({
+	offset: String(offset),
+	value: Buffer.from("x"),
+	headers: {"event-type": Buffer.from(type)},
+})
 
 describe("parseRange", () => {
 	it("reads N and N-M inclusively", () => {
@@ -23,9 +27,15 @@ describe("replayKeyedMessages", () => {
 		const handler = (name: string, own: string) => ({
 			name,
 			deps,
-			handle: async (_d: KeyedRecordDeps, _p: number, msg: {offset: string; headers?: Record<string, unknown>}) => {
+			handle: async (
+				_d: KeyedRecordDeps,
+				_p: number,
+				msg: {offset: string; headers?: Record<string, unknown>},
+			) => {
 				seen.push(`${name}@${msg.offset}`)
-				return Buffer.from(msg.headers?.["event-type"] as Buffer).toString() === own ? ("applied" as const) : ("ignored" as const)
+				return Buffer.from(msg.headers?.["event-type"] as Buffer).toString() === own
+					? ("applied" as const)
+					: ("ignored" as const)
 			},
 		})
 		const r = await replayKeyedMessages(0, [m(2, "B"), m(1, "A")], [handler("a", "A"), handler("b", "B")])
@@ -45,6 +55,10 @@ describe("replayKeyedMessages", () => {
 
 describe("describeMessage", () => {
 	it("names the event type and size", () => {
-		expect(describeMessage(m(7, "PROPOSAL_EXECUTED"))).toEqual({offset: "7", eventType: "PROPOSAL_EXECUTED", bytes: 1})
+		expect(describeMessage(m(7, "PROPOSAL_EXECUTED"))).toEqual({
+			offset: "7",
+			eventType: "PROPOSAL_EXECUTED",
+			bytes: 1,
+		})
 	})
 })

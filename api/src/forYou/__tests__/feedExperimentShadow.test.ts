@@ -7,6 +7,7 @@ import {beforeEach, describe, expect, it, vi} from "vitest"
 
 import type {GeoCardRow} from "../../geodb/card"
 import {type GeoDbCardClient, GeoDbError} from "../../geodb/client"
+import {stripWhitespace} from "../../test-support/stripWhitespace"
 import {
 	__resetFeedExperimentMetricsForTests,
 	FEED_EXPERIMENT_COLUMNS as COL,
@@ -77,18 +78,20 @@ describe("pins", () => {
 	it("match the feeder's recordKinds (kind and every column)", () => {
 		const file = join(here, "../../../../geodb-feeder/src/recordKinds.ts")
 		if (!existsSync(file)) return
-		const text = readFileSync(file, "utf8")
-		expect(text).toContain(`feedExperiment: {id: "${FEED_EXPERIMENT_KIND}"`)
-		const block = text.slice(text.indexOf("\tfeedExperiment: {\n"))
-		for (const [name, id] of Object.entries(COL)) expect(block).toContain(`${name}: "${id}"`)
+		const text = stripWhitespace(readFileSync(file, "utf8"))
+		expect(text).toContain(stripWhitespace(`feedExperiment: {id: "${FEED_EXPERIMENT_KIND}"`))
+		const columns = text.slice(text.indexOf("RECORD_COLUMNS={"))
+		const block = columns.slice(columns.indexOf("feedExperiment:{"))
+		for (const [name, id] of Object.entries(COL)) expect(block).toContain(stripWhitespace(`${name}: "${id}"`))
 	})
 	it("match the feeder's member kind and columns", () => {
 		const file = join(here, "../../../../geodb-feeder/src/recordKinds.ts")
 		if (!existsSync(file)) return
-		const text = readFileSync(file, "utf8")
-		expect(text).toContain(`feedExperimentMember: {id: "${FEED_EXPERIMENT_MEMBER_KIND}"`)
-		const block = text.slice(text.indexOf("\tfeedExperimentMember: {\n"))
-		for (const [name, id] of Object.entries(MCOL)) expect(block).toContain(`${name}: "${id}"`)
+		const text = stripWhitespace(readFileSync(file, "utf8"))
+		expect(text).toContain(stripWhitespace(`feedExperimentMember: {id: "${FEED_EXPERIMENT_MEMBER_KIND}"`))
+		const columns = text.slice(text.indexOf("RECORD_COLUMNS={"))
+		const block = columns.slice(columns.indexOf("feedExperimentMember:{"))
+		for (const [name, id] of Object.entries(MCOL)) expect(block).toContain(stripWhitespace(`${name}: "${id}"`))
 	})
 	it("keys the member record by experiment and user, dashed or not", () => {
 		expect(feedExperimentMemberRecordId("exp-1", USER)).toBe(

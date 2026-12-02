@@ -9,7 +9,8 @@ import {createMetrics} from "../metrics.js"
 import {Store} from "../state.js"
 import {type GrcOp, type TranslateContext, translateOps} from "../translate.js"
 
-const id = (n: number) => new Uint8Array(Array.from({length: 16}, (_, i) => (i === 0 ? n : i === 6 ? 0x40 : i === 8 ? 0x80 : i)))
+const id = (n: number) =>
+	new Uint8Array(Array.from({length: 16}, (_, i) => (i === 0 ? n : i === 6 ? 0x40 : i === 8 ? 0x80 : i)))
 const hex = (n: number) => Buffer.from(id(n)).toString("hex")
 const SECONDS = 1_700_000_000
 const MICROS = "1700000000000000"
@@ -117,7 +118,11 @@ describe("translateOps writes the times", () => {
 
 	it("a relation from an entity new to the Space also creates it with a createdAt", () => {
 		const {ctx} = context()
-		const r = translateOps([{type: "createRelation", id: id(9), from: id(1), to: id(4), relationType: id(5)}], ctx, {blockSeconds: SECONDS})
+		const r = translateOps(
+			[{type: "createRelation", id: id(9), from: id(1), to: id(4), relationType: id(5)}],
+			ctx,
+			{blockSeconds: SECONDS},
+		)
 		expect(times(r.intents, CREATED_AT_PROPERTY).map(entityOf)).toEqual([conformingId("entity", hex(1))])
 	})
 

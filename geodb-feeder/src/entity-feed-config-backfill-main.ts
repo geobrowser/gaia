@@ -10,20 +10,36 @@
  * keyedBackfillJob.ts's.
  */
 
-import {backfillEntityFeedConfig, fileHeldKeys, entityFeedConfigKeyedEnabled, entityFeedConfigOffsetsDir} from "./entityFeedConfigKeyed.js"
+import {
+	backfillEntityFeedConfig,
+	fileHeldKeys,
+	entityFeedConfigKeyedEnabled,
+	entityFeedConfigOffsetsDir,
+} from "./entityFeedConfigKeyed.js"
 import {mainKeyedBackfill} from "./keyedBackfillJob.js"
-import {countEntityFeedConfigRows, readEntityFeedBlockRows, readEntityTypeExclusionRows, readEntityTypeWeightRows} from "./pgSource.js"
+import {
+	countEntityFeedConfigRows,
+	readEntityFeedBlockRows,
+	readEntityTypeExclusionRows,
+	readEntityTypeWeightRows,
+} from "./pgSource.js"
 
 mainKeyedBackfill({
 	name: "entity_feed_config",
 	refuse: (config) =>
-		entityFeedConfigKeyedEnabled(config) ? null : "GEODB_RECORD_KEYS=1 and GEODB_ENTITY_FEED_CONFIG=1 are both required",
+		entityFeedConfigKeyedEnabled(config)
+			? null
+			: "GEODB_RECORD_KEYS=1 and GEODB_ENTITY_FEED_CONFIG=1 are both required",
 	offsetsDir: entityFeedConfigOffsetsDir,
 	count: countEntityFeedConfigRows,
 	run: (deps, pg, progress, config) =>
 		backfillEntityFeedConfig(
 			{...deps, held: fileHeldKeys(entityFeedConfigOffsetsDir(config.dataDir))},
-			{weights: readEntityTypeWeightRows(pg), exclusions: readEntityTypeExclusionRows(pg), blocks: readEntityFeedBlockRows(pg)},
+			{
+				weights: readEntityTypeWeightRows(pg),
+				exclusions: readEntityTypeExclusionRows(pg),
+				blocks: readEntityFeedBlockRows(pg),
+			},
 			progress,
 		),
 })

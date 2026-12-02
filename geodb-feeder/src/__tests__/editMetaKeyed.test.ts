@@ -33,7 +33,9 @@ const bytes = (n: number, b: Buffer) => Buffer.concat([varint((n << 3) | 2), var
 const num = (n: number, v: number) => Buffer.concat([varint(n << 3), varint(v)])
 
 /** HermesEdit bytes (knowledge.proto): id (1), name (2), meta (8: created_at 1, block_number 3, sequence 5). */
-function hermesEdit(o: {id?: string | null; name?: string | null; meta?: {block?: number; sequence?: number} | null} = {}): Uint8Array {
+function hermesEdit(
+	o: {id?: string | null; name?: string | null; meta?: {block?: number; sequence?: number} | null} = {},
+): Uint8Array {
 	const parts: Buffer[] = []
 	const id = o.id === undefined ? EDIT : o.id
 	if (id !== null) parts.push(bytes(1, Buffer.from(id, "hex")))
@@ -53,7 +55,11 @@ const msg = (value: Uint8Array | null, offset = 0) => ({offset: String(offset), 
 describe("parseHermesEdit: sequence and meta", () => {
 	it("reads meta.sequence and notes whether meta was there", () => {
 		expect(parseHermesEdit(hermesEdit())).toMatchObject({blockNumber: 123, sequence: 4, hasMeta: true})
-		expect(parseHermesEdit(hermesEdit({meta: null}))).toMatchObject({blockNumber: null, sequence: null, hasMeta: false})
+		expect(parseHermesEdit(hermesEdit({meta: null}))).toMatchObject({
+			blockNumber: null,
+			sequence: null,
+			hasMeta: false,
+		})
 	})
 })
 
@@ -83,7 +89,9 @@ describe("edit meta record", () => {
 		expect(editMetaIntents({editId: EDIT, block: 5, sequence: 2, name: "n"})).toEqual(a)
 		expect(a[0]).toBe(`.{ .create_entity = "${editMetaRecordId(EDIT)}" }`)
 		expect(a.filter((i) => i.includes(".put ="))).toHaveLength(3)
-		expect(editMetaIntents({editId: EDIT, block: 5, sequence: 2, name: null}).filter((i) => i.includes(".put ="))).toHaveLength(2)
+		expect(
+			editMetaIntents({editId: EDIT, block: 5, sequence: 2, name: null}).filter((i) => i.includes(".put =")),
+		).toHaveLength(2)
 	})
 })
 
@@ -92,7 +100,9 @@ describe("handleEditMetaMessage", () => {
 		const model = new ModelStore()
 		const f = efixture({model})
 		expect(await handleEditMetaMessage(f.deps, 0, msg(hermesEdit({name: "Fix typo"}), 0))).toBe("applied")
-		expect(await handleEditMetaMessage(f.deps, 0, msg(hermesEdit({id: EDIT2, meta: {block: 9, sequence: 1}}), 1))).toBe("applied")
+		expect(
+			await handleEditMetaMessage(f.deps, 0, msg(hermesEdit({id: EDIT2, meta: {block: 9, sequence: 1}}), 1)),
+		).toBe("applied")
 		expect(f.founds).toEqual([systemSpaceNonce("governance")])
 		const r = editMetaRecordId(EDIT)
 		expect(model.cell(r, COL.block)).toEqual([".{ .number = 123 }"])
@@ -136,7 +146,15 @@ describe("handleEditMetaMessage", () => {
 })
 
 describe("GEODB_EDIT_META", () => {
-	const env = {KAFKA_BROKER: "b", KAFKA_USERNAME: "u", KAFKA_PASSWORD: "p", KAFKA_SSL_CA_PEM: "c", GEODB_KEY_PATH: "k", GEODB_BINDING_PATH: "b", ENVIRONMENT: "t"}
+	const env = {
+		KAFKA_BROKER: "b",
+		KAFKA_USERNAME: "u",
+		KAFKA_PASSWORD: "p",
+		KAFKA_SSL_CA_PEM: "c",
+		GEODB_KEY_PATH: "k",
+		GEODB_BINDING_PATH: "b",
+		ENVIRONMENT: "t",
+	}
 	it("is off by default, needs GEODB_RECORD_KEYS, and has its own group", () => {
 		expect(editMetaKeyedEnabled(loadConfig({...env, GEODB_RECORD_KEYS: "1"}))).toBe(false)
 		expect(editMetaKeyedEnabled(loadConfig({...env, GEODB_EDIT_META: "1"}))).toBe(false)

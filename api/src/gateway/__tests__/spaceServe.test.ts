@@ -5,6 +5,7 @@ import {describe, expect, it, vi} from "vitest"
 import {conformingId, type GeoCardRow, rowsFromGeoDbOutput} from "../../geodb/card"
 import {GeoDbError} from "../../geodb/client"
 import {entityRef, idPart, recordEntityId, textPart} from "../../proposals/governance/recordKey"
+import {stripWhitespace} from "../../test-support/stripWhitespace"
 import type {ResolveContext} from "../gateway"
 import {
 	createSpaceResolver,
@@ -211,7 +212,9 @@ describe("keyed records: address and topicId", () => {
 		createSpaceResolver(d, root)(context(query))
 
 	it("derives the record ids from the feeder's pins", () => {
-		const feeder = readFileSync(join(__dirname, "../../../../geodb-feeder/src/recordKinds.ts"), "utf8")
+		const feeder = stripWhitespace(
+			readFileSync(join(__dirname, "../../../../geodb-feeder/src/recordKinds.ts"), "utf8"),
+		)
 		for (const id of [
 			SPACE_ADDRESS_KIND,
 			SPACE_TOPIC_KIND,
@@ -446,7 +449,9 @@ describe("spaces filtered by address: the reverse index and its forward check", 
 	const full = () => ({[indexRecord(ADDR)]: indexRows(A), [addressRecord]: forward(A, ADDR)})
 
 	it("pins the index kind and column to the feeder", () => {
-		const feeder = readFileSync(join(__dirname, "../../../../geodb-feeder/src/recordKinds.ts"), "utf8")
+		const feeder = stripWhitespace(
+			readFileSync(join(__dirname, "../../../../geodb-feeder/src/recordKinds.ts"), "utf8"),
+		)
 		for (const id of [SPACE_BY_ADDRESS_KIND, ...Object.values(SPACE_BY_ADDRESS_COLUMNS)])
 			expect(feeder).toContain(id)
 	})
@@ -540,7 +545,9 @@ describe("membership and voting settings", () => {
 	const [MEMBER, EDITOR] = SPACE_MEMBERSHIP_PROPERTIES
 
 	it("pins the role properties and voting record to the feeder", () => {
-		const feeder = readFileSync(join(__dirname, "../../../../geodb-feeder/src/recordKinds.ts"), "utf8")
+		const feeder = stripWhitespace(
+			readFileSync(join(__dirname, "../../../../geodb-feeder/src/recordKinds.ts"), "utf8"),
+		)
 		for (const id of [SPACE_VOTING_KIND, ...Object.values(SPACE_VOTING_COLUMNS)]) expect(feeder).toContain(id)
 		expect(SPACE_MEMBERSHIP_PROPERTIES).toEqual([
 			"dbe3bdf637a5458d9206d737fb104793",

@@ -5,6 +5,7 @@ import {beforeEach, describe, expect, it, vi} from "vitest"
 import {forYouConfigRecordId} from "../../forYou/configShadow"
 import {entityRankingConfigRecordId} from "../../forYou/entityRankingConfigShadow"
 import type {Database} from "../../forYou/queries"
+import {stripWhitespace} from "../../test-support/stripWhitespace"
 import type {GeoCardRow} from "../card"
 import {GeoDbError} from "../client"
 import {
@@ -36,9 +37,9 @@ describe("pins", () => {
 	it("match the feeder's recordKinds", () => {
 		const file = join(here, "../../../../geodb-feeder/src/recordKinds.ts")
 		if (!existsSync(file)) return
-		const src = readFileSync(file, "utf8")
-		expect(src).toContain(`interestConfig: {id: "${INTEREST_CONFIG_KIND}"`)
-		expect(src).toContain(`interestSignalWeight: {id: "${INTEREST_SIGNAL_WEIGHT_KIND}"`)
+		const src = stripWhitespace(readFileSync(file, "utf8"))
+		expect(src).toContain(stripWhitespace(`interestConfig: {id: "${INTEREST_CONFIG_KIND}"`))
+		expect(src).toContain(stripWhitespace(`interestSignalWeight: {id: "${INTEREST_SIGNAL_WEIGHT_KIND}"`))
 	})
 	it("name the kinds the schema seeds", () => {
 		const file = join(here, "../../../drizzle/0100_user_topic_interest.sql")

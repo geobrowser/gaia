@@ -13,7 +13,8 @@ import type {GrcOp} from "../translate.js"
 
 const GAIA = "a19c345ab9866679b001d7d2138d88a1"
 const GEO = "daf0bc83ca744e1a9ee0377967846846"
-const id = (n: number) => new Uint8Array(Array.from({length: 16}, (_, i) => (i === 0 ? n : i === 6 ? 0x40 : i === 8 ? 0x80 : i)))
+const id = (n: number) =>
+	new Uint8Array(Array.from({length: 16}, (_, i) => (i === 0 ? n : i === 6 ? 0x40 : i === 8 ? 0x80 : i)))
 const hex = (n: number) => Buffer.from(id(n)).toString("hex")
 
 const SEALER = "5".repeat(64)
@@ -99,7 +100,15 @@ describe("applyIntents", () => {
 		const fake = fakeDb(() => ok)
 		const done: number[] = []
 		const sp = {...space}
-		const r = await applyIntents(base(store, fake), sp, {space: GAIA, partition: 0, offset: "1"}, intents(5), 2, 0, (n) => done.push(n))
+		const r = await applyIntents(
+			base(store, fake),
+			sp,
+			{space: GAIA, partition: 0, offset: "1"},
+			intents(5),
+			2,
+			0,
+			(n) => done.push(n),
+		)
 		expect(r).toEqual({applied: 5, deadLettered: 0})
 		expect(done).toEqual([2, 4, 5])
 		expect(fake.applied[0]).toContain('.key = "n"')
@@ -110,7 +119,15 @@ describe("applyIntents", () => {
 	it("resumes from the stored progress", async () => {
 		const store = new Store(tmp())
 		const fake = fakeDb(() => ok)
-		await applyIntents(base(store, fake), {...space, keyed: true}, {space: GAIA, partition: 0, offset: "1"}, intents(5), 2, 4, () => {})
+		await applyIntents(
+			base(store, fake),
+			{...space, keyed: true},
+			{space: GAIA, partition: 0, offset: "1"},
+			intents(5),
+			2,
+			4,
+			() => {},
+		)
 		expect(fake.applied).toHaveLength(1)
 		expect(fake.applied[0]).toContain('"e4"')
 		expect(fake.applied[0]).not.toContain('"e3"')
@@ -119,9 +136,21 @@ describe("applyIntents", () => {
 	it("retries an outage and an exhausted serve forever instead of skipping", async () => {
 		const store = new Store(tmp())
 		const fake = fakeDb((_, call) =>
-			call === 0 ? {rc: 1, out: "", err: "ConnectionRefused"} : call === 1 ? {rc: 1, out: "", err: "ResourceExhausted"} : ok,
+			call === 0
+				? {rc: 1, out: "", err: "ConnectionRefused"}
+				: call === 1
+					? {rc: 1, out: "", err: "ResourceExhausted"}
+					: ok,
 		)
-		const r = await applyIntents(base(store, fake), {...space, keyed: true}, {space: GAIA, partition: 0, offset: "1"}, intents(2), 10, 0, () => {})
+		const r = await applyIntents(
+			base(store, fake),
+			{...space, keyed: true},
+			{space: GAIA, partition: 0, offset: "1"},
+			intents(2),
+			10,
+			0,
+			() => {},
+		)
 		expect(r.applied).toBe(2)
 	})
 
@@ -129,11 +158,24 @@ describe("applyIntents", () => {
 
 	it("splits a slice refused by the host pool twice with the same figures, instead of retrying it forever", async () => {
 		const store = new Store(tmp())
-		const m = base(store, fakeDb(() => ok))
+		const m = base(
+			store,
+			fakeDb(() => ok),
+		)
 		// Any slice of 3 or more intents is priced past the pool; smaller ones fit.
-		const fake = fakeDb((zon) => ((zon.match(/create_entity/g) ?? []).length >= 3 ? {rc: 1, out: "", err: POOL} : ok))
+		const fake = fakeDb((zon) =>
+			(zon.match(/create_entity/g) ?? []).length >= 3 ? {rc: 1, out: "", err: POOL} : ok,
+		)
 		const done: number[] = []
-		const r = await applyIntents({...m, db: fake.db}, {...space, keyed: true}, {space: GAIA, partition: 0, offset: "1"}, intents(8), 8, 0, (n) => done.push(n))
+		const r = await applyIntents(
+			{...m, db: fake.db},
+			{...space, keyed: true},
+			{space: GAIA, partition: 0, offset: "1"},
+			intents(8),
+			8,
+			0,
+			(n) => done.push(n),
+		)
 		expect(r).toEqual({applied: 8, deadLettered: 0})
 		expect(done[done.length - 1]).toBe(8)
 		// The 8 is refused twice, each 4 twice, and the four 2s fit on the first call: 2 + 2 + 2 + 4 calls.
@@ -143,7 +185,15 @@ describe("applyIntents", () => {
 	it("retries once before it believes the refusal: a single sighting then success is not split", async () => {
 		const store = new Store(tmp())
 		const fake = fakeDb((_, call) => (call === 0 ? {rc: 1, out: "", err: POOL} : ok))
-		const r = await applyIntents(base(store, fake), {...space, keyed: true}, {space: GAIA, partition: 0, offset: "1"}, intents(4), 4, 0, () => {})
+		const r = await applyIntents(
+			base(store, fake),
+			{...space, keyed: true},
+			{space: GAIA, partition: 0, offset: "1"},
+			intents(4),
+			4,
+			0,
+			() => {},
+		)
 		expect(r).toEqual({applied: 4, deadLettered: 0})
 		expect(fake.applied).toHaveLength(1)
 	})
@@ -151,8 +201,18 @@ describe("applyIntents", () => {
 	it("changing figures mean the pool moved: the retry counts from the new sighting", async () => {
 		const store = new Store(tmp())
 		const figs = ["requested 6600 limit 6416", "requested 6700 limit 6416"]
-		const fake = fakeDb((_, call) => (call < 2 ? {rc: 1, out: "", err: `refused: ResourceExhausted ResourceExhausted ${figs[call]}`} : ok))
-		const r = await applyIntents(base(store, fake), {...space, keyed: true}, {space: GAIA, partition: 0, offset: "1"}, intents(4), 4, 0, () => {})
+		const fake = fakeDb((_, call) =>
+			call < 2 ? {rc: 1, out: "", err: `refused: ResourceExhausted ResourceExhausted ${figs[call]}`} : ok,
+		)
+		const r = await applyIntents(
+			base(store, fake),
+			{...space, keyed: true},
+			{space: GAIA, partition: 0, offset: "1"},
+			intents(4),
+			4,
+			0,
+			() => {},
+		)
 		expect(r).toEqual({applied: 4, deadLettered: 0})
 		expect(fake.applied).toHaveLength(1)
 	})
@@ -160,9 +220,20 @@ describe("applyIntents", () => {
 	it("fails a single intent priced past the pool as permanent: dead letter, host_pool metric, the feeder moves on", async () => {
 		const dir = tmp()
 		const store = new Store(dir)
-		const m = base(store, fakeDb(() => ok))
+		const m = base(
+			store,
+			fakeDb(() => ok),
+		)
 		const fake = fakeDb((zon) => (zon.includes('"e1"') ? {rc: 1, out: "", err: POOL} : ok))
-		const r = await applyIntents({...m, db: fake.db}, {...space, keyed: true}, {space: GAIA, partition: 0, offset: "9"}, intents(3), 3, 0, () => {})
+		const r = await applyIntents(
+			{...m, db: fake.db},
+			{...space, keyed: true},
+			{space: GAIA, partition: 0, offset: "9"},
+			intents(3),
+			3,
+			0,
+			() => {},
+		)
 		expect(r).toEqual({applied: 2, deadLettered: 1})
 		const line = JSON.parse(readFileSync(`${dir}/errors.jsonl`, "utf8").trim())
 		expect(line).toMatchObject({offset: "9", intent: '.{ .create_entity = "e1" }'})
@@ -171,9 +242,22 @@ describe("applyIntents", () => {
 
 	it("keeps retrying a figure-less or restart-freed exhaustion without splitting", async () => {
 		const store = new Store(tmp())
-		const texts = ["error: ResourceExhausted", "error: ResourceExhausted", "refused: ResourceExhausted ResourceExhausted requested 100 limit 6416", "refused: ResourceExhausted ResourceExhausted requested 100 limit 6416"]
+		const texts = [
+			"error: ResourceExhausted",
+			"error: ResourceExhausted",
+			"refused: ResourceExhausted ResourceExhausted requested 100 limit 6416",
+			"refused: ResourceExhausted ResourceExhausted requested 100 limit 6416",
+		]
 		const fake = fakeDb((_, call) => (call < 4 ? {rc: 1, out: "", err: texts[call] ?? ""} : ok))
-		const r = await applyIntents(base(store, fake), {...space, keyed: true}, {space: GAIA, partition: 0, offset: "1"}, intents(4), 4, 0, () => {})
+		const r = await applyIntents(
+			base(store, fake),
+			{...space, keyed: true},
+			{space: GAIA, partition: 0, offset: "1"},
+			intents(4),
+			4,
+			0,
+			() => {},
+		)
 		expect(r).toEqual({applied: 4, deadLettered: 0})
 		expect(fake.applied).toHaveLength(1)
 		expect(fake.applied[0]).toContain('"e3"')
@@ -183,7 +267,15 @@ describe("applyIntents", () => {
 		const dir = tmp()
 		const store = new Store(dir)
 		const fake = fakeDb((zon) => (zon.includes('"e3"') ? {rc: 1, out: "", err: "InvalidIntent"} : ok))
-		const r = await applyIntents(base(store, fake), {...space, keyed: true}, {space: GAIA, partition: 0, offset: "7"}, intents(6), 6, 0, () => {})
+		const r = await applyIntents(
+			base(store, fake),
+			{...space, keyed: true},
+			{space: GAIA, partition: 0, offset: "7"},
+			intents(6),
+			6,
+			0,
+			() => {},
+		)
 		expect(r).toEqual({applied: 5, deadLettered: 1})
 		const line = JSON.parse(readFileSync(`${dir}/errors.jsonl`, "utf8").trim())
 		expect(line).toMatchObject({offset: "7", intent: '.{ .create_entity = "e3" }'})
@@ -263,7 +355,12 @@ describe("state", () => {
 		second.markRelation("r1", {from: "e1", prop: "p1", current: "r2", facets: {toSpace: "aa"}})
 		expect(second.relation("r1")?.current).toBe("r2")
 		second.commit()
-		expect(new Store(dir).relationOf("r1")).toEqual({from: "e1", prop: "p1", current: "r2", facets: {toSpace: "aa"}})
+		expect(new Store(dir).relationOf("r1")).toEqual({
+			from: "e1",
+			prop: "p1",
+			current: "r2",
+			facets: {toSpace: "aa"},
+		})
 	})
 
 	it("persists offsets and in-message progress", () => {
@@ -283,13 +380,19 @@ describe("state", () => {
 	})
 
 	it("renders only founded Spaces, in the shape the api parses", () => {
-		const text = renderSpaceMap({[GAIA]: {geo: GEO, nonce: "n", keyed: true}, [GEO]: {geo: null, nonce: "m", keyed: false}})
+		const text = renderSpaceMap({
+			[GAIA]: {geo: GEO, nonce: "n", keyed: true},
+			[GEO]: {geo: null, nonce: "m", keyed: false},
+		})
 		expect(JSON.parse(text)).toEqual({[GAIA]: {geo: GEO}})
 	})
 
 	it("marks founded Spaces the backfill has not loaded `loaded: false`, and leaves the rest alone", () => {
 		const spaces = {[GAIA]: {geo: GEO, nonce: "n", keyed: true}, [GEO]: {geo: GAIA, nonce: "m", keyed: true}}
-		expect(JSON.parse(renderSpaceMap(spaces, new Set([GAIA])))).toEqual({[GAIA]: {geo: GEO}, [GEO]: {geo: GAIA, loaded: false}})
+		expect(JSON.parse(renderSpaceMap(spaces, new Set([GAIA])))).toEqual({
+			[GAIA]: {geo: GEO},
+			[GEO]: {geo: GAIA, loaded: false},
+		})
 		expect(JSON.parse(renderSpaceMap(spaces, null))).toEqual({[GAIA]: {geo: GEO}, [GEO]: {geo: GAIA}})
 	})
 
@@ -316,7 +419,12 @@ describe("handleMessage", () => {
 		{type: "createRelation", id: id(3), from: id(1), to: id(4), relationType: id(5)},
 	]
 	const decode: Decode = async () => ({ops})
-	const deps = (store: Store, fake: ReturnType<typeof fakeDb>, d: Decode = decode) => ({...base(store, fake), decode: d, chunk: 200, signal: undefined})
+	const deps = (store: Store, fake: ReturnType<typeof fakeDb>, d: Decode = decode) => ({
+		...base(store, fake),
+		decode: d,
+		chunk: 200,
+		signal: undefined,
+	})
 
 	it("applies a message and journals it", async () => {
 		const store = new Store(tmp())
@@ -387,7 +495,20 @@ describe("handleMessage", () => {
 		const bad: Decode = async () => {
 			throw new Error("bad edit")
 		}
-		expect(await handleMessage({...deps(store, fakeDb(() => ok), bad), appliedBlock}, 0, message("10"))).toBe("dead_letter")
+		expect(
+			await handleMessage(
+				{
+					...deps(
+						store,
+						fakeDb(() => ok),
+						bad,
+					),
+					appliedBlock,
+				},
+				0,
+				message("10"),
+			),
+		).toBe("dead_letter")
 		expect(noted).toEqual([])
 	})
 
@@ -405,11 +526,26 @@ describe("handleMessage", () => {
 			minIntervalMs: 0,
 			holdsPath: `${dir}/applied-holds.json`,
 		})
-		const atBlock = (offset: string, varint: number[]) => ({offset, value: Uint8Array.from([...message(offset).value, 0x42, 3, 0x18, ...varint])})
+		const atBlock = (offset: string, varint: number[]) => ({
+			offset,
+			value: Uint8Array.from([...message(offset).value, 0x42, 3, 0x18, ...varint]),
+		})
 		// The first edit (block 300) has its `add` refused on its merits; the next (block 301) applies whole.
 		const refuseAdd = fakeDb((zon) => (zon.includes(".add") ? {rc: 1, out: "", err: "error: InvalidIntent"} : ok))
-		expect(await handleMessage({...deps(store, refuseAdd), chunk: 1, appliedBlock}, 0, atBlock("5", [0xac, 0x02]))).toBe("applied")
-		await handleMessage({...deps(store, fakeDb(() => ok)), appliedBlock}, 0, atBlock("6", [0xad, 0x02]))
+		expect(
+			await handleMessage({...deps(store, refuseAdd), chunk: 1, appliedBlock}, 0, atBlock("5", [0xac, 0x02])),
+		).toBe("applied")
+		await handleMessage(
+			{
+				...deps(
+					store,
+					fakeDb(() => ok),
+				),
+				appliedBlock,
+			},
+			0,
+			atBlock("6", [0xad, 0x02]),
+		)
 		await appliedBlock.flush()
 		expect(values.length).toBeGreaterThan(0)
 		expect(values.map((v) => Number(v.split(":")[0]))).toEqual(values.map(() => 299))
@@ -436,12 +572,27 @@ describe("handleMessage", () => {
 			throw new Error("bad payload")
 		}
 		const withBlock = {offset: "6", value: Uint8Array.from([...message("6").value, 0x42, 3, 0x18, 0xac, 0x02])}
-		expect(await handleMessage({...deps(store, fakeDb(() => ok), bad), appliedBlock}, 2, withBlock)).toBe("dead_letter")
+		expect(
+			await handleMessage(
+				{
+					...deps(
+						store,
+						fakeDb(() => ok),
+						bad,
+					),
+					appliedBlock,
+				},
+				2,
+				withBlock,
+			),
+		).toBe("dead_letter")
 		const capped = fakeDb(() => ok)
 		capped.db.found = async () => {
 			throw new Error("found n: rc=1 Refused: ResourceExhausted")
 		}
-		expect(await handleMessage({...deps(new Store(tmp()), capped), appliedBlock}, 1, message("7"))).toBe("dead_letter")
+		expect(await handleMessage({...deps(new Store(tmp()), capped), appliedBlock}, 1, message("7"))).toBe(
+			"dead_letter",
+		)
 		expect(held).toEqual([
 			[2, 300],
 			[1, null],
@@ -520,7 +671,10 @@ describe("handleMessage", () => {
 		expect(await handleMessage(d, 0, message("8"))).toBe("dead_letter")
 		expect(asks).toBe(1)
 		expect(fake.calls).toBe(0)
-		const lines = readFileSync(`${dir}/errors.jsonl`, "utf8").trim().split("\n").map((l) => JSON.parse(l))
+		const lines = readFileSync(`${dir}/errors.jsonl`, "utf8")
+			.trim()
+			.split("\n")
+			.map((l) => JSON.parse(l))
 		expect(lines).toHaveLength(2)
 		expect(lines[1]).toMatchObject({kind: "space_cap", space: GAIA, offset: "8"})
 	})
@@ -536,7 +690,16 @@ describe("handleMessage", () => {
 
 	it("treats a tombstone as empty", async () => {
 		const store = new Store(tmp())
-		expect(await handleMessage(deps(store, fakeDb(() => ok)), 0, {offset: "1", value: null})).toBe("empty")
+		expect(
+			await handleMessage(
+				deps(
+					store,
+					fakeDb(() => ok),
+				),
+				0,
+				{offset: "1", value: null},
+			),
+		).toBe("empty")
 	})
 })
 
