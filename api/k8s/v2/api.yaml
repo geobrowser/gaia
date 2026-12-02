@@ -440,6 +440,16 @@ spec:
             # (serve runs 6b34f9feda).
             - name: GEODB_ORDER_PICK_SHADOW
               value: "on"
+            # An entitiesConnection createdAt range / CREATED_AT order page (the RecentDebateAgendas read, explore index pages) is
+            # also read from geo-db by the serve's plan and compared whole: ids in order, createdAt, pageInfo. Needs serve at or
+            # past geo-db bea6d50c97 (24a777ece5 has it as f05288f8e7). Shadow only; never changes a response.
+            - name: GEODB_CREATED_AT_PAGE_SHADOW
+              value: "on"
+            # A single-Space card check reads the card a second time asking each value's datatype and holds the rows to the
+            # statement the serve would render. Needs serve at or past geo-db 5f5ebe4736 (24a777ece5 has it as f64c97d442).
+            # Shadow only; never changes a response.
+            - name: GEODB_DATATYPE_SHADOW
+              value: "on"
             # Relation targets' own valuesList vs geo-db cards of the targets, read in one batch (#1214); needs serve
             # at or past geo-db 8df213cbac (serve runs 17be320ede). Shadow-only; set "off" if entity shadow failures pass ~5%.
             - name: GEODB_NESTED_TARGET_VALUES_SHADOW
