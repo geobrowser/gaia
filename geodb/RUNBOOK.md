@@ -549,6 +549,13 @@ cells read `none` for them (and the time and schedule values the claim-less back
 `BACKFILL_MODE=value-claims` (job `geodb-value-claims`, `geodb/k8s/v2/geodb-value-claims-job.yaml`,
 `geodb-feeder/src/valueClaims.ts`) fills them. Default off: nothing runs it but this Job, applied by hand.
 
+Why standalone `add` claims and not a re-`set` through the client's `.unit`/`.kind`/`.original` keys: a `set` rewrites the held
+value from Postgres (an overwrite of what geo-db holds) and the client stages its claims with random statement ids, so a rerun
+would mint duplicates. The claim content is still translate.ts's own (`valueZon(v, true)`), the same builder the live feeder
+uses, and the three property ids are geo-db's `sys_ids.of(.unit | .value_kind | .value_original)`, the properties
+tools/client.zig's `bodyClaimProperty` writes (pinned in `valueClaims.test.ts`, which also asserts the mode and a live `set`
+carry the same claims). Values geo-db lacks (time, schedule) are written whole through translate.ts's `set` itself.
+
 - For each entity of each Space in `BACKFILL_SPACES` (`mapped`, or a comma list; never `all`: it founds nothing) it reads
   Postgres and geo-db's card with its claims, and writes only (1) an `add` of each claim a held value implies and its
   statement lacks (a claim about the statement, under `sys.Unit` / `sys.ValueKind` / `sys.ValueOriginal`, with an id derived

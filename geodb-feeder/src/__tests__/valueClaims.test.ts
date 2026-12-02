@@ -4,6 +4,8 @@ import {join} from "node:path"
 import {blake3} from "@noble/hashes/blake3"
 import {describe, expect, it} from "vitest"
 import {conformingId, cid} from "../ids.js"
+import {grcValue} from "../pgAdapter.js"
+import {translateOps} from "../translate.js"
 import {type GeoDbClaimRow, valueClaimsDocument} from "../geodbPipe.js"
 import {createMetrics} from "../metrics.js"
 import type {PgValueRow} from "../pgAdapter.js"
@@ -130,6 +132,15 @@ describe("value claim property ids", () => {
 			d[8] = ((d[8] ?? 0) & 0x3f) | 0x80
 			return Buffer.from(d).toString("hex")
 		}
+		// The ids geo-db itself computes: `sys_ids.of(.unit | .value_kind | .value_original)` printed from
+		// src/format/crypto/sys_ids.zig at geo-db origin/final 24a777ece5 (zig 0.16.0, Mac Pro, 2026-12-01).
+		// tools/client.zig bodyClaimProperty maps .unit -> db.sys_unit, .kind -> db.sys_value_kind,
+		// .original -> db.sys_value_original, the same three table entries.
+		expect(VALUE_CLAIM_PROPERTY).toEqual({
+			unit: "289bdcc75dc045f7bcaf76b42d4446b7",
+			kind: "472ffd006cd0460eb636a16c4e54b1d9",
+			original: "8a33e594bd804d6ca55a905d692f1e4f",
+		})
 		expect(atom("sys.legacy.Id")).toBe("735016d93bbc4127b128a98e725c0762") // the derivation is the one legacyMap.ts vectors pin
 		expect(VALUE_CLAIM_PROPERTY).toEqual({unit: atom("sys.Unit"), kind: atom("sys.ValueKind"), original: atom("sys.ValueOriginal")})
 	})
@@ -139,6 +150,58 @@ describe("value claim property ids", () => {
 		expect(doc).toContain("claims = true")
 		expect(doc).not.toContain("relations = true")
 	})
+})
+
+describe("the same claims as the live feeder's set", () => {
+	// For each value, translate.ts's `set` (with .unit/.kind/.original) and this mode must carry the same claims:
+	// the same property (via the claim name) and the same value text.
+	const claimsOfSet = (zon: string) => {
+		const out: Record<string, string> = {}
+		for (const [key, name] of [["unit", "unit"], ["kind", "kind"], ["original", "original"]] as const) {
+			const m = zon.match(new RegExp(`\\.${key} = "((?:[^"\\\\]|\\\\.)*)"`))
+			if (m) out[name] = m[1] as string
+		}
+		return out
+	}
+	const claimsOfAdds = (zon: string) => {
+		const out: Record<string, string> = {}
+		for (const m of zon.matchAll(/\.property = "([0-9a-f]{32})", \.value = \.\{ \.(?:reference|text) = "((?:[^"\\]|\\.)*)" \}/g)) {
+			const name = (Object.keys(VALUE_CLAIM_PROPERTY) as (keyof typeof VALUE_CLAIM_PROPERTY)[]).find((k) => VALUE_CLAIM_PROPERTY[k] === m[1])
+			if (name) out[name] = m[2] as string
+		}
+		return out
+	}
+	const live = (r: PgValueRow) => {
+		const gv = grcValue(r)
+		if (!gv) throw new Error("no value")
+		const ctx = {knownEntity: () => true, markEntity: () => {}, knownStmt: () => false, markStmt: () => {}}
+		const t = translateOps([{type: "updateEntity", id: ent(9), set: [{property: P(1), value: gv}]}], ctx, {valueClaims: true})
+		return claimsOfSet(t.intents.filter((i) => i.includes(".set = ")).join("\n"))
+	}
+	const cases: [string, PgValueRow][] = [
+		["integer with a unit", row(ent(1), P(1), {integer: "5", unit: UNIT})],
+		["float kind", row(ent(1), P(2), {float: "2.5"})],
+		["decimal original", row(ent(1), P(3), {decimal: "1.50"})],
+		["datetime original", row(ent(1), P(4), {datetime: "2020-01-02T03:04:05Z"})],
+		["time (written whole)", row(ent(3), P(6), {time: "12:00"})],
+	]
+	for (const [label, r] of cases) {
+		it(label, async () => {
+			const expected = live(r)
+			expect(Object.keys(expected).length).toBeGreaterThan(0)
+			const n = parseInt(r.entity_id.slice(0, 8), 16)
+			const only = r.property_id
+			const held = r.time == null
+			const w = world()
+			w.rows.set(`${GEO}|${hex(n)}`, held ? [claim(n, parseInt(only.slice(7, 8), 10), null, null)] : [])
+			const src = source({[SPACE]: [r.entity_id]})
+			src.readBatch = async () => ({values: [r], relations: []})
+			await runValueClaims(mk(store([n]), src, w), OPTS)
+			const zon = all(w)
+			expect(claimsOfAdds(zon)).toEqual(held ? expected : {})
+			if (!held) expect(claimsOfSet(zon)).toEqual(expected)
+		})
+	}
 })
 
 describe("runValueClaims", () => {
