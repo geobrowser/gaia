@@ -157,7 +157,15 @@ async function countTargets(
 		const started = performance.now()
 		let count: TypeCount
 		try {
-			count = await read({geoSpaceIds: scope.geoSpaceIds, typeId, toEntityId: conformingId("entity", target)})
+			// An every-Space count names every mapped Space: GEODB_EVERY_SPACE_TIMEOUT_MS, not the pool's 500 ms.
+			count = await read({
+				geoSpaceIds: scope.geoSpaceIds,
+				typeId,
+				toEntityId: conformingId("entity", target),
+				...(scope.geoSpaceIds === "every" && deps.everySpaceTimeoutMs
+					? {timeoutMs: deps.everySpaceTimeoutMs}
+					: {}),
+			})
 			observeGeoDbRead((performance.now() - started) / 1000, "ok")
 		} catch (error) {
 			observeGeoDbRead((performance.now() - started) / 1000, "error")

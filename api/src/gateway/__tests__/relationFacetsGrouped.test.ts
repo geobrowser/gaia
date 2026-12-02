@@ -245,6 +245,18 @@ describe("checkRelationFacets", () => {
 		expect(read).not.toHaveBeenCalled()
 	})
 
+	it("gives an every-Space grouped read the every-Space timeout, a Space-scoped one the pool's", async () => {
+		const read = vi.fn(async (_: unknown) => [])
+		const everywhere: RelationFacetsPlan = {
+			roots: [{...PLAN.roots[0], spaceIds: null} as RelationFacetsPlan["roots"][0]],
+		}
+		const extra = {allGeoSpaces: async () => [], everySpaceTimeoutMs: 1500}
+		await checkRelationFacets(deps({readRelationGroups: read}, extra), everywhere, answer([]), "t")
+		expect(read.mock.calls[0]?.[0]).toMatchObject({geoSpaceIds: "every", timeoutMs: 1500})
+		await checkRelationFacets(deps({readRelationGroups: read}, extra), PLAN, answer([]), "t")
+		expect(read.mock.calls[1]?.[0]).not.toHaveProperty("timeoutMs")
+	})
+
 	it("is unmapped_space, no_space and throttled where the read cannot be made", async () => {
 		const read = groups([])
 		const dead: RelationFacetsPlan = {
