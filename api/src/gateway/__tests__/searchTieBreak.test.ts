@@ -56,7 +56,7 @@ describe("rankAsServed equal-score tie-break", () => {
 	})
 
 	it("orders exact matches by bm25, then global score", async () => {
-		const search = scored([hit(A, 42, "apple"), hit(B, 42, "Apple"), hit(C, 40, "apple"), hit(D, 60, "Apple pie")])
+		const search = scored([hit(A, 42, "Apple"), hit(B, 42, "Apple"), hit(C, 40, "Apple"), hit(D, 60, "Apple pie")])
 		const tieKeys = keys({[A]: {score: 0.1, id: "a"}, [B]: {score: 0.7, id: "b"}})
 		expect(await rankAsServed(search, args, {tieKeys})).toEqual([B, A, C, D])
 	})
@@ -124,6 +124,37 @@ describe("rankAsServed global score among same-name hits with near-equal bm25", 
 	})
 })
 
+describe("rankAsServed exact-case name first", () => {
+	// Postgres's name_raw term is case-sensitive (boost 10 x idf, about 80 on a rare name), a bigger swing than the
+	// whole global-score range (75), so an entity named exactly like the query beats a differently-cased one.
+	it("python: the entity named exactly 'python' beats 'Python' with a far higher global score and bm25", async () => {
+		const search = scored([hit(A, 131, "Python"), hit(B, 129, "python"), hit(C, 129, "python")])
+		const tieKeys = keys({
+			[A]: {score: 0.78, id: "a"},
+			[B]: {score: 0.043, id: "0002"},
+			[C]: {score: 0.043, id: "0001"},
+		})
+		expect(await rankAsServed(search, {...args, text: "python"}, {tieKeys})).toEqual([C, B, A])
+	})
+
+	it("keeps the exact-case first without any score read", async () => {
+		const search = scored([hit(A, 131, "Nvidia"), hit(B, 129, "nvidia")])
+		expect(await rankAsServed(search, {...args, text: "nvidia"})).toEqual([B, A])
+	})
+
+	it("orders case-insensitive-only matches by the combined score (dna)", async () => {
+		const search = scored([hit(A, 130, "DNA"), hit(B, 130, "DNA")])
+		const tieKeys = keys({[A]: {score: 0.316, id: "a"}, [B]: {score: 0.388, id: "b"}})
+		expect(await rankAsServed(search, {...args, text: "dna"}, {tieKeys})).toEqual([B, A])
+	})
+
+	it("treats the Unicode apostrophe as the ASCII one but nothing else, like the name_raw normalizer", async () => {
+		const search = scored([hit(A, 129, "Rock'n'Roll"), hit(B, 131, "rock'n'roll")])
+		expect(await rankAsServed(search, {...args, text: "Rock\u2019n\u2019Roll"})).toEqual([A, B])
+		expect(await rankAsServed(search, {...args, text: "rock\u2019n\u2019roll"})).toEqual([B, A])
+	})
+})
+
 describe("rankAsServed exact-name leg", () => {
 	const byMode = (bm25: SearchHit[], typeahead: SearchHit[] | Error): GeoDbSearchClient => {
 		const scoredAsk = async ({mode}: {mode: string}) => {
@@ -146,7 +177,7 @@ describe("rankAsServed exact-name leg", () => {
 	})
 
 	it("does not double an exact entity bm25 already found, and still orders exact ties by global score", async () => {
-		const search = byMode([hit(C, 42, "apple"), ...crowd], [hit(A, 7, "Apple"), hit(C, 6, "apple")])
+		const search = byMode([hit(C, 42, "Apple"), ...crowd], [hit(A, 7, "Apple"), hit(C, 6, "Apple")])
 		const tieKeys = keys({[A]: {score: 0.9, id: "a"}, [C]: {score: 0.2, id: "c"}})
 		const out = await rankAsServed(search, args, {tieKeys})
 		expect(out?.slice(0, 2)).toEqual([A, C])

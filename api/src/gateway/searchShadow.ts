@@ -140,9 +140,14 @@ const SCORE_BOOST = 75
 /** At most this many exact-name hits (best bm25 first) are re-ranked by global score; the rest follow in bm25 order. */
 const EXACT_RERANK_MAX = 50
 
+/** The `apostrophe_folded_keyword` normalizer of Postgres's name_raw: Unicode apostrophes to ASCII, nothing else (no case fold, no trim). */
+const foldApostrophes = (text: string): string => text.replace(/[\u2018\u2019\u02bc]/g, "'")
+
 /**
  * Orders geo-db's bm25 hits the way Postgres's search orders them (opensearch.ts): an entity whose matched text is the
- * query itself, case-insensitively (the `name_raw` exact and case-insensitive clauses), first. Postgres adds the
+ * query itself, case-insensitively (the `name_raw` exact and case-insensitive clauses), first, and among those the ones
+ * named exactly like the query, case included (the case-sensitive `name_raw` term, boost 10 x idf, about 80 on a rare
+ * name: more than the whole global-score range, so "python" beats "Python" whatever their global scores). Postgres adds the
  * entity's global score to its text score (function_score, score_mode sum), so among the exact-name hits the order is
  * bm25 plus (global score, clamped to 1, unscored 0.08, plus 1) times 75, then the entity id ascending
  * (`buildResultSort`'s last key; its canonical-graph key before it is not known here). A global-score gap of 0.1 is
@@ -159,15 +164,18 @@ export async function orderLikePostgres(
 	tieKeys?: TieKeys,
 ): Promise<string[]> {
 	const want = foldName(text)
-	const rows = hits.map((hit, i) => ({
-		hit,
-		i,
-		exact: want !== "" && hit.texts.some((t) => foldName(t) === want) ? 1 : 0,
-	}))
+	const wantRaw = foldApostrophes(text)
+	const rows = hits.map((hit, i) => {
+		const exact = want !== "" && hit.texts.some((t) => foldName(t) === want) ? 1 : 0
+		// The case-sensitive name_raw term: the name is the query character for character (apostrophes folded).
+		const cased = exact === 1 && hit.texts.some((t) => foldApostrophes(t) === wantRaw) ? 1 : 0
+		return {hit, i, exact, cased}
+	})
 	// Array.sort is stable: equal exactness and score keep geo-db's order.
 	rows.sort(
 		(a, b) =>
 			b.exact - a.exact ||
+			b.cased - a.cased ||
 			(Number.isNaN(a.hit.score) || Number.isNaN(b.hit.score) ? a.i - b.i : b.hit.score - a.hit.score),
 	)
 	if (tieKeys) {
@@ -212,6 +220,7 @@ export async function orderLikePostgres(
 						const ka = keys.get(a.hit.entity)
 						const kb = keys.get(b.hit.entity)
 						return (
+							b.cased - a.cased ||
 							combined(b) - combined(a) ||
 							(ka && kb ? (ka.id < kb.id ? -1 : ka.id > kb.id ? 1 : 0) : 0) ||
 							a.i - b.i
