@@ -1014,7 +1014,7 @@ tests:
                 does not reach 3.
       - {eval_time: 50m, alertname: GeoDbServeRestarting, exp_alerts: []}
 
-  - name: two serve restarts in 10m page as a crash loop, the 11-12 19:11Z shape fires within 2 minutes, a single roll restart does not
+  - name: two serve restarts in 10m page as a crash loop, the 12-02 19:11Z shape fires within 2 minutes, a single roll restart does not
     interval: 30s
     input_series:
       # 12-02 19:11Z crash loop as kube-state-metrics saw it: restarts 0 -> 1 -> 2 -> 3 -> 4 within 2 minutes, then slower.
