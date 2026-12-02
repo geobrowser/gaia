@@ -49,6 +49,7 @@ import {
 } from "./metrics"
 import {
 	type Role,
+	membershipRowsOf,
 	rolesOf,
 	SPACE_ADDRESS_COLUMNS,
 	SPACE_ADDRESS_KIND,
@@ -344,7 +345,10 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 				}
 				if (plan.roles.length > 0) {
 					// No member and no editor held is a Space the feeder has not reached, not a difference.
-					const geo = await rolesOf(deps, rows)
+					const geo = await rolesOf(
+						deps,
+						await membershipRowsOf(deps, (await deps.systemSpaceOf?.("governance")) ?? null, spaceId, rows),
+					)
 					if (typeof geo === "string") uncompared.add("space_members")
 					else
 						for (const sel of plan.roles) {
