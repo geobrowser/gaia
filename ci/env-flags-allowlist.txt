@@ -26,6 +26,8 @@ GEODB_FEED_EXPERIMENT_SHADOW_INTERVAL_MS  tuning knob (interval, sample, cap, ti
 GEODB_FEED_RUNS_SHADOW_INTERVAL_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_META_SHADOW_INTERVAL_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_RELATIONS_LIST_SPACE_ORDER_SERVE  serve flags default off by design (unset = Postgres/current source)
+GEODB_SEARCH_CACHE_MAX_ENTRIES  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
+GEODB_SEARCH_CACHE_TTL_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_SEARCH_RELATION_SHADOW_INTERVAL_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_SEARCH_RELATION_SHADOW_SAMPLE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_FOR_YOU_CONFIG_SHADOW_INTERVAL_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value

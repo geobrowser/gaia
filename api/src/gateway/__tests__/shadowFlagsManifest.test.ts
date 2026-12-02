@@ -74,6 +74,18 @@ const isGatewayFieldsList = (raw: string): boolean => {
 	return true
 }
 
+const isSampleByFieldList = (raw: string): boolean => {
+	if (raw.trim() === "") return true
+	for (const entry of raw.split(",")) {
+		const parts = entry.split("=")
+		if (parts.length !== 2) return false
+		const [field, fraction] = parts
+		if (!field || !/^[_A-Za-z][_0-9A-Za-z]*$/.test(field.trim())) return false
+		if (!fraction || !isNumberIn(0, 1)(fraction)) return false
+	}
+	return true
+}
+
 /**
  * Full documented registry of every env flag read by the GraphQL gateway and its shadow/serve config modules
  * (`api/src/gateway/**`, `api/src/geodb/config.ts`, `api/src/geodb/search.ts`, and gateway wiring in `api/main.ts`).
@@ -103,6 +115,13 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 		kind: "shadow",
 		recognised: "finite number in [0, 1] (default 0.01)",
 		validate: isNumberIn(0, 1),
+	},
+	{
+		name: "GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD",
+		reader: "gateway/config.ts",
+		kind: "shadow",
+		recognised: "comma-separated field=fraction, fraction in [0, 1] (default empty)",
+		validate: isSampleByFieldList,
 	},
 	{
 		name: "GRAPHQL_GATEWAY_SERVE_TIMEOUT_MS",
