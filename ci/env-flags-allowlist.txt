@@ -101,3 +101,4 @@ GEODB_ENTITIES_CARDS_SERVE  serve flags default off by design (unset = Postgres/
 GEODB_ENTITIES_FILTER_SERVE  serve flags default off by design (unset = Postgres/current source)
 GEODB_NODE_VALUES_SERVE  serve flags default off by design (unset = Postgres/current source)
 GEODB_NODE_CARDS_SERVE  serve flags default off by design (unset = Postgres/current source)
+GEODB_ENTITY_LISTS_SERVE default off: the entity resolver declines membership-only relationsList/valuesList and the filtered valuesList with property_info to Postgres until set to on
