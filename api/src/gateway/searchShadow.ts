@@ -61,6 +61,7 @@ import {
 	Unsupported,
 } from "./entityShadow"
 import type {FieldShadow} from "./gateway"
+import {noteUnsupported} from "./lightShadow"
 import {
 	activateGatewayMetrics,
 	activateGatewayShadowStages,
@@ -119,7 +120,7 @@ export const finalToken = (text: string): string | null => {
  */
 export async function rankAsServed(
 	search: GeoDbSearchClient,
-	args: {geoSpaceIds: string[]; text: string; first: number; everySpace?: boolean},
+	args: {geoSpaceIds: string[]; text: string; first: number; everySpace?: boolean; filtered?: boolean},
 	hooks: {
 		exclude?: (hits: string[], limit: number) => Promise<string[]>
 		aborted?: () => boolean
@@ -127,7 +128,8 @@ export async function rankAsServed(
 	} = {},
 ): Promise<string[] | null> {
 	const {geoSpaceIds, text, first} = args
-	const ask = Math.min(SERVE_MAX_ASK, Math.max(SERVE_MIN_ASK, first * 3))
+	// A Type filter drops most hits, so it asks for the most one search returns.
+	const ask = args.filtered ? SERVE_MAX_ASK : Math.min(SERVE_MAX_ASK, Math.max(SERVE_MIN_ASK, first * 3))
 	const base = {geoSpaceIds, limit: ask, ...(args.everySpace ? {everySpace: true} : {})}
 	const keep = hooks.exclude ?? (async (hits: string[], limit: number) => hits.slice(0, limit))
 	const bm25 = await search.searchLexical({...base, text, mode: "bm25"})
@@ -197,8 +199,45 @@ export const EXCLUDED_TYPES: ReadonlySet<string> = new Set(
 )
 
 /**
+ * The connection `filter` a search can take: `filter: {typeIds: {in | overlaps: [T..]}}` or `{typeIds: {anyEqualTo: T}}` (an
+ * entity with ANY of the types) and `{typeIds: {contains: [T..]}}` (an entity with ALL of them). Ids are in geo-db's id space.
+ * PostGraphile applies the filter in SQL after its OpenSearch ranking; here it is applied to geo-db's hits by their Type
+ * statements, like the type exclusion. A Type the filter names is not excluded (graphqlSearchOpenSearchPlugin.ts).
+ */
+export type SearchTypeFilter = {typeIds: string[]; all: boolean}
+
+const MAX_FILTER_TYPES = 16
+
+/** The filter of a search's arguments as a `SearchTypeFilter`, null when none is given, or throws `Unsupported`. */
+export function parseSearchFilter(filter: unknown): SearchTypeFilter | null {
+	if (filter === undefined || filter === null) return null
+	const record = asRecord(filter)
+	if (!record) return refuse("filter")
+	const keys = Object.keys(record).filter((k) => record[k] !== undefined && record[k] !== null)
+	if (keys.length === 0) return null
+	if (keys.length !== 1 || keys[0] !== "typeIds") return refuse("filter")
+	const op = asRecord(record.typeIds)
+	if (!op) return refuse("filter_operator")
+	const ops = Object.keys(op).filter((k) => op[k] !== undefined && op[k] !== null)
+	const only = ops[0]
+	if (ops.length !== 1 || only === undefined || !["in", "overlaps", "anyEqualTo", "contains"].includes(only))
+		return refuse("filter_operator")
+	const raw = op[only]
+	const list = only === "anyEqualTo" ? [raw] : raw
+	if (!Array.isArray(list) || list.length === 0 || list.length > MAX_FILTER_TYPES) return refuse("filter_operator")
+	const ids: string[] = []
+	for (const id of list) {
+		if (typeof id !== "string" || !isValidUuid(id)) return refuse("filter_operator")
+		ids.push(conformingId("entity", normalizeUuid(id)))
+	}
+	return {typeIds: [...new Set(ids)], all: only === "contains"}
+}
+
+/**
  * `hits` without the entities that hold an excluded Type, in order, and at most `limit`. Reads the hits' Type statements alone (no other
  * property's detached value is read) in one read (the `every_space` scope past MAX_LINE_SPACES Spaces). An entity whose card shows no Type is kept.
+ * With a `typeFilter`, only the entities holding its Types (any, or all) are kept, an entity with no Type is dropped, and a Type
+ * the filter names is not excluded.
  */
 export async function withoutExcludedTypes(
 	readCards: NonNullable<GeoDbCardClient["readCards"]>,
@@ -206,6 +245,7 @@ export async function withoutExcludedTypes(
 	hits: string[],
 	limit: number,
 	everySpaceTimeoutMs?: number,
+	typeFilter?: SearchTypeFilter | null,
 ): Promise<string[]> {
 	// Nothing to read: readCards refuses an empty id list (bad_request), which would abort an empty answer's comparison.
 	if (hits.length === 0) return []
@@ -218,11 +258,25 @@ export async function withoutExcludedTypes(
 		property: TYPES_PROPERTY,
 		...(scope === "every" && everySpaceTimeoutMs ? {timeoutMs: everySpaceTimeoutMs} : {}),
 	})
+	const mentioned = new Set(typeFilter?.typeIds ?? [])
 	const excluded = new Set<string>()
-	for (const row of answer)
-		if (row.prop === TYPES_PROPERTY && row.entity !== undefined && EXCLUDED_TYPES.has(row.raw))
-			excluded.add(row.entity)
-	return hits.filter((id) => !excluded.has(id)).slice(0, limit)
+	const held = new Map<string, Set<string>>()
+	for (const row of answer) {
+		if (row.prop !== TYPES_PROPERTY || row.entity === undefined) continue
+		if (EXCLUDED_TYPES.has(row.raw) && !mentioned.has(row.raw)) excluded.add(row.entity)
+		const types = held.get(row.entity) ?? new Set<string>()
+		types.add(row.raw)
+		held.set(row.entity, types)
+	}
+	const matches = (id: string): boolean => {
+		if (!typeFilter) return true
+		const types = held.get(id)
+		if (!types) return false
+		return typeFilter.all
+			? typeFilter.typeIds.every((t) => types.has(t))
+			: typeFilter.typeIds.some((t) => types.has(t))
+	}
+	return hits.filter((id) => !excluded.has(id) && matches(id)).slice(0, limit)
 }
 
 export type SearchPlan = {
@@ -232,6 +286,8 @@ export type SearchPlan = {
 	query: string
 	/** gaia space id, normalized; null when the search names none and ranks every Space. */
 	spaceId: string | null
+	/** The connection `filter`, when it names Types (parseSearchFilter); absent without one. */
+	typeFilter?: SearchTypeFilter
 }
 
 export type SearchAnalysis = {ok: true; plan: SearchPlan} | {ok: false; reason: Unsupported["reason"]}
@@ -278,7 +334,7 @@ export function analyzeSearchOperation(
 		const root = parsed.roots[0] as FieldNode
 		const args: Record<string, unknown> = {}
 		for (const arg of root.arguments ?? []) args[arg.name.value] = valueFromASTUntyped(arg.value, parsed.variables)
-		if (args.filter !== undefined && args.filter !== null) refuse("filter")
+		const typeFilter = parseSearchFilter(args.filter)
 		for (const name of Object.keys(args))
 			if (!["query", "spaceId", "first", "filter"].includes(name)) refuse("args")
 		if (args.first !== undefined && args.first !== null && (typeof args.first !== "number" || args.first < 1))
@@ -301,7 +357,12 @@ export function analyzeSearchOperation(
 			nodesKey = nodes.alias?.value ?? "nodes"
 			idKey = idKeyOf(nodes.selectionSet, parsed.fragments)
 		}
-		return {ok: true, plan: {field, key, query: text, spaceId}, idKey, nodesKey}
+		return {
+			ok: true,
+			plan: {field, key, query: text, spaceId, ...(typeFilter ? {typeFilter} : {})},
+			idKey,
+			nodesKey,
+		}
 	} catch (error) {
 		if (error instanceof Unsupported) return {ok: false, reason: error.reason}
 		throw error
@@ -392,6 +453,8 @@ function createSearchShadow(
 			if (!analysis.ok) {
 				recordGatewayShadow(field, "unsupported_selection")
 				recordGatewayUnsupported(field, analysis.reason)
+				// The argument shape (names and filter operators, no values) says which filters clients really send.
+				noteUnsupported(deps, field, analysis.reason, document, classification.operationName, params.variables)
 				return
 			}
 			const {plan} = analysis
@@ -410,6 +473,12 @@ function createSearchShadow(
 			}
 			const started = performance.now()
 			const typeFilter = deps.excludeTypes === true && deps.readCards !== undefined
+			// A filter on Types is applied from the cards; without the card read the filtered answer cannot be built.
+			if (plan.typeFilter && !typeFilter) {
+				recordGatewayShadow(field, "unsupported_selection")
+				recordGatewayUnsupported(field, "filter")
+				return
+			}
 			let geodb: string[]
 			let searched: string[] = []
 			let spaces = 1
@@ -464,6 +533,7 @@ function createSearchShadow(
 												hits,
 												limit,
 												deps.everySpaceTimeoutMs,
+												plan.typeFilter,
 											)
 										} catch (error) {
 											throw new TypeFilterFailed(error)
@@ -473,7 +543,13 @@ function createSearchShadow(
 						const ranked = await timedRead(() =>
 							rankAsServed(
 								deps.search,
-								{geoSpaceIds, text: plan.query, first: GEODB_LIMIT, everySpace},
+								{
+									geoSpaceIds,
+									text: plan.query,
+									first: GEODB_LIMIT,
+									everySpace,
+									...(plan.typeFilter ? {filtered: true} : {}),
+								},
 								{
 									...(exclude ? {exclude} : {}),
 									typeaheadLeg: async (run) => {
@@ -573,7 +649,14 @@ function createSearchShadow(
 				try {
 					const hits = geodb
 					geodb = await timedRead(() =>
-						withoutExcludedTypes(readCards, searched, hits, GEODB_LIMIT, deps.everySpaceTimeoutMs),
+						withoutExcludedTypes(
+							readCards,
+							searched,
+							hits,
+							GEODB_LIMIT,
+							deps.everySpaceTimeoutMs,
+							plan.typeFilter,
+						),
 					)
 					recordTypeFilter(field, "applied")
 				} catch (error) {

@@ -15,6 +15,7 @@ import {
 	createSearchShadows,
 	EXCLUDED_TYPES,
 	extractRankedIds,
+	parseSearchFilter,
 	queryTokens,
 	searchWithWordFallback,
 	withoutExcludedTypes,
@@ -90,7 +91,12 @@ describe("analyzeSearchOperation", () => {
 	})
 
 	it.each([
-		["a filter", SEARCH.replace("first: 10", "first: 10, filter: {typeIds: {in: []}}"), "filter"],
+		["a filter on another key", SEARCH.replace("first: 10", 'first: 10, filter: {name: {is: "x"}}'), "filter"],
+		[
+			"an empty typeIds list",
+			SEARCH.replace("first: 10", "first: 10, filter: {typeIds: {in: []}}"),
+			"filter_operator",
+		],
 		["an offset", SEARCH.replace("first: 10", "first: 10, offset: 3"), "args"],
 		["a similarity threshold", SEARCH.replace("first: 10", "first: 10, similarityThreshold: 0.3"), "args"],
 		["no id selected", SEARCH.replace("id name", "name"), "selection"],
@@ -1271,5 +1277,116 @@ describe("every_space typeahead concurrency cap", () => {
 		b2.resolve(pg.map(geo))
 		await Promise.all([bp1, bp2])
 		expect(metric("gaia_api_gateway_shadow_skipped_total")).toEqual({})
+	})
+})
+
+describe("a Type filter on search and searchConnection", () => {
+	const TYPE_A = "44444444-4444-4444-8444-444444444444"
+	const TYPE_B = "55555555-5555-4555-8555-555555555555"
+	const CLAIM = "96f859ef-a1ca-4b22-9372-c86ad58b694b"
+	const typeRow = (entity: string, type: string) => ({prop: TYPES_PROPERTY, raw: geo(type), entity})
+	const conn = (filter: string) =>
+		`query C($q: String!) { searchConnection(query: $q, first: 20, filter: ${filter}) { nodes { id } } }`
+
+	it.each([
+		["in", `{typeIds: {in: ["${TYPE_A}"]}}`, {typeIds: [geo(TYPE_A)], all: false}],
+		[
+			"overlaps",
+			`{typeIds: {overlaps: ["${TYPE_A}", "${TYPE_B}"]}}`,
+			{typeIds: [geo(TYPE_A), geo(TYPE_B)], all: false},
+		],
+		["anyEqualTo", `{typeIds: {anyEqualTo: "${TYPE_A}"}}`, {typeIds: [geo(TYPE_A)], all: false}],
+		[
+			"contains",
+			`{typeIds: {contains: ["${TYPE_A}", "${TYPE_B}"]}}`,
+			{typeIds: [geo(TYPE_A), geo(TYPE_B)], all: true},
+		],
+	])("plans typeIds %s", (_, filter, typeFilter) => {
+		expect(analyze("searchConnection", conn(filter))).toMatchObject({ok: true, plan: {typeFilter}})
+	})
+
+	it("refuses filters it cannot apply", () => {
+		const reason = (filter: unknown) => {
+			try {
+				parseSearchFilter(filter)
+				return "ok"
+			} catch (error) {
+				return (error as {reason: string}).reason
+			}
+		}
+		expect(reason({typeIds: {in: ["nope"]}})).toBe("filter_operator")
+		expect(reason({typeIds: {isNull: true}})).toBe("filter_operator")
+		expect(reason({typeIds: {in: [TYPE_A], overlaps: [TYPE_B]}})).toBe("filter_operator")
+		expect(reason({typeIds: {in: Array.from({length: 17}, () => TYPE_A)}})).toBe("filter_operator")
+		expect(reason({spaceIds: {anyEqualTo: SPACE}})).toBe("filter")
+		expect(reason({typeIds: {in: [TYPE_A]}, name: {is: "x"}})).toBe("filter")
+		expect(reason({and: [{typeIds: {in: [TYPE_A]}}]})).toBe("filter")
+		expect(reason("x")).toBe("filter")
+		expect(reason({})).toBe("ok")
+		expect(reason(null)).toBe("ok")
+	})
+
+	it("keeps entities holding any (or all) of the Types, drops the Type-less, and keeps a named excluded Type", async () => {
+		const [a, b, c, d] = ids(4).map(geo) as [string, string, string, string]
+		const readCards = vi.fn(async () => [
+			typeRow(a, TYPE_A),
+			typeRow(b, TYPE_B),
+			typeRow(b, TYPE_A),
+			typeRow(d, CLAIM),
+		])
+		const hits = [a, b, c, d]
+		const run = (typeFilter: Parameters<typeof withoutExcludedTypes>[5]) =>
+			withoutExcludedTypes(readCards, [GEO_SPACE], hits, 20, undefined, typeFilter)
+		expect(await run({typeIds: [geo(TYPE_A)], all: false})).toEqual([a, b])
+		expect(await run({typeIds: [geo(TYPE_A), geo(TYPE_B)], all: true})).toEqual([b])
+		expect(await run({typeIds: [geo(TYPE_B)], all: false})).toEqual([b])
+		// Without the Claim named, d is excluded; naming Claim keeps it.
+		expect(await run({typeIds: [geo(CLAIM)], all: false})).toEqual([d])
+		expect(await withoutExcludedTypes(readCards, [GEO_SPACE], hits, 20)).toEqual([a, b, c])
+	})
+
+	it("shadows a filtered searchConnection and compares the filtered list instead of refusing", async () => {
+		const [a, b] = ids(2)
+		const readCards = vi.fn(async () => [typeRow(geo(a as string), TYPE_A), typeRow(geo(b as string), TYPE_B)])
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const searchLexical = vi.fn(async () => ids(12).map(geo))
+		const shadows = createSearchShadows({
+			search: {searchLexical},
+			mode: "typeahead",
+			allGeoSpaces: async () => [GEO_SPACE],
+			geoSpaceOf: async () => GEO_SPACE,
+			log,
+			excludeTypes: true,
+			readCards,
+		})
+		const q = conn(`{typeIds: {in: ["${TYPE_A}"]}}`)
+		await run(
+			shadows as ReturnType<typeof setup>["shadows"],
+			"searchConnection",
+			q,
+			{data: {searchConnection: {nodes: [{id: a}]}}},
+			{q: "ada"},
+		)
+		expect(metric("gaia_api_gateway_shadow_total")).toEqual({})
+		expect(metric("gaia_api_gateway_shadow_unsupported_total")).toEqual({})
+		expect(log.info).toHaveBeenCalledWith(expect.stringContaining("compared"), expect.objectContaining({geodb: 1}))
+	})
+
+	it("counts a filtered shadow as unsupported (filter) when no card read is wired, and records its shape", async () => {
+		const {shadows} = setup(ids(3).map(geo))
+		await run(
+			shadows,
+			"searchConnection",
+			conn(`{typeIds: {in: ["${TYPE_A}"]}}`),
+			{data: {searchConnection: {nodes: [{id: ids(1)[0]}]}}},
+			{q: "ada"},
+		)
+		expect(metric("gaia_api_gateway_shadow_unsupported_total")).toEqual({
+			"field=searchConnection,reason=filter": 1,
+		})
+		await run(shadows, "searchConnection", conn(`{typeIds: {isNull: true}}`), {data: {}}, {q: "ada"})
+		expect(metric("gaia_api_gateway_shadow_unsupported_shape_total")).toEqual({
+			"field=searchConnection,reason=filter_operator,shape=args=filter,first,query;filter=typeIds(isNull);sel=nodes": 1,
+		})
 	})
 })
