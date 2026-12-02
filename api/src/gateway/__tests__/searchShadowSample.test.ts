@@ -49,8 +49,21 @@ describe("shipped sample for fields short of the compared bar", () => {
 		GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD: raw,
 	})
 
-	it("samples entitiesOrderedByProperty and relations at 1", () => {
-		expect(config.shadowSampleRateByField?.get("entitiesOrderedByProperty")).toBe(1)
-		expect(config.shadowSampleRateByField?.get("relations")).toBe(1)
+	it("pins the second-raise rates (every field forecast >= 10k compared in 48 h)", () => {
+		const want: Record<string, number> = {
+			metas: 0.15,
+			entitiesConnection: 0.25,
+			space: 0.1,
+			spaces: 0.1,
+			relations: 0.6,
+			relationsConnection: 1,
+			entitiesOrderedByProperty: 0.2,
+			entitiesOrderedByPropertyConnection: 1,
+			search: 1,
+			searchConnection: 1,
+		}
+		for (const [field, rate] of Object.entries(want)) {
+			expect(config.shadowSampleRateByField?.get(field), field).toBe(rate)
+		}
 	})
 })
