@@ -33,6 +33,7 @@
 import {type ChildProcess, spawn as nodeSpawn} from "node:child_process"
 import {readFile, stat} from "node:fs/promises"
 import type {Readable, Writable} from "node:stream"
+import {currentReadCaller, type ReadCaller} from "./caller"
 import {
 	backlinkRowsFromGeoDbOutput,
 	CREATED_AT_PROPERTY,
@@ -57,7 +58,14 @@ import {
 } from "./card"
 import type {GeoDbCardConfig} from "./config"
 import {BACKING_OFF_MESSAGE, noteReadFailure} from "./failReason"
-import {observeReadStage, type ReadShape, recordWorkerEnd, recordWorkerStart, type WorkerEndReason} from "./metrics"
+import {
+	observeReadStage,
+	type ReadShape,
+	recordReadByCaller,
+	recordWorkerEnd,
+	recordWorkerStart,
+	type WorkerEndReason,
+} from "./metrics"
 
 const HEX32 = /^[0-9a-f]{32}$/
 
@@ -749,16 +757,26 @@ const NO_ENTITY = "0123456789ab4def8123456789abcdef"
 const DEAD_SESSION = /\b(TransportClosed|TransportFailed|CapabilityTokenExpired)\b/
 const FRAME = /^([+-])(\d{1,9})$/
 
-const shapeOf = (request: {spaces: boolean; names: boolean; backlinks?: boolean}): ReadShape =>
+const shapeOf = (request: {
+	spaces: boolean
+	names: boolean
+	backlinks?: boolean
+	claims?: boolean
+	memberships?: string[]
+}): ReadShape =>
 	request.backlinks
 		? "backlinks"
-		: request.spaces
-			? request.names
-				? "several_names"
-				: "several"
-			: request.names
-				? "one_names"
-				: "one"
+		: request.memberships
+			? "spaces_of"
+			: request.claims
+				? "relation_claims"
+				: request.spaces
+					? request.names
+						? "several_names"
+						: "several"
+					: request.names
+						? "one_names"
+						: "one"
 
 type Request = {
 	line: string
@@ -812,6 +830,8 @@ type Request = {
 	sentAt: number | null
 	/** This request's own timeout in ms, when it is not the pool's. */
 	timeoutMs?: number
+	/** The part of the api that submitted it, captured at submit (the async context is gone when the reply lands). */
+	caller?: ReadCaller
 }
 
 type Slot = {
@@ -1074,7 +1094,9 @@ export function createPipeGeoDbClient(
 				const shape = shapeOf(request)
 				observeReadStage("wait", shape, (request.sentAt - request.submittedAt) / 1000)
 				observeReadStage("answer", shape, (answered - request.sentAt) / 1000)
-				observeReadStage("parse", shape, (performance.now() - answered) / 1000)
+				const parsed = performance.now()
+				observeReadStage("parse", shape, (parsed - answered) / 1000)
+				recordReadByCaller(request.caller ?? "other", shape, (parsed - request.submittedAt) / 1000)
 			}
 			settle(request, outcome)
 			pump()
@@ -1194,6 +1216,7 @@ export function createPipeGeoDbClient(
 				slot: null,
 				submittedAt: performance.now(),
 				sentAt: null,
+				caller: currentReadCaller(),
 			}
 			const idle = idleSlot()
 			if (idle) assign(idle, request)

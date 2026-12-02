@@ -1,5 +1,6 @@
 import {parse} from "graphql"
 import {beforeEach, describe, expect, it, vi} from "vitest"
+import {currentReadCaller} from "../../geodb/caller"
 import {GeoDbError} from "../../geodb/client"
 import {noteReadFailure, withFailureScope} from "../../geodb/failReason"
 import {classifyDocument, classifyRequest} from "../classify"
@@ -336,6 +337,48 @@ describe("shadow choice among several shadowed roots", () => {
 		expect(intolerant.metas).not.toHaveBeenCalled()
 		expect(intolerant.connection).not.toHaveBeenCalled()
 		expect(connection).toHaveBeenCalledTimes(0)
+	})
+})
+
+describe("the read caller a gateway field runs under", () => {
+	const post = (query: string) =>
+		new Request("http://x/graphql", {
+			method: "POST",
+			headers: {"content-type": "application/json"},
+			body: JSON.stringify({query}),
+		})
+	const delegate = async () =>
+		new Response(JSON.stringify({data: {}}), {headers: {"content-type": "application/json"}})
+	const wait = () => new Promise((resolve) => setTimeout(resolve, 5))
+
+	it("runs a shadow under its field's name, and a serve resolver under `serve`", async () => {
+		const seen: string[] = []
+		const shadow = vi.fn(async () => {
+			await Promise.resolve()
+			seen.push(`shadow:${currentReadCaller()}`)
+		})
+		const resolver: FieldResolver = async () => {
+			await Promise.resolve()
+			seen.push(`resolver:${currentReadCaller()}`)
+			return {ok: true, data: {space: null}}
+		}
+		const gateway = createGateway({
+			config: readGatewayConfig({
+				GRAPHQL_GATEWAY: "on",
+				GRAPHQL_GATEWAY_FIELDS: "relation=shadow,space=on",
+				GRAPHQL_GATEWAY_SHADOW_SAMPLE: "1",
+			}),
+			delegate,
+			shadows: new Map([["relation", shadow]]),
+			resolvers: new Map([["space", resolver]]),
+			random: () => 0,
+		})
+		await gateway(post('{ relation(id: "a") { id } }'), {})
+		await wait()
+		await gateway(post('{ space(id: "a") { id } }'), {})
+		await wait()
+		expect(seen).toEqual(["shadow:relation", "resolver:serve"])
+		expect(currentReadCaller()).toBe("other")
 	})
 })
 
