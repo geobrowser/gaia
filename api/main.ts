@@ -59,6 +59,7 @@ import {
 } from "./src/gateway/relationsServe"
 import {createSearchResolver} from "./src/gateway/searchServe"
 import {createSearchShadows, SEARCH_FIELDS} from "./src/gateway/searchShadow"
+import {createTieKeys} from "./src/gateway/searchTieKeys"
 import {createSpaceResolver, SPACE_ROOT, SPACES_ROOT} from "./src/gateway/spaceServe"
 import {createSpaceShadow, createSpacesShadow, SPACE_FIELD, SPACES_FIELD} from "./src/gateway/spacesShadow"
 import {createPipeGeoDbClient, createSpaceMap, type PoolLoad, poolSaturated} from "./src/geodb/client"
@@ -1020,6 +1021,7 @@ if (sharedGeoDb) {
 				search: searchClient,
 				readCards: sharedGeoDb.geoDb.readCards?.bind(sharedGeoDb.geoDb),
 				gaiaIdsOf: searchGaiaIdsOf,
+				tieKeys: createTieKeys({gaiaIdsOf: searchGaiaIdsOf, reader: createDerivedReader(geoDbCardConfig)}),
 				enabled: wireForRuntime
 					? () => searchServeEnvOn || readSourceSwitch.effectiveMode(field) === "on"
 					: searchServeEnvOn,
@@ -1276,6 +1278,10 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							// On unless GEODB_SEARCH_TYPE_FILTER=off: geo-db's hits lose the types Postgres excludes.
 							excludeTypes: process.env.GEODB_SEARCH_TYPE_FILTER?.trim().toLowerCase() !== "off",
 							readCards: sharedGeoDb.geoDb.readCards?.bind(sharedGeoDb.geoDb),
+							tieKeys: createTieKeys({
+								gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+								reader: createDerivedReader(geoDbCardConfig),
+							}),
 							...(geoDbCardConfig.everySpaceTimeoutMs
 								? {everySpaceTimeoutMs: geoDbCardConfig.everySpaceTimeoutMs}
 								: {}),
