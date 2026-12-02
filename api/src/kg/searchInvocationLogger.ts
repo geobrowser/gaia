@@ -38,6 +38,8 @@ export type SearchInvocation = {
 	spaceId?: string
 	first?: number
 	similarityThreshold?: number
+	filterKeys?: string[]
+	typeIdsOperators?: string[]
 }
 
 /**
@@ -61,12 +63,15 @@ export function findSearchInvocations(
 		for (const sel of selectionSet.selections) {
 			if (sel.kind === Kind.FIELD) {
 				if (SEARCH_FIELD_NAMES.has(sel.name.value)) {
+					const filterMeta = readFilterMetadata(sel, variables)
 					invocations.push({
 						field: sel.name.value,
 						query: readStringArg(sel, "query", variables),
 						spaceId: readStringArg(sel, "spaceId", variables),
 						first: readNumericArg(sel, "first", variables),
 						similarityThreshold: readNumericArg(sel, "similarityThreshold", variables),
+						filterKeys: filterMeta.filterKeys,
+						typeIdsOperators: filterMeta.typeIdsOperators,
 					})
 				}
 				if (sel.selectionSet) walk(sel.selectionSet)
@@ -120,6 +125,83 @@ function readNumericValue(value: ValueNode, variables: Record<string, unknown>):
 	return undefined
 }
 
+const MAX_FILTER_KEYS = 32
+const MAX_FILTER_KEY_LEN = 64
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function formatKeyNames(names: Iterable<string>): string[] | undefined {
+	const unique = new Set<string>()
+	for (const name of names) {
+		unique.add(name.length > MAX_FILTER_KEY_LEN ? `${name.slice(0, MAX_FILTER_KEY_LEN)}…` : name)
+	}
+	if (unique.size === 0) return undefined
+	return [...unique].sort().slice(0, MAX_FILTER_KEYS)
+}
+
+function isPresentAstValue(value: ValueNode, variables: Record<string, unknown>): boolean {
+	if (value.kind === Kind.NULL) return false
+	if (value.kind === Kind.VARIABLE) {
+		const resolved = variables[value.name.value]
+		return resolved !== undefined && resolved !== null
+	}
+	return true
+}
+
+function readPlainObjectKeyNames(obj: Record<string, unknown>): string[] | undefined {
+	const keys: string[] = []
+	for (const [k, v] of Object.entries(obj)) {
+		if (v !== undefined && v !== null) keys.push(k)
+	}
+	return formatKeyNames(keys)
+}
+
+function readObjectKeyNames(value: ValueNode, variables: Record<string, unknown>): string[] | undefined {
+	if (value.kind === Kind.OBJECT) {
+		const keys: string[] = []
+		for (const f of value.fields) {
+			if (isPresentAstValue(f.value, variables)) keys.push(f.name.value)
+		}
+		return formatKeyNames(keys)
+	}
+	if (value.kind === Kind.VARIABLE) {
+		const v = variables[value.name.value]
+		return isPlainObject(v) ? readPlainObjectKeyNames(v) : undefined
+	}
+	return undefined
+}
+
+/**
+ * Extract only the top-level filter key names and `typeIds` operator names
+ * (never filter values or UUIDs) so filtered-search mix can be ranked in logs.
+ */
+function readFilterMetadata(
+	field: FieldNode,
+	variables: Record<string, unknown>,
+): {filterKeys?: string[]; typeIdsOperators?: string[]} {
+	const arg = field.arguments?.find((a) => a.name.value === "filter")
+	if (!arg) return {}
+
+	if (arg.value.kind === Kind.OBJECT) {
+		const filterKeys = readObjectKeyNames(arg.value, variables)
+		const typeIdsField = arg.value.fields.find((f) => f.name.value === "typeIds")
+		const typeIdsOperators = typeIdsField ? readObjectKeyNames(typeIdsField.value, variables) : undefined
+		return {filterKeys, typeIdsOperators}
+	}
+
+	if (arg.value.kind === Kind.VARIABLE) {
+		const v = variables[arg.value.name.value]
+		if (!isPlainObject(v)) return {}
+		const filterKeys = readPlainObjectKeyNames(v)
+		const typeIdsOperators = isPlainObject(v.typeIds) ? readPlainObjectKeyNames(v.typeIds) : undefined
+		return {filterKeys, typeIdsOperators}
+	}
+
+	return {}
+}
+
 function getOperationName(document: DocumentNode, fallback?: string | null): string {
 	if (fallback) return fallback
 	const op = document.definitions.find(
@@ -161,6 +243,8 @@ export function useSearchInvocationLogger(): Plugin {
 					spaceId: inv.spaceId,
 					first: inv.first,
 					similarityThreshold: inv.similarityThreshold,
+					filterKeys: inv.filterKeys,
+					typeIdsOperators: inv.typeIdsOperators,
 					clientIp,
 					origin,
 					userAgent: truncate(userAgent ?? undefined),
