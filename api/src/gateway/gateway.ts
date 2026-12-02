@@ -234,7 +234,13 @@ function scheduleShadow<Ctx>(
 		recordGatewayRequest(field)
 		recordGatewayFieldRequest(field)
 		observeGatewayPostgres(field, postgresSeconds)
-		if (!((deps.random ?? Math.random)() < deps.config.shadowSampleRate)) return
+		if (
+			!(
+				(deps.random ?? Math.random)() <
+				(deps.config.shadowSampleRateByField?.get(field) ?? deps.config.shadowSampleRate)
+			)
+		)
+			return
 		if (!response.ok || !(response.headers.get("content-type") ?? "").includes("json")) return
 		if (Number(response.headers.get("content-length") ?? 0) > MAX_SHADOW_RESPONSE_BYTES) return
 		// A slow geo-db must not pile up comparisons, each holding a copy of its response: past the cap, skip and count.
