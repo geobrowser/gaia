@@ -2,6 +2,7 @@ import {Kind, type OperationDefinitionNode} from "graphql"
 import {conformingId} from "../geodb/card"
 import type {GeoDbCardClient} from "../geodb/client"
 import type {GaiaIdsOf} from "../geodb/idMap"
+import {readRelationEntityScoped} from "../geodb/relationScope"
 import {argsOf, fieldsOf, isPlainField, parseOperation, responseKeyOf, Unsupported, uuidArg} from "./entityShadow"
 import type {FieldResolver, ResolveResult} from "./gateway"
 import {RELATION_FIELD} from "./pointReadShadows"
@@ -86,12 +87,12 @@ export function createRelationResolver(deps: RelationServeDeps): FieldResolver {
 			if (error instanceof Unsupported) return decline(error.reason)
 			throw error
 		}
-		const readRelationEntity = deps.geoDb.readRelationEntity?.bind(deps.geoDb)
-		if (!readRelationEntity) return decline("not_enabled")
+		if (!deps.geoDb.readRelationEntity) return decline("not_enabled")
 		const {gaiaIdsOf} = deps
 		if (!gaiaIdsOf) return decline("legacy_id")
 
-		const rows = await readRelationEntity({relationId: conformingId("entity", plan.id)})
+		// `relation(id)` carries no Space (its only argument is the id), so this reads every Space; the scope counter says so.
+		const rows = await readRelationEntityScoped(deps.geoDb, {relationId: conformingId("entity", plan.id)})
 		if (signal.aborted) return decline("timeout")
 		if (rows.length === 0) return decline("empty")
 

@@ -21,6 +21,7 @@
 import {conformingId} from "./card"
 import {type GeoDbCardClient, GeoDbError} from "./client"
 import {FAIL_REASONS, type FailReason, failReason} from "./failReason"
+import {readRelationEntityScoped} from "./relationScope"
 import {
 	activateServeGate,
 	createMatchLedger,
@@ -156,8 +157,16 @@ export function __resetRelationLookupShadowMetricsForTests(): void {
 }
 
 export type RelationLookupShadow = {
-	/** Compare Postgres's answer (`served`: relation id to from-entity id, absent for a closed relation) with geo-db, in the background. */
-	lookup(relationIds: readonly string[], served: ReadonlyMap<string, string>): void
+	/**
+	 * Compare Postgres's answer (`served`: relation id to from-entity id, absent for a closed relation) with geo-db, in the
+	 * background. `spaces` is the relation's Space (a gaia Space id) from the same Postgres row: a relation with one is read in
+	 * that one Space first (see relationScope.ts), the rest in every Space.
+	 */
+	lookup(
+		relationIds: readonly string[],
+		served: ReadonlyMap<string, string>,
+		spaces?: ReadonlyMap<string, string>,
+	): void
 	/**
 	 * GEODB_VERSIONS_SERVE: the same map from geo-db, when every relation id's last comparison matched. Null means ask Postgres
 	 * (counted `gaia_api_geodb_serve_fallback_total{family="versions",read="relation_lookup"}`). Never rejects.
@@ -184,13 +193,15 @@ export function createRelationLookupShadow(deps: {
 	now?: () => number
 	/** GEODB_VERSIONS_SERVE; absent or disabled: nothing is served and no serve series exist. */
 	serve?: ServeGateConfig
+	/** gaia Space id (compact) -> geo-db Space id, or null when geo-db does not hold the Space. Absent: every read covers every Space. */
+	geoSpaceOf?: (gaiaSpaceId: string) => Promise<string | null | undefined>
 }): RelationLookupShadow {
 	const {config, geoDb, log} = deps
 	const now = deps.now ?? Date.now
 	const serveConfig = deps.serve?.enabled ? deps.serve : null
 	if (serveConfig) activateServeGate("versions", [RELATION_LOOKUP_SERVE_READ])
 	/** Per relation id. `exact`: Postgres's from-entity id is the very id geo-db returns, not one `conformingId` remapped. False for a closed relation (nothing to compare), so a relation that opens later is not served. */
-	const ledger = createMatchLedger<{exact: boolean}>({ttlMs: serveConfig?.matchTtlMs ?? 0, now})
+	const ledger = createMatchLedger<{exact: boolean; geoSpaceId?: string}>({ttlMs: serveConfig?.matchTtlMs ?? 0, now})
 	active = true
 	let inFlight = 0
 	let seen = 0
@@ -198,14 +209,26 @@ export function createRelationLookupShadow(deps: {
 	let windowStart = now()
 	let windowCount = 0
 
+	/** The geo-db Space of a relation whose gaia Space is known, else undefined (read every Space). Never rejects. */
+	async function geoSpaceFor(gaiaSpaceId: string | undefined): Promise<string | undefined> {
+		if (!gaiaSpaceId || !deps.geoSpaceOf) return undefined
+		try {
+			return (await deps.geoSpaceOf(compact(gaiaSpaceId))) ?? undefined
+		} catch {
+			return undefined
+		}
+	}
+
 	async function compare(
 		relationIds: string[],
 		served: ReadonlyMap<string, string>,
 		totalIds: number,
+		spaces: ReadonlyMap<string, string>,
 	): Promise<void> {
 		const read = geoDb.readRelationEntity
 		if (!read) return recordUnsupported("client")
 		const geoOf = new Map<string, string | null>()
+		const geoSpaceOfRelation = new Map<string, string>()
 		let next = 0
 		let busy = false
 		let firstFailure: FailReason | undefined
@@ -213,7 +236,12 @@ export function createRelationLookupShadow(deps: {
 			while (next < relationIds.length && !busy) {
 				const id = relationIds[next++] as string
 				try {
-					const rows = await read.call(geoDb, {relationId: conformingId("entity", id)})
+					const geoSpaceId = await geoSpaceFor(spaces.get(id))
+					if (geoSpaceId) geoSpaceOfRelation.set(id, geoSpaceId)
+					const rows = await readRelationEntityScoped(geoDb, {
+						relationId: conformingId("entity", id),
+						geoSpaceId,
+					})
 					geoOf.set(id, rows[0]?.entity ?? null)
 				} catch (error) {
 					if (error instanceof GeoDbError && error.reason === "overloaded") busy = true
@@ -245,7 +273,10 @@ export function createRelationLookupShadow(deps: {
 				matched++
 				if (serveConfig) {
 					const own = served.get(id)
-					ledger.record(id, "match", {exact: own !== undefined && compact(own) === geo})
+					ledger.record(id, "match", {
+						exact: own !== undefined && compact(own) === geo,
+						geoSpaceId: geoSpaceOfRelation.get(id),
+					})
 				}
 			} else {
 				mismatched++
@@ -287,10 +318,13 @@ export function createRelationLookupShadow(deps: {
 			const read = geoDb.readRelationEntity
 			if (!read) return fall("unsupported")
 			const exact = new Map<string, boolean>()
+			// The Space the last matching comparison read the relation from: a relation does not move, so read it there first.
+			const knownSpace = new Map<string, string>()
 			for (const id of relationIds) {
 				const verdict = ledger.check(id)
 				if (!verdict.ok) return fall(verdict.reason)
 				exact.set(id, verdict.detail?.exact ?? false)
+				if (verdict.detail?.geoSpaceId) knownSpace.set(id, verdict.detail.geoSpaceId)
 			}
 			const answers = new Map<string, string>()
 			const lookup = async () => {
@@ -298,7 +332,10 @@ export function createRelationLookupShadow(deps: {
 				const worker = async () => {
 					while (next < relationIds.length) {
 						const id = relationIds[next++] as string
-						const rows = await read.call(geoDb, {relationId: conformingId("entity", id)})
+						const rows = await readRelationEntityScoped(geoDb, {
+							relationId: conformingId("entity", id),
+							geoSpaceId: knownSpace.get(id),
+						})
 						const from = rows[0]?.entity
 						if (from) answers.set(id, from)
 					}
@@ -318,7 +355,7 @@ export function createRelationLookupShadow(deps: {
 
 	return {
 		serve,
-		lookup(relationIds, served) {
+		lookup(relationIds, served, spaces) {
 			if (!config.enabled) return
 			try {
 				if (relationIds.length === 0) return
@@ -333,7 +370,12 @@ export function createRelationLookupShadow(deps: {
 				if (inFlight >= config.maxInFlight) return recordUnsupported("busy")
 				windowCount++
 				inFlight++
-				void compare(relationIds.slice(0, MAX_RELATION_IDS), new Map(served), relationIds.length)
+				void compare(
+					relationIds.slice(0, MAX_RELATION_IDS),
+					new Map(served),
+					relationIds.length,
+					new Map(spaces),
+				)
 					.catch((error) => {
 						bump(results, "failed")
 						bump(failedReasons, failReason(error))

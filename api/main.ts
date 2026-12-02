@@ -495,10 +495,11 @@ if (relationLookupShadowConfig.enabled) {
 	const relationLookupShadow = createRelationLookupShadow({
 		config: relationLookupShadowConfig,
 		geoDb: sharedGeoDb?.geoDb ?? createPipeGeoDbClient(geoDbCardConfig),
+		geoSpaceOf: sharedGeoDb?.geoSpaceOf ?? createSpaceMap(geoDbCardConfig.spaceMapPath),
 		log,
 		serve: versionsServeConfig,
 	})
-	setRelationLookupObserver((relationIds, served) => relationLookupShadow.lookup(relationIds, served))
+	setRelationLookupObserver((relationIds, served, spaces) => relationLookupShadow.lookup(relationIds, served, spaces))
 	// GEODB_VERSIONS_SERVE (off by default): a proposal diff's relation lookup answers from geo-db when the shadow's last
 	// comparison of every id matched, else from Postgres.
 	if (versionsServeConfig.enabled) setRelationLookupServer((relationIds) => relationLookupShadow.serve(relationIds))

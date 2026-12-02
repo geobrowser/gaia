@@ -272,7 +272,9 @@ describe("createEntityDiffShadow: removed relations", () => {
 		const {shadow} = make({readEntityVersions: head(), readCard: async () => card(), readRelationEntity})
 		shadow.entityDiff(served())
 		await settle()
-		expect(readRelationEntity).toHaveBeenCalledWith({relationId: cid(REL_REMOVED)})
+		// The diff's Space is read first; a closed relation is empty there, so every Space is read to confirm.
+		expect(readRelationEntity).toHaveBeenNthCalledWith(1, {relationId: cid(REL_REMOVED), geoSpaceId: GEO_SPACE})
+		expect(readRelationEntity).toHaveBeenNthCalledWith(2, {relationId: cid(REL_REMOVED)})
 		expect(result("entity_diff", "match")).toBe(1)
 		expect(outcome("entity_diff", "found")).toBe(3)
 	})

@@ -287,7 +287,7 @@ export type GeoDbCardClient = {
 	 * when the relation is closed or unknown. One id a request, so a caller with many ids sends many. Absent on a client that
 	 * cannot do it.
 	 */
-	readRelationEntity?(args: {relationId: string; timeoutMs?: number}): Promise<GeoCardRow[]>
+	readRelationEntity?(args: {relationId: string; geoSpaceId?: string; timeoutMs?: number}): Promise<GeoCardRow[]>
 	/**
 	 * Every active relation of one relation property (`typeId`, a geo-db id) in one Space, one row a relation: its
 	 * statement id, from-entity and to-entity (geo-db ids). At most `limit` rows come back, so `limit` rows means there may
@@ -1865,12 +1865,14 @@ export function createPipeGeoDbClient(
 			}
 			return placed
 		},
-		readRelationEntity({relationId, timeoutMs}) {
+		readRelationEntity({relationId, geoSpaceId, timeoutMs}) {
 			if (!HEX32.test(relationId))
 				return Promise.reject(new GeoDbError("bad_request", "a relation id of 32 hex digits"))
-			// `*` reads every Space; the rows have the legacy shape (an entity cell, a statement cell that may be none).
+			if (geoSpaceId !== undefined && !HEX32.test(geoSpaceId))
+				return Promise.reject(new GeoDbError("bad_request", "a Space id of 32 hex digits"))
+			// `*` reads every Space (about 32 µs each); one Space is 0.2 ms. The rows have the legacy shape (an entity cell, a statement cell that may be none).
 			return submit(
-				`*\t${relationDocument(relationId)}\n`,
+				`${geoSpaceId ?? "*"}\t${relationDocument(relationId)}\n`,
 				NO_ENTITY,
 				false,
 				true,

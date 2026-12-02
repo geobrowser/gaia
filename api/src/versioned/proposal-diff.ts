@@ -408,14 +408,17 @@ export function resolveBaseBeforeTimestamp(
 /**
  * Batch lookup from_entity_id for multiple relation IDs.
  * Used to find which entities are affected by updateRelation/deleteRelation/restoreRelation ops.
- * Returns a map from relation ID to from_entity_id.
+ * Returns a map from relation ID to from_entity_id, and one to the relation's Space (the geo-db shadow reads that Space first).
  */
 function batchLookupRelationEntities(
 	db: Database,
 	relationIds: NormalizedUuid[],
-): Effect.Effect<Map<NormalizedUuid, NormalizedUuid>, QueryError> {
+): Effect.Effect<
+	{entities: Map<NormalizedUuid, NormalizedUuid>; spaces: Map<NormalizedUuid, NormalizedUuid>},
+	QueryError
+> {
 	if (relationIds.length === 0) {
-		return Effect.succeed(new Map())
+		return Effect.succeed({entities: new Map(), spaces: new Map()})
 	}
 
 	return Effect.tryPromise({
@@ -428,17 +431,19 @@ function batchLookupRelationEntities(
 			// This works for deleteRelation and updateRelation ops where the relation exists.
 			// Note: restoreRelation ops won't find their relation here (it's deleted),
 			// so those entities won't be included in the diff. See KNOWN_LIMITATIONS below.
-			const liveResult = await db.execute<{id: string; from_entity_id: string}>(sql`
-				SELECT id, from_entity_id FROM relations
+			const liveResult = await db.execute<{id: string; from_entity_id: string; space_id: string}>(sql`
+				SELECT id, from_entity_id, space_id FROM relations
 				WHERE id = ANY(${relationIdsArray}::uuid[])
 			`)
 
-			const result = new Map<NormalizedUuid, NormalizedUuid>()
+			const entities = new Map<NormalizedUuid, NormalizedUuid>()
+			const spaces = new Map<NormalizedUuid, NormalizedUuid>()
 			for (const row of liveResult.rows) {
-				result.set(normalizeUuid(row.id), normalizeUuid(row.from_entity_id))
+				entities.set(normalizeUuid(row.id), normalizeUuid(row.from_entity_id))
+				spaces.set(normalizeUuid(row.id), normalizeUuid(row.space_id))
 			}
 
-			return result
+			return {entities, spaces}
 		},
 		catch: (error) => new QueryError("batchLookupRelationEntities", error),
 	}).pipe(
@@ -660,7 +665,12 @@ function extractAffectedEntitiesAndRelations(ops: Op[]): {
  * Watches each relation-id lookup `extractAffectedEntities` serves from Postgres (GEODB_RELATION_LOOKUP_SHADOW). Called
  * after the map is built, never awaited, and its errors are swallowed: it cannot change the diff. Set once at startup.
  */
-export type RelationLookupObserver = (relationIds: readonly string[], served: ReadonlyMap<string, string>) => void
+export type RelationLookupObserver = (
+	relationIds: readonly string[],
+	served: ReadonlyMap<string, string>,
+	/** Relation id to the gaia Space id Postgres holds it in. */
+	spaces: ReadonlyMap<string, string>,
+) => void
 let relationLookupObserver: RelationLookupObserver | null = null
 export function setRelationLookupObserver(observer: RelationLookupObserver | null): void {
 	relationLookupObserver = observer
@@ -693,6 +703,8 @@ export function extractAffectedEntities(db: Database, ops: Op[]): Effect.Effect<
 				}
 			})
 			// Served from geo-db there is no Postgres answer to compare, so the observer sees only Postgres-served lookups.
+			const fromPostgres =
+				fromGeoDb === null ? yield* batchLookupRelationEntities(db, relationIdsNeedingLookup) : null
 			const relationEntityMap =
 				fromGeoDb !== null
 					? new Map(
@@ -700,10 +712,10 @@ export function extractAffectedEntities(db: Database, ops: Op[]): Effect.Effect<
 								([relation, from]) => [normalizeUuid(relation), normalizeUuid(from)] as const,
 							),
 						)
-					: yield* batchLookupRelationEntities(db, relationIdsNeedingLookup)
-			if (fromGeoDb === null) {
+					: (fromPostgres?.entities ?? new Map<NormalizedUuid, NormalizedUuid>())
+			if (fromPostgres) {
 				try {
-					relationLookupObserver?.(relationIdsNeedingLookup, relationEntityMap)
+					relationLookupObserver?.(relationIdsNeedingLookup, relationEntityMap, fromPostgres.spaces)
 				} catch {
 					// A shadow never reaches the diff.
 				}
