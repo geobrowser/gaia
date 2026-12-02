@@ -36,6 +36,7 @@
  */
 
 import {SystemIds} from "@graphprotocol/grc-20"
+import {withReadCaller} from "./caller"
 import {
 	type CardStatement,
 	conformingId,
@@ -432,7 +433,7 @@ export function createEntityAtVersionShadow(deps: {
 		try {
 			if (!admit(route)) return
 			// compare catches everything it can throw; the .catch is the last line of defence for the response.
-			void compare()
+			void withReadCaller("versioned_shadow", compare)
 				.catch(() => {})
 				.finally(() => {
 					inFlight--

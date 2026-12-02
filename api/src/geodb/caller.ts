@@ -1,8 +1,8 @@
 /**
  * Which part of the api asked a geo-db pipe read, as a closed set safe to use as a metric label (never an id or free
- * text). A gateway shadow runs under its root field's name, a serve resolver under `serve`, and every other read
- * (the card route, timers, background shadows) under `other`. A name outside the set counts as `other`, so a new
- * shadow cannot grow the series count.
+ * text). A gateway shadow runs under its root field's name, a serve resolver under `serve`, each non-gateway route,
+ * timer or background shadow under its own bounded label, and any unlabelled or unknown caller under `other`. A name
+ * outside the set counts as `other`, so a new shadow cannot grow the series count.
  */
 
 import {AsyncLocalStorage} from "node:async_hooks"
@@ -22,6 +22,16 @@ export const READ_CALLERS = [
 	"spaces",
 	"metas",
 	"serve",
+	"card_route",
+	"governance_shadow",
+	"governance_queries_shadow",
+	"keyed_records_shadow",
+	"config_shadow",
+	"profile_shadow",
+	"versioned_shadow",
+	"private_readers_shadow",
+	"user_votes_twin",
+	"id_map_twin",
 	"other",
 ] as const
 export type ReadCaller = (typeof READ_CALLERS)[number]

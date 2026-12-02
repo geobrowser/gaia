@@ -32,6 +32,7 @@ import {sql} from "drizzle-orm"
 import type {Database} from "../forYou/queries"
 import {idPart, recordEntityId} from "../proposals/governance/recordKey"
 import type {AnySystemSpaceLookup} from "../proposals/governance/systemSpaces"
+import {withReadCaller} from "./caller"
 import type {GeoCardRow} from "./card"
 import {type GeoDbCardClient, GeoDbError} from "./client"
 import {createIntervalSampler, DEFAULT_SAMPLER_INTERVAL_MS, type IntervalSampler} from "./intervalSampler"
@@ -116,11 +117,12 @@ export function createEntityFeedConfigReaders(deps: {
 	geoDb: Pick<GeoDbCardClient, "readCard">
 	systemSpaceOf: AnySystemSpaceLookup
 }): EntityFeedConfigReaders {
-	const card = async (entityId: string): Promise<GeoCardRow[]> => {
-		const geoSpaceId = await deps.systemSpaceOf("config")
-		if (!geoSpaceId) throw new ConfigSpaceMissing()
-		return deps.geoDb.readCard({geoSpaceId, entityId})
-	}
+	const card = async (entityId: string): Promise<GeoCardRow[]> =>
+		withReadCaller("config_shadow", async () => {
+			const geoSpaceId = await deps.systemSpaceOf("config")
+			if (!geoSpaceId) throw new ConfigSpaceMissing()
+			return deps.geoDb.readCard({geoSpaceId, entityId})
+		})
 	return {
 		async typeWeight(typeId) {
 			return decodeEntityTypeWeight(await card(entityTypeWeightRecordId(typeId)))

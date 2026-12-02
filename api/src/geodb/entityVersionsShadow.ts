@@ -42,6 +42,7 @@
  * asking for `PROBE_COOLDOWN_MS`, so an old client loses one pipe worker per cooldown, not one per sample.
  */
 
+import {withReadCaller} from "./caller"
 import {conformingId, entityTimesOf, type GeoCardRow, type GeoVersionRow} from "./card"
 import {entityVersionsTooMany, entityVersionsUnsupported, type GeoDbCardClient, GeoDbError} from "./client"
 import {FAIL_REASONS, type FailReason, failReason} from "./failReason"
@@ -388,7 +389,7 @@ export function createEntityVersionsShadow(deps: {
 				windowCount++
 				inFlight++
 				// compare() catches everything it can throw; the .catch is the last line of defence for the response.
-				void compare(served)
+				void withReadCaller("versioned_shadow", () => compare(served))
 					.catch(() => {})
 					.finally(() => {
 						inFlight--

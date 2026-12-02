@@ -20,6 +20,7 @@
  * settings are not status inputs and are not read: a proposal keeps the settings it was created under, and status
  * never looks at its actions.
  */
+import {withReadCaller} from "../../geodb/caller"
 import {type GeoDbCardClient, GeoDbError} from "../../geodb/client"
 import {
 	activateServeGate,
@@ -361,7 +362,7 @@ export function createGovernanceShadow(deps: {
 			}
 			inFlight++
 			// compare() catches everything it can throw; the .catch is the last line of defence for the response.
-			void compare(surface, p, nowSeconds)
+			void withReadCaller("governance_shadow", () => compare(surface, p, nowSeconds))
 				.catch(() => {})
 				.finally(() => {
 					inFlight--
@@ -381,7 +382,9 @@ export function createGovernanceShadow(deps: {
 				try {
 					const verdict = ledger.check(ledgerKey(surface, p))
 					if (!verdict.ok) return recordServeFallback("governance", GOVERNANCE_SERVE_READ, verdict.reason)
-					const {result} = await withServeTimeout(fromGeoDb(surface, p, nowSeconds), serve.timeoutMs)
+					const {result} = await withReadCaller("serve", () =>
+						withServeTimeout(fromGeoDb(surface, p, nowSeconds), serve.timeoutMs),
+					)
 					out.set(p.id, result)
 					recordServed("governance", GOVERNANCE_SERVE_READ)
 				} catch (error) {

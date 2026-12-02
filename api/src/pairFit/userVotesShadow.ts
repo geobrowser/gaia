@@ -19,6 +19,7 @@
  */
 
 import type {Database} from "../forYou/queries"
+import {withReadCaller} from "../geodb/caller"
 import {GeoDbError} from "../geodb/client"
 import {AmbiguousRecordError} from "../proposals/governance/records"
 import type {SystemSpaceLookup} from "../proposals/governance/shadow"
@@ -208,7 +209,7 @@ export function createUserVotesShadow(deps: {
 				return
 			}
 			inFlight++
-			void run(userId, sampled, served)
+			void withReadCaller("user_votes_twin", () => run(userId, sampled, served))
 				.catch(() => {})
 				.finally(() => {
 					inFlight--

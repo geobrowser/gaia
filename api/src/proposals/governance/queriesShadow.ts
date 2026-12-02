@@ -14,6 +14,7 @@
  * has (no space index in the records), order and cursor, vote counts on a list, the active checks' space scope and
  * vote tallies, and the UpdateVotingSettings fields of an action.
  */
+import {withReadCaller} from "../../geodb/caller"
 import {type GeoDbCardClient, GeoDbError} from "../../geodb/client"
 import type {ProposalAction, ProposalListItem, ProposalWithVotes} from "../types"
 import {
@@ -292,7 +293,7 @@ export function createGovernanceQueriesShadow(deps: {
 		}
 		inFlight++
 		// Each compare catches everything it can throw; the .catch is the last line of defence for the response.
-		void work()
+		void withReadCaller("governance_queries_shadow", work)
 			.catch(() => {})
 			.finally(() => {
 				inFlight--
