@@ -77,12 +77,11 @@ function makeFakePool() {
 		}),
 		readCards: vi.fn(async (args) => {
 			record("readCards", args)
-			return args.entityIds.map((entity: string) => ({
-				entity,
-				prop: NAME_PROPERTY,
-				raw: "Alpha",
-				space: Array.isArray(args.geoSpaceIds) ? args.geoSpaceIds[0] : SPACE_A,
-			}))
+			const space = Array.isArray(args.geoSpaceIds) ? args.geoSpaceIds[0] : SPACE_A
+			return args.entityIds.flatMap((entity: string) => [
+				{entity, prop: NAME_PROPERTY, raw: "Alpha", space},
+				{entity, prop: PROP_A, raw: geoOf(ENTITY_B), space, statement: geoOf(REL_ID)},
+			])
 		}),
 		readHolders: vi.fn(async (args) => {
 			record("readHolders", args)
@@ -496,7 +495,7 @@ describe("shadow read timeout routing across all shadow modules", () => {
 					},
 				},
 			})
-			expect(calls.filter((c) => c.method === "readCard").length).toBe(2) // edge read + entity card read
+			expect(calls.filter((c) => c.method === "readCards").length).toBe(1) // edge + entity card share one batched read
 			expect(calls.filter((c) => c.method === "readRelationClaims").length).toBe(1)
 			for (const call of calls) {
 				expect(call.timeoutMs, `relation ${call.method} must forward shadowPointReadTimeoutMs`).toBe(
