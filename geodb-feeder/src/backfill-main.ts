@@ -25,6 +25,10 @@
  *   DRY_RUN is required: "1" reads Postgres and geo-db and counts only (no write of any kind, no Kafka check, no stopped feeder);
  *   "0" needs the feeder at 0 and a geodb-client with geo-db's card value cells. Its cursor is `<store>/value-claims`.
  *   BACKFILL_BATCH, BACKFILL_PAUSE_MS, BACKFILL_MAX_ENTITIES and BACKFILL_EXCLUDE_PROPERTIES apply.
+ * - BACKFILL_MODE=relation-legacy-map: not a Space backfill either. Writes the legacy id map claim (legacyMap.ts, statement
+ *   subject) for existing relations whose gaia id is not UUID v4 and whose statement geo-db holds open (see
+ *   relationLegacyMap.ts). Needs GEODB_LEGACY_ID_MAP=1. DRY_RUN is required; "1" reads and counts only, "0" needs the feeder
+ *   at 0. BACKFILL_BATCH, BACKFILL_PAUSE_MS and BACKFILL_MAX_ENTITIES apply.
  * - BACKFILL_MODE=held-repair: not a Space backfill (BACKFILL_SPACES is not read). Writes only the values the pre-#1244
  *   backfill skipped (see heldRepair.ts), under its own cursor directory. BACKFILL_BATCH, BACKFILL_PAUSE_MS,
  *   BACKFILL_MAX_ENTITIES and BACKFILL_EXCLUDE_PROPERTIES apply. DRY_RUN=1 reads and logs counts only, writes nothing
@@ -35,13 +39,14 @@ import {excludeFrom, parseScope, runBackfill} from "./backfill.js"
 import {loadConfig} from "./config.js"
 import {GeoDb, spawnRunner} from "./geodb.js"
 import {runHeldRepair} from "./heldRepair.js"
+import {runRelationLegacyMap} from "./relationLegacyMap.js"
 import {runRelationSeed} from "./relationSeed.js"
 import {runValueClaims} from "./valueClaims.js"
 import {PipeReader} from "./geodbPipe.js"
 import {errorFields, log} from "./log.js"
 import {createMetrics} from "./metrics.js"
 import {checkOrdering, type OffsetsAdmin} from "./ordering.js"
-import {ReadOnlyPg, pgBackfillSource, pgConfig, pgHeldRepairSource, pgRelationSeedSource} from "./pgSource.js"
+import {ReadOnlyPg, pgBackfillSource, pgConfig, pgHeldRepairSource, pgRelationLegacyMapSource, pgRelationSeedSource} from "./pgSource.js"
 import {SpaceMapPublisher, kubeConfigMapPut} from "./publish.js"
 import {startServer} from "./server.js"
 import {readSealer} from "./spaces.js"
@@ -61,18 +66,27 @@ async function main(): Promise<void> {
 	const config = loadConfig(env)
 	const environment = env.ENVIRONMENT ?? "testnet"
 	const mode = env.BACKFILL_MODE ?? "spaces"
-	if (mode !== "spaces" && mode !== "held-repair" && mode !== "relation-seed" && mode !== "value-claims") {
-		throw new Error(`BACKFILL_MODE must be "spaces", "held-repair", "relation-seed" or "value-claims", not ${JSON.stringify(mode)}`)
+	if (
+		mode !== "spaces" &&
+		mode !== "held-repair" &&
+		mode !== "relation-seed" &&
+		mode !== "value-claims" &&
+		mode !== "relation-legacy-map"
+	) {
+		throw new Error(
+			`BACKFILL_MODE must be "spaces", "held-repair", "relation-seed", "value-claims" or "relation-legacy-map", not ${JSON.stringify(mode)}`,
+		)
 	}
 	const relationSeed = mode === "relation-seed"
 	const valueClaims = mode === "value-claims"
-	// The targeted passes: no founding, no space map. Held-repair and the relation seed take no Space scope; value-claims does.
-	const heldRepair = mode === "held-repair" || relationSeed || valueClaims
+	const relationLegacyMap = mode === "relation-legacy-map"
+	// The targeted passes: no founding, no space map. Held-repair, the relation seed and the legacy map take no Space scope; value-claims does.
+	const heldRepair = mode === "held-repair" || relationSeed || valueClaims || relationLegacyMap
 	if (heldRepair && env.DRY_RUN !== "0" && env.DRY_RUN !== "1") {
 		throw new Error('DRY_RUN is required ("1" counts only, "0" writes); the manifest placeholder was not replaced')
 	}
 	const dryRun = env.DRY_RUN === "1"
-	if (dryRun && !heldRepair) throw new Error('DRY_RUN is only for BACKFILL_MODE="held-repair", "relation-seed" or "value-claims"')
+	if (dryRun && !heldRepair) throw new Error('DRY_RUN is only for BACKFILL_MODE="held-repair", "relation-seed", "value-claims" or "relation-legacy-map"')
 	if (valueClaims && (!env.BACKFILL_SPACES || env.BACKFILL_SPACES.includes("__") || env.BACKFILL_SPACES.trim() === "all")) {
 		throw new Error('BACKFILL_SPACES is required for value-claims ("mapped" or a comma list, never "all")')
 	}
@@ -196,6 +210,13 @@ async function main(): Promise<void> {
 				},
 			)
 			log("info", "value-claims done", {...stats, seconds: Math.round((Date.now() - t0) / 1000)})
+		} else if (relationLegacyMap) {
+			if (!config.legacyIdMap) throw new Error("relation-legacy-map needs GEODB_LEGACY_ID_MAP=1")
+			const stats = await runRelationLegacyMap(
+				{source: pgRelationLegacyMapSource(pg), reader, db, store, metrics, guard, signal: abort.signal},
+				{batch: opts.batch, chunk: opts.chunk, pauseMs: opts.pauseMs, maxEntities: opts.maxEntities, dryRun},
+			)
+			log("info", "relation-legacy-map done", {...stats, seconds: Math.round((Date.now() - t0) / 1000)})
 		} else if (relationSeed) {
 			const stats = await runRelationSeed(
 				{source: pgRelationSeedSource(pg), reader, store, guard, signal: abort.signal},

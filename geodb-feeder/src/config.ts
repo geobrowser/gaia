@@ -72,7 +72,9 @@ export type Config = {
 	entityTimes: boolean
 	/**
 	 * GEODB_LEGACY_ID_MAP: write the legacy id map statement (legacyMap.ts, geo-db ISS-629-174) beside every entity the
-	 * feeder keys from a non-v4 id. Default off. It sends a Bytes value (`.{ .bytes = "<hex>" }`), which a geodb-client
+	 * feeder keys from a non-v4 id, and, on the relation's statement, beside every relation whose id is not v4 (the
+	 * relation map, which needs a geo-db with df7f3a9a44; a Space backfill and BACKFILL_MODE=relation-legacy-map cover
+	 * the relations that already exist). Default off. It sends a Bytes value (`.{ .bytes = "<hex>" }`), which a geodb-client
 	 * that predates the Bytes edit form refuses (the whole edit with it); turn it on only once the client image has it.
 	 */
 	legacyIdMap: boolean

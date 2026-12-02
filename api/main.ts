@@ -122,6 +122,7 @@ import {createReplayPairsRouter} from "./src/geodb/replayPairs"
 import {createGeoDbRouter} from "./src/geodb/router"
 import {createScoresShadow, readScoresShadowConfig} from "./src/geodb/scoresShadow"
 import {createCliGeoDbSearchClient, readGeoDbSearchConfig} from "./src/geodb/search"
+import {cacheSearchClient, readSearchCacheConfig} from "./src/geodb/searchCache"
 import {createSearchRelationShadow, readSearchRelationShadowConfig} from "./src/geodb/searchRelationShadow"
 import {readServeGateConfig} from "./src/geodb/serveGate"
 import {createSpacesOf, spaceTypeQuery} from "./src/geodb/spaceInfo"
@@ -179,6 +180,17 @@ type AppEnv = {
 			traceFlags: number
 		}
 	}
+}
+
+// One geo-db search client for the serve and the shadow. GEODB_SEARCH_CACHE_TTL_MS (off when unset) puts a short-TTL every-Space hit-list cache in front of it (geodb/searchCache.ts), shared so the shadow warms what the serve reads.
+let searchClientShared: ReturnType<typeof createCliGeoDbSearchClient> | undefined
+function sharedSearchClient() {
+	if (!searchClientShared) {
+		const client = createCliGeoDbSearchClient(geoDbCardConfig, readGeoDbSearchConfig(process.env))
+		const cache = readSearchCacheConfig(process.env)
+		searchClientShared = cache ? cacheSearchClient(client, cache) : client
+	}
+	return searchClientShared
 }
 
 const app = new Hono<AppEnv>()
@@ -997,7 +1009,7 @@ if (sharedGeoDb) {
 	}
 	const wiredSearchFields = wireForRuntime ? SEARCH_FIELDS : gatewayServeSearchFields
 	if (wiredSearchFields.length > 0) {
-		const searchClient = createCliGeoDbSearchClient(geoDbCardConfig, readGeoDbSearchConfig(process.env))
+		const searchClient = sharedSearchClient()
 		const searchGaiaIdsOf = createGaiaIdMap(idMapQuery(db))
 		const searchServeEnvOn = process.env.GEODB_SEARCH_SERVE?.trim().toLowerCase() === "on"
 		const searchEverySpaceServe = process.env.GEODB_SEARCH_SERVE_EVERY_SPACE?.trim().toLowerCase() === "on"
@@ -1248,7 +1260,7 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
 							log,
 							// Unset keeps the defaults (3000 ms, 2 at once, bounded queue). A novel multi-word query is cold on geo-db and can take 2-5 s.
-							search: createCliGeoDbSearchClient(geoDbCardConfig, readGeoDbSearchConfig(process.env)),
+							search: sharedSearchClient(),
 							// Unset ranks as the serve does (bm25, then a final-token typeahead leg); "typeahead" or "bm25" pins one mode.
 							mode:
 								process.env.GEODB_SEARCH_MODE === "bm25"
