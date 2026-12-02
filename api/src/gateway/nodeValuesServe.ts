@@ -12,6 +12,7 @@ import {type CardField, planCardField} from "./cardFieldsServe"
 import {statementOfRow} from "./entityServe"
 import {argsOf, fieldsOf, isPlainField, responseKeyOf, Unsupported, uuidArg} from "./entityShadow"
 import type {ResolveResult} from "./gateway"
+import {RECORD_REFERENCE_COLUMN_SET} from "./recordColumns"
 
 /**
  * A connection node's `valuesList`, answered from geo-db card rows read with `.args.datatypes = true` (geo-db 5f5ebe4736).
@@ -173,7 +174,12 @@ export async function readNodeValues(
 			const wanted = plan.propertyId === null ? null : conformingId("entity", plan.propertyId)
 			const values: GeoCardRow[] = []
 			for (const row of rows) {
-				if (MEMBERSHIP_PROPERTIES.has(row.prop) || ENTITY_TIME_PROPERTIES.has(row.prop)) continue
+				if (
+					MEMBERSHIP_PROPERTIES.has(row.prop) ||
+					ENTITY_TIME_PROPERTIES.has(row.prop) ||
+					RECORD_REFERENCE_COLUMN_SET.has(row.prop)
+				)
+					continue
 				if (DERIVED_PROPERTIES.has(row.prop)) return decline("selection")
 				if (wanted !== null && row.prop !== wanted) continue
 				const statement = statementOfRow(row)

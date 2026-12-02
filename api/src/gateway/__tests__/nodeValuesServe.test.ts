@@ -169,6 +169,21 @@ describe("node valuesList served from datatype card rows", () => {
 				deps.gaiaIdsOf = async (ids) => new Map(ids.filter((id) => id !== geo(PROP)).map((id) => [id, id]))
 				expect(await create(deps as never)(context(root, wrap(NODE)))).toEqual({ok: false, reason: "legacy_id"})
 			})
+
+			it("skips feeder record reference columns on node cards", async () => {
+				const userVoteObject = "46e83cb03e0c46a4a874d7deeb5889dd"
+				const unfiltered = `id valuesList(filter: {spaceId: {is: "${SPACE}"}}) { propertyId spaceId text }`
+				const {deps} = make({
+					[geo(A)]: [text(PROP, "a"), {prop: userVoteObject, raw: geo(B), datatype: "text"}],
+					[geo(B)]: [text(PROP, "b")],
+				})
+				const result = await create(deps as never)(context(root, wrap(unfiltered)))
+				expect(result.ok).toBe(true)
+				expect(
+					(result as {data: Record<string, {nodes: {valuesList: unknown[]}[]}>}).data[root]?.nodes[0]
+						?.valuesList,
+				).toEqual([{propertyId: PROP, spaceId: SPACE, text: "a"}])
+			})
 		})
 	}
 })

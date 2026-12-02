@@ -289,4 +289,15 @@ describe("composed live entity shapes with #1843 + #1854 + this flag", () => {
 		const q = `{ entity(id: "${ENTITY}") { id ${ALL_RELATIONS} } relations(filter: {entityId: {is: "${ENTITY}"}}) { id } }`
 		expect(outcome(await run(d, q))).toBe("not_single_root")
 	})
+
+	it("skips feeder record reference columns in serveLists (allRelations)", async () => {
+		const userVoteObject = "46e83cb03e0c46a4a874d7deeb5889dd"
+		const withVote = [...rows, {space: SPACE, prop: userVoteObject, raw: TARGET, datatype: "reference"}]
+		const {d} = make(withVote)
+		const got = await run(d, page(`id ${ALL_RELATIONS}`))
+		expect(got).toEqual({
+			ok: true,
+			data: {entity: {id: ENTITY, allRelationsList: [{spaceId: SPACE}]}},
+		})
+	})
 })
