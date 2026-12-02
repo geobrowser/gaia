@@ -27,6 +27,7 @@
 
 import {CREATED_AT_PROPERTY, conformingId, instantNanos, UPDATED_AT_PROPERTY} from "../geodb/card"
 import {GeoDbError} from "../geodb/client"
+import {noteEverySpaceRead} from "../geodb/failReason"
 import {observeGeoDbRead} from "../geodb/metrics"
 import {type EntityShadowDeps, MAX_EVERY_SPACES, scopeOfSpaces} from "./entityShadow"
 import type {EntitiesOrder, LightEntitiesPlan} from "./lightShadow"
@@ -89,6 +90,7 @@ export async function checkOrderedPage(
 	const scope = scopeOfSpaces(spaces)
 	if (deps.everySpaceBudget && !deps.everySpaceBudget.tryAcquire(1))
 		return {result: "unsupported", reason: "throttled"}
+	noteEverySpaceRead()
 	const started = performance.now()
 	let entries: [string, bigint | null][]
 	try {

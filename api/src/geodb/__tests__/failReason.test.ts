@@ -222,7 +222,9 @@ describe("gaia_api_gateway_shadow_failed_total", () => {
 	const series = (reason: string) =>
 		renderGatewayMetrics()
 			.split("\n")
-			.find((l) => l.startsWith(`gaia_api_gateway_shadow_failed_total{field="metas",reason="${reason}"} `))
+			.find((l) =>
+				l.startsWith(`gaia_api_gateway_shadow_failed_total{field="metas",reason="${reason}",scope="one"} `),
+			)
 			?.split(" ")
 			.pop()
 

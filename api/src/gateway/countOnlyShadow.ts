@@ -17,6 +17,7 @@
 
 import {conformingId} from "../geodb/card"
 import {GeoDbError, MAX_LINE_SPACES, type TypeCount, typeCountDocument} from "../geodb/client"
+import {noteEverySpaceRead} from "../geodb/failReason"
 import {observeGeoDbRead} from "../geodb/metrics"
 import type {EntityShadowDeps} from "./entityShadow"
 import type {CountOnlyPlan, CountOnlyRoot, LightOutcome} from "./lightShadow"
@@ -123,6 +124,7 @@ async function readRoot(
 	const geoSpaceIds = scope.geoSpaceIds
 	if (deps.budget && !deps.budget.tryAcquire(1))
 		return {ok: false, outcome: {result: "unsupported", reason: "throttled"}}
+	if (geoSpaceIds === "every") noteEverySpaceRead()
 	const timeoutMs = geoSpaceIds === "every" ? deps.everySpaceTimeoutMs : deps.shadowPointReadTimeoutMs
 	const request = {
 		geoSpaceIds,

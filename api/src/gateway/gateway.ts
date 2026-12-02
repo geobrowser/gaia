@@ -1,6 +1,6 @@
 import type {DocumentNode} from "graphql"
 import {readCallerOf, withReadCaller} from "../geodb/caller"
-import {withFailureScope} from "../geodb/failReason"
+import {type ShadowStore, withFailureScope} from "../geodb/failReason"
 import {type Classification, classifyRequestWithDocument, type GraphqlRequestParams} from "./classify"
 import {DEFAULT_FIELD_MODE, DEFAULT_SHADOW_MAX_IN_FLIGHT, type FieldMode, type GatewayConfig} from "./config"
 import {
@@ -275,15 +275,22 @@ function scheduleShadow<Ctx>(
 			setTimeout(() => {
 				const started = performance.now()
 				const timing: {servedReadSeconds?: number} = {}
-				withFailureScope(() =>
-					withReadCaller(readCallerOf(field), () =>
-						shadow({classification, params, document, response: clone, probe, timing}),
-					),
+				const store: ShadowStore = {}
+				withFailureScope(
+					() =>
+						withReadCaller(readCallerOf(field), () =>
+							shadow({classification, params, document, response: clone, probe, timing}),
+						),
+					store,
 				)
 					.catch(() => {})
 					.finally(() => {
 						inFlight.count -= 1
-						observeGatewayGeoDb(field, timing.servedReadSeconds ?? (performance.now() - started) / 1000)
+						observeGatewayGeoDb(
+							field,
+							timing.servedReadSeconds ?? (performance.now() - started) / 1000,
+							store.readScope ?? "one",
+						)
 						resolve()
 					})
 			}, 0)

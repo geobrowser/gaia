@@ -19,6 +19,7 @@ import type {NodePgDatabase} from "drizzle-orm/node-postgres"
 import type {DocumentNode, FieldNode} from "graphql"
 import {conformingId, DERIVED_PROPERTIES, type GeoBacklinkRow, MEMBERSHIP_PROPERTIES} from "../geodb/card"
 import {GeoDbError, type GeoSpaceScope, MAX_LINE_SPACES} from "../geodb/client"
+import {noteEverySpaceRead} from "../geodb/failReason"
 import {observeGeoDbRead} from "../geodb/metrics"
 import {defaultLimitForDepth} from "../kg/paginationCapPlugin"
 import {isValidUuid, normalizeUuid} from "../utils/uuid"
@@ -403,6 +404,7 @@ async function readBacklinks(
 ): Promise<GeoBacklinkRow[]> {
 	const read = deps.geoDb.readBacklinks?.bind(deps.geoDb)
 	if (!read) throw new GeoDbError("client_failed", "the geo-db client cannot read backlinks")
+	if (everySpace) noteEverySpaceRead()
 	const started = performance.now()
 	try {
 		// An every-Space read gets GEODB_EVERY_SPACE_TIMEOUT_MS; a scoped read gets GEODB_SHADOW_POINT_READ_TIMEOUT_MS.
