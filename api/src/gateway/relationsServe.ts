@@ -7,7 +7,7 @@ import {
 } from "../geodb/card"
 import type {GaiaIdsOf} from "../geodb/idMap"
 import type {HasLegacyRelations} from "../geodb/legacyRelations"
-import {askGeoDb, type CardDeps} from "../geodb/service"
+import {askGeoDb, askGeoDbSlice, type CardDeps} from "../geodb/service"
 import {argsOf, fieldsOf, isPlainField, parseOperation, responseKeyOf, Unsupported, uuidArg} from "./entityShadow"
 import type {FieldResolver, ResolveResult} from "./gateway"
 import {RECORD_REFERENCE_COLUMN_SET} from "./recordColumns"
@@ -650,7 +650,17 @@ export function createRelationsResolver(
 				seen.add(row.statement)
 				return true
 			})
-		} else rows = await askGeoDb(deps, geoFrom, plan.spaceId, plan.needsNames ? {names: true} : {})
+		} else {
+			// Only the asked Types' statements (and the Name row when the from entity's name is selected), never the whole
+			// card: a hub from entity's card is the slow tail of this read.
+			rows = await askGeoDbSlice(deps, geoFrom, plan.spaceId, [...types], {
+				...(plan.needsNames ? {names: true, fromName: NAME_PROP} : {}),
+			})
+			// No row of those Types cannot tell an entity with no such relations from one the Space does not hold: the
+			// whole card (cheap for what is not a hub) decides, as it always did.
+			if (rows.length === 0)
+				rows = await askGeoDb(deps, geoFrom, plan.spaceId, plan.needsNames ? {names: true} : {})
+		}
 		if (signal.aborted) return decline("timeout")
 		if (rows.length === 0) return decline("empty")
 		let edges = rows.filter((row) => types.has(row.prop) && REFERENCE.test(row.raw))
