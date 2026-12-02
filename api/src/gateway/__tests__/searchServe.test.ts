@@ -345,8 +345,7 @@ describe("search=on through the gateway", () => {
 		const searchClient = createCliGeoDbSearchClient(cardConfig, {
 			run: runSearch,
 			maxConcurrent: 1,
-			maxQueue: 2, // each request now queues two searches: bm25 and the exact-name typeahead
-
+			maxQueue: 1, // the exact-name typeahead is optional and never takes a queue place
 			queueTimeoutMs: 200,
 		})
 		const delegate = vi.fn(async () => new Response('{"data":{"search":[{"id":"pg"}]}}'))

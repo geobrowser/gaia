@@ -251,16 +251,19 @@ export async function rankAsServed(
 	let bm25: string[]
 	if (search.searchLexicalScored) {
 		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())
-		// The exact-name leg runs beside bm25: when hundreds of hits tie, the entity named like the query can sit
-		// outside bm25's window, and the typeahead of the whole text finds it by its Name. A failed leg adds nothing.
+		// bm25 asks first, so it takes its slot before the exact-name leg looks for one. The leg runs beside bm25:
+		// when hundreds of hits tie, the entity named like the query can sit outside bm25's window, and the
+		// typeahead of the whole text finds it by its Name. It is `optional`: it only runs on a free slot and never
+		// queues, so a request holds one place in the pod's search queue, not two. A failed or skipped leg adds nothing.
+		const bm25Search = search.searchLexicalScored({...base, text, mode: "bm25"})
 		const exactLeg = leg(
 			() =>
-				search.searchLexicalScored?.({...base, text, mode: "typeahead", prop: NAME_PROPERTY}) ??
+				search.searchLexicalScored?.({...base, text, mode: "typeahead", prop: NAME_PROPERTY, optional: true}) ??
 				Promise.resolve([]),
 		)
 			.then((found) => exactNameHits(found, text))
 			.catch((): SearchHit[] => [])
-		const [scored, exact] = await Promise.all([search.searchLexicalScored({...base, text, mode: "bm25"}), exactLeg])
+		const [scored, exact] = await Promise.all([bm25Search, exactLeg])
 		if (hooks.aborted?.()) return null
 		bm25 = await orderLikePostgres(mergeExact(scored, exact), text, first, hooks.tieKeys)
 	} else bm25 = await search.searchLexical({...base, text, mode: "bm25"})
