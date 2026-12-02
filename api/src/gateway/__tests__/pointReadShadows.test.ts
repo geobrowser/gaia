@@ -507,7 +507,11 @@ describe("relation shadow", () => {
 			const read = vi.fn(async () => {
 				throw new Error("boom")
 			})
-			await timedRun(RELATION, node(null), vi.fn(async () => []))
+			await timedRun(
+				RELATION,
+				node(null),
+				vi.fn(async () => []),
+			)
 			const withOk = totals("relation")
 			__resetGatewayMetricsForTests()
 			const timing = await timedRun(RELATION, node(null), read)
