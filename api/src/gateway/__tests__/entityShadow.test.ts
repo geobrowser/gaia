@@ -912,6 +912,8 @@ describe("failure log reason fields", () => {
 			operationName: "EntityLight",
 			entityId: ENTITY_HEX,
 			reason: "client_failed",
+			errorMessage: "refused: ResourceExhausted",
+			errorClass: "GeoDbError",
 		})
 
 		__resetGatewayMetricsForTests()
@@ -957,6 +959,8 @@ describe("failure log reason fields", () => {
 			operationName: "EntityLight",
 			entityId: ENTITY_HEX,
 			reason: "client_failed",
+			errorMessage: "refused: ResourceExhausted",
+			errorClass: "GeoDbError",
 		})
 	})
 })
