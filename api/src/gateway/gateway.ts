@@ -7,6 +7,7 @@ import {
 	activateGatewayRequests,
 	observeGatewayGeoDb,
 	observeGatewayPostgres,
+	observeGatewayShadowStage,
 	recordGatewayFieldRequest,
 	recordGatewayOnWithoutResolver,
 	recordGatewayRequest,
@@ -37,7 +38,7 @@ export type ShadowContext = {
 	 * Set by the gateway; a shadow may fill `servedReadSeconds` with the time of the one geo-db read serving would make.
 	 * `gaia_api_gateway_shadow_geodb_seconds` (the series bar L reads) then records that, not the whole run.
 	 */
-	timing?: {servedReadSeconds?: number}
+	timing?: {servedReadSeconds?: number; scopedReadSeconds?: number}
 }
 
 /** Compares geo-db's answer with PostGraphile's for one field. Must settle without throwing; the gateway ignores it. */
@@ -274,7 +275,7 @@ function scheduleShadow<Ctx>(
 		const done = new Promise<void>((resolve) => {
 			setTimeout(() => {
 				const started = performance.now()
-				const timing: {servedReadSeconds?: number} = {}
+				const timing: {servedReadSeconds?: number; scopedReadSeconds?: number} = {}
 				withFailureScope(() =>
 					withReadCaller(readCallerOf(field), () =>
 						shadow({classification, params, document, response: clone, probe, timing}),
@@ -283,7 +284,12 @@ function scheduleShadow<Ctx>(
 					.catch(() => {})
 					.finally(() => {
 						inFlight.count -= 1
-						observeGatewayGeoDb(field, timing.servedReadSeconds ?? (performance.now() - started) / 1000)
+						if (timing.servedReadSeconds === undefined && timing.scopedReadSeconds !== undefined) {
+							// A scoped read is not what serving does (every Space): kept out of the geodb series the bar compares.
+							observeGatewayShadowStage(field, "scoped_read", timing.scopedReadSeconds)
+						} else {
+							observeGatewayGeoDb(field, timing.servedReadSeconds ?? (performance.now() - started) / 1000)
+						}
 						resolve()
 					})
 			}, 0)
