@@ -36,14 +36,37 @@ async function retract(argv: string[]): Promise<void> {
 	const store = new Store(`${config.dataDir}/feeder`)
 	const db = new GeoDb(
 		{runDir: config.runDir},
-		spawnRunner({clientBin: config.clientBin, keyPath: config.keyPath, bindingPath: config.bindingPath, cwd: config.runDir}),
+		spawnRunner({
+			clientBin: config.clientBin,
+			keyPath: config.keyPath,
+			bindingPath: config.bindingPath,
+			cwd: config.runDir,
+		}),
 	)
-	const reader = new PipeReader({clientBin: config.clientBin, keyPath: env.GEODB_READER_KEY_PATH ?? config.keyPath, bindingPath: config.bindingPath})
-	log("info", "retract-entities starting", {file: args.file, space: args.space, entities: entities.length, apply: args.apply})
+	const reader = new PipeReader({
+		clientBin: config.clientBin,
+		keyPath: env.GEODB_READER_KEY_PATH ?? config.keyPath,
+		bindingPath: config.bindingPath,
+	})
+	log("info", "retract-entities starting", {
+		file: args.file,
+		space: args.space,
+		entities: entities.length,
+		apply: args.apply,
+	})
 	await db.waitReady()
 	try {
 		const result = await runRetractEntities(
-			{db, store, metrics: createMetrics(), beat: async () => {}, lock: createLock(), reader, spaceRecord: (s) => store.spaces[s], chunk: config.chunk},
+			{
+				db,
+				store,
+				metrics: createMetrics(),
+				beat: async () => {},
+				lock: createLock(),
+				reader,
+				spaceRecord: (s) => store.spaces[s],
+				chunk: config.chunk,
+			},
 			args,
 			entities,
 		)

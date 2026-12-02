@@ -61,7 +61,8 @@ export function parseEntityFile(text: string): string[] {
 	text.split("\n").forEach((raw, i) => {
 		const line = raw.trim().replaceAll("-", "").toLowerCase()
 		if (line === "") return
-		if (!/^[0-9a-f]{32}$/.test(line)) throw new Error(`entity file line ${i + 1} is not an entity id: ${raw.trim().slice(0, 60)}`)
+		if (!/^[0-9a-f]{32}$/.test(line))
+			throw new Error(`entity file line ${i + 1} is not an entity id: ${raw.trim().slice(0, 60)}`)
 		out.add(line)
 	})
 	return [...out]
@@ -91,13 +92,36 @@ export function classify(rows: readonly {prop: string}[]): Verdict {
 
 export type RetractResult =
 	| {outcome: "refused"; reason: string}
-	| {outcome: "dry-run"; entities: number; resurrected: number; empty: number; skipped: number; skippedReasons: Partial<Record<SkipReason, number>>; intents: number}
-	| {outcome: "applied"; entities: number; resurrected: number; empty: number; skipped: number; skippedReasons: Partial<Record<SkipReason, number>>; intents: number; applied: number; deadLettered: number}
+	| {
+			outcome: "dry-run"
+			entities: number
+			resurrected: number
+			empty: number
+			skipped: number
+			skippedReasons: Partial<Record<SkipReason, number>>
+			intents: number
+	  }
+	| {
+			outcome: "applied"
+			entities: number
+			resurrected: number
+			empty: number
+			skipped: number
+			skippedReasons: Partial<Record<SkipReason, number>>
+			intents: number
+			applied: number
+			deadLettered: number
+	  }
 
 /** `entities` are 32-hex gaia entity ids; they are conformed to geo-db ids exactly as the feeder does. */
-export async function runRetractEntities(deps: RetractDeps, args: RetractArgs, entities: readonly string[]): Promise<RetractResult> {
+export async function runRetractEntities(
+	deps: RetractDeps,
+	args: RetractArgs,
+	entities: readonly string[],
+): Promise<RetractResult> {
 	const record = deps.spaceRecord(args.space)
-	if (!record?.geo) return {outcome: "refused", reason: `space ${args.space} is not mapped in geo-db; this mode founds no Space`}
+	if (!record?.geo)
+		return {outcome: "refused", reason: `space ${args.space} is not mapped in geo-db; this mode founds no Space`}
 	const space = record as typeof record & {geo: string}
 	const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
 
@@ -119,7 +143,14 @@ export async function runRetractEntities(deps: RetractDeps, args: RetractArgs, e
 			log("warn", "retract-entities skipped", {entity, reason: verdict})
 		}
 	}
-	const counts = {entities: new Set(entities).size, resurrected, empty, skipped, skippedReasons, intents: intents.length}
+	const counts = {
+		entities: new Set(entities).size,
+		resurrected,
+		empty,
+		skipped,
+		skippedReasons,
+		intents: intents.length,
+	}
 	if (!args.apply) return {outcome: "dry-run", ...counts}
 
 	// A fixed offset keeps the key stable across reruns: a resend of the same chunk is deduplicated, never doubled.
