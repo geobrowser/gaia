@@ -1,4 +1,10 @@
-import {conformingId, DERIVED_PROPERTIES, ENTITY_TIME_PROPERTIES, MEMBERSHIP_PROPERTIES} from "../geodb/card"
+import {
+	conformingId,
+	DERIVED_PROPERTIES,
+	ENTITY_TIME_PROPERTIES,
+	type GeoCardRow,
+	MEMBERSHIP_PROPERTIES,
+} from "../geodb/card"
 import type {GaiaIdsOf} from "../geodb/idMap"
 import type {HasLegacyRelations} from "../geodb/legacyRelations"
 import {askGeoDb, type CardDeps} from "../geodb/service"
@@ -24,7 +30,7 @@ import type {FieldResolver, ResolveResult} from "./gateway"
  * - a page that may have been cut short (as many rows as `first`): `truncated`.
  * - an id Postgres cannot place (reverse id map, geodb/idMap.ts): `legacy_id`; a failed map read: `id_map`.
  *
- * `relationsConnection` also answers `toEntity { id name __typename }` and `fromEntity { ... }`: a target's name is the
+ * `relations` and `relationsConnection` also answer `toEntity { id name __typename }` and `fromEntity { ... }`: a target's name is the
  * card's target name (`names: true`), the from entity's its one Name row; a missing or ambiguous name declines `selection`.
  * The from-entity slice never serves a cursor: PostGraphile's are minted from the relation id, which a card row does not carry and the
  * reverse id map (entities only) cannot recover from geo-db's statement id; `after`/`before` decline the same way.
@@ -47,6 +53,17 @@ import type {FieldResolver, ResolveResult} from "./gateway"
  * answered from it (a page short of `first` is the whole slice: no next page, total = its length). A cursor
  * (`endCursor`, `startCursor`), an `after`, or no `nodes` (count-only) declines with `selection`/`args`.
  *
+ * With `idKeyset` (GEODB_RELATIONS_ID_KEYSET_SERVE, default off) `relations` also answers the keyset page
+ * `relations(filter: {id: {greaterThan}, spaceId: {is}, typeId: {is}}, orderBy: ID_ASC, first: n) {id fromEntityId
+ * toEntityId ...}` (`serveIdKeyset`): the whole (Space, type) set is read, mapped to real ids, sorted and cut in gaia.
+ * Any set over `MAX_KEYSET_ROWS`, any statement with no real id and any other shape declines.
+ *
+ * With `realIds` (GEODB_RELATIONS_REAL_ID_SERVE, default off) the from-entity slice, under `relations` and
+ * `relationsConnection`, may also select `id`: the relation's real Postgres id, read from its statement id by
+ * `readRelationIds` (the relation legacy id map). Rows are then read with their statements and ordered by that id,
+ * PostGraphile's order. A statement with no entry declines the page `relation_id_unmapped`; `id` beside names, cursors
+ * and the backlink shape (#1841) are not served here.
+ *
  * Known gaps, shared with the `entity` resolver (entityServe.ts): rows come in card order, not the relation id's
  * order PostGraphile uses; a 32-hex text value reads as a reference; the feeder collapses duplicate relations (same
  * type and target).
@@ -55,8 +72,38 @@ import type {FieldResolver, ResolveResult} from "./gateway"
 export type RelationsServeDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	/** The reverse id map (geo-db id -> gaia id). Absent: never serve. */
 	gaiaIdsOf?: GaiaIdsOf
+	/** GEODB_RELATIONS_CONNECTION_EDGES_SERVE: serve a backlink page asked as `edges { cursor node { .. } }`. Off: it declines `selection`. */
+	edgesServe?: boolean
 	/** Whether any relation pointing at the targets has a non-v4 id (the backlink page's soundness check). Absent: never serve it. */
 	hasLegacyRelations?: HasLegacyRelations
+	/** GEODB_RELATIONS_ID_KEYSET_SERVE: also answer the id keyset page (`id greaterThan`, `orderBy: ID_ASC`). Off by default. */
+	idKeyset?: boolean
+	/**
+	 * GEODB_RELATIONS_REAL_ID_SERVE: the from-entity slice (`relations`, `relationsConnection`) also answers `id`, the real
+	 * Postgres relation id, read through `readRelationIds` (statement id -> legacy original). Off by default.
+	 */
+	realIds?: boolean
+}
+
+/** GEODB_RELATIONS_REAL_ID_SERVE: off unless `1`, `on` or `true`. Exact only after the relation legacy-map backfill (#1847). */
+export function readRelationsRealIdServeEnabled(env: Record<string, string | undefined>): boolean {
+	const flag = env.GEODB_RELATIONS_REAL_ID_SERVE?.trim().toLowerCase()
+	return flag === "1" || flag === "on" || flag === "true"
+}
+
+/** GEODB_RELATIONS_ID_KEYSET_SERVE: off unless `1`, `on` or `true`. */
+export function readRelationsIdKeysetEnabled(env: Record<string, string | undefined>): boolean {
+	const flag = env.GEODB_RELATIONS_ID_KEYSET_SERVE?.trim().toLowerCase()
+	return flag === "1" || flag === "on" || flag === "true"
+}
+
+/** Most relations of one (Space, type) the keyset page will sort in gaia; a larger set declines `truncated`. */
+export const MAX_KEYSET_ROWS = 512
+
+/** GEODB_RELATIONS_CONNECTION_EDGES_SERVE: off unless `1`, `on` or `true`. */
+export function readRelationsConnectionEdgesEnabled(env: Record<string, string | undefined>): boolean {
+	const flag = env.GEODB_RELATIONS_CONNECTION_EDGES_SERVE?.trim().toLowerCase()
+	return flag === "1" || flag === "on" || flag === "true"
 }
 
 const NAME_PROP = conformingId("entity", "a126ca53-0c8e-48d5-b888-82c734c38935")
@@ -76,6 +123,11 @@ type Plan = {
 	/** `relationsConnection`: the rows sit under `nodes`; `pageInfo` and `totalCount` are answered from the whole slice. */
 	connection?: {
 		nodesKey: string
+		/** A backlink page asked as `edges { cursor node { .. } }`: the rows sit in each edge's `node`. */
+		edges: {
+			key: string
+			fields: ({key: string; name: "cursor" | "__typename"} | {key: string; name: "node"})[]
+		} | null
 		totalCountKey: string | null
 		pageInfo: {
 			key: string
@@ -99,6 +151,131 @@ type Plan = {
 }
 
 const decline = (reason: string): ResolveResult => ({ok: false, reason})
+
+const KEYSET_COLUMNS = ["id", "fromEntityId", "toEntityId", "typeId", "spaceId", "__typename"] as const
+
+type KeysetPlan = {
+	key: string
+	fields: {key: string; name: (typeof KEYSET_COLUMNS)[number]}[]
+	spaceId: string
+	typeId: string
+	/** The cursor: only relations whose id sorts strictly after it (undashed lowercase hex), or null for the first page. */
+	after: string | null
+	first: number
+}
+
+/**
+ * The keyset page: `relations(filter: {id: {greaterThan}, spaceId: {is}, typeId: {is}}, orderBy: ID_ASC, first: n)`.
+ * Null when the root is not this shape (no `orderBy`), so the from-entity slice's plan decides; throws `Unsupported`
+ * for a root that is this shape in part.
+ */
+export function planRelationsIdKeyset(
+	document: Parameters<typeof parseOperation>[0],
+	operationName: string | null,
+	variables: Record<string, unknown>,
+): KeysetPlan | null {
+	const parsed = parseOperation(document, operationName, variables)
+	const [root] = parsed.roots
+	if (parsed.roots.length !== 1 || !root || root.name.value !== "relations") throw new Unsupported("not_single_root")
+	const args = argsOf(root, parsed.variables)
+	const clauses = args.filter
+	const hasId = !!clauses && typeof clauses === "object" && "id" in clauses
+	if ((args.orderBy === undefined || args.orderBy === null) && !hasId) return null
+	for (const [name, value] of Object.entries(args))
+		if (value != null && name !== "filter" && name !== "first" && name !== "orderBy") throw new Unsupported("args")
+	const order = Array.isArray(args.orderBy) && args.orderBy.length === 1 ? args.orderBy[0] : args.orderBy
+	if (order !== "ID_ASC" && order !== "PRIMARY_KEY_ASC") throw new Unsupported("args")
+	const first = args.first
+	if (typeof first !== "number" || !Number.isInteger(first) || first < 1) throw new Unsupported("args")
+	if (!clauses || typeof clauses !== "object" || Array.isArray(clauses)) throw new Unsupported("filter")
+	const filter = clauses as Record<string, unknown>
+	for (const column of Object.keys(filter))
+		if (column !== "id" && column !== "spaceId" && column !== "typeId") throw new Unsupported("filter")
+	const spaceId = single(filter.spaceId)
+	if (!spaceId) throw new Unsupported("no_space")
+	const typeId = single(filter.typeId)
+	if (!typeId) throw new Unsupported("filter")
+	let after: string | null = null
+	if (hasId) {
+		const idClause = filter.id
+		if (!idClause || typeof idClause !== "object" || Array.isArray(idClause)) throw new Unsupported("filter")
+		const entries = Object.entries(idClause)
+		const [only] = entries
+		if (entries.length !== 1 || !only || only[0] !== "greaterThan" || only[1] == null)
+			throw new Unsupported("filter")
+		after = uuidArg(only[1])
+	}
+	if (!root.selectionSet) throw new Unsupported("selection")
+	const fields: KeysetPlan["fields"] = []
+	for (const field of fieldsOf(root.selectionSet, parsed.fragments)) {
+		const name = field.name.value
+		if (!isPlainField(field) || !(KEYSET_COLUMNS as readonly string[]).includes(name))
+			throw new Unsupported("selection")
+		fields.push({key: responseKeyOf(field), name: name as KeysetPlan["fields"][number]["name"]})
+	}
+	if (fields.length === 0) throw new Unsupported("selection")
+	return {key: responseKeyOf(root), fields, spaceId, typeId, after, first}
+}
+
+/**
+ * Answers the keyset page exactly or declines. geo-db's pages are in statement order, not the relation id's, so the
+ * whole (Space, type) set is read (at most `MAX_KEYSET_ROWS`, else `truncated`), every statement is mapped to its real
+ * id (one that cannot be placed declines `legacy_id`), and gaia sorts by that id, then applies the cursor and limit.
+ */
+async function serveIdKeyset(deps: RelationsServeDeps, plan: KeysetPlan, signal: AbortSignal): Promise<ResolveResult> {
+	const {gaiaIdsOf} = deps
+	const readRelationsOfType = deps.geoDb.readRelationsOfType?.bind(deps.geoDb)
+	const readRelationIds = deps.geoDb.readRelationIds?.bind(deps.geoDb)
+	if (!gaiaIdsOf) return decline("legacy_id")
+	if (!readRelationsOfType || !readRelationIds) return decline("not_enabled")
+	const type = conformingId("entity", plan.typeId)
+	if (DERIVED_PROPERTIES.has(type) || MEMBERSHIP_PROPERTIES.has(type) || ENTITY_TIME_PROPERTIES.has(type))
+		return decline("selection")
+	const geoSpaceId = await deps.geoSpaceOf(plan.spaceId)
+	if (!geoSpaceId) return decline("unmapped_space")
+	const found = await readRelationsOfType({geoSpaceId, typeId: type, limit: MAX_KEYSET_ROWS + 1})
+	if (signal.aborted) return decline("timeout")
+	if (found.length > MAX_KEYSET_ROWS) return decline("truncated")
+	// Nothing could be no relations or a Space not fully loaded; Postgres decides.
+	if (found.length === 0) return decline("empty")
+	const real = (await readRelationIds({statementIds: found.map((r) => r.statement)})) ?? new Map<string, string>()
+	if (signal.aborted) return decline("timeout")
+	const gaia = await gaiaIdsOf(found.flatMap((r) => [r.from, r.to, type]))
+	if (signal.aborted) return decline("timeout")
+	const typeId = gaia.get(type)
+	if (typeId !== plan.typeId) return decline("legacy_id")
+	const relations: {id: string; fromEntityId: string; toEntityId: string}[] = []
+	for (const row of found) {
+		const id = real.get(row.statement)
+		if (!id || !REFERENCE.test(id)) return decline("relation_id_unmapped")
+		const fromEntityId = gaia.get(row.from)
+		const toEntityId = gaia.get(row.to)
+		if (!fromEntityId || !toEntityId) return decline("legacy_id")
+		relations.push({id, fromEntityId, toEntityId})
+	}
+	// PostGraphile orders by the uuid's bytes; undashed lowercase hex sorts the same.
+	relations.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+	const after = plan.after
+	const page = relations.filter((r) => after === null || r.id > after).slice(0, plan.first)
+	const values = {typeId: plan.typeId, spaceId: plan.spaceId}
+	return {
+		ok: true,
+		data: {
+			[plan.key]: page.map((r) =>
+				Object.fromEntries(
+					plan.fields.map((f) => [
+						f.key,
+						f.name === "__typename"
+							? "Relation"
+							: f.name in values
+								? values[f.name as keyof typeof values]
+								: r[f.name as keyof typeof r],
+					]),
+				),
+			),
+		},
+	}
+}
 
 const dashed = (hex: string) =>
 	`${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
@@ -137,6 +314,7 @@ export function planRelationsServe(
 	operationName: string | null,
 	variables: Record<string, unknown>,
 	rootName: "relations" | "relationsConnection" = "relations",
+	allowId = false,
 ): Plan {
 	const parsed = parseOperation(document, operationName, variables)
 	const [root] = parsed.roots
@@ -212,12 +390,34 @@ export function planRelationsServe(
 	let connection: Plan["connection"]
 	if (isConnection) {
 		let nodes: typeof rowSet | null = null
-		connection = {nodesKey: "nodes", totalCountKey: null, pageInfo: null, typenameKey: null}
+		connection = {nodesKey: "nodes", edges: null, totalCountKey: null, pageInfo: null, typenameKey: null}
 		for (const field of fieldsOf(root.selectionSet, parsed.fragments)) {
 			const name = field.name.value
-			if (name === "nodes" && !nodes && !field.arguments?.length && field.selectionSet) {
+			if (name === "nodes" && !nodes && !connection.edges && !field.arguments?.length && field.selectionSet) {
 				nodes = field.selectionSet
 				connection.nodesKey = responseKeyOf(field)
+			} else if (
+				name === "edges" &&
+				isBacklink &&
+				!nodes &&
+				!connection.edges &&
+				!field.arguments?.length &&
+				field.selectionSet
+			) {
+				const edges: NonNullable<NonNullable<Plan["connection"]>["edges"]> = {
+					key: responseKeyOf(field),
+					fields: [],
+				}
+				for (const inner of fieldsOf(field.selectionSet, parsed.fragments)) {
+					const innerName = inner.name.value
+					if (innerName === "node" && !nodes && !inner.arguments?.length && inner.selectionSet) {
+						nodes = inner.selectionSet
+						edges.fields.push({key: responseKeyOf(inner), name: "node"})
+					} else if ((innerName === "cursor" || innerName === "__typename") && isPlainField(inner))
+						edges.fields.push({key: responseKeyOf(inner), name: innerName})
+					else throw new Unsupported("selection")
+				}
+				connection.edges = edges
 			} else if (name === "totalCount" && isPlainField(field) && !isBacklink)
 				connection.totalCountKey = responseKeyOf(field)
 			else if (name === "__typename" && isPlainField(field)) connection.typenameKey = responseKeyOf(field)
@@ -244,7 +444,7 @@ export function planRelationsServe(
 	for (const field of fieldsOf(rowSet, parsed.fragments)) {
 		const name = field.name.value
 		// `toEntity { id name }` / `fromEntity { name }`: the names come from the card read (`names: true`).
-		if (isConnection && (name === "toEntity" || name === "fromEntity")) {
+		if (name === "toEntity" || name === "fromEntity") {
 			if (field.arguments?.length || field.directives?.length || !field.selectionSet)
 				throw new Unsupported("selection")
 			const inner: {key: string; name: "id" | "name" | "__typename"}[] = []
@@ -261,11 +461,13 @@ export function planRelationsServe(
 			fields.push({key: responseKeyOf(field), nested: name, fields: inner})
 			continue
 		}
-		const column = (COLUMNS as readonly string[]).includes(name) || (name === "id" && isBacklink)
+		const column = (COLUMNS as readonly string[]).includes(name) || (name === "id" && (isBacklink || allowId))
 		if (!isPlainField(field) || !(name === "__typename" || column)) throw new Unsupported("selection")
 		fields.push({key: responseKeyOf(field), name: name as (typeof COLUMNS)[number] | "id" | "__typename"})
 	}
 	if (fields.length === 0) throw new Unsupported("selection")
+	// The real id comes from a statement read; the names come from the card read. Not both in one answer.
+	if (needsNames && fields.some((f) => "name" in f && f.name === "id")) throw new Unsupported("selection")
 	return {
 		key: responseKeyOf(root),
 		...(connection ? {connection} : {}),
@@ -356,7 +558,22 @@ async function serveBacklinkPage(
 	}
 	const {connection} = plan
 	if (!connection) return decline("selection")
-	const answer: Record<string, unknown> = {[connection.nodesKey]: items}
+	const answer: Record<string, unknown> = {}
+	if (connection.edges) {
+		const edgeFields = connection.edges.fields
+		answer[connection.edges.key] = items.map((item, at) =>
+			Object.fromEntries(
+				edgeFields.map((f) => [
+					f.key,
+					f.name === "node"
+						? item
+						: f.name === "cursor"
+							? relationCursor((page[at] as {statement: string}).statement)
+							: "RelationsEdge",
+				]),
+			),
+		)
+	} else answer[connection.nodesKey] = items
 	if (connection.typenameKey) answer[connection.typenameKey] = "RelationsConnection"
 	if (connection.pageInfo) {
 		const first = page[0]?.statement
@@ -380,8 +597,18 @@ export function createRelationsResolver(
 ): FieldResolver {
 	return async ({params, document, signal}) => {
 		let plan: Plan
+		if (deps.idKeyset && rootName === "relations") {
+			let keyset: KeysetPlan | null
+			try {
+				keyset = planRelationsIdKeyset(document, params.operationName, params.variables ?? {})
+			} catch (error) {
+				if (error instanceof Unsupported) return decline(error.reason)
+				throw error
+			}
+			if (keyset) return serveIdKeyset(deps, keyset, signal)
+		}
 		try {
-			plan = planRelationsServe(document, params.operationName, params.variables ?? {}, rootName)
+			plan = planRelationsServe(document, params.operationName, params.variables ?? {}, rootName, !!deps.realIds)
 		} catch (error) {
 			if (error instanceof Unsupported) return decline(error.reason)
 			throw error
@@ -393,12 +620,28 @@ export function createRelationsResolver(
 		for (const type of types)
 			if (DERIVED_PROPERTIES.has(type) || MEMBERSHIP_PROPERTIES.has(type) || ENTITY_TIME_PROPERTIES.has(type))
 				return decline("selection")
+		if (plan.connection?.edges && !deps.edgesServe) return decline("selection")
 		if (plan.backlink) return serveBacklinkPage(deps, gaiaIdsOf, plan, plan.backlink, types, signal)
 		const geoFrom = conformingId("entity", plan.fromEntityId as string)
-		const rows = await askGeoDb(deps, geoFrom, plan.spaceId, plan.needsNames ? {names: true} : {})
+		const wantsId = plan.fields.some((f) => "name" in f && f.name === "id")
+		let rows: GeoCardRow[]
+		if (wantsId) {
+			// Rows carry their statement id; a statement with several claims is several rows, so keep one each.
+			const readRelationClaims = deps.geoDb.readRelationClaims?.bind(deps.geoDb)
+			if (!readRelationClaims || !deps.geoDb.readRelationIds) return decline("not_enabled")
+			const geoSpaceId = await deps.geoSpaceOf(plan.spaceId)
+			if (!geoSpaceId) return decline("unmapped_space")
+			const read = await readRelationClaims({geoSpaceId, entityId: geoFrom})
+			const seen = new Set<string>()
+			rows = read.filter((row) => {
+				if (!row.statement || seen.has(row.statement)) return false
+				seen.add(row.statement)
+				return true
+			})
+		} else rows = await askGeoDb(deps, geoFrom, plan.spaceId, plan.needsNames ? {names: true} : {})
 		if (signal.aborted) return decline("timeout")
 		if (rows.length === 0) return decline("empty")
-		const edges = rows.filter((row) => types.has(row.prop) && REFERENCE.test(row.raw))
+		let edges = rows.filter((row) => types.has(row.prop) && REFERENCE.test(row.raw))
 		// A page as long as `first` may have been cut short; only a page short of it is the whole slice.
 		if (edges.length >= plan.first) return decline("truncated")
 		const gaia = await gaiaIdsOf([geoFrom, ...edges.flatMap((r) => [r.prop, r.raw])])
@@ -412,6 +655,23 @@ export function createRelationsResolver(
 			if (names.length !== 1) return decline("selection")
 			fromName = names[0]?.raw ?? null
 		}
+		// The real Postgres id of each relation (never guessed: one with no entry declines the whole page), and PostGraphile's
+		// order, the id's, which the card's own order is not.
+		const realIdOf = new Map<GeoCardRow, string>()
+		if (wantsId) {
+			const real =
+				(await deps.geoDb.readRelationIds?.({statementIds: edges.map((r) => r.statement ?? "")})) ?? new Map()
+			if (signal.aborted) return decline("timeout")
+			for (const row of edges) {
+				const id = real.get(row.statement ?? "")
+				if (!id || !REFERENCE.test(id)) return decline("relation_id_unmapped")
+				realIdOf.set(row, id)
+			}
+			edges = [...edges].sort((a, b) => {
+				const [x, y] = [realIdOf.get(a) as string, realIdOf.get(b) as string]
+				return x < y ? -1 : x > y ? 1 : 0
+			})
+		}
 		const items: Record<string, unknown>[] = []
 		for (const row of edges) {
 			const typeId = gaia.get(row.prop)
@@ -419,7 +679,13 @@ export function createRelationsResolver(
 			if (!typeId || !toEntityId) return decline("legacy_id")
 			// A target with no name here prints `-`: outside the Space or nameless, and Postgres may still hold one.
 			if (plan.needsNames && row.targetName == null) return decline("selection")
-			const values = {typeId, toEntityId, fromEntityId: plan.fromEntityId, spaceId: plan.spaceId}
+			const values = {
+				typeId,
+				toEntityId,
+				fromEntityId: plan.fromEntityId,
+				spaceId: plan.spaceId,
+				id: realIdOf.get(row) ?? "",
+			}
 			const entities = {
 				toEntity: {id: toEntityId, name: row.targetName},
 				fromEntity: {id: plan.fromEntityId, name: fromName},
@@ -436,7 +702,7 @@ export function createRelationsResolver(
 								),
 							]
 						}
-						return [f.key, f.name === "__typename" ? "Relation" : f.name === "id" ? null : values[f.name]]
+						return [f.key, f.name === "__typename" ? "Relation" : values[f.name]]
 					}),
 				),
 			)

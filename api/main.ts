@@ -49,7 +49,13 @@ import {
 	readAutoRevertConfig,
 } from "./src/gateway/readSourceSwitch"
 import {createRelationResolver} from "./src/gateway/relationServe"
-import {createRelationsConnectionResolver, createRelationsResolver} from "./src/gateway/relationsServe"
+import {
+	createRelationsConnectionResolver,
+	createRelationsResolver,
+	readRelationsConnectionEdgesEnabled,
+	readRelationsIdKeysetEnabled,
+	readRelationsRealIdServeEnabled,
+} from "./src/gateway/relationsServe"
 import {createSearchResolver} from "./src/gateway/searchServe"
 import {createSearchShadows, SEARCH_FIELDS} from "./src/gateway/searchShadow"
 import {createSpaceResolver, SPACE_ROOT, SPACES_ROOT} from "./src/gateway/spaceServe"
@@ -966,6 +972,10 @@ if (sharedGeoDb) {
 		const relationsResolver = createRelationsResolver({
 			...sharedGeoDb,
 			gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+			// GEODB_RELATIONS_ID_KEYSET_SERVE (off by default): the `id greaterThan` + `orderBy: ID_ASC` page.
+			idKeyset: readRelationsIdKeysetEnabled(process.env),
+			// GEODB_RELATIONS_REAL_ID_SERVE (off by default): `id` on the from-entity slice, via readRelationIds.
+			realIds: readRelationsRealIdServeEnabled(process.env),
 		})
 		if (gatewayServeRelations) gatewayResolvers.set("relations", relationsResolver)
 		else runtimeGatewayResolvers.set("relations", relationsResolver)
@@ -975,6 +985,9 @@ if (sharedGeoDb) {
 			...sharedGeoDb,
 			gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
 			hasLegacyRelations: legacyRelationsProbe(db),
+			realIds: readRelationsRealIdServeEnabled(process.env),
+			// GEODB_RELATIONS_CONNECTION_EDGES_SERVE (off by default): the backlink page asked as `edges { cursor node }`.
+			edgesServe: readRelationsConnectionEdgesEnabled(process.env),
 		})
 		if (gatewayServeRelationsConnection) gatewayResolvers.set("relationsConnection", resolver)
 		else runtimeGatewayResolvers.set("relationsConnection", resolver)
