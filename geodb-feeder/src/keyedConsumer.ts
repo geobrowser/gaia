@@ -68,11 +68,7 @@ export function keyedBatchHandler<D extends KeyedRecordDeps>(opts: {
 					break
 				} catch (e) {
 					if (abort.signal.aborted) return
-					log("error", `${stream.name} message failed, retrying (never skipped)`, {
-						partition: batch.partition,
-						offset,
-						...errorFields(e),
-					})
+					log("error", `${stream.name} message failed, retrying (never skipped)`, {partition: batch.partition, offset, ...errorFields(e)})
 					await opts.sleep(retryMs)
 					await heartbeat()
 				}
@@ -112,14 +108,10 @@ export async function startKeyedConsumer<D extends KeyedRecordDeps>(opts: {
 	await consumer.subscribe({topic, fromBeginning: true})
 	consumer.on(consumer.events.CRASH, (e) => {
 		stream.up.set({}, 0)
-		log("error", `${stream.name} consumer crashed (edits consumer unaffected)`, {
-			error: String(e.payload?.error).slice(0, 300),
-		})
+		log("error", `${stream.name} consumer crashed (edits consumer unaffected)`, {error: String(e.payload?.error).slice(0, 300)})
 	})
 	const commits = createGroupCommitter((partition, offset) =>
-		consumer
-			.commitOffsets([{topic, partition, offset}])
-			.catch((e) => log("warn", `${stream.name} group commit failed`, errorFields(e))),
+		consumer.commitOffsets([{topic, partition, offset}]).catch((e) => log("warn", `${stream.name} group commit failed`, errorFields(e))),
 	)
 	await consumer.run({
 		autoCommit: false,

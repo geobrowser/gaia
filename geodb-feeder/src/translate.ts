@@ -4,8 +4,8 @@
  */
 import {blockInstant, CREATED_AT_PROPERTY, timeIntent, UPDATED_AT_PROPERTY} from "./entityTimes.js"
 import {cid, conformingId, hexId} from "./ids.js"
-import {languageTag} from "./languages.js"
 import {legacyMapIntent} from "./legacyMap.js"
+import {languageTag} from "./languages.js"
 
 export type GrcValue = {type: string; language?: string | Uint8Array | null; [k: string]: unknown}
 export type GrcPropertyValue = {property: string | Uint8Array; value?: GrcValue}
@@ -246,8 +246,7 @@ export function valueZon(v: GrcValue, claims = false): Zon {
 	if (!claims || "skip" in r) return r
 	const out: Zon = {...r}
 	const unit = v.unit
-	if (unit != null && (v.type === "integer" || v.type === "float" || v.type === "decimal"))
-		out.unit = cid("entity", unit as string | Uint8Array)
+	if (unit != null && (v.type === "integer" || v.type === "float" || v.type === "decimal")) out.unit = cid("entity", unit as string | Uint8Array)
 	switch (v.type) {
 		case "float":
 			out.kind = "float"
@@ -264,13 +263,7 @@ export function valueZon(v: GrcValue, claims = false): Zon {
 			out.original = String(v.value)
 			break
 		case "point": {
-			const text =
-				typeof v.text === "string"
-					? v.text
-					: [v.lon, v.lat, v.alt]
-							.filter((n) => n != null)
-							.map(String)
-							.join(", ")
+			const text = typeof v.text === "string" ? v.text : [v.lon, v.lat, v.alt].filter((n) => n != null).map(String).join(", ")
 			const exp = typeof v.text === "string" ? false : /e/i.test(text)
 			if (!exp && text !== pointText(v.lon, v.lat, v.alt)) out.original = text
 			break
@@ -482,12 +475,7 @@ export function translateOps(ops: GrcOp[], ctx: TranslateContext, opts: Translat
 				// The cell and the current statement id, so a later position move can name them (GEODB_RELATION_POSITIONS).
 				if (opts.positions && ctx.markRelation) {
 					const held = opts.facets ? facets.held : {}
-					ctx.markRelation(sid, {
-						from,
-						prop,
-						current: sid,
-						...(Object.keys(held).length > 0 ? {facets: held} : {}),
-					})
+					ctx.markRelation(sid, {from, prop, current: sid, ...(Object.keys(held).length > 0 ? {facets: held} : {})})
 				}
 				changed.add(from)
 				touched.push(from)
@@ -536,9 +524,7 @@ export function translateOps(ops: GrcOp[], ctx: TranslateContext, opts: Translat
 						const made = addedAt.get(sid)
 						if (made !== undefined) {
 							// Created in this call, so not yet in the base the Edit reads: write the position on its `add`.
-							intents[made] = (intents[made] as string)
-								.replace(/, \.position = "(?:[^"\\]|\\.)*"/, "")
-								.replace(/ \} \}$/, `${at} } }`)
+							intents[made] = (intents[made] as string).replace(/, \.position = "(?:[^"\\]|\\.)*"/, "").replace(/ \} \}$/, `${at} } }`)
 							bump("relation-position-moved-in-edit")
 						} else if (closedRelations.has(sid) || closedEntities.has(rec.from)) {
 							// The same Edit already deleted the relation or its entity: geo-db refuses the move (StatementNotFound).
@@ -547,9 +533,7 @@ export function translateOps(ops: GrcOp[], ctx: TranslateContext, opts: Translat
 						} else if (movedAt.has(sid)) {
 							// Moved earlier in this Edit: fold this move into that one, so it writes the final position.
 							const first = movedAt.get(sid) as number
-							intents[first] = (intents[first] as string)
-								.replace(/, \.position = "(?:[^"\\]|\\.)*"/, "")
-								.replace(/ \} \}$/, `${at} } }`)
+							intents[first] = (intents[first] as string).replace(/, \.position = "(?:[^"\\]|\\.)*"/, "").replace(/ \} \}$/, `${at} } }`)
 							bump("relation-position-moved-folded")
 						} else {
 							const replacement = conformingId("relation-position", `${rec.current}${wanted ?? ""}`)
@@ -559,13 +543,7 @@ export function translateOps(ops: GrcOp[], ctx: TranslateContext, opts: Translat
 							)
 							// The claims made about the old statement stay with it; write them again on the copy.
 							for (const [facet, held] of Object.entries(rec.facets ?? {})) {
-								intents.push(
-									facetClaim(
-										replacement,
-										facet as keyof typeof RELATION_FACET_PROPERTY,
-										heldFacetValue(facet, held),
-									),
-								)
+								intents.push(facetClaim(replacement, facet as keyof typeof RELATION_FACET_PROPERTY, heldFacetValue(facet, held)))
 								bump("relation-move-claims-carried")
 							}
 							mapRelation(replacement, op.id as string | Uint8Array)
@@ -586,16 +564,12 @@ export function translateOps(ops: GrcOp[], ctx: TranslateContext, opts: Translat
 							continue
 						}
 						const hex = hexId(v).replaceAll("-", "").toLowerCase()
-						intents.push(
-							`.{ .set = .{ .statement = "${current}", .property = "${RELATION_FACET_PROPERTY[field]}", .value = .{ .text = ${zigString(hex)} } } }`,
-						)
+						intents.push(`.{ .set = .{ .statement = "${current}", .property = "${RELATION_FACET_PROPERTY[field]}", .value = .{ .text = ${zigString(hex)} } } }`)
 						if (rec) facets = {...facets, [field]: hex}
 						bump("relation-facet-claims-set")
 					}
 					for (const {field} of facetsUnset) {
-						intents.push(
-							`.{ .unset = .{ .statement = "${current}", .property = "${RELATION_FACET_PROPERTY[field]}" } }`,
-						)
+						intents.push(`.{ .unset = .{ .statement = "${current}", .property = "${RELATION_FACET_PROPERTY[field]}" } }`)
 						if (facets && field in facets) {
 							const {[field]: _gone, ...rest} = facets
 							facets = rest
@@ -604,12 +578,7 @@ export function translateOps(ops: GrcOp[], ctx: TranslateContext, opts: Translat
 					}
 				} else if (facetsSet.length + facetsUnset.length > 0) bump("relation-facets-dropped")
 				if (rec && ctx.markRelation && (current !== rec.current || facets !== rec.facets)) {
-					ctx.markRelation(sid, {
-						from: rec.from,
-						prop: rec.prop,
-						current,
-						...(facets && Object.keys(facets).length > 0 ? {facets} : {}),
-					})
+					ctx.markRelation(sid, {from: rec.from, prop: rec.prop, current, ...(facets && Object.keys(facets).length > 0 ? {facets} : {})})
 				}
 				bump("updateRelation")
 				break
@@ -622,9 +591,7 @@ export function translateOps(ops: GrcOp[], ctx: TranslateContext, opts: Translat
 				}
 				closedRelations.add(sid)
 				// A moved relation is open under its replacement's id.
-				intents.push(
-					`.{ .set_active = .{ .statement = "${ctx.relation?.(sid)?.current ?? sid}", .active = false } }`,
-				)
+				intents.push(`.{ .set_active = .{ .statement = "${ctx.relation?.(sid)?.current ?? sid}", .active = false } }`)
 				bump("deleteRelation")
 				break
 			}

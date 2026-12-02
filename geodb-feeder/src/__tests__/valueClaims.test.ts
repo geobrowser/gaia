@@ -3,20 +3,20 @@ import {tmpdir} from "node:os"
 import {join} from "node:path"
 import {blake3} from "@noble/hashes/blake3"
 import {describe, expect, it} from "vitest"
+import {conformingId, cid} from "../ids.js"
+import {grcValue} from "../pgAdapter.js"
+import {translateOps} from "../translate.js"
 import {type GeoDbClaimRow, valueClaimsDocument} from "../geodbPipe.js"
-import {cid, conformingId} from "../ids.js"
 import {createMetrics} from "../metrics.js"
 import type {PgValueRow} from "../pgAdapter.js"
-import {grcValue} from "../pgAdapter.js"
 import {Store} from "../state.js"
-import {translateOps} from "../translate.js"
 import {
-	runValueClaims,
 	VALUE_CLAIM_PROPERTY,
 	type ValueClaimReader,
 	type ValueClaimsDeps,
 	type ValueClaimsOptions,
 	type ValueClaimsSource,
+	runValueClaims,
 } from "../valueClaims.js"
 
 const SPACE = "a19c345ab9866679b001d7d2138d88a1"
@@ -73,10 +73,7 @@ function world() {
 		[`${GEO}|${hex(3)}`, [claim(3, 1, null, null)]],
 	])
 	const applied: string[] = []
-	const reader: ValueClaimReader = {
-		entityValueClaimRows: async (g, e) => rows.get(`${g}|${e}`) ?? [],
-		reset: () => {},
-	}
+	const reader: ValueClaimReader = {entityValueClaimRows: async (g, e) => rows.get(`${g}|${e}`) ?? [], reset: () => {}}
 	const db = {
 		apply: async (zon: string) => {
 			applied.push(zon)
@@ -87,9 +84,7 @@ function world() {
 	return {rows, reader, db, applied}
 }
 
-function source(
-	spaceEntities: Record<string, string[]> = {[SPACE]: [ent(1), ent(2), ent(3)]},
-): ValueClaimsSource & {reads: number; lists: number} {
+function source(spaceEntities: Record<string, string[]> = {[SPACE]: [ent(1), ent(2), ent(3)]}): ValueClaimsSource & {reads: number; lists: number} {
 	const src = {
 		reads: 0,
 		lists: 0,
@@ -117,15 +112,7 @@ const store = (journaled = [1, 2, 3]) => {
 	return s
 }
 
-const OPTS: ValueClaimsOptions = {
-	scope: {kind: "list", spaces: [SPACE]},
-	batch: 2,
-	chunk: 200,
-	pauseMs: 0,
-	exclude: new Set(),
-	maxEntities: 0,
-	dryRun: false,
-}
+const OPTS: ValueClaimsOptions = {scope: {kind: "list", spaces: [SPACE]}, batch: 2, chunk: 200, pauseMs: 0, exclude: new Set(), maxEntities: 0, dryRun: false}
 const mk = (s: Store, src: ValueClaimsSource, w: ReturnType<typeof world>): ValueClaimsDeps => ({
 	source: src,
 	reader: w.reader,
@@ -155,11 +142,7 @@ describe("value claim property ids", () => {
 			original: "8a33e594bd804d6ca55a905d692f1e4f",
 		})
 		expect(atom("sys.legacy.Id")).toBe("735016d93bbc4127b128a98e725c0762") // the derivation is the one legacyMap.ts vectors pin
-		expect(VALUE_CLAIM_PROPERTY).toEqual({
-			unit: atom("sys.Unit"),
-			kind: atom("sys.ValueKind"),
-			original: atom("sys.ValueOriginal"),
-		})
+		expect(VALUE_CLAIM_PROPERTY).toEqual({unit: atom("sys.Unit"), kind: atom("sys.ValueKind"), original: atom("sys.ValueOriginal")})
 	})
 
 	it("the claims read asks for claims on the card, not the relations-only form", () => {
@@ -174,11 +157,7 @@ describe("the same claims as the live feeder's set", () => {
 	// the same property (via the claim name) and the same value text.
 	const claimsOfSet = (zon: string) => {
 		const out: Record<string, string> = {}
-		for (const [key, name] of [
-			["unit", "unit"],
-			["kind", "kind"],
-			["original", "original"],
-		] as const) {
+		for (const [key, name] of [["unit", "unit"], ["kind", "kind"], ["original", "original"]] as const) {
 			const m = zon.match(new RegExp(`\\.${key} = "((?:[^"\\\\]|\\\\.)*)"`))
 			if (m) out[name] = m[1] as string
 		}
@@ -186,12 +165,8 @@ describe("the same claims as the live feeder's set", () => {
 	}
 	const claimsOfAdds = (zon: string) => {
 		const out: Record<string, string> = {}
-		for (const m of zon.matchAll(
-			/\.property = "([0-9a-f]{32})", \.value = \.\{ \.(?:reference|text) = "((?:[^"\\]|\\.)*)" \}/g,
-		)) {
-			const name = (Object.keys(VALUE_CLAIM_PROPERTY) as (keyof typeof VALUE_CLAIM_PROPERTY)[]).find(
-				(k) => VALUE_CLAIM_PROPERTY[k] === m[1],
-			)
+		for (const m of zon.matchAll(/\.property = "([0-9a-f]{32})", \.value = \.\{ \.(?:reference|text) = "((?:[^"\\]|\\.)*)" \}/g)) {
+			const name = (Object.keys(VALUE_CLAIM_PROPERTY) as (keyof typeof VALUE_CLAIM_PROPERTY)[]).find((k) => VALUE_CLAIM_PROPERTY[k] === m[1])
 			if (name) out[name] = m[2] as string
 		}
 		return out
@@ -200,9 +175,7 @@ describe("the same claims as the live feeder's set", () => {
 		const gv = grcValue(r)
 		if (!gv) throw new Error("no value")
 		const ctx = {knownEntity: () => true, markEntity: () => {}, knownStmt: () => false, markStmt: () => {}}
-		const t = translateOps([{type: "updateEntity", id: ent(9), set: [{property: P(1), value: gv}]}], ctx, {
-			valueClaims: true,
-		})
+		const t = translateOps([{type: "updateEntity", id: ent(9), set: [{property: P(1), value: gv}]}], ctx, {valueClaims: true})
 		return claimsOfSet(t.intents.filter((i) => i.includes(".set = ")).join("\n"))
 	}
 	const cases: [string, PgValueRow][] = [
@@ -238,18 +211,10 @@ describe("runValueClaims", () => {
 		const stats = await runValueClaims(mk(s, source(), w), OPTS)
 		const zon = all(w)
 		// entity 1: unit on the integer, kind on the float, original on the 1.50 decimal and on the datetime; nothing on the text
-		expect(zon).toContain(
-			`.statement = "${sid(1, 1)}", .property = "${VALUE_CLAIM_PROPERTY.unit}", .value = .{ .reference = "${cid("entity", UNIT)}" }`,
-		)
-		expect(zon).toContain(
-			`.statement = "${sid(1, 2)}", .property = "${VALUE_CLAIM_PROPERTY.kind}", .value = .{ .text = "float" }`,
-		)
-		expect(zon).toContain(
-			`.statement = "${sid(1, 3)}", .property = "${VALUE_CLAIM_PROPERTY.original}", .value = .{ .text = "1.50" }`,
-		)
-		expect(zon).toContain(
-			`.statement = "${sid(1, 4)}", .property = "${VALUE_CLAIM_PROPERTY.original}", .value = .{ .text = "2020-01-02T03:04:05Z" }`,
-		)
+		expect(zon).toContain(`.statement = "${sid(1, 1)}", .property = "${VALUE_CLAIM_PROPERTY.unit}", .value = .{ .reference = "${cid("entity", UNIT)}" }`)
+		expect(zon).toContain(`.statement = "${sid(1, 2)}", .property = "${VALUE_CLAIM_PROPERTY.kind}", .value = .{ .text = "float" }`)
+		expect(zon).toContain(`.statement = "${sid(1, 3)}", .property = "${VALUE_CLAIM_PROPERTY.original}", .value = .{ .text = "1.50" }`)
+		expect(zon).toContain(`.statement = "${sid(1, 4)}", .property = "${VALUE_CLAIM_PROPERTY.original}", .value = .{ .text = "2020-01-02T03:04:05Z" }`)
 		expect(zon).not.toContain(sid(1, 5))
 		// entity 3: unit absent in Postgres, nothing to add for the integer
 		expect(zon).not.toContain(sid(3, 1))
@@ -257,14 +222,8 @@ describe("runValueClaims", () => {
 		const sets = w.applied.flatMap((z) => z.match(/\.set = /g) ?? [])
 		expect(sets.length).toBe(1)
 		expect(zon).not.toContain("create_entity")
-		expect(zon).not.toContain('.unset = .{ .entity = "' + hex(1))
-		expect(stats).toMatchObject({
-			entities: 3,
-			claimsToWrite: 4,
-			claimsAlreadyHeld: 1,
-			valuesMissing: 1,
-			deadLettered: 0,
-		})
+		expect(zon).not.toContain(".unset = .{ .entity = \"" + hex(1))
+		expect(stats).toMatchObject({entities: 3, claimsToWrite: 4, claimsAlreadyHeld: 1, valuesMissing: 1, deadLettered: 0})
 	})
 
 	it("each claim has an id derived from its statement and property, so a replay names the same claim", async () => {
@@ -350,17 +309,10 @@ describe("runValueClaims", () => {
 		const base = src.readBatch
 		src.readBatch = async (sp, ids) => {
 			const r = await base(sp, ids)
-			return {
-				values: r.values,
-				relations: ids.includes(ent(1))
-					? [{id: rid, from_entity_id: ent(1), to_entity_id: ent(9), type_id: P(1)}]
-					: [],
-			}
+			return {values: r.values, relations: ids.includes(ent(1)) ? [{id: rid, from_entity_id: ent(1), to_entity_id: ent(9), type_id: P(1)}] : []}
 		}
 		// entity 1's only geo-db row on P1 is the relation's statement: the integer is missing, so it is written whole, not claimed
-		w.rows.set(`${GEO}|${hex(1)}`, [
-			{...claim(1, 1, null, null), statement: cid("statement", rid.replaceAll("-", ""))},
-		])
+		w.rows.set(`${GEO}|${hex(1)}`, [{...claim(1, 1, null, null), statement: cid("statement", rid.replaceAll("-", ""))}])
 		await runValueClaims(mk(store(), src, w), OPTS)
 		expect(all(w)).not.toContain(`.statement = "${cid("statement", rid.replaceAll("-", ""))}"`)
 		expect(all(w)).toContain(`.property = "${pk(1)}", .value = .{ .number = 5 }, .unit = "${cid("entity", UNIT)}"`)
@@ -368,10 +320,7 @@ describe("runValueClaims", () => {
 
 	it("never writes a property the exclude set names", async () => {
 		const w = world()
-		await runValueClaims(mk(store(), source(), w), {
-			...OPTS,
-			exclude: new Set([P(1).replaceAll("-", ""), P(6).replaceAll("-", "")]),
-		})
+		await runValueClaims(mk(store(), source(), w), {...OPTS, exclude: new Set([P(1).replaceAll("-", ""), P(6).replaceAll("-", "")])})
 		expect(all(w)).not.toContain(sid(1, 1))
 		expect(all(w)).not.toContain("12:00")
 	})

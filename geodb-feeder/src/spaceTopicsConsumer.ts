@@ -11,10 +11,7 @@ import {type KeyedBatch, type KeyedStream, keyedBatchHandler, startKeyedConsumer
 import type {Metrics} from "./metrics.js"
 import {handleSpaceTopicMessage, type KeyedSpaceTopicsDeps} from "./spaceTopicsKeyed.js"
 
-const topicsStream = (
-	metrics: Metrics,
-	handle: KeyedStream<KeyedSpaceTopicsDeps>["handle"] = handleSpaceTopicMessage,
-): KeyedStream<KeyedSpaceTopicsDeps> => ({
+const topicsStream = (metrics: Metrics, handle: KeyedStream<KeyedSpaceTopicsDeps>["handle"] = handleSpaceTopicMessage): KeyedStream<KeyedSpaceTopicsDeps> => ({
 	name: "space topics",
 	handle,
 	events: metrics.spaceTopicsEvents,

@@ -27,11 +27,7 @@ export function gateSpaceAddresses(pgTsv: string, dir: string): GateResult {
 	const names = ["space", "address"]
 	const cols: Cols = Object.fromEntries(names.map((n) => [n, readCol(`${dir}/sa-${n}.tsv`)]))
 	const geo: Side = new Map()
-	for (const id of cols.space!.keys())
-		geo.set(id, {
-			space: cols.space!.get(id)?.value ?? "<missing>",
-			address: cols.address!.get(id)?.value ?? "<missing>",
-		})
+	for (const id of cols.space!.keys()) geo.set(id, {space: cols.space!.get(id)?.value ?? "<missing>", address: cols.address!.get(id)?.value ?? "<missing>"})
 	return compare("space_addresses", pg, geo, ["space"], ["address"], cols, ["space", "address"])
 }
 
@@ -43,23 +39,6 @@ if (import.meta.main) {
 	}
 	const r = gateSpaceAddresses(pgTsv, dir)
 	const head = (a: unknown[]) => a.slice(0, 20)
-	console.log(
-		JSON.stringify(
-			{
-				...r,
-				geoOnly: head(r.geoOnly),
-				pgOnly: head(r.pgOnly),
-				valueDiffs: head(r.valueDiffs),
-				counts: {
-					geoOnly: r.geoOnly.length,
-					pgOnly: r.pgOnly.length,
-					valueDiffs: r.valueDiffs.length,
-					refCountViolations: r.refCountViolations.length,
-				},
-			},
-			null,
-			2,
-		),
-	)
+	console.log(JSON.stringify({...r, geoOnly: head(r.geoOnly), pgOnly: head(r.pgOnly), valueDiffs: head(r.valueDiffs), counts: {geoOnly: r.geoOnly.length, pgOnly: r.pgOnly.length, valueDiffs: r.valueDiffs.length, refCountViolations: r.refCountViolations.length}}, null, 2))
 	process.exit(r.pgOnly.length === 0 && r.valueDiffs.length === 0 && r.refCountViolations.length === 0 ? 0 : 1)
 }
