@@ -14,8 +14,7 @@ import {backfillSpaceTopics, spaceTopicsKeyedEnabled, spaceTopicsOffsetsDir} fro
 
 mainKeyedBackfill({
 	name: "space_topics",
-	refuse: (config) =>
-		spaceTopicsKeyedEnabled(config) ? null : "GEODB_RECORD_KEYS=1 and GEODB_SPACE_TOPICS=1 are both required",
+	refuse: (config) => (spaceTopicsKeyedEnabled(config) ? null : "GEODB_RECORD_KEYS=1 and GEODB_SPACE_TOPICS=1 are both required"),
 	offsetsDir: spaceTopicsOffsetsDir,
 	run: (deps, pg, progress) => backfillSpaceTopics(deps, readSpaceTopicRows(pg), progress),
 })

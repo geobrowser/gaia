@@ -17,9 +17,9 @@
  * Known residual: an entity first seen by the feeder after GEODB_ENTITY_TIMES went on already holds a "first seen"
  * createdAt, which this never replaces. It is later than Postgres's, which the shadow reports as inconclusive.
  */
-import {existsSync, mkdirSync, readdirSync, readFileSync, rmSync} from "node:fs"
+import {existsSync, mkdirSync, readFileSync, readdirSync, rmSync} from "node:fs"
 import {type ApplyDeps, applyIntents} from "./apply.js"
-import {blockInstant, CREATED_AT_PROPERTY, timeIntent, UPDATED_AT_PROPERTY} from "./entityTimes.js"
+import {CREATED_AT_PROPERTY, UPDATED_AT_PROPERTY, blockInstant, timeIntent} from "./entityTimes.js"
 import type {GeoDb} from "./geodb.js"
 import {type EntityReader, readWithRetry} from "./geodbPipe.js"
 import {cid} from "./ids.js"
@@ -88,9 +88,7 @@ export async function runTimesBackfill(deps: TimesDeps, opts: TimesOptions): Pro
 		log("info", "times backfill fresh start: cursor and entity lists discarded")
 	}
 	const cursorPath = `${dir}/cursor.json`
-	const cursor: Cursor = existsSync(cursorPath)
-		? {done: {}, ...JSON.parse(readFileSync(cursorPath, "utf8"))}
-		: {done: {}}
+	const cursor: Cursor = existsSync(cursorPath) ? {done: {}, ...JSON.parse(readFileSync(cursorPath, "utf8"))} : {done: {}}
 	const stats: TimesStats = {
 		spaces: 0,
 		entities: 0,
@@ -187,11 +185,7 @@ export async function runTimesBackfill(deps: TimesDeps, opts: TimesOptions): Pro
 				// A refused batch is not done: leave the cursor where it was and stop, so a rerun after the cause is
 				// fixed retries it (it is idempotent: held cells are skipped) instead of skipping it for good.
 				if (r.deadLettered > 0) {
-					log("error", "times backfill stopped: a batch had refused intents, cursor not advanced", {
-						space,
-						from,
-						to,
-					})
+					log("error", "times backfill stopped: a batch had refused intents, cursor not advanced", {space, from, to})
 					return stats
 				}
 			}

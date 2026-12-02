@@ -28,26 +28,15 @@ export class ModelStore {
 				this.entities.add(m[1] as string)
 				continue
 			}
-			m =
-				/^\.\{ \.(add|put) = \.\{ \.id = "([0-9a-f]{32})", \.entity = "([0-9a-f]{32})", \.property = "([0-9a-f]{32})", \.value = (.*) \} \}$/.exec(
-					i,
-				)
+			m = /^\.\{ \.(add|put) = \.\{ \.id = "([0-9a-f]{32})", \.entity = "([0-9a-f]{32})", \.property = "([0-9a-f]{32})", \.value = (.*) \} \}$/.exec(i)
 			if (m) {
-				const [, tag, id, entity, property, value] = m as unknown as [
-					string,
-					string,
-					string,
-					string,
-					string,
-					string,
-				]
+				const [, tag, id, entity, property, value] = m as unknown as [string, string, string, string, string, string]
 				const held = this.statements.get(id)
 				if (held && (held.entity !== entity || held.property !== property || held.value !== value)) {
 					throw new Error(`${tag} of a held id with a different body`)
 				}
 				if (tag === "put") {
-					for (const s of this.statements.values())
-						if (s.entity === entity && s.property === property) s.active = false
+					for (const s of this.statements.values()) if (s.entity === entity && s.property === property) s.active = false
 					this.statements.set(id, {active: true, entity, property, value})
 				} else this.statements.set(id, {active: held ? held.active : true, entity, property, value})
 				continue
@@ -68,24 +57,14 @@ export class ModelStore {
 	}
 	/** The active values of a record's cell. */
 	cell(entity: string, property: string): string[] {
-		return [...this.statements.values()]
-			.filter((s) => s.active && s.entity === entity && s.property === property)
-			.map((s) => s.value)
+		return [...this.statements.values()].filter((s) => s.active && s.entity === entity && s.property === property).map((s) => s.value)
 	}
 	snapshot(): string {
 		return JSON.stringify([[...this.entities].sort(), [...this.statements].sort(([a], [b]) => a.localeCompare(b))])
 	}
 }
 
-export function fixture(
-	opts: {
-		offsetsDir?: (dataDir: string) => string
-		foundFails?: string
-		foundFailsOnce?: string
-		applyFailures?: string[]
-		model?: ModelStore
-	} = {},
-) {
+export function fixture(opts: {offsetsDir?: (dataDir: string) => string; foundFails?: string; foundFailsOnce?: string; applyFailures?: string[]; model?: ModelStore} = {}) {
 	let failOnce = opts.foundFailsOnce
 	const applyFailures = [...(opts.applyFailures ?? [])]
 	const store = new Store(tmp())
@@ -134,3 +113,4 @@ export const deadLetters = (store: Store): string[] => {
 		return []
 	}
 }
+

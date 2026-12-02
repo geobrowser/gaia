@@ -27,9 +27,8 @@
  * as expected and investigate it, never as a bug in either side (subspacesGate.ts reports it as geo-db-only).
  * Ordering: events for one (parent, child, type) must be applied in order; hermes keys them by source Space.
  */
-
-import {parseFields} from "./hermes.js"
 import {cid} from "./ids.js"
+import {parseFields} from "./hermes.js"
 import {
 	applyKeyedRecord,
 	backfillKeyedRows,
@@ -89,18 +88,13 @@ export function parseTrustExtension(payload: Uint8Array): SubspaceEvent | null {
 }
 
 const kindOf = (type: SubspaceType) => (type === "topic" ? RECORD_KINDS.subspaceTopic.id : RECORD_KINDS.subspace.id)
-const propertyOf = (type: SubspaceType) =>
-	type === "topic" ? RECORD_COLUMNS.subspaceTopic.topic : RECORD_COLUMNS.subspace[type]
+const propertyOf = (type: SubspaceType) => (type === "topic" ? RECORD_COLUMNS.subspaceTopic.topic : RECORD_COLUMNS.subspace[type])
 
 export const subspaceSubject = (space: string): string => cid("entity", space)
 
 /** The statement id of one edge: (parent Space entity, type's property, target entity). */
 export function subspaceStatementId(space: string, target: string, type: SubspaceType): string {
-	return recordStatementId(kindOf(type), [
-		idPart(subspaceSubject(space)),
-		idPart(propertyOf(type)),
-		idPart(cid("entity", target)),
-	])
+	return recordStatementId(kindOf(type), [idPart(subspaceSubject(space)), idPart(propertyOf(type)), idPart(cid("entity", target))])
 }
 
 /** The intents for one event. Pure, and depends on the event alone. */
@@ -115,11 +109,8 @@ export function subspaceIntents(ev: SubspaceEvent): string[] {
 	]
 }
 
-export const applySubspaceEvent = (
-	deps: KeyedSubspacesDeps,
-	ev: SubspaceEvent,
-	meta: {partition: number; offset: string},
-): Promise<KeyedOutcome> => applyKeyedRecord(deps, FAMILY, subspaceIntents(ev), {...meta, space: ev.space})
+export const applySubspaceEvent = (deps: KeyedSubspacesDeps, ev: SubspaceEvent, meta: {partition: number; offset: string}): Promise<KeyedOutcome> =>
+	applyKeyedRecord(deps, FAMILY, subspaceIntents(ev), {...meta, space: ev.space})
 
 const headerText = (h: unknown): string | undefined => {
 	const v = Array.isArray(h) ? h[0] : h
@@ -145,8 +136,7 @@ export async function handleSubspaceMessage(
 }
 
 /** Whether the keyed subspaces writer runs: GEODB_SUBSPACES only takes effect with GEODB_RECORD_KEYS. */
-export const subspacesKeyedEnabled = (c: {recordKeys: boolean; subspaces: {enabled: boolean}}): boolean =>
-	c.subspaces.enabled && c.recordKeys
+export const subspacesKeyedEnabled = (c: {recordKeys: boolean; subspaces: {enabled: boolean}}): boolean => c.subspaces.enabled && c.recordKeys
 
 /** The consumer's offsets directory under DATA_DIR; the backfill gates on it (keyedBackfillGate). */
 export const subspacesOffsetsDir = (dataDir: string) => `${dataDir}/feeder/subspaces-keyed`
@@ -158,8 +148,7 @@ const compact = (id: string) => id.replaceAll("-", "").toLowerCase()
 
 /** The event a row stands for: an add. A type no event could have written, or a malformed id, throws (dead-lettered). */
 export function subspaceFromRow(r: SubspaceRow): SubspaceEvent {
-	if (r.type !== "verified" && r.type !== "related" && r.type !== "topic")
-		throw new Error(`unknown subspace type ${r.type}`)
+	if (r.type !== "verified" && r.type !== "related" && r.type !== "topic") throw new Error(`unknown subspace type ${r.type}`)
 	const space = compact(r.parent_space_id)
 	const target = compact(r.target_id)
 	if (space.length !== 32 || target.length !== 32) throw new Error("subspace row without 16-byte ids")
@@ -178,10 +167,6 @@ export const backfillSubspaces = (
 	backfillKeyedRows(
 		deps,
 		rows,
-		{
-			topic: "space.trust.extensions",
-			fromRow: subspaceFromRow,
-			apply: (d, e) => applySubspaceEvent(d, e, {partition: -1, offset: "backfill"}),
-		},
+		{topic: "space.trust.extensions", fromRow: subspaceFromRow, apply: (d, e) => applySubspaceEvent(d, e, {partition: -1, offset: "backfill"})},
 		progress,
 	)

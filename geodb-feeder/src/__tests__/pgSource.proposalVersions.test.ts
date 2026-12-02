@@ -28,9 +28,7 @@ describe.skipIf(!url)("readProposalVersionRows on a real Postgres", () => {
 	beforeAll(async () => {
 		admin = new pg.Client({connectionString: url})
 		await admin.connect()
-		await admin.query(
-			`CREATE DATABASE ${dbName} TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'und-u-kn-true' LOCALE 'C'`,
-		)
+		await admin.query(`CREATE DATABASE ${dbName} TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'und-u-kn-true' LOCALE 'C'`)
 		const c = new pg.Client({connectionString: dbUrl()})
 		await c.connect()
 		await c.query(`CREATE TYPE "votingMode" AS ENUM('Slow', 'Fast')`)
@@ -46,26 +44,14 @@ describe.skipIf(!url)("readProposalVersionRows on a real Postgres", () => {
 		for (let p = 0; p < 10; p++) {
 			const proposal = randomUUID()
 			// The last proposal has no proposals row: the LEFT JOIN must keep its versions, with a null proposer and Space.
-			if (p < 9)
-				await c.query(`INSERT INTO proposals (id, space_id, proposed_by) VALUES ($1, $2, $3)`, [
-					proposal,
-					SPACE,
-					PROPOSER,
-				])
+			if (p < 9) await c.query(`INSERT INTO proposals (id, space_id, proposed_by) VALUES ($1, $2, $3)`, [proposal, SPACE, PROPOSER])
 			for (const version of [1, 2, 3, 4]) {
 				await c.query(
 					`INSERT INTO proposal_versions (proposal_id, proposal_version, voting_mode, start_time, end_time, quorum, threshold,
 					   partial_percentage_support_threshold, universal_percentage_support_threshold, flat_support_threshold,
 					   execute_by, name, version_created_at, version_created_at_block)
 					 VALUES ($1, $2, $3, 100, 200, 7, 5, 500000, 750000, 5, $4, $5, '1700000000', $6)`,
-					[
-						proposal,
-						version,
-						version % 2 ? "Slow" : "Fast",
-						version === 3 ? 300 : null,
-						version === 2 ? null : "Add Member",
-						String(1000 * p + version),
-					],
+					[proposal, version, version % 2 ? "Slow" : "Fast", version === 3 ? 300 : null, version === 2 ? null : "Add Member", String(1000 * p + version)],
 				)
 				inserted.push(`${proposal}|${version}`)
 			}
@@ -83,8 +69,7 @@ describe.skipIf(!url)("readProposalVersionRows on a real Postgres", () => {
 	it("pages every row exactly once, at small page sizes", async () => {
 		for (const pageSize of [1, 5, 13, 1000]) {
 			const seen: string[] = []
-			for await (const r of readProposalVersionRows(ro, pageSize))
-				seen.push(`${r.proposal_id}|${r.proposal_version}`)
+			for await (const r of readProposalVersionRows(ro, pageSize)) seen.push(`${r.proposal_id}|${r.proposal_version}`)
 			expect(seen.length).toBe(inserted.length)
 			expect(new Set(seen)).toEqual(new Set(inserted))
 		}
@@ -94,21 +79,9 @@ describe.skipIf(!url)("readProposalVersionRows on a real Postgres", () => {
 		const rows = []
 		for await (const r of readProposalVersionRows(ro, 50)) rows.push(r)
 		const v3 = rows.find((x) => x.proposal_version === 3)
-		expect(v3).toMatchObject({
-			voting_mode: "Slow",
-			execute_by: "300",
-			name: "Add Member",
-			quorum: "7",
-			start_time: "100",
-			end_time: "200",
-			version_created_at: "1700000000",
-		})
+		expect(v3).toMatchObject({voting_mode: "Slow", execute_by: "300", name: "Add Member", quorum: "7", start_time: "100", end_time: "200", version_created_at: "1700000000"})
 		expect(v3?.block).toMatch(/^\d*3$/)
-		expect(rows.find((x) => x.proposal_version === 2)).toMatchObject({
-			voting_mode: "Fast",
-			execute_by: null,
-			name: null,
-		})
+		expect(rows.find((x) => x.proposal_version === 2)).toMatchObject({voting_mode: "Fast", execute_by: null, name: null})
 		for (const x of rows) expect(() => proposalVersionFromRow(x)).not.toThrow()
 		expect(rows.filter((x) => x.proposer_id === PROPOSER && x.space_id === SPACE)).toHaveLength(36)
 		expect(rows.filter((x) => x.proposer_id === null && x.space_id === null)).toHaveLength(4)

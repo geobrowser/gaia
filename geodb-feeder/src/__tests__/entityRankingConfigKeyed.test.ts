@@ -3,7 +3,6 @@ import {tmpdir} from "node:os"
 import {join} from "node:path"
 import {describe, expect, it} from "vitest"
 import {loadConfig} from "../config.js"
-import {gateEntityRankingConfig, PG_COLUMNS} from "../entityRankingConfigGate.js"
 import {
 	applyEntityRankingConfig,
 	backfillEntityRankingConfig,
@@ -14,6 +13,7 @@ import {
 	entityRankingConfigKeyedEnabled,
 	entityRankingConfigRecordId,
 } from "../entityRankingConfigKeyed.js"
+import {gateEntityRankingConfig, PG_COLUMNS} from "../entityRankingConfigGate.js"
 import {intPart, recordEntityId} from "../recordKey.js"
 import {RECORD_COLUMNS, RECORD_KINDS} from "../recordKinds.js"
 import {fixture, ModelStore} from "./keyedHarness.js"
@@ -77,11 +77,7 @@ describe("entity_ranking_config record", () => {
 	it("mirrors every column once, each with its own pinned id", () => {
 		expect(ENTITY_RANKING_COLUMNS).toHaveLength(43)
 		expect(new Set(ENTITY_RANKING_COLUMNS.map((c) => c.pg)).size).toBe(43)
-		expect(ENTITY_RANKING_COLUMNS.map((c) => c.key).sort()).toEqual(
-			Object.keys(COL)
-				.filter((k) => k !== "id")
-				.sort(),
-		)
+		expect(ENTITY_RANKING_COLUMNS.map((c) => c.key).sort()).toEqual(Object.keys(COL).filter((k) => k !== "id").sort())
 		expect(new Set(Object.values(COL)).size).toBe(44)
 		// The eight integer columns of the table (api/drizzle: intrinsic_*_target, watch_window_days, trending_*_days,
 		// trending_position_slots, ranking_places_mode, ranking_pushdown_since).
@@ -116,10 +112,7 @@ describe("entity_ranking_config record", () => {
 		const model = new ModelStore()
 		const f = fixture({model, offsetsDir: (d) => `${d}/x`})
 		expect(
-			await applyEntityRankingConfig(f.deps, entityRankingConfigFromRow(row()), {
-				partition: -1,
-				offset: "backfill",
-			}),
+			await applyEntityRankingConfig(f.deps, entityRankingConfigFromRow(row()), {partition: -1, offset: "backfill"}),
 		).toBe("applied")
 		const rec = entityRankingConfigRecordId()
 		expect(model.cell(rec, COL.id)).toEqual([".{ .number = 1 }"])
@@ -181,9 +174,7 @@ describe("flag", () => {
 		expect(entityRankingConfigKeyedEnabled(loadConfig({...base, GEODB_ENTITY_RANKING_CONFIG: "1"}))).toBe(false)
 		expect(entityRankingConfigKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1"}))).toBe(false)
 		expect(
-			entityRankingConfigKeyedEnabled(
-				loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_ENTITY_RANKING_CONFIG: "1"}),
-			),
+			entityRankingConfigKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_ENTITY_RANKING_CONFIG: "1"})),
 		).toBe(true)
 	})
 })
@@ -207,8 +198,6 @@ describe("entity_ranking_config gate", () => {
 	})
 	it("reports a changed value", () => {
 		const dir = setup("45000")
-		expect(gateEntityRankingConfig(join(dir, "pg.tsv"), dir).valueDiffs.map((d) => d.column)).toEqual([
-			"tau_seconds",
-		])
+		expect(gateEntityRankingConfig(join(dir, "pg.tsv"), dir).valueDiffs.map((d) => d.column)).toEqual(["tau_seconds"])
 	})
 })

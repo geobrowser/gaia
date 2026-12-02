@@ -32,43 +32,22 @@ const len = (f: number, b: Buffer) => Buffer.concat([varint((f << 3) | 2), varin
 const hexb = (h: string) => Buffer.from(h, "hex")
 /** A trust extension: source, then the oneof member `member` holding one target. */
 const trust = (member: number | null, target: string | Buffer = CHILD, source: Buffer = hexb(PARENT)) =>
-	Buffer.concat([
-		len(1, source),
-		...(member === null ? [] : [len(member, len(1, typeof target === "string" ? hexb(target) : target))]),
-	])
-const msg = (value: Buffer | null, type = "TRUST_EXTENSION", offset = "0") => ({
-	offset,
-	value,
-	headers: {"event-type": Buffer.from(type)},
-})
-const ev = (o: Partial<SubspaceEvent> = {}): SubspaceEvent => ({
-	kind: "add",
-	space: PARENT,
-	target: CHILD,
-	type: "verified",
-	...o,
-})
+	Buffer.concat([len(1, source), ...(member === null ? [] : [len(member, len(1, typeof target === "string" ? hexb(target) : target))])])
+const msg = (value: Buffer | null, type = "TRUST_EXTENSION", offset = "0") => ({offset, value, headers: {"event-type": Buffer.from(type)}})
+const ev = (o: Partial<SubspaceEvent> = {}): SubspaceEvent => ({kind: "add", space: PARENT, target: CHILD, type: "verified", ...o})
 
 describe("parseTrustExtension", () => {
 	it("maps each of the six variants", () => {
 		const want: [number, SubspaceEvent["kind"], SubspaceEvent["type"]][] = [
-			[2, "add", "verified"],
-			[3, "add", "related"],
-			[4, "add", "topic"],
-			[6, "remove", "verified"],
-			[7, "remove", "related"],
-			[8, "remove", "topic"],
+			[2, "add", "verified"], [3, "add", "related"], [4, "add", "topic"], [6, "remove", "verified"], [7, "remove", "related"], [8, "remove", "topic"],
 		]
-		for (const [f, kind, type] of want)
-			expect(parseTrustExtension(trust(f))).toEqual({kind, space: PARENT, target: CHILD, type})
+		for (const [f, kind, type] of want) expect(parseTrustExtension(trust(f))).toEqual({kind, space: PARENT, target: CHILD, type})
 	})
 	it("returns null with no variant, and throws on a bad source or target", () => {
 		expect(parseTrustExtension(trust(null))).toBeNull()
 		expect(() => parseTrustExtension(trust(2, CHILD, Buffer.alloc(15)))).toThrow(/16-byte source/)
 		expect(() => parseTrustExtension(trust(2, Buffer.alloc(3)))).toThrow(/16-byte target/)
-		expect(() =>
-			parseTrustExtension(Buffer.concat([len(1, hexb(PARENT)), Buffer.from([(2 << 3) | 0, 1])])),
-		).toThrow(/not a message/)
+		expect(() => parseTrustExtension(Buffer.concat([len(1, hexb(PARENT)), Buffer.from([(2 << 3) | 0, 1])]))).toThrow(/not a message/)
 	})
 })
 
@@ -80,16 +59,10 @@ describe("intents", () => {
 		expect(add[1]).toContain(`.id = "${sid}"`)
 		expect(add[1]).toContain(`.property = "${RECORD_COLUMNS.subspace.verified}"`)
 		expect(add[1]).toContain(`.reference = "${cid("entity", CHILD)}"`)
-		expect(subspaceIntents(ev({kind: "remove"}))).toEqual([
-			`.{ .set_active = .{ .statement = "${sid}", .active = false } }`,
-		])
+		expect(subspaceIntents(ev({kind: "remove"}))).toEqual([`.{ .set_active = .{ .statement = "${sid}", .active = false } }`])
 	})
 	it("keeps the types apart: verified, related and topic are three edges", () => {
-		const ids = [
-			subspaceStatementId(PARENT, CHILD, "verified"),
-			subspaceStatementId(PARENT, CHILD, "related"),
-			subspaceStatementId(PARENT, CHILD, "topic"),
-		]
+		const ids = [subspaceStatementId(PARENT, CHILD, "verified"), subspaceStatementId(PARENT, CHILD, "related"), subspaceStatementId(PARENT, CHILD, "topic")]
 		expect(new Set(ids).size).toBe(3)
 		expect(subspaceIntents(ev({type: "topic"}))[1]).toContain(`.property = "${RECORD_COLUMNS.subspaceTopic.topic}"`)
 	})
@@ -137,11 +110,7 @@ describe("handleSubspaceMessage", () => {
 		const done = new Map<number, number>()
 		const deps = {
 			metrics: createMetrics(),
-			offsets: {
-				hadOffsets: false,
-				lastDone: (p: number) => done.get(p) ?? null,
-				markDone: (p: number, o: number) => void done.set(p, o),
-			},
+			offsets: {hadOffsets: false, lastDone: (p: number) => done.get(p) ?? null, markDone: (p: number, o: number) => void done.set(p, o)},
 		} as unknown as KeyedSubspacesDeps
 		const tries: string[] = []
 		let failures = 1
@@ -157,21 +126,13 @@ describe("handleSubspaceMessage", () => {
 			},
 		})
 		await run({
-			batch: {
-				partition: 0,
-				messages: ["5", "6"].map((offset) => ({offset, value: Buffer.from([1]), timestamp: "0"})),
-			},
+			batch: {partition: 0, messages: ["5", "6"].map((offset) => ({offset, value: Buffer.from([1]), timestamp: "0"}))},
 			resolveOffset: () => {},
 			heartbeat: async () => {},
 		})
 		expect(tries).toEqual(["5", "5", "6"])
 		expect(done.get(0)).toBe(6)
-		expect(deps.metrics.subspaceEvents.values).toEqual(
-			new Map([
-				['outcome="applied"', 1],
-				['outcome="ignored"', 1],
-			]),
-		)
+		expect(deps.metrics.subspaceEvents.values).toEqual(new Map([['outcome="applied"', 1], ['outcome="ignored"', 1]]))
 	})
 })
 
@@ -181,16 +142,10 @@ describe("backfillSubspaces", () => {
 		const live = new ModelStore()
 		await handleSubspaceMessage(sfixture({model: live}).deps, 0, msg(trust(4, TOPIC)))
 		const model = new ModelStore()
-		const dashed = (h: string) =>
-			`${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
-		const r = await backfillSubspaces(sfixture({model}).deps, [
-			row("topic", dashed(PARENT), dashed(TOPIC)),
-			row("verified"),
-		])
+		const dashed = (h: string) => `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
+		const r = await backfillSubspaces(sfixture({model}).deps, [row("topic", dashed(PARENT), dashed(TOPIC)), row("verified")])
 		expect(r).toEqual({rows: 2, applied: 2, deadLetter: 0})
-		expect(model.statements.get(subspaceStatementId(PARENT, TOPIC, "topic"))).toEqual(
-			live.statements.get(subspaceStatementId(PARENT, TOPIC, "topic")),
-		)
+		expect(model.statements.get(subspaceStatementId(PARENT, TOPIC, "topic"))).toEqual(live.statements.get(subspaceStatementId(PARENT, TOPIC, "topic")))
 	})
 	it("dead-letters a row no event could have written", async () => {
 		const f = sfixture()
@@ -201,28 +156,15 @@ describe("backfillSubspaces", () => {
 	it("stops when aborted", async () => {
 		const abort = new AbortController()
 		abort.abort()
-		await expect(backfillSubspaces({...sfixture().deps, signal: abort.signal}, [row("verified")])).rejects.toThrow(
-			/aborted|shutting down/,
-		)
+		await expect(backfillSubspaces({...sfixture().deps, signal: abort.signal}, [row("verified")])).rejects.toThrow(/aborted|shutting down/)
 	})
 })
 
 describe("flag and gate", () => {
-	const base = {
-		KAFKA_BROKER: "b",
-		KAFKA_USERNAME: "u",
-		KAFKA_PASSWORD: "p",
-		KAFKA_SSL_CA_PEM: "c",
-		GEODB_KEY_PATH: "k",
-		GEODB_BINDING_PATH: "b",
-	}
+	const base = {KAFKA_BROKER: "b", KAFKA_USERNAME: "u", KAFKA_PASSWORD: "p", KAFKA_SSL_CA_PEM: "c", GEODB_KEY_PATH: "k", GEODB_BINDING_PATH: "b"}
 	it("is off by default and needs GEODB_RECORD_KEYS", () => {
 		const off = loadConfig(base)
-		expect(off.subspaces).toEqual({
-			enabled: false,
-			topic: "testnet.space.trust.extensions",
-			groupId: "geodb-feeder-subspaces-keyed-v1-testnet",
-		})
+		expect(off.subspaces).toEqual({enabled: false, topic: "testnet.space.trust.extensions", groupId: "geodb-feeder-subspaces-keyed-v1-testnet"})
 		expect(subspacesKeyedEnabled(off)).toBe(false)
 		expect(subspacesKeyedEnabled(loadConfig({...base, GEODB_SUBSPACES: "1"}))).toBe(false)
 		expect(subspacesKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_SUBSPACES: "1"}))).toBe(true)

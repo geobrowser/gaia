@@ -258,9 +258,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: {kafka?: 
 			 */
 			enabled: flag(env.GEODB_SPACE_VOTING_SETTINGS),
 			topic: env.KAFKA_SPACE_VOTING_SETTINGS_TOPIC ?? `${environment}.space.governance`,
-			groupId:
-				env.KAFKA_SPACE_VOTING_SETTINGS_GROUP_ID ??
-				`geodb-feeder-space-voting-settings-keyed-v1-${environment}`,
+			groupId: env.KAFKA_SPACE_VOTING_SETTINGS_GROUP_ID ?? `geodb-feeder-space-voting-settings-keyed-v1-${environment}`,
 		},
 		/** GEODB_FOR_YOU_CONFIG: lets the for-you-config backfill Job write the record. No consumer. Default off. */
 		forYouConfig: {enabled: flag(env.GEODB_FOR_YOU_CONFIG)},

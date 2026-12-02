@@ -58,14 +58,7 @@ export function parseFields(b: Uint8Array): Field[] {
 const hex = (v: Uint8Array) => Buffer.from(v).toString("hex")
 
 export function parseHermesEdit(b: Uint8Array): HermesEdit {
-	const e: HermesEdit = {
-		authors: [],
-		isCanonical: false,
-		createdAt: null,
-		blockNumber: null,
-		sequence: null,
-		hasMeta: false,
-	}
+	const e: HermesEdit = {authors: [], isCanonical: false, createdAt: null, blockNumber: null, sequence: null, hasMeta: false}
 	for (const [f, v] of parseFields(b)) {
 		if (v instanceof Uint8Array) {
 			if (f === 1) e.id = hex(v)
