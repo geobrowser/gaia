@@ -1316,6 +1316,8 @@ export type DerivedChecks = {
 	>
 	/** Reasons found while comparing (beyond the ones the query alone implies). */
 	uncompared: UncomparedReason[]
+	/** When `types` is a mismatch: the Type rows each side holds (Type id to row count, at most 10 ids a side), so a log line shows the direction. */
+	typesDetail?: {postgres: Record<string, number>; geo: Record<string, number>}
 }
 
 type GeoRow = GeoCardRow
@@ -1338,6 +1340,7 @@ export function compareDerived(
 	names?: Map<string, string[]>,
 ): DerivedChecks {
 	const checks: DerivedChecks["checks"] = {}
+	let typesDetail: DerivedChecks["typesDetail"]
 	const uncompared = new Set<UncomparedReason>()
 	// One space (the plan's), or the several the entity lives in (every space): `geo` is the union of their cards.
 	const spaces = new Set(scope?.spaces ?? (plan.spaceId ? [plan.spaceId] : []))
@@ -1398,9 +1401,11 @@ export function compareDerived(
 		// A scoped plan is only ever read across every Space, so a listed Type none of them holds is a difference,
 		// once geo-db holds anything at all for the entity.
 		const heldNowhere = scoped && populated.length > 0
-		if (missing || moreInGeo || ((extra || moreInPostgres) && (onlyThisSpace || heldNowhere)))
+		if (missing || moreInGeo || ((extra || moreInPostgres) && (onlyThisSpace || heldNowhere))) {
 			checks.types = "mismatch"
-		else if (extra || moreInPostgres) {
+			const sample = (counts: Map<string, number>) => Object.fromEntries([...counts].slice(0, 10))
+			typesDetail = {postgres: sample(postgresCount), geo: sample(geoCount)}
+		} else if (extra || moreInPostgres) {
 			checks.types = "inconclusive"
 			uncompared.add("cross_space")
 		} else checks.types = "ok"
@@ -1550,7 +1555,7 @@ export function compareDerived(
 		card.allRelations.rows.some((r) => !inSpaces(r.spaceId, spaces))
 	)
 		uncompared.add("cross_space")
-	return {checks, uncompared: [...uncompared]}
+	return {checks, uncompared: [...uncompared], ...(typesDetail ? {typesDetail} : {})}
 }
 
 export type EntityShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {

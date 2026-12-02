@@ -80,6 +80,16 @@ describe("judgePairs", () => {
 	})
 })
 
+describe("judgePage on a derived property", () => {
+	// The vote Score is written into Postgres by the vote indexer and never held by geo-db, so with
+	// `includeWithoutValue` every entity reads as 0 and a page sorted by real scores looked like a broken tie.
+	const SCORE = "85a4668a-42fa-4f48-8969-c0a9de0c294b"
+	it("places nothing when the sort property is derived", () => {
+		const o = order({propertyId: SCORE, typeIds: [T1], includeWithoutValue: true})
+		expect(judgePage(o, ids(9, 1, 2), [], "geo")).toEqual({result: "skip"})
+	})
+})
+
 describe("judgePage", () => {
 	it("matches a page in order and uses the greatest value of an entity for desc", () => {
 		const rows = [row(1, "3"), row(1, "9"), row(2, "5"), row(3, "1")]

@@ -464,6 +464,18 @@ describe("derived field checks", () => {
 		expect(compareDerived(plan, withCard(ENTITY_A, {types: []}), geo).checks.types).toBe("mismatch")
 	})
 
+	it("types: a mismatch names both sides' Type rows so the direction can be read from a log line", () => {
+		const {plan, geo} = base()
+		const extra = [PERSON, "5e24fb52856c4189a9716af4387b1b89"]
+		const mismatch = compareDerived(plan, single({types: extra}), geo)
+		expect(mismatch.checks.types).toBe("mismatch")
+		expect(mismatch.typesDetail).toEqual({
+			postgres: {[conformingId("entity", PERSON)]: 1, [conformingId("entity", extra[1] as string)]: 1},
+			geo: {[conformingId("entity", PERSON)]: 1},
+		})
+		expect(compareDerived(plan, withCard(ENTITY_A, {types: [PERSON]}), geo).typesDetail).toBeUndefined()
+	})
+
 	it("types: an extra PostGraphile type is another space's (inconclusive), or a mismatch for one space", () => {
 		const {plan, geo} = base()
 		const extra = [PERSON, "5e24fb52856c4189a9716af4387b1b89"]
