@@ -301,6 +301,34 @@ lines(() => setTimeout(() => frame("+", ""), 30))
 		client.close()
 	})
 
+	it("splits a read's answer at the first reply byte, so a 40 ms park shows as first_byte and a slow body does not", async () => {
+		const {client} = fakePipe(
+			`
+process.stdout.write("ready\\n")
+lines(() => setTimeout(() => { process.stdout.write("+2\\n"); setTimeout(() => process.stdout.write("ab"), 60) }, 40))
+`,
+			{poolSize: 1, keepWarmMs: 60_000},
+		)
+		activateGeoDbMetrics()
+		const read = (name: string, stage: string) =>
+			Number(
+				new RegExp(
+					`gaia_api_geodb_read_stage_seconds_${name}\\{stage="${stage}",shape="one"\\} ([0-9.e-]+)`,
+				).exec(renderGeoDbCardMetrics())?.[1] ?? 0,
+			)
+		const firstBefore = read("sum", "first_byte")
+		const countBefore = read("count", "first_byte")
+		const answerBefore = read("sum", "answer")
+		await client.readCard({geoSpaceId: SPACE, entityId: ENTITY})
+		const first = read("sum", "first_byte") - firstBefore
+		const answer = read("sum", "answer") - answerBefore
+		expect(read("count", "first_byte") - countBefore).toBe(1)
+		expect(first).toBeGreaterThanOrEqual(0.035)
+		expect(first).toBeLessThan(0.08)
+		expect(answer).toBeGreaterThanOrEqual(0.095)
+		client.close()
+	})
+
 	it("times the relation-claims and Spaces-of reads under their own shapes, not folded into one and several", async () => {
 		const {client} = fakePipe(
 			`

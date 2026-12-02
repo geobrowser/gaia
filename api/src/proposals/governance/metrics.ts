@@ -9,6 +9,7 @@ export const UNSUPPORTED_REASONS = [
 	"too_many_voters",
 	"ambiguous_record",
 	"busy",
+	"rate_limited",
 	"escalation_pending",
 	"version_missing",
 	"too_many_versions",

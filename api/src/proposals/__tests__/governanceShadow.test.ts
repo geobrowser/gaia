@@ -734,6 +734,55 @@ describe("shadow", () => {
 		expect(c.reads.length).toBeGreaterThan(again)
 	})
 
+	it("caps list comparisons per second per pod, shadow only, and refills with time", async () => {
+		let t = 1_000
+		const c = client(new Map())
+		const s = createGovernanceShadow({
+			config: {...cfg, listMax: 100, maxInFlight: 64, listPerSecond: 3},
+			geoDb: c,
+			systemSpaceOf: spaces,
+			log,
+			now: () => t,
+		})
+		const page = (n: number, base: number) =>
+			Array.from({length: n}, (_, i) =>
+				proposal({id: String(base + i).padStart(32, "0")}),
+			) as unknown as ProposalListItem[]
+		s.list(page(10, 0), NOW)
+		await settle()
+		const text = renderGovernanceMetrics()
+		const compared = ["match", "mismatch", "mismatch_healed", "unsupported", "failed"]
+			.map((r) => metric(text, `gaia_api_governance_shadow_total{surface="list",result="${r}"}`))
+			.reduce((a, b) => a + b, 0)
+		// 3 compared; the other 7 are dropped, counted rate_limited (and not the busy reason).
+		expect(metric(text, 'gaia_api_governance_shadow_unsupported_total{surface="list",reason="rate_limited"}')).toBe(
+			7,
+		)
+		expect(metric(text, 'gaia_api_governance_shadow_unsupported_total{surface="list",reason="busy"}')).toBe(0)
+		expect(compared).toBeGreaterThanOrEqual(3)
+		// detail is not limited.
+		s.detail(proposal({id: "9".repeat(32)}), NOW)
+		await settle()
+		expect(
+			metric(
+				renderGovernanceMetrics(),
+				'gaia_api_governance_shadow_unsupported_total{surface="detail",reason="rate_limited"}',
+			),
+		).toBe(0)
+		// a second later the bucket has refilled.
+		t += 1_000
+		const before = c.reads.length
+		s.list(page(2, 100), NOW)
+		await settle()
+		expect(c.reads.length).toBeGreaterThan(before)
+	})
+
+	it("reads GEODB_GOVERNANCE_SHADOW_LIST_PER_S, default 4, 0 = off", () => {
+		expect(readGovernanceShadowConfig({}).listPerSecond).toBe(4)
+		expect(readGovernanceShadowConfig({GEODB_GOVERNANCE_SHADOW_LIST_PER_S: "10"}).listPerSecond).toBe(10)
+		expect(readGovernanceShadowConfig({GEODB_GOVERNANCE_SHADOW_LIST_PER_S: "0"}).listPerSecond).toBe(0)
+	})
+
 	it("does not dedupe when dedupeMs is unset", async () => {
 		const p = proposal()
 		const c = client(votesOf(p, "1"))

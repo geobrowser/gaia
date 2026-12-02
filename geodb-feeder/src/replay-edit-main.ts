@@ -9,6 +9,10 @@
  * (DATA_DIR/feeder/errors.jsonl, read only), which says which chunks never applied; see replayHazard.ts.
  * No KAFKA_* variables are needed (loadConfig is called with kafka: false). Env, beyond the feeder's own (geodb-client, DATA_DIR): REPLAY_EDIT_IPFS_GATEWAY (https URL, default
  * https://gateway.mesh3.network/ipfs), GEODB_READER_KEY_PATH (the api's read-only key, used for the safety reads).
+ *
+ * Retract mode: --retract-file <ids> --space <gaia space id> [--apply]  (see retractEntities.ts). One entity id per line.
+ * Reads each card, sends delete_entity (no overlay commit) only for entities holding exactly the two resurrected
+ * properties. Dry run unless --apply; prints entities/resurrected/empty/skipped/intents, and applied/deadLettered.
  * With --apply the feeder must be scaled to 0: the Job shares its state volume and journals.
  */
 import {existsSync, readFileSync} from "node:fs"
@@ -21,9 +25,37 @@ import type {Decode} from "./handle.js"
 import {errorFields, log} from "./log.js"
 import {createMetrics} from "./metrics.js"
 import {loadPayload, parseArgs, runReplayEdit} from "./replayEdit.js"
+import {isRetractMode, parseEntityFile, parseRetractArgs, runRetractEntities} from "./retractEntities.js"
 import {Store} from "./state.js"
 
+async function retract(argv: string[]): Promise<void> {
+	const env = process.env
+	const args = parseRetractArgs(argv)
+	const entities = parseEntityFile(readFileSync(args.file, "utf8"))
+	const config = loadConfig(env, {kafka: false})
+	const store = new Store(`${config.dataDir}/feeder`)
+	const db = new GeoDb(
+		{runDir: config.runDir},
+		spawnRunner({clientBin: config.clientBin, keyPath: config.keyPath, bindingPath: config.bindingPath, cwd: config.runDir}),
+	)
+	const reader = new PipeReader({clientBin: config.clientBin, keyPath: env.GEODB_READER_KEY_PATH ?? config.keyPath, bindingPath: config.bindingPath})
+	log("info", "retract-entities starting", {file: args.file, space: args.space, entities: entities.length, apply: args.apply})
+	await db.waitReady()
+	try {
+		const result = await runRetractEntities(
+			{db, store, metrics: createMetrics(), beat: async () => {}, lock: createLock(), reader, spaceRecord: (s) => store.spaces[s], chunk: config.chunk},
+			args,
+			entities,
+		)
+		log(result.outcome === "refused" ? "error" : "info", `retract-entities ${result.outcome}`, {...result})
+		process.exitCode = result.outcome === "refused" ? 2 : 0
+	} finally {
+		reader.reset()
+	}
+}
+
 async function main(): Promise<void> {
+	if (isRetractMode(process.argv.slice(2))) return retract(process.argv.slice(2))
 	const env = process.env
 	const args = parseArgs(process.argv.slice(2))
 	const config = loadConfig(env, {kafka: false})
