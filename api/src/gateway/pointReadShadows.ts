@@ -856,28 +856,15 @@ async function timeServedRead(
 	deps: EntityShadowDeps,
 	relationId: string,
 	timing: {servedReadSeconds?: number},
-	servedSpaceId?: string,
 ): Promise<Judged> {
 	const read = deps.geoDb.readRelationEntity?.bind(deps.geoDb)
 	const started = performance.now()
 	if (read) {
 		try {
-			// The shadow, not serving, makes this read, and it feeds the same geo-db latency series as the judge's read, so it
-			// takes the served row's Space the same way (one Space first, every Space on an empty page or no Space).
-			let geoSpaceId: string | null = null
-			if (servedSpaceId) {
-				try {
-					geoSpaceId = await deps.geoSpaceOf(servedSpaceId)
-				} catch {}
-			}
-			await readRelationEntityScoped(
-				{readRelationEntity: read},
-				{
-					relationId: conformingId("entity", relationId),
-					geoSpaceId,
-					...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
-				},
-			)
+			await read({
+				relationId: conformingId("entity", relationId),
+				...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
+			})
 		} catch {}
 		timing.servedReadSeconds = (performance.now() - started) / 1000
 	}
@@ -890,7 +877,7 @@ async function judge(
 	label: string,
 	reads: CardReads = new Map(),
 	cardReads: CardReads = new Map(),
-	timing?: {servedReadSeconds?: number},
+	timing?: {servedReadSeconds?: number; scopedReadSeconds?: number},
 ): Promise<Judged> {
 	if (item.kind === "card") {
 		const prefetched = item.plan.spaceId ? cardReads.get(`${item.entityId}\t${item.plan.spaceId}`) : undefined
@@ -934,7 +921,13 @@ async function judge(
 					...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
 				},
 			).finally(() => {
-				if (timing) timing.servedReadSeconds = (performance.now() - started) / 1000
+				// Serving reads every Space, so only the unscoped read is serving-equivalent and feeds the bar's series; a
+				// scoped read is timed apart (stage="scoped_read") and never counted as a serving-cost sample.
+				if (timing) {
+					const seconds = (performance.now() - started) / 1000
+					if (geoSpaceId) timing.scopedReadSeconds = seconds
+					else timing.servedReadSeconds = seconds
+				}
 			})
 			const entities = [...new Set(rows.map((row) => row.entity).filter((id): id is string => Boolean(id)))]
 			if (item.fromEntityId === null) {
@@ -1347,12 +1340,10 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 			if (collected.items.length === 0) return
 			const {reads, cardReads} = prefetchSpaceCards(deps, collected.items)
 			const judging = collected.items.map((item) => judge(deps, item, label, reads, cardReads, timing))
-			// Bar L times a `readRelationEntity` by statement id. A selection that serving would decline (it reads the edge)
-			// gets that read too, for timing only; its answer is not compared. It reads the served edge's Space first.
-			if (plan.field === RELATION_FIELD && !plan.fromEntityLookup && timing) {
-				const edge = collected.items.find((i) => i.kind === "edge")
-				judging.push(timeServedRead(deps, plan.id, timing, edge?.kind === "edge" ? edge.spaceId : undefined))
-			}
+			// Bar L times the read serving makes: one every-Space `readRelationEntity` by statement id. A selection that
+			// serving would decline (it reads the edge) gets that read too, for timing only; its answer is not compared.
+			if (plan.field === RELATION_FIELD && !plan.fromEntityLookup && timing)
+				judging.push(timeServedRead(deps, plan.id, timing))
 			const judged = await Promise.all(judging)
 			const mismatched = judged.filter((j) => j.result === "mismatch")
 			const planned =

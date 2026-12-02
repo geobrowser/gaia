@@ -516,6 +516,30 @@ describe("relation shadow", () => {
 			expect(totals("relation")).toEqual({match: 1, mismatch: 1})
 		})
 
+		it("times a scoped read apart from the serving-equivalent series, and an every-Space read in it", async () => {
+			const read = vi.fn(async () => [{prop: REL_TYPE, raw: "", entity: hex(B)}])
+			const timed = async (query: string, row: unknown) => {
+				const timing: {servedReadSeconds?: number; scopedReadSeconds?: number} = {}
+				await build(read, async () => GEO_SPACE).get("relation")?.({
+					classification: {operationName: null, operationType: "query", rootFields: ["relation"]},
+					params: {query, operationName: null, variables: {id: A}},
+					document: parse(query),
+					response: Response.json({data: {relation: row}}),
+					timing,
+				} as never)
+				return timing
+			}
+			const scoped = await timed(q, served)
+			expect(scoped.servedReadSeconds).toBeUndefined()
+			expect(typeof scoped.scopedReadSeconds).toBe("number")
+			const unscoped = await timed(`query Q($id: UUID!) { relation(id: $id) { id fromEntityId } }`, {
+				id: A,
+				fromEntityId: B,
+			})
+			expect(typeof unscoped.servedReadSeconds).toBe("number")
+			expect(unscoped.scopedReadSeconds).toBeUndefined()
+		})
+
 		it("falls back to the every-Space read when the served Space holds nothing", async () => {
 			const read = vi.fn(async (args: {geoSpaceId?: string}) =>
 				args.geoSpaceId ? [] : [{prop: REL_TYPE, raw: "", entity: hex(B)}],
@@ -635,19 +659,7 @@ describe("relation shadow", () => {
 			const read = vi.fn(async () => [{prop: REL_TYPE, raw: "", entity: hex(B)}])
 			const timing = await timedRun(RELATION, node(null), read)
 			expect(read).toHaveBeenCalledTimes(1)
-			expect(read).toHaveBeenCalledWith({relationId: hex(A), geoSpaceId: GEO_SPACE, timeoutMs: 1200})
-			expect(typeof timing.servedReadSeconds).toBe("number")
-		})
-
-		it("on an edge-checkable selection, falls back to every Space when the served Space is empty", async () => {
-			const read = vi.fn(async (args: {geoSpaceId?: string}) =>
-				args.geoSpaceId ? [] : [{prop: REL_TYPE, raw: "", entity: hex(B)}],
-			)
-			const timing = await timedRun(RELATION, node(null), read)
-			expect(read.mock.calls.map(([a]) => a)).toEqual([
-				{relationId: hex(A), geoSpaceId: GEO_SPACE, timeoutMs: 1200},
-				{relationId: hex(A), timeoutMs: 1200},
-			])
+			expect(read).toHaveBeenCalledWith({relationId: hex(A), timeoutMs: 1200})
 			expect(typeof timing.servedReadSeconds).toBe("number")
 		})
 
