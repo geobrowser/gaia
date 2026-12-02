@@ -19,6 +19,12 @@
  *   listing them (see relationSeed.ts). It writes nothing to geo-db. DRY_RUN is required, as for held-repair, and the
  *   same rules apply: "1" reads and counts only and needs no stopped feeder; "0" needs the feeder at 0.
  *   BACKFILL_BATCH, BACKFILL_PAUSE_MS and BACKFILL_MAX_ENTITIES apply.
+ * - BACKFILL_MODE=value-claims: not a Space backfill, and default off (the mode is never the default). Adds the unit / float kind /
+ *   original-text claims to the values geo-db already holds and writes the values it has no row for (time, schedule), never
+ *   overwriting a value (see valueClaims.ts). BACKFILL_SPACES ("mapped" or a comma list, never "all": it founds nothing) is read.
+ *   DRY_RUN is required: "1" reads Postgres and geo-db and counts only (no write of any kind, no Kafka check, no stopped feeder);
+ *   "0" needs the feeder at 0 and a geodb-client with geo-db's card value cells. Its cursor is `<store>/value-claims`.
+ *   BACKFILL_BATCH, BACKFILL_PAUSE_MS, BACKFILL_MAX_ENTITIES and BACKFILL_EXCLUDE_PROPERTIES apply.
  * - BACKFILL_MODE=held-repair: not a Space backfill (BACKFILL_SPACES is not read). Writes only the values the pre-#1244
  *   backfill skipped (see heldRepair.ts), under its own cursor directory. BACKFILL_BATCH, BACKFILL_PAUSE_MS,
  *   BACKFILL_MAX_ENTITIES and BACKFILL_EXCLUDE_PROPERTIES apply. DRY_RUN=1 reads and logs counts only, writes nothing
@@ -30,6 +36,7 @@ import {loadConfig} from "./config.js"
 import {GeoDb, spawnRunner} from "./geodb.js"
 import {runHeldRepair} from "./heldRepair.js"
 import {runRelationSeed} from "./relationSeed.js"
+import {runValueClaims} from "./valueClaims.js"
 import {PipeReader} from "./geodbPipe.js"
 import {errorFields, log} from "./log.js"
 import {createMetrics} from "./metrics.js"
@@ -54,21 +61,25 @@ async function main(): Promise<void> {
 	const config = loadConfig(env)
 	const environment = env.ENVIRONMENT ?? "testnet"
 	const mode = env.BACKFILL_MODE ?? "spaces"
-	if (mode !== "spaces" && mode !== "held-repair" && mode !== "relation-seed") {
-		throw new Error(`BACKFILL_MODE must be "spaces", "held-repair" or "relation-seed", not ${JSON.stringify(mode)}`)
+	if (mode !== "spaces" && mode !== "held-repair" && mode !== "relation-seed" && mode !== "value-claims") {
+		throw new Error(`BACKFILL_MODE must be "spaces", "held-repair", "relation-seed" or "value-claims", not ${JSON.stringify(mode)}`)
 	}
 	const relationSeed = mode === "relation-seed"
-	// Both targeted passes: no Space scope, no founding, no space map.
-	const heldRepair = mode === "held-repair" || relationSeed
+	const valueClaims = mode === "value-claims"
+	// The targeted passes: no founding, no space map. Held-repair and the relation seed take no Space scope; value-claims does.
+	const heldRepair = mode === "held-repair" || relationSeed || valueClaims
 	if (heldRepair && env.DRY_RUN !== "0" && env.DRY_RUN !== "1") {
 		throw new Error('DRY_RUN is required ("1" counts only, "0" writes); the manifest placeholder was not replaced')
 	}
 	const dryRun = env.DRY_RUN === "1"
-	if (dryRun && !heldRepair) throw new Error('DRY_RUN is only for BACKFILL_MODE="held-repair" or "relation-seed"')
+	if (dryRun && !heldRepair) throw new Error('DRY_RUN is only for BACKFILL_MODE="held-repair", "relation-seed" or "value-claims"')
+	if (valueClaims && (!env.BACKFILL_SPACES || env.BACKFILL_SPACES.includes("__") || env.BACKFILL_SPACES.trim() === "all")) {
+		throw new Error('BACKFILL_SPACES is required for value-claims ("mapped" or a comma list, never "all")')
+	}
 	if (!heldRepair && (!env.BACKFILL_SPACES || env.BACKFILL_SPACES.includes("__"))) {
 		throw new Error('BACKFILL_SPACES is required ("mapped", "all" or a comma list); the manifest placeholder was not replaced')
 	}
-	const scope = parseScope(heldRepair ? "mapped" : env.BACKFILL_SPACES)
+	const scope = parseScope(heldRepair && !valueClaims ? "mapped" : env.BACKFILL_SPACES)
 	const databaseUrl = env.DATABASE_URL
 	if (!databaseUrl) throw new Error("DATABASE_URL is required")
 	const opts = {
@@ -95,7 +106,7 @@ async function main(): Promise<void> {
 	log("info", "backfill starting", {
 		mode,
 		dryRun,
-		scope: heldRepair ? undefined : env.BACKFILL_SPACES,
+		scope: heldRepair && !valueClaims ? undefined : env.BACKFILL_SPACES,
 		spaceCap: opts.spaceCap,
 		batch: opts.batch,
 		chunk: opts.chunk,
@@ -169,7 +180,23 @@ async function main(): Promise<void> {
 	const t0 = Date.now()
 	let failure: unknown = null
 	try {
-		if (relationSeed) {
+		if (valueClaims) {
+			const stats = await runValueClaims(
+				{source: pgBackfillSource(pg), reader, db, store, metrics, guard, signal: abort.signal},
+				{
+					scope: opts.scope,
+					batch: opts.batch,
+					chunk: opts.chunk,
+					pauseMs: opts.pauseMs,
+					exclude: opts.exclude,
+					positions: opts.positions,
+					facets: opts.facets,
+					maxEntities: opts.maxEntities,
+					dryRun,
+				},
+			)
+			log("info", "value-claims done", {...stats, seconds: Math.round((Date.now() - t0) / 1000)})
+		} else if (relationSeed) {
 			const stats = await runRelationSeed(
 				{source: pgRelationSeedSource(pg), reader, store, guard, signal: abort.signal},
 				{batch: opts.batch, pauseMs: opts.pauseMs, maxEntities: opts.maxEntities, dryRun, notOpenOnly: env.RELATION_SEED_NOT_OPEN_ONLY === "1"},

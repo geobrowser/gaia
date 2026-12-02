@@ -80,7 +80,7 @@ export type Config = {
 	 * GEODB_VALUE_CLAIMS: write a value's unit, float / time / schedule kind and exact original text as claims on its
 	 * statement (`.unit`, `.kind`, `.original` on a `set`) and carry time and schedule values. Default off: a geodb-client
 	 * that predates geo-db's card value cells refuses the unknown keys (the whole edit with them); turn it on only once
-	 * the client image has them. Existing rows get them from the backfill, not the stream.
+	 * the client image has them. Existing rows get them from BACKFILL_MODE=value-claims (valueClaims.ts), not the stream.
 	 */
 	valueClaims: boolean
 	/**
