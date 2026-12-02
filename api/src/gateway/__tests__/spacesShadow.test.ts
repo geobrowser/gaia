@@ -533,10 +533,23 @@ describe("space / spaces members, editors and voting settings", () => {
 			})),
 		]
 	}
-	const make = (opts: {kind?: string; roles?: [string, string][]; voting?: GeoCardRow[]; gov?: boolean} = {}) => {
+	const make = (
+		opts: {
+			kind?: string
+			roles?: [string, string][]
+			keyed?: [string, string][]
+			voting?: GeoCardRow[]
+			gov?: boolean
+		} = {},
+	) => {
 		const readCard = vi.fn(
 			async ({geoSpaceId, entityId}: {geoSpaceId: string; entityId: string}): Promise<GeoCardRow[]> => {
-				if (geoSpaceId === GOV) return entityId === votingRec ? (opts.voting ?? []) : []
+				if (geoSpaceId === GOV) {
+					if (entityId === votingRec) return opts.voting ?? []
+					if (entityId === conformingId("entity", SPACE_A))
+						return (opts.keyed ?? []).map(([prop, g]) => ({prop, raw: geoOf(g)}))
+					return []
+				}
 				if (entityId === conformingId("entity", SPACE_A))
 					return [
 						{prop: KIND, raw: opts.kind ?? DAO},
@@ -614,6 +627,34 @@ describe("space / spaces members, editors and voting settings", () => {
 		})
 		await run(d, served({members: {totalCount: 2}}))
 		expect(d.log.warn.mock.calls[0]?.[1]).toMatchObject({membersMissingInGeoDb: 1, membersExtraInGeoDb: 0})
+	})
+	it("reads members and editors from the governance Space when the keyed records hold them (the Space's own card is frozen)", async () => {
+		// The Space's own card still lists M3 as a member (revoked since the switch) and lacks M2 (granted since).
+		const stale: [string, string][] = [
+			[MEMBER, M1],
+			[MEMBER, M3],
+			[EDITOR, M3],
+		]
+		await run(make({roles: stale, keyed: roles, voting: votingRows()}), served())
+		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="match"')).toBe(1)
+		expect(m('part="space_members"')).toBe(0)
+	})
+	it("still mismatches when the governance rows differ from PostgreSQL", async () => {
+		const d = make({
+			roles,
+			keyed: [
+				[MEMBER, M1],
+				[EDITOR, M3],
+			],
+			voting: votingRows(),
+		})
+		await run(d, served())
+		expect(m('part="space_members"')).toBe(1)
+		expect(d.log.warn.mock.calls[0]?.[1]).toMatchObject({membersMissingInGeoDb: 1, membersExtraInGeoDb: 0})
+	})
+	it("falls back to the Space's own card when governance holds no membership rows for it", async () => {
+		await run(make({roles, voting: votingRows()}), served())
+		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="match"')).toBe(1)
 	})
 	it("counts a Space geo-db holds no member or editor for uncompared, not a mismatch (a feeder gap)", async () => {
 		await run(make({voting: votingRows()}), served())

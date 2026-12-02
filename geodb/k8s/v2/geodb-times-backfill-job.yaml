@@ -116,9 +116,12 @@ spec:
             # "1" discards the saved cursor and entity lists (a clean re-list). Default resumes them.
             - name: TIMES_FRESH
               value: "0"
-            # The feeder journals are loaded into memory.
+            # The Store loads the feeder's whole journals (known-entities, known-statements, known-relations)
+            # into the heap at startup. The live feeder and geodb-backfill-job need a 6144 MB heap for them;
+            # 2048 MB OOMed ("Ineffective mark-compacts near heap limit") loading journals on 12-02.
+            # Keep this equal to the feeder's, with limits.memory above it for the geodb-client child.
             - name: NODE_OPTIONS
-              value: "--max-old-space-size=2048"
+              value: "--max-old-space-size=6144"
             - name: ENVIRONMENT
               value: testnet
             - name: KAFKA_GROUP_ID
@@ -184,10 +187,10 @@ spec:
               readOnly: true
           resources:
             requests:
-              memory: "512Mi"
+              memory: "3Gi"
               cpu: "200m"
             limits:
-              memory: "3Gi"
+              memory: "7Gi"
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

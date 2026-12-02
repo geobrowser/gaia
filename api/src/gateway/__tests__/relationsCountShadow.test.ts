@@ -165,6 +165,18 @@ const perTarget = (counts: Record<string, {members: number; scanned: number; com
 	vi.fn(async ({toEntityId}: {toEntityId: string}) => ({complete: true, ...counts[toEntityId]}))
 
 describe("checkRelationsCount: a target set", () => {
+	it("gives an every-Space count read the every-Space timeout, a Space-scoped one the pool's", async () => {
+		const everywhere: RelationsCountPlan = {
+			roots: [{key: "n", route: "targets", spaceIds: null, typeId: EDGE, targets: [T1]}],
+		}
+		const read = perTarget({[T1]: {members: 4, scanned: 5}, [T2]: {members: 1, scanned: 1}})
+		const extra = {allGeoSpaces: async () => [], everySpaceTimeoutMs: 1500}
+		await checkRelationsCount(deps({readRelationCount: read}, extra), everywhere, body(5), "t")
+		expect(read.mock.calls[0]?.[0]).toMatchObject({geoSpaceIds: "every", timeoutMs: 1500})
+		await checkRelationsCount(deps({readRelationCount: read}, extra), TARGETS, body(3), "t")
+		expect(read.mock.calls[1]?.[0]).not.toHaveProperty("timeoutMs")
+	})
+
 	it("sums `scanned` over the targets and compares it with totalCount, never `members`", async () => {
 		// One from-entity holds two statements to T1 (members 1, scanned 2); T2 has one (members 1, scanned 1).
 		const read = perTarget({[T1]: {members: 1, scanned: 2}, [T2]: {members: 1, scanned: 1}})
