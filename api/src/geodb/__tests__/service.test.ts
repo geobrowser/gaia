@@ -1,5 +1,6 @@
 import {Hono} from "hono"
 import {describe, expect, it, vi} from "vitest"
+import {createServeBreaker} from "../../gateway/serveBreaker"
 import {CREATED_AT_PROPERTY, UPDATED_AT_PROPERTY} from "../card"
 import {GeoDbError} from "../client"
 import type {GeoDbCardConfig} from "../config"
@@ -40,6 +41,27 @@ function makeDeps(over: Partial<CardDeps> & {readCard?: () => Promise<{prop: str
 	}
 	return {deps, log, readCard}
 }
+
+describe("resolveCard mode on with the circuit breaker", () => {
+	it("TransportClosed falls back to Postgres; a run of them opens the breaker and geo-db is not asked again", async () => {
+		const breaker = createServeBreaker({threshold: 2, openMs: 60_000, maxOpenMs: 60_000, random: () => 0.5})
+		const readCard = vi.fn(async () => {
+			throw new GeoDbError("client_failed", "refused: TransportClosed")
+		})
+		const {deps} = makeDeps({readCard, breaker})
+		for (let i = 0; i < 2; i++)
+			expect((await resolveCard(deps, ENTITY, SPACE)).card).toMatchObject({
+				source: "postgres",
+				fallback: "client_failed",
+			})
+		for (let i = 0; i < 20; i++)
+			expect((await resolveCard(deps, ENTITY, SPACE)).card).toMatchObject({
+				source: "postgres",
+				fallback: "circuit_open",
+			})
+		expect(readCard).toHaveBeenCalledTimes(2)
+	})
+})
 
 describe("resolveCard mode on", () => {
 	it("answers from geo-db and does not touch Postgres", async () => {

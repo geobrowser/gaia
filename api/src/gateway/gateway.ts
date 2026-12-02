@@ -13,6 +13,7 @@ import {
 	recordGatewayShadowSkipped,
 } from "./metrics"
 import {isGeoDbErrorReason, type ReadSourceSwitch} from "./readSourceSwitch"
+import {createServeBreaker, type ServeBreaker} from "./serveBreaker"
 import {activateServeMetrics, observeServe, recordServeFallback, recordServeSource} from "./serveMetrics"
 
 /**
@@ -115,6 +116,11 @@ export type GatewayDeps<Ctx> = {
 	 * serving paths share. Never consulted for a served field.
 	 */
 	shadowShed?: () => boolean
+	/**
+	 * Circuit breaker on geo-db health for served fields (serveBreaker.ts). One per process: pass the same instance to
+	 * the card route so both see the same outage. Absent: the gateway makes its own, with env defaults.
+	 */
+	breaker?: ServeBreaker
 }
 
 export function fieldModeOf(config: GatewayConfig, field: string, readSourceSwitch?: ReadSourceSwitch): FieldMode {
@@ -319,6 +325,7 @@ function scheduleObservers<Ctx>(
 
 export function createGateway<Ctx>(deps: GatewayDeps<Ctx>): Delegate<Ctx> {
 	const resolvers: ReadonlyMap<string, FieldResolver> = deps.resolvers ?? new Map()
+	const breaker = deps.breaker ?? createServeBreaker()
 	// Sampled shadow comparisons this gateway is running now (see GatewayConfig.shadowMaxInFlight).
 	const shadowsInFlight = {count: 0}
 	// With the gateway on, every field that has a serve resolver (wired at startup or pre-wired for a runtime flip)
@@ -353,23 +360,32 @@ export function createGateway<Ctx>(deps: GatewayDeps<Ctx>): Delegate<Ctx> {
 			recordGatewayFieldRequest(route.field)
 			const started = performance.now()
 			const {classification, params, document} = classified
-			const result = await withReadCaller("serve", () =>
-				runResolver(resolver, {classification, params, document}, deps.config.serveTimeoutMs),
-			)
+			const admission = breaker.admit()
+			const result =
+				admission === "open"
+					? {ok: false as const, reason: "circuit_open"}
+					: await withReadCaller("serve", () =>
+							runResolver(resolver, {classification, params, document}, deps.config.serveTimeoutMs),
+						)
 			const seconds = (performance.now() - started) / 1000
 			if (result.ok) {
+				breaker.success()
 				observeServe(route.field, seconds, "served")
 				recordServeSource(route.field, "geodb")
 				deps.readSourceSwitch?.recordOutcome(route.field, {kind: "served", latencyMs: seconds * 1000})
 				return servedResponse(result.data)
 			}
+			if (isGeoDbErrorReason(result.reason)) breaker.failure(result.reason)
+			else if (result.reason !== "circuit_open") breaker.release()
 			observeServe(route.field, seconds, "fallback")
 			recordServeFallback(route.field, result.reason)
 			recordServeSource(route.field, "postgres")
-			deps.readSourceSwitch?.recordOutcome(route.field, {
-				kind: isGeoDbErrorReason(result.reason) ? "failure" : "declined",
-				latencyMs: seconds * 1000,
-			})
+			// The breaker's own skip is not a geo-db failure: counting it would latch the field off for good.
+			if (result.reason !== "circuit_open")
+				deps.readSourceSwitch?.recordOutcome(route.field, {
+					kind: isGeoDbErrorReason(result.reason) ? "failure" : "declined",
+					latencyMs: seconds * 1000,
+				})
 			return deps.delegate(request, context)
 		}
 		const delegated = performance.now()
