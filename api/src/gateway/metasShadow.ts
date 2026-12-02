@@ -21,7 +21,7 @@
  */
 
 import type {SelectionSetNode} from "graphql"
-import type {DerivedReader} from "../geodb/derived"
+import type {DerivedReader, DerivedScanReader} from "../geodb/derived"
 import {noteReadFailure} from "../geodb/failReason"
 import {argsOf, fieldsOf, parseOperation, responseKeyOf, Unsupported} from "./entityShadow"
 import type {FieldShadow} from "./gateway"
@@ -168,6 +168,77 @@ export async function runMetas(reader: DerivedReader, plan: MetasPlan, body: unk
 		return {result: mismatches > 0 ? "mismatch" : "match", uncompared, detail: {rows: compared, mismatches}}
 	} catch (error) {
 		// The derived reader is not the pool, so nothing else notes why its read failed; without this every failure is `other`.
+		noteReadFailure(error)
+		return {result: "failed"}
+	}
+}
+
+/** The writers whose rows the serve resolver requires (metasServe.ts re-exports the same list). */
+const SCAN_EXPECTED_IDS = ["hermes_ipfs_cache", "hermes_pipeline"] as const
+/** Rows one scan reads; the same bound the serve resolver uses. */
+const SCAN_ROWS = 64
+
+/**
+ * Compares PostGraphile's `body` with what the serve resolver reads: ONE `scan(10, "0", 64)` of the `cursors` collection,
+ * not a `get` per id. Both expected writer ids must be held, every returned Postgres row must be among the scanned rows, and
+ * the blocks follow `runMetas`' rule (geo-db behind is a mismatch; ahead is freshness). Rows are matched by id, so the scan's
+ * score order does not matter (the serve resolver sorts by id). A cut scan is `truncated`, a missing writer `not_mirrored`.
+ * Never throws.
+ */
+export async function runMetasScan(
+	reader: Pick<DerivedScanReader, "scan">,
+	plan: MetasPlan,
+	body: unknown,
+	expectedIds: readonly string[] = SCAN_EXPECTED_IDS,
+): Promise<MetasOutcome> {
+	try {
+		const data = record(record(body)?.data)
+		const nodes = record(data?.[plan.key])?.[plan.nodesKey]
+		if (!Array.isArray(nodes)) return {result: "skip"}
+		const rows = nodes
+			.map(record)
+			.filter((r): r is Record<string, unknown> => r !== null && typeof r[plan.idKey] === "string")
+		if (rows.length === 0) return {result: "unsupported", reason: "selection"}
+		const page = await reader.scan(CURSORS_COLLECTION, "0", SCAN_ROWS)
+		if (page.more) return {result: "unsupported", reason: "truncated"}
+		const held = new Map<string, {block: bigint; cursor: string}>()
+		for (const row of page.rows) {
+			const value = parseCursorValue(Buffer.from(row.valueHex, "hex"))
+			if (value === null) return {result: "unsupported", reason: "bad_layout"}
+			held.set(Buffer.from(row.keyHex, "hex").toString("utf8"), value)
+		}
+		if (expectedIds.some((id) => !held.has(id))) return {result: "unsupported", reason: "not_mirrored"}
+		const uncompared = [...plan.uncompared]
+		let mismatches = 0
+		let compared = 0
+		for (const row of rows.slice(0, MAX_SAMPLED_ROWS)) {
+			const mirrored = held.get(row[plan.idKey] as string)
+			if (!mirrored) return {result: "unsupported", reason: "not_mirrored"}
+			const pgBlock =
+				plan.blockKey !== null &&
+				typeof row[plan.blockKey] === "string" &&
+				/^\d{1,30}$/.test(row[plan.blockKey] as string)
+					? BigInt(row[plan.blockKey] as string)
+					: null
+			const pgCursor =
+				plan.cursorKey !== null && typeof row[plan.cursorKey] === "string"
+					? (row[plan.cursorKey] as string)
+					: null
+			compared++
+			if (pgBlock !== null && mirrored.block < pgBlock) mismatches++
+			else if (pgBlock !== null && mirrored.block > pgBlock) uncompared.push("mirror_newer")
+			else if (pgCursor !== null && mirrored.cursor !== pgCursor) {
+				if (pgBlock === null) uncompared.push("mirror_newer")
+				else mismatches++
+			}
+		}
+		if (rows.length > MAX_SAMPLED_ROWS) uncompared.push("sampled_rows")
+		return {
+			result: mismatches > 0 ? "mismatch" : "match",
+			uncompared,
+			detail: {rows: compared, mismatches, path: "scan"},
+		}
+	} catch (error) {
 		noteReadFailure(error)
 		return {result: "failed"}
 	}

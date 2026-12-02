@@ -136,3 +136,88 @@ describe("createMetaShadow pass", () => {
 		expect(typeof s.start()).toBe("function")
 	})
 })
+
+describe("createMetaShadow scan path and latency", () => {
+	const ids = ["hermes_ipfs_cache", "hermes_pipeline"]
+	const pgRows = [
+		{id: ids[0], cursor: "c-2", block_number: "90"},
+		{id: ids[1], cursor: "c-1", block_number: "100"},
+	]
+	const body = async () => ({
+		data: {metas: {nodes: pgRows.map((r) => ({id: r.id, cursor: r.cursor, blockNumber: r.block_number}))}},
+	})
+	const scanRow = (id: string, value: string) => ({score: 0, keyHex: hex(id), valueHex: hex(value)})
+	const reader = (scanRows: ReturnType<typeof scanRow>[], more = false) => ({
+		get: vi.fn(async (_c: number, key: string) => {
+			const r = scanRows.find((x) => x.keyHex === key)
+			return r ? {group: "0".repeat(32), score: 0, value: Buffer.from(r.valueHex, "hex")} : null
+		}),
+		scan: vi.fn(async () => ({rows: scanRows, more})),
+	})
+	const make = (r: ReturnType<typeof reader>) =>
+		createMetaShadow({
+			config: {enabled: true, intervalMs: 1000},
+			db: {} as Database,
+			reader: r,
+			log,
+			readBody: body,
+		})
+	const good = () => [scanRow(ids[1] as string, "100:c-1"), scanRow(ids[0] as string, "90:c-2")]
+	const count = (name: string) => {
+		const m = new RegExp(`${name}_count\\{field="metas"\\} (\\d+)`).exec(renderGatewayMetrics())
+		return m ? Number(m[1]) : 0
+	}
+
+	it("scans collection 10, group 0, 64 rows, and counts a compared match for the scan as well as the get", async () => {
+		const r = reader(good())
+		await make(r).runOnce()
+		expect(r.scan).toHaveBeenCalledWith(10, "0", 64)
+		expect(series("metas", "match")).toBe(2)
+	})
+	it("records geo-db and Postgres latency into the shared histograms", async () => {
+		await make(reader(good())).runOnce()
+		expect(count("gaia_api_gateway_shadow_postgres_seconds")).toBe(1)
+		expect(count("gaia_api_gateway_shadow_geodb_seconds")).toBe(1)
+	})
+	it("a scan that holds a block behind Postgres is a mismatch even when get agrees", async () => {
+		const r = reader(good())
+		r.scan.mockResolvedValue({
+			rows: [scanRow(ids[1] as string, "99:c-0"), scanRow(ids[0] as string, "90:c-2")],
+			more: false,
+		})
+		await make(r).runOnce()
+		expect(series("metas", "match")).toBe(1)
+		expect(series("metas", "mismatch")).toBe(1)
+	})
+	it("a scan missing an expected cursor id is not a mismatch: unsupported not_mirrored", async () => {
+		const r = reader(good())
+		r.scan.mockResolvedValue({rows: [scanRow(ids[1] as string, "100:c-1")], more: false})
+		await make(r).runOnce()
+		expect(series("metas", "mismatch")).toBe(0)
+		expect(renderGatewayMetrics()).toContain(
+			`gaia_api_gateway_shadow_unsupported_total{field="metas",reason="not_mirrored"} 1`,
+		)
+	})
+	it("a truncated scan counts unsupported truncated, and a scan error counts failed", async () => {
+		await make(reader(good(), true)).runOnce()
+		expect(renderGatewayMetrics()).toContain(
+			`gaia_api_gateway_shadow_unsupported_total{field="metas",reason="truncated"} 1`,
+		)
+		const r = reader(good())
+		r.scan.mockRejectedValue(new Error("down"))
+		await make(r).runOnce()
+		expect(series("metas", "failed")).toBe(1)
+	})
+	it("scan rows arrive in any order and are compared by id", async () => {
+		const r = reader(good().reverse())
+		await make(r).runOnce()
+		expect(series("metas", "match")).toBe(2)
+	})
+	it("latency is observed even when geo-db fails", async () => {
+		const r = reader(good())
+		r.get.mockRejectedValue(new Error("down"))
+		r.scan.mockRejectedValue(new Error("down"))
+		await make(r).runOnce()
+		expect(count("gaia_api_gateway_shadow_geodb_seconds")).toBe(1)
+	})
+})
