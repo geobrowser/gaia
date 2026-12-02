@@ -35,7 +35,7 @@
  * the order), under the shadow's `budget`, and never throws.
  */
 
-import {conformingId, instantNanos} from "../geodb/card"
+import {conformingId, DERIVED_PROPERTIES, instantNanos} from "../geodb/card"
 import {GeoDbError, MAX_CARD_IDS, MAX_LINE_SPACES} from "../geodb/client"
 import {observeGeoDbRead} from "../geodb/metrics"
 import type {EntityShadowDeps} from "./entityShadow"
@@ -219,6 +219,7 @@ export async function checkPropertyOrder(
 	const ids = pageIds.slice(0, MAX_ORDER_ENTITIES)
 	if (!readCards || ids.length < 2 || !ORDERED_DATA_TYPES.has(order.dataType)) return {result: "skip"}
 	if (order.spaceIds.length > MAX_LINE_SPACES) return {result: "skip"}
+	if (DERIVED_PROPERTIES.has(conformingId("entity", order.propertyId))) return {result: "skip"}
 	if (deps.budget && !deps.budget.tryAcquire(1)) return {result: "skip"}
 	const started = performance.now()
 	let rows: Awaited<ReturnType<typeof readCards>>
@@ -255,6 +256,10 @@ export function judgePage(
 	onlySpace: string | null,
 ): PropertyOrderCheck {
 	const property = conformingId("entity", order.propertyId)
+	// A derived property (the vote Score the Top sort orders by) is written into Postgres by an indexer and never held
+	// by geo-db, so every key would read as absent (0 with `includeWithoutValue`) and a page in true score order would
+	// look like a broken id tie. The order cannot be placed from geo-db.
+	if (DERIVED_PROPERTIES.has(property)) return {result: "skip"}
 	const types = order.typeIds ? new Set(order.typeIds.map((id) => conformingId("entity", id))) : null
 	// With `typeIds`, a value counts only in a Space where the entity has one of the Types.
 	const typed = new Set<string>()

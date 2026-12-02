@@ -12,7 +12,8 @@
  *
  * Mode "shadow" needs no resolver: PostGraphile answers, and for GRAPHQL_GATEWAY_SHADOW_SAMPLE (a fraction from
  * 0 to 1, default 0.01) of the qualifying operations geo-db is asked the same question in the background and
- * the two answers are compared. The shadow never delays or fails the response.
+ * the two answers are compared. GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD (`field=fraction,...`) overrides that
+ * fraction for the listed fields; unlisted fields and an unset variable keep the global fraction. The shadow never delays or fails the response.
  *
  * Mode "on" serves the field from geo-db when it has a registered resolver and the operation's only root field
  * is that field. The resolver answers only queries it can answer exactly; anything else (an unsupported query,
@@ -29,6 +30,11 @@ export type GatewayConfig = {
 	fieldModes: ReadonlyMap<string, FieldMode>
 	/** Fraction of qualifying operations a shadow field compares, 0 to 1. */
 	shadowSampleRate: number
+	/**
+	 * Optional per-field sample fraction (GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD, `field=fraction,...`) that replaces
+	 * shadowSampleRate for that field. A field not listed, or an unset map, uses shadowSampleRate.
+	 */
+	shadowSampleRateByField?: ReadonlyMap<string, number>
 	/** How long a served field waits for geo-db before falling back to PostGraphile, in milliseconds. */
 	serveTimeoutMs: number
 	/**
@@ -84,6 +90,35 @@ export function parseSampleRate(raw: string | undefined): number {
 	return Number.isFinite(value) && value >= 0 && value <= 1 ? value : DEFAULT_SHADOW_SAMPLE_RATE
 }
 
+/**
+ * Parses `field=fraction,field=fraction`. An entry whose field name is not a valid GraphQL name, or whose fraction is
+ * not a number in [0, 1], is ignored with a warning; unset or empty gives an empty map (the global rate applies).
+ */
+export function parseSampleRateByField(raw: string | undefined): Map<string, number> {
+	const rates = new Map<string, number>()
+	if (raw === undefined || raw.trim() === "") return rates
+	for (const entry of raw.split(",")) {
+		if (entry.trim() === "") continue
+		const [field, fraction, ...rest] = entry.split("=")
+		const name = field?.trim()
+		const text = fraction?.trim()
+		const value = text === undefined || text === "" ? Number.NaN : Number(text)
+		if (
+			rest.length > 0 ||
+			!name ||
+			!/^[_A-Za-z][_0-9A-Za-z]*$/.test(name) ||
+			!Number.isFinite(value) ||
+			value < 0 ||
+			value > 1
+		) {
+			console.warn(`GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD: ignoring entry "${entry.trim()}"`)
+			continue
+		}
+		rates.set(name, value)
+	}
+	return rates
+}
+
 export function parseGatewayMode(raw: string | undefined): GatewayMode {
 	return raw?.trim().toLowerCase() === "on" ? "on" : "off"
 }
@@ -111,6 +146,7 @@ export function readGatewayConfig(env: Record<string, string | undefined>): Gate
 		mode: parseGatewayMode(env.GRAPHQL_GATEWAY),
 		fieldModes: parseFieldModes(env.GRAPHQL_GATEWAY_FIELDS),
 		shadowSampleRate: parseSampleRate(env.GRAPHQL_GATEWAY_SHADOW_SAMPLE),
+		shadowSampleRateByField: parseSampleRateByField(env.GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD),
 		serveTimeoutMs: parseServeTimeoutMs(env.GRAPHQL_GATEWAY_SERVE_TIMEOUT_MS),
 		shadowMaxInFlight: parseShadowMaxInFlight(env.GRAPHQL_GATEWAY_SHADOW_MAX_IN_FLIGHT),
 		shadowShedQueue: parseShadowShedQueue(env.GRAPHQL_GATEWAY_SHADOW_SHED_QUEUE),

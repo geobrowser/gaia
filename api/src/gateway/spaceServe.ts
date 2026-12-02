@@ -456,6 +456,28 @@ export async function votingOf(
 }
 
 /**
+ * The card rows that hold a Space's `member` / `editor` references. Under GEODB_RECORD_KEYS (live on testnet) the
+ * feeder writes every grant and revoke to the `governance` system Space, on the Space's own entity (membershipKeyed.ts),
+ * and no longer writes the Space's own card: the references there are frozen at the switch, so a revoke since is
+ * still an active member there and a grant since is absent. Governance rows win when it holds any; the Space's own
+ * card is read only for a deployment that never turned the keyed records on (no governance Space, or no rows there).
+ */
+export async function membershipRowsOf(
+	deps: Pick<SpaceServeDeps, "geoDb">,
+	governance: string | null,
+	space: string,
+	own: readonly GeoCardRow[],
+): Promise<readonly GeoCardRow[]> {
+	if (!governance) return own
+	const keyed = await deps.geoDb.readCard({geoSpaceId: governance, entityId: conformingId("entity", space)})
+	return keyed.some((r) =>
+		SPACE_MEMBERSHIP_PROPERTIES.includes(r.prop as (typeof SPACE_MEMBERSHIP_PROPERTIES)[number]),
+	)
+		? keyed
+		: own
+}
+
+/**
  * The gaia ids of a Space's members and of its editors, each sorted (PostGraphile's primary key is (member, space), so
  * a list with no orderBy comes in member id order; undashed lowercase hex sorts like the bytes). From the Space's own
  * card, where the feeder's membership dual write holds one active reference per role. A Space with neither is a Space the
@@ -500,6 +522,8 @@ export function createSpaceResolver(deps: SpaceServeDeps, root: typeof SPACE_ROO
 		const wantTopic = plan.fields.some((f) => f.name === "topicId") || entityField("topic") !== undefined
 		const wantVoting = plan.fields.some((f) => f.name === "voting")
 		const wantRoles = plan.fields.some((f) => f.name === "count" || f.name === "list")
+		// Membership is read from governance when it holds it; without a governance Space the Space's own card answers.
+		const membershipGovernance = wantRoles ? ((await deps.systemSpaceOf?.("governance")) ?? null) : null
 		let governance: string | null = null
 		if (wantAddress || wantTopic || wantVoting || plan.address) {
 			governance = (await deps.systemSpaceOf?.("governance")) ?? null
@@ -567,7 +591,7 @@ export function createSpaceResolver(deps: SpaceServeDeps, root: typeof SPACE_ROO
 			}
 			let roles: Record<Role, string[]> | null = null
 			if (wantRoles) {
-				const found = await rolesOf(deps, own)
+				const found = await rolesOf(deps, await membershipRowsOf(deps, membershipGovernance, id, own))
 				if (typeof found === "string") return decline(found)
 				roles = found
 			}

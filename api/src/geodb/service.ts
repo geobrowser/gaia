@@ -167,7 +167,7 @@ export async function askGeoDbCards(
 	deps: Pick<CardDeps, "geoDb" | "geoSpaceOf">,
 	entityIds: string[],
 	spaceIds: string[],
-	options: {names?: boolean; datatypes?: boolean} = {},
+	options: {names?: boolean; datatypes?: boolean; timeoutMs?: number} = {},
 ): Promise<Map<string, GeoCardRow[]>> {
 	const readCards = deps.geoDb.readCards?.bind(deps.geoDb)
 	if (!readCards) throw new GeoDbError("bad_request", "the geo-db client cannot read several cards at once")
@@ -185,6 +185,7 @@ export async function askGeoDbCards(
 			entityIds,
 			names: options.names,
 			...(options.datatypes ? {datatypes: true} : {}),
+			...(options.timeoutMs ? {timeoutMs: options.timeoutMs} : {}),
 		})
 		observeGeoDbRead((performance.now() - started) / 1000, "ok")
 	} catch (error) {

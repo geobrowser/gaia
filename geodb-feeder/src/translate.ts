@@ -32,6 +32,12 @@ export type TranslateContext = {
 	knownEntity(entity: string): boolean
 	markEntity(entity: string): void
 	knownStmt(statement: string): boolean
+	/**
+	 * Whether `statement` was created in this context's own Space. geo-db keys a statement by (Space, id) and one relation
+	 * id can be published to several Spaces, so a create must not be skipped for another Space's statement. Optional: a
+	 * context without it answers with `knownStmt`.
+	 */
+	knownStmtHere?(statement: string): boolean
 	markStmt(statement: string): void
 	/**
 	 * What the feeder recorded of a relation when it created it (`RelationRecord`), or undefined for one it never saw
@@ -424,7 +430,7 @@ export function translateOps(ops: GrcOp[], ctx: TranslateContext, opts: Translat
 				const to = cid("entity", op.to as string | Uint8Array)
 				const sid = cid("statement", op.id as string | Uint8Array)
 				ensure(from, op.from)
-				if (ctx.knownStmt(sid)) {
+				if ((ctx.knownStmtHere ?? ctx.knownStmt)(sid)) {
 					bump("create-of-known-relation")
 					break
 				}

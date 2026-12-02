@@ -563,7 +563,19 @@ describe("membership and voting settings", () => {
 				},
 			},
 		})
-		expect(m.readCard).toHaveBeenCalledTimes(1)
+		// The Space's own card, then the governance Space (empty here: the own card answers).
+		expect(m.readCard).toHaveBeenCalledTimes(2)
+	})
+	it("serves members and editors from the governance Space when the keyed records hold them (the own card is frozen)", async () => {
+		const stale = ownCard("DAO", [role(MEMBER, M1), role(MEMBER, M3), role(EDITOR, M3)])
+		const m = make(stale, {
+			[conformingId("entity", A)]: [role(MEMBER, M1), role(MEMBER, M2), role(EDITOR, M3)],
+		})
+		const out = await run(m, `{ space(id: "${A}") { membersList { memberSpaceId } editors { totalCount } } }`)
+		expect(out).toEqual({
+			ok: true,
+			data: {space: {membersList: [{memberSpaceId: M1}, {memberSpaceId: M2}], editors: {totalCount: 1}}},
+		})
 	})
 	it("honours aliases on the connection and its fields", async () => {
 		const m = make(ownCard("DAO", [role(MEMBER, M1), role(EDITOR, M3)]))
