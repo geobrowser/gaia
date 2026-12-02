@@ -1,6 +1,6 @@
 import {parse} from "graphql"
 import {describe, expect, it, vi} from "vitest"
-import {conformingId, type GeoPageRow} from "../../geodb/card"
+import {conformingId, DERIVED_PROPERTIES, type GeoPageRow} from "../../geodb/card"
 import {type EntitiesPageRequest, MAX_PAGE} from "../../geodb/client"
 import {readGatewayConfig} from "../config"
 import {
@@ -196,6 +196,12 @@ describe("entitiesOrderedByPropertyConnection serve: shapes it declines", () => 
 			return (error as {reason?: string}).reason
 		}
 	}
+
+	it("declines every derived property (geo-db never holds them) as derived_property", () => {
+		expect(DERIVED_PROPERTIES.size).toBeGreaterThan(0)
+		for (const derived of DERIVED_PROPERTIES)
+			expect(reason(q("nodes { id }").replace(PROP, derived))).toBe("derived_property")
+	})
 
 	it("declines the selection the web asks when it holds an unfiltered valuesList or an unknown field", () => {
 		expect(reason(q("pageInfo { endCursor hasNextPage } nodes { id name valuesList { text } }"))).toBe("args")

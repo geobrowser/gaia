@@ -1,6 +1,6 @@
 import {parse} from "graphql"
 import {describe, expect, it, vi} from "vitest"
-import {conformingId, type GeoPageRow} from "../../geodb/card"
+import {conformingId, DERIVED_PROPERTIES, type GeoPageRow} from "../../geodb/card"
 import {type EntitiesPageRequest, MAX_PAGE} from "../../geodb/client"
 import {readGatewayConfig} from "../config"
 import {
@@ -431,6 +431,18 @@ describe("entitiesOrderedByProperty=on through the gateway", () => {
 		)
 	})
 
+	it("falls back to PostGraphile and counts reason=derived_property", async () => {
+		__resetServeMetricsForTests()
+		const derived = [...DERIVED_PROPERTIES][0] as string
+		const {delegate, run} = gateway([row(A, "5", derived)])
+		const response = await run(post(Q.replace(PROP, derived)), {})
+		expect(await response.text()).toBe("pg")
+		expect(delegate).toHaveBeenCalledTimes(1)
+		expect(renderServeMetrics()).toContain(
+			'gaia_api_gateway_serve_fallback_total{field="entitiesOrderedByProperty",reason="derived_property"} 1',
+		)
+	})
+
 	it("falls back to PostGraphile for any other shape and counts the reason", async () => {
 		const {delegate, run} = gateway([row(A, "5")])
 		const response = await run(
@@ -445,4 +457,26 @@ describe("entitiesOrderedByProperty=on through the gateway", () => {
 			'gaia_api_gateway_serve_fallback_total{field="entitiesOrderedByProperty",reason="selection"} 1',
 		)
 	})
+})
+
+describe("derived properties", () => {
+	// A derived property (vote Score, rank positions, vote ordinal/weighted) is written into Postgres by an indexer and
+	// never held by geo-db: ordering by it from geo-db would return a wrong page, so the resolver must decline.
+	it("is not empty, so the loop below tests something", () => {
+		expect(DERIVED_PROPERTIES.size).toBeGreaterThan(0)
+	})
+
+	for (const derived of DERIVED_PROPERTIES) {
+		it(`declines derived_property for ${derived} without asking geo-db`, async () => {
+			__resetServeMetricsForTests()
+			const {deps, readEntitiesPage} = make([row(A, "5", derived)])
+			const query = Q.replace(PROP, derived)
+			expect(() => planEntitiesOrderedByPropertyServe(parse(query), null, {})).toThrow(
+				expect.objectContaining({reason: "derived_property"}),
+			)
+			const result = await createEntitiesOrderedByPropertyResolver(deps)(context(query))
+			expect(result).toEqual({ok: false, reason: "derived_property"})
+			expect(readEntitiesPage).not.toHaveBeenCalled()
+		})
+	}
 })

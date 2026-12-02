@@ -1,5 +1,5 @@
 import {Kind, type OperationDefinitionNode} from "graphql"
-import {conformingId} from "../geodb/card"
+import {conformingId, DERIVED_PROPERTIES} from "../geodb/card"
 import {MAX_PAGE} from "../geodb/client"
 import type {GaiaIdsOf} from "../geodb/idMap"
 import type {CardDeps} from "../geodb/service"
@@ -33,6 +33,7 @@ import {compareKeys, keyOfRow} from "./propertyOrderShadow"
  * - Single Space and single Type: `entities_ordered_by_property` requires the TYPES relation in the same Space as the
  *   value (`r.space_id = v.space_id`), and `readEntitiesPage` takes one `typeId` and returns rows without a Space cell.
  *   A single Space satisfies the same-Space predicate automatically; several Spaces decline `many_spaces`.
+ * - Not a derived property (`DERIVED_PROPERTIES`): geo-db never holds those values, so they decline `derived_property`.
  * - Exact key order only: `text` depends on Postgres's collation (which geo-db does not know), and omitted `dataType`
  *   looks up the property's type in Postgres, so both decline `args`.
  * - Whole set only: geo-db breaks ties by its own id (where legacy ids hash elsewhere), and a page cut at `ask = offset
@@ -105,6 +106,9 @@ export function planOrderedArgs(args: Record<string, unknown>, extra: ReadonlySe
 	}
 	if (!given(args.propertyId)) throw new Unsupported("args")
 	const propertyId = uuidArg(args.propertyId)
+	// A derived property (vote Score, rank positions, vote ordinal/weighted) is written into Postgres by an indexer and
+	// never held by geo-db, so its order cannot be placed from geo-db: Postgres answers. Shared by the Connection root.
+	if (DERIVED_PROPERTIES.has(conformingId("entity", propertyId))) throw new Unsupported("derived_property")
 	if (!given(args.spaceIds)) throw new Unsupported("no_space")
 	const spaceIds = uuidList(args.spaceIds)
 	if (spaceIds.length === 0) throw new Unsupported("no_space")

@@ -25,6 +25,8 @@ export const SERVE_FALLBACK_REASONS = [
 	"filter",
 	"no_space",
 	"many_spaces",
+	// The ordering property is derived (written to Postgres by an indexer, never held by geo-db).
+	"derived_property",
 	"truncated",
 	"unmapped_space",
 	"legacy_id",
