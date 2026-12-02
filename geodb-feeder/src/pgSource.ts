@@ -178,6 +178,26 @@ export function pgHeldRepairSource(db: ReadOnlyPg): HeldRepairSource {
 	}
 }
 
+/**
+ * The relations current in a Space, as `(id, from_entity_id, to_entity_id, type_id, position)` rows. `relations` is keyed by
+ * id alone, so a relation id two Spaces published has one row there, in the first Space; `relation_versions` keeps a
+ * version per Space. A Space's relations are therefore its `relations` rows plus the ids it holds an open version
+ * (`valid_to_key IS NULL`) of and `relations` keeps in another Space. Without the second half the backfill wrote a shared
+ * id into one Space only. `$1` is the Space; an optional `fromFilter` narrows both halves.
+ */
+const currentRelations = (fromFilter = "") => `(
+	SELECT id::text AS id, from_entity_id::text AS from_entity_id, to_entity_id::text AS to_entity_id,
+	       type_id::text AS type_id, position
+	FROM relations WHERE space_id = $1::uuid${fromFilter}
+	UNION ALL
+	(SELECT DISTINCT ON (v.relation_id) v.relation_id::text, v.from_entity_id::text, v.to_entity_id::text,
+	       v.type_id::text, v.position
+	FROM relation_versions v
+	WHERE v.space_id = $1::uuid AND v.valid_to_key IS NULL${fromFilter.replaceAll("from_entity_id", "v.from_entity_id")}
+	  AND NOT EXISTS (SELECT 1 FROM relations r WHERE r.id = v.relation_id AND r.space_id = $1::uuid)
+	ORDER BY v.relation_id, v.valid_from_key DESC)
+) cur`
+
 const dashed = (id: string) =>
 	id.includes("-") ? id : `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12, 16)}-${id.slice(16, 20)}-${id.slice(20)}`
 
@@ -200,7 +220,7 @@ export function pgBackfillSource(db: ReadOnlyPg): BackfillSource {
 			const rows = await db.read<{id: string}>(
 				`SELECT entity_id::text AS id FROM "values" WHERE space_id = $1::uuid
 				 UNION
-				 SELECT from_entity_id::text FROM relations WHERE space_id = $1::uuid`,
+				 SELECT from_entity_id FROM ${currentRelations()}`,
 				[dashed(space)],
 				300_000,
 			)
@@ -216,9 +236,7 @@ export function pgBackfillSource(db: ReadOnlyPg): BackfillSource {
 				[dashed(space), ids],
 			)
 			const relations = await db.read<PgRelationRow>(
-				`SELECT id::text AS id, from_entity_id::text AS from_entity_id, to_entity_id::text AS to_entity_id,
-				        type_id::text AS type_id, position
-				 FROM relations WHERE space_id = $1::uuid AND from_entity_id = ANY($2::uuid[])`,
+				`SELECT id, from_entity_id, to_entity_id, type_id, position FROM ${currentRelations(" AND from_entity_id = ANY($2::uuid[])")}`,
 				[dashed(space), ids],
 			)
 			return {values, relations}
