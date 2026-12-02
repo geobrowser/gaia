@@ -1,7 +1,10 @@
 import {describe, expect, it, vi} from "vitest"
-import {conformingId, type GeoCardRow} from "../../geodb/card"
+import {conformingId, DERIVED_PROPERTIES, type GeoCardRow} from "../../geodb/card"
 import type {PropertyOrder} from "../lightShadow"
 import {checkPropertyOrder, compareKeys, judgePage, judgePairs, keyOfRow} from "../propertyOrderShadow"
+
+const asUuid = (hex32: string) =>
+	`${hex32.slice(0, 8)}-${hex32.slice(8, 12)}-${hex32.slice(12, 16)}-${hex32.slice(16, 20)}-${hex32.slice(20)}`
 
 const PROP = "00000000-9962-4962-9962-0000000000bb"
 const TYPES = "8f151ba4-de20-4e3c-9cb4-99ddf96f48f1"
@@ -76,6 +79,42 @@ describe("judgePairs", () => {
 			checked: 0,
 			undecided: 2,
 			firstBreak: null,
+		})
+	})
+})
+
+describe("judgePage on a derived property", () => {
+	// The vote Score is written into Postgres by the vote indexer and never held by geo-db, so with
+	// `includeWithoutValue` every entity reads as 0 and a page sorted by real scores looked like a broken tie.
+	const SCORE = "85a4668a-42fa-4f48-8969-c0a9de0c294b"
+
+	it("places nothing when the sort property is derived", () => {
+		const o = order({propertyId: SCORE, typeIds: [T1], includeWithoutValue: true})
+		expect(judgePage(o, ids(9, 1, 2), [], "geo")).toEqual({result: "skip"})
+	})
+
+	it("skips every member of DERIVED_PROPERTIES in both compact and uuid forms", () => {
+		expect(DERIVED_PROPERTIES.size).toBeGreaterThan(0)
+		expect(DERIVED_PROPERTIES.has(conformingId("entity", SCORE))).toBe(true)
+		for (const derivedId of DERIVED_PROPERTIES) {
+			for (const propertyId of [derivedId, asUuid(derivedId)]) {
+				const o = order({propertyId, typeIds: [T1], includeWithoutValue: true})
+				expect(judgePage(o, ids(9, 1, 2), [], "geo")).toEqual({result: "skip"})
+			}
+		}
+	})
+
+	it("still flags a real tie on a non-derived integer property", () => {
+		expect(DERIVED_PROPERTIES.has(conformingId("entity", PROP))).toBe(false)
+		const o = order({propertyId: PROP, typeIds: [T1], includeWithoutValue: true})
+		expect(judgePage(o, ids(2, 1), [], "geo")).toMatchObject({
+			result: "mismatch",
+			detail: {firstBreak: {index: 0, reason: "tie"}},
+		})
+		const explicitTie = order({propertyId: PROP})
+		expect(judgePage(explicitTie, ids(2, 1), [row(1, "4"), row(2, "4")], "geo")).toMatchObject({
+			result: "mismatch",
+			detail: {firstBreak: {index: 0, reason: "tie"}},
 		})
 	})
 })
@@ -187,5 +226,27 @@ describe("checkPropertyOrder", () => {
 		const d = deps(new Error("boom"))
 		expect(await checkPropertyOrder(d.deps, order(), ids(1, 2), "o")).toEqual({result: "failed"})
 		expect(d.warn).toHaveBeenCalled()
+	})
+
+	it("skips every member of DERIVED_PROPERTIES without reading cards", async () => {
+		const d = deps([])
+		for (const derivedId of DERIVED_PROPERTIES) {
+			for (const propertyId of [derivedId, asUuid(derivedId)]) {
+				const o = order({propertyId, typeIds: [T1], includeWithoutValue: true})
+				expect(await checkPropertyOrder(d.deps, o, ids(9, 1, 2), "ordered")).toEqual({result: "skip"})
+			}
+		}
+		expect(d.readCards).not.toHaveBeenCalled()
+	})
+
+	it("still flags a real tie on a non-derived integer property", async () => {
+		const d = deps([row(1, "4"), row(2, "4")])
+		const r = await checkPropertyOrder(d.deps, order({propertyId: PROP}), ids(2, 1), "ordered")
+		expect(r).toMatchObject({
+			result: "mismatch",
+			complete: true,
+			detail: {firstBreak: {index: 0, reason: "tie"}},
+		})
+		expect(d.readCards).toHaveBeenCalledTimes(1)
 	})
 })
