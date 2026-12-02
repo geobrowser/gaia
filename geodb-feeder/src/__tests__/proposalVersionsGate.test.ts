@@ -16,7 +16,10 @@ function setup(rows: Row[], geoMode: Record<string, string> = {}, extraGeo = fal
 	const dir = mkdtempSync(join(tmpdir(), "pv-gate-"))
 	const pgLines: string[] = []
 	const cols: Record<string, string[]> = {}
-	const put = (n: string, rec: string, v: string) => (cols[n] ??= []).push(`${rec}\t${v}\t1`)
+	const put = (n: string, rec: string, v: string) => {
+		if (!cols[n]) cols[n] = []
+		cols[n].push(`${rec}\t${v}\t1`)
+	}
 	for (const r of rows) {
 		const rec = proposalVersionRecordId({proposal: P, block: BigInt(r.block)})
 		const pg: Record<string, string> = {
@@ -69,7 +72,10 @@ describe("proposal versions gate", () => {
 	/** pe-*.tsv dumps for escalation records; `settings` is what the event set (absent execute_by = none). */
 	const escalate = (dir: string, escs: {block: string; mode: string; quorum?: string}[]) => {
 		const cols: Record<string, string[]> = {}
-		const put = (n: string, rec: string, v: string) => (cols[n] ??= []).push(`${rec}\t${v}\t1`)
+		const put = (n: string, rec: string, v: string) => {
+			if (!cols[n]) cols[n] = []
+			cols[n].push(`${rec}\t${v}\t1`)
+		}
 		for (const e of escs) {
 			const rec = proposalEscalationRecordId({proposal: P, block: BigInt(e.block)})
 			const vals: Record<string, string> = {

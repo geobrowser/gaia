@@ -146,7 +146,10 @@ export async function runHeldRepair(deps: HeldRepairDeps, opts: HeldRepairOption
 	for (const p of pairs) {
 		const s = compactId(p.space)
 		let set = bySpace.get(s)
-		if (!set) bySpace.set(s, (set = new Set()))
+		if (!set) {
+			set = new Set()
+			bySpace.set(s, set)
+		}
 		set.add(p.entity)
 	}
 	const plan = [...bySpace.keys()].sort()

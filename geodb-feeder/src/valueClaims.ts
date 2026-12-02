@@ -252,11 +252,17 @@ export async function runValueClaims(deps: ValueClaimsDeps, opts: ValueClaimsOpt
 				const claimsOf = new Map<string, Set<string>>()
 				for (const r of geo) {
 					let s = stmtsOf.get(r.prop)
-					if (!s) stmtsOf.set(r.prop, (s = new Set()))
+					if (!s) {
+						s = new Set()
+						stmtsOf.set(r.prop, s)
+					}
 					s.add(r.statement)
 					if (r.claimProp) {
 						let c = claimsOf.get(r.statement)
-						if (!c) claimsOf.set(r.statement, (c = new Set()))
+						if (!c) {
+							c = new Set()
+							claimsOf.set(r.statement, c)
+						}
 						c.add(norm(r.claimProp))
 					}
 				}

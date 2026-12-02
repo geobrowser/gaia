@@ -26,7 +26,10 @@ export class SpaceCapError extends Error {
 const capRefused = new WeakMap<Store, Set<string>>()
 const refusedFor = (store: Store): Set<string> => {
 	let set = capRefused.get(store)
-	if (!set) capRefused.set(store, (set = new Set()))
+	if (!set) {
+		set = new Set()
+		capRefused.set(store, set)
+	}
 	return set
 }
 

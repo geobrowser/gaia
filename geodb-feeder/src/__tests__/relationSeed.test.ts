@@ -126,7 +126,10 @@ describe("runRelationSeed", () => {
 		const w = world()
 		const deps: RelationSeedDeps = {
 			...mk(store(), w),
-			now: () => (clock += 20_000),
+			now: () => {
+				clock += 20_000
+				return clock
+			},
 			onProgress: (f) => lines.push(f),
 		}
 		await runRelationSeed(deps, OPTS)
