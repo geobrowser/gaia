@@ -40,7 +40,7 @@ import {
 import {GeoDbError} from "../geodb/client"
 import {askGeoDbCards} from "../geodb/service"
 import {isValidUuid, normalizeUuid} from "../utils/uuid"
-import {type BacklinkRowsPlan, compareBacklinks, extractBacklinkRows} from "./backlinksShadow"
+import {type BacklinkRowsPlan, compareBacklinkCount, compareBacklinks, extractBacklinkRows} from "./backlinksShadow"
 import {
 	argsOf,
 	asRecord,
@@ -62,8 +62,10 @@ import {
 	parseOperation,
 	planColumns,
 	planEntitySelection,
+	planRelationCountFilter,
 	RELATION_IGNORED,
 	RELATION_OBJECTS,
+	type RelationCountPlan,
 	read,
 	readEverySpace,
 	readName,
@@ -114,6 +116,12 @@ type LightList = {
 	 */
 	projection?: boolean
 	/**
+	 * A FILTERED relations list that selects `spaceId` and no edge (`relationsList(filter: $f) { spaceId }`): the
+	 * filter narrows the rows, so its Spaces are a SUBSET of the Spaces geo-db holds the entity's relations in
+	 * (`membership_only`, `filter_completeness`). A Space geo-db does not hold is a mismatch; geo-db holding more is not.
+	 */
+	filteredProjection?: boolean
+	/**
 	 * A relations list filtered by `typeId` (`is` or `in`) that selects no type: the filter's Types, one of which each
 	 * row has. Its rows are checked as "held under one of these Types" (`typeless`), not as exact statements. When the
 	 * rows select the target id and its `valuesList`, `target` holds those values to geo-db's card of the target.
@@ -163,6 +171,8 @@ type LightList = {
 	 * read that the list's filter allows must be in it (`reverseCheck`). `props` is that filter, null for none.
 	 */
 	reverse?: {props: string[] | null}
+	/** A `relations` connection that also selects `totalCount`: compared against the entity's card rows when exact. */
+	relationCount?: RelationCountPlan
 }
 
 const noted = new Set<string>()
@@ -201,7 +211,9 @@ export function shapeOfRoot(
 	field: string,
 ): string {
 	try {
-		const {variables: resolved, roots} = parseOperation(document, operationName, variables)
+		const {variables: resolved, roots} = parseOperation(document, operationName, variables, {
+			evaluateDirectives: true,
+		})
 		const root = roots.find((r) => r.name.value === field)
 		if (!root) return `roots=${[...new Set(roots.map((r) => r.name.value))].sort().join(",")}`
 		const args = argsOf(root, resolved)
@@ -219,9 +231,38 @@ export function shapeOfRoot(
 		// The metric label holds 200 characters (SHAPE_PATTERN): the fields are dropped when they would not fit.
 		const shape = selects && base.length + selects.length + 5 <= 200 ? `${base};sel=${selects}` : base
 		return shape.length > 300 ? "long" : shape
-	} catch {
-		return "unparsed"
+	} catch (error) {
+		return unparsedShape(document, error)
 	}
+}
+
+/** A fragment spread (anywhere in the document) whose definition the document does not hold. */
+function hasUndefinedFragment(document: DocumentNode): boolean {
+	const defined = new Set<string>()
+	const spread = new Set<string>()
+	visit(document, {
+		FragmentDefinition: (node) => {
+			defined.add(node.name.value)
+		},
+		FragmentSpread: (node) => {
+			spread.add(node.name.value)
+		},
+	})
+	return [...spread].some((name) => !defined.has(name))
+}
+
+/**
+ * The label of a document `shapeOfRoot` could not read, with why: `unparsed;unknown_fragment`, `unparsed;fragment_depth`
+ * (a spread chain deeper than the planner follows), `unparsed;directives` (an `@include`/`@skip` it cannot evaluate),
+ * `unparsed;not_single_root` (several operations and no operation name) or bare `unparsed` for any other error. Before
+ * this a refused document of any of these kinds was the one label `unparsed`, which named nothing to act on (12-01:
+ * 129 entitiesConnection ops in 6h were root-level `@skip` documents, read as `directives` by this very parse).
+ */
+function unparsedShape(document: DocumentNode, error: unknown): string {
+	if (!(error instanceof Unsupported)) return "unparsed"
+	if (error.reason === "selection")
+		return hasUndefinedFragment(document) ? "unparsed;unknown_fragment" : "unparsed;fragment_depth"
+	return `unparsed;${error.reason}`
 }
 
 const MAX_QUERY_LOGGED = 4000
@@ -252,6 +293,7 @@ export function noteUnsupported(
 	document: DocumentNode,
 	operationName: string | null,
 	variables: Record<string, unknown> = {},
+	cause?: string,
 ): void {
 	try {
 		let shape = shapeOfRoot(document, operationName, variables, field)
@@ -288,6 +330,7 @@ export function noteUnsupported(
 			reason,
 			operationName,
 			shape,
+			...(cause ? {cause} : {}),
 			roots,
 			query: redactedQuery(operation),
 		})
@@ -348,8 +391,8 @@ export type LightEntitiesPlan = LightPlan & {
  * What decides the order of an `entitiesOrderedByProperty` page, as the SQL function `entities_ordered_by_property` reads it:
  * an entity's key is its least (`asc`) or greatest (`desc`) value of the property among its rows in the Spaces (and, with
  * `typeIds`, among the rows of a Space where it has one of those Types); entities are ordered by key, equal keys by
- * entity id ascending. Present only when `spaceIds` and `dataType` are given and `includeWithoutValue` is not (the
- * function's value-less branch orders nulls its own way).
+ * entity id ascending. When `includeWithoutValue` is true (with `typeIds`), numeric properties treat a missing value as
+ * `0` and non-numeric properties sort missing values `NULLS LAST` in both directions.
  */
 export type PropertyOrder = {
 	propertyId: string
@@ -357,11 +400,18 @@ export type PropertyOrder = {
 	direction: "asc" | "desc"
 	spaceIds: string[]
 	typeIds: string[] | null
+	includeWithoutValue?: boolean
 }
 
 export type EntitiesOrder = {property: "createdAt" | "updatedAt"; direction: "asc" | "desc"}
 
-export type LightAnalysis<P> = {ok: true; plan: P} | {ok: false; reason: UnsupportedReason}
+export type LightAnalysis<P> = {ok: true; plan: P} | {ok: false; reason: UnsupportedReason; cause?: string}
+
+/** A non-Unsupported error mapped to `selection`: keeps its class so the log says what threw. */
+const selectionFailure = (error: unknown): {ok: false; reason: UnsupportedReason; cause?: string} =>
+	error instanceof Unsupported
+		? {ok: false, reason: error.reason}
+		: {ok: false, reason: "selection", cause: error instanceof Error ? error.constructor.name : typeof error}
 
 // Built on use, not at load: entityShadow.ts imports this file and this file imports entityShadow.ts.
 const valueSpec = () => ({
@@ -463,6 +513,7 @@ function planLightList(
 	const first = typeof args.first === "number" && Number.isInteger(args.first) && args.first > 0 ? args.first : 0
 	let rows: PlannedColumns
 	let nodesKey: string | null = null
+	let relationCount: RelationCountPlan | undefined
 	if (!connection) {
 		rows = planColumns(field.selectionSet, fragments, spec, uncompared, undefined, directiveVars)
 	} else {
@@ -470,8 +521,16 @@ function planLightList(
 		for (const child of fieldsOf(field.selectionSet, fragments, 0, [], directiveVars)) {
 			const childName = child.name.value
 			if (childName === "__typename") continue
-			if (childName === "totalCount" && isPlainField(child)) uncompared.add("relation_count")
-			else if (childName === "pageInfo" && child.selectionSet && !child.arguments?.length) continue
+			if (childName === "totalCount" && isPlainField(child)) {
+				uncompared.add("relation_count")
+				if (kind === "relations") {
+					relationCount = {
+						key: responseKeyOf(field),
+						countKey: responseKeyOf(child),
+						...planRelationCountFilter(filter),
+					}
+				}
+			} else if (childName === "pageInfo" && child.selectionSet && !child.arguments?.length) continue
 			else if (childName === "nodes" && child.selectionSet && !child.arguments?.length && !planned) {
 				nodesKey = responseKeyOf(child)
 				planned = planColumns(child.selectionSet, fragments, spec, uncompared, undefined, directiveVars)
@@ -559,10 +618,23 @@ function planLightList(
 		// answer says neither which Space a row is in nor which statement it is, and the names come from any Space, so
 		// no row can be held to a statement. The list is counted uncompared; the rest of the entity is compared.
 		const namesOnly = !rows.columns.spaceId && (rows.names.type !== undefined || rows.names.toEntity !== undefined)
-		if (!(options.projections && unfiltered && !connection && !has("typeId") && !has("toEntityId")))
-			refuse("selection")
+		if (!(options.projections && !connection && !has("typeId") && !has("toEntityId"))) refuse("selection")
 		if (!rows.columns.spaceId && !namesOnly) refuse("selection")
+		// A filtered list of names only says nothing a Space check could hold it to.
+		if (!unfiltered && namesOnly) refuse("selection")
 		uncompared.add(namesOnly ? "relation_names" : "membership_only")
+		if (!unfiltered) {
+			uncompared.add("filter_completeness")
+			return {
+				kind,
+				key: responseKeyOf(field),
+				nodesKey: null,
+				rows: {key: responseKeyOf(field), first, ...rows, nodesKey: null, hasNext: null},
+				spaceKey: rows.columns.spaceId ?? null,
+				projection: true,
+				filteredProjection: true,
+			}
+		}
 		return {
 			kind,
 			key: responseKeyOf(field),
@@ -584,6 +656,7 @@ function planLightList(
 		spaceKey: rows.columns.spaceId ?? null,
 		...(target ? {target} : {}),
 		...(reverse ? {reverse} : {}),
+		...(relationCount ? {relationCount} : {}),
 	}
 }
 
@@ -761,7 +834,7 @@ export function analyzeLightEntity(
 		}
 		return planLightEntityRoot(root, fragments, resolved, uncompared, options)
 	} catch (error) {
-		return {ok: false, reason: error instanceof Unsupported ? error.reason : "selection"}
+		return selectionFailure(error)
 	}
 }
 
@@ -792,7 +865,7 @@ export function analyzeLightEntityMulti(
 		}
 		return {ok: true, plan: {plans, uncompared: [...extraUncompared]}}
 	} catch (error) {
-		return {ok: false, reason: error instanceof Unsupported ? error.reason : "selection"}
+		return selectionFailure(error)
 	}
 }
 
@@ -994,11 +1067,21 @@ function readOrderedArgs(
 	if (given("dataType") && typeof args.dataType !== "string") refuse("args")
 	for (const name of ["votedBy", "votedByKinds", "votedByTypes", "entityIds"])
 		if (given(name)) uncompared.add("filter_completeness")
-	const withoutValue = args.includeWithoutValue === true
+	// `includeWithoutValue: true` without `typeIds` falls back to scored-only in Postgres, so only set it with `typeIds`.
+	const withoutValue = args.includeWithoutValue === true && types !== null
 	if (given("includeWithoutValue")) uncompared.add("filter_completeness")
 	const dataType = typeof args.dataType === "string" ? args.dataType.toLowerCase() : null
 	const order =
-		spaces && dataType && !withoutValue ? {propertyId, dataType, direction, spaceIds: spaces, typeIds: types} : null
+		spaces && dataType
+			? {
+					propertyId,
+					dataType,
+					direction,
+					spaceIds: spaces,
+					typeIds: types,
+					...(withoutValue ? {includeWithoutValue: true} : {}),
+				}
+			: null
 	return {spaces, order}
 }
 
@@ -1187,7 +1270,7 @@ export function analyzeLightEntitiesConnection(
 		if (plans.length === 0) return {ok: false, reason: "count_only"}
 		return {ok: true, plan: {plans, uncompared: [...extraUncompared]}}
 	} catch (error) {
-		return {ok: false, reason: error instanceof Unsupported ? error.reason : "selection"}
+		return selectionFailure(error)
 	}
 }
 
@@ -1231,7 +1314,7 @@ export function analyzeLightEntities(
 		if (roots.length !== 1 || !root || root.name.value !== rootName) return {ok: false, reason: "not_single_root"}
 		return planEntitiesRoot(root, fragments, resolved, sentinel, options)
 	} catch (error) {
-		return {ok: false, reason: error instanceof Unsupported ? error.reason : "selection"}
+		return selectionFailure(error)
 	}
 }
 
@@ -1252,15 +1335,30 @@ export type CountOnlyPlan = {roots: CountOnlyRoot[]}
 export const MAX_COUNT_ONLY_TARGETS = 4
 /** Most aliased roots one operation lowers (each is one geo-db read). */
 export const MAX_COUNT_ONLY_ROOTS = 8
+/** Vote-filter arguments that have no geo-db count form. */
+const COUNT_ONLY_VOTED_BY_ARGS = new Set(["votedBy", "votedByKinds", "votedByTypes"])
 
 /**
  * The `entitiesConnection` roots that ask nothing but `totalCount` (alone, or several aliased: the topic page's counters),
  * lowered to geo-db's entities count form (`.args = .{ .type, .count = true, .where }`, docs/api/03 "The count form"):
  * `filter: {and: [{typeIds: {overlaps: [T]}}, {relations: {some: {typeId: {is: R}, toEntityId: {is|in: [..]}}}}]}` becomes the
  * members of type T whose statements of the Reference property R name one of the targets. A root the form cannot state
- * (a second type, several relation types, a filter clause that is neither, more than 4 targets, an id list) leaves the
- * whole operation `count_only`. `first`, `offset`, `after` and `orderBy` do not change a `totalCount`, so they are ignored.
+ * leaves the whole operation unlowered, split into bounded subreasons when a root breaks a specific constraint
+ * (`count_only_multi_type`, `count_only_targets_over_4`, `count_only_voted_by`, `count_only_edge_space`) and `count_only` otherwise. `first`,
+ * `offset`, `after` and `orderBy` do not change a `totalCount`, so they are ignored.
  */
+/**
+ * A `relations: {some: {..}}` clause (at the top of the filter or inside its `and`) that names the Space of the relation
+ * (`spaceId`) as well as its type and target: geo-db's count form holds the relation's type and targets but no Space of the
+ * relation itself.
+ */
+function edgeNamesSpace(filter: unknown, depth = 0): boolean {
+	const object = asRecord(filter)
+	if (!object || depth > 4) return false
+	if (Array.isArray(object.and) && object.and.some((inner) => edgeNamesSpace(inner, depth + 1))) return true
+	return asRecord(asRecord(asRecord(object.relations)?.some))?.spaceId !== undefined
+}
+
 export function analyzeCountOnly(
 	document: DocumentNode,
 	operationName: string | null,
@@ -1276,20 +1374,30 @@ export function analyzeCountOnly(
 			if (root.name.value !== "entitiesConnection" || !isCountOnly(root, parsed.fragments, parsed.variables))
 				return notLowerable
 			const args = argsOf(root, parsed.variables)
-			for (const arg of Object.keys(args))
-				if (!ENTITIES_ARGS.includes(arg) && arg !== "after") return notLowerable
+			const unknownArgs = Object.keys(args).filter((arg) => !ENTITIES_ARGS.includes(arg) && arg !== "after")
+			if (unknownArgs.length > 0) {
+				if (unknownArgs.some((arg) => COUNT_ONLY_VOTED_BY_ARGS.has(arg)))
+					return {ok: false, reason: "count_only_voted_by"}
+				return notLowerable
+			}
 			if (args.systemTypeId != null || args.systemTypeIds != null) return notLowerable
 			const sink = new Set<UncomparedReason>()
 			const {claims, ids, exact} = readFilter(args.filter, sink)
+			if (!exact && edgeNamesSpace(args.filter)) return {ok: false, reason: "count_only_edge_space"}
 			if (ids !== null || !exact) return notLowerable
 			const spaceIds = readRootArgs(args, claims, sink)
 			const types = claims.filter((c): c is Extract<FilterClaim, {kind: "type"}> => c.kind === "type")
 			const edges = claims.filter((c): c is Extract<FilterClaim, {kind: "edge"}> => c.kind === "edge")
 			const type = types[0]
-			if (types.length !== 1 || type?.typeIds.length !== 1 || edges.length > 1) return notLowerable
+			if (!type || type.typeIds.length === 0) return notLowerable
+			if (types.length > 1 || type.typeIds.length > 1) return {ok: false, reason: "count_only_multi_type"}
+			if (edges.length > 1) return notLowerable
 			const edge = edges[0]
-			if (edge && (edge.typeIds.length !== 1 || edge.toEntityIds.length > MAX_COUNT_ONLY_TARGETS))
-				return notLowerable
+			if (edge) {
+				if (edge.typeIds.length !== 1) return notLowerable
+				if (edge.toEntityIds.length > MAX_COUNT_ONLY_TARGETS)
+					return {ok: false, reason: "count_only_targets_over_4"}
+			}
 			lowered.push({
 				key: responseKeyOf(root),
 				spaceIds,
@@ -1319,6 +1427,10 @@ type LightCard = {
 	projectionCut: boolean
 	/** The answer holds an unfiltered `allRelationsList { spaceId }` projection (possibly empty). */
 	hasProjection: boolean
+	/** The row spaces of the FILTERED `relationsList(filter) { spaceId }` projections (a subset of geo-db's). */
+	filteredSpaces: (string | null)[]
+	/** The answer holds a filtered projection (possibly empty). */
+	hasFilteredProjection: boolean
 	/** The property_info objects of the values rows, when a list selected any (`GEODB_PROPERTY_INFO_SHADOW`). */
 	propertyInfo?: PropertyInfos
 	/** Rows of a `typeId`-filtered relations list that selects no type: the Types the filter allowed, the target, the row space. */
@@ -1333,6 +1445,8 @@ type LightCard = {
 	excludedValues: {excluded: string[]; row: ValueRow; hasValue: boolean; space: string | null}[]
 	/** What each reverse-checkable list returned: its kind and filter, how many rows, its `first`, and the rows' properties (values) or (type, target) pairs (relations). */
 	reverse: {kind: "values" | "relations"; props: string[] | null; first: number; rows: string[]}[]
+	/** `relations { totalCount }` values extracted from the entity, paired with their count plans. */
+	relationCounts: {plan: RelationCountPlan; count: number}[]
 }
 
 const push = (
@@ -1387,6 +1501,8 @@ export function lightCardFromEntity(entity: unknown, plan: LightPlan): LightCard
 	const projectionSpaces: (string | null)[] = []
 	let projectionCut = false
 	let hasProjection = false
+	const filteredSpaces: (string | null)[] = []
+	let hasFilteredProjection = false
 	const propertyInfo: PropertyInfos = {items: [], incomplete: false}
 	let planned = false
 	const typeless: LightCard["typeless"] = []
@@ -1397,6 +1513,14 @@ export function lightCardFromEntity(entity: unknown, plan: LightPlan): LightCard
 	const reverse: LightCard["reverse"] = []
 	const nested: NonNullable<NonNullable<PostgresCard>["nested"]> = {}
 	for (const list of plan.lists) {
+		if (list.projection && list.filteredProjection) {
+			hasFilteredProjection = true
+			const nodes = object[list.key]
+			// A cut filtered list is still a subset, so its rows are checked as they stand.
+			if (Array.isArray(nodes))
+				for (const raw of nodes) filteredSpaces.push(spaceOf(asRecord(raw) ?? {}, list.spaceKey))
+			continue
+		}
 		if (list.projection) {
 			hasProjection = true
 			const nodes = object[list.key]
@@ -1549,6 +1673,18 @@ export function lightCardFromEntity(entity: unknown, plan: LightPlan): LightCard
 		if (plan.card.types.nameKey) card.typeNames = names
 	}
 	if (Object.keys(nested).length > 0) card.nested = nested
+	const relationCounts: LightCard["relationCounts"] = []
+	const countPlans = [
+		...(plan.card.relationCounts ?? []),
+		...plan.lists.flatMap((l) => (l.relationCount ? [l.relationCount] : [])),
+	]
+	for (const rc of countPlans) {
+		const holder = asRecord(object[rc.key])
+		const count = holder?.[rc.countKey]
+		if (typeof count === "number" && Number.isInteger(count) && count >= 0) {
+			relationCounts.push({plan: rc, count})
+		}
+	}
 	return {
 		card,
 		valueSpaces,
@@ -1556,6 +1692,8 @@ export function lightCardFromEntity(entity: unknown, plan: LightPlan): LightCard
 		projectionSpaces,
 		projectionCut,
 		hasProjection,
+		filteredSpaces,
+		hasFilteredProjection,
 		...(planned ? {propertyInfo} : {}),
 		typeless,
 		typeOnly,
@@ -1563,6 +1701,7 @@ export function lightCardFromEntity(entity: unknown, plan: LightPlan): LightCard
 		untypedValues,
 		excludedValues,
 		reverse,
+		relationCounts,
 	}
 }
 
@@ -1944,10 +2083,100 @@ export async function checkLight(
 		)
 		if (membership.read) settles.push("membership_only")
 	}
+	if (deps.relationsMembership === true && light.hasFilteredProjection) {
+		const subset = await checkRelationsMembership(
+			deps,
+			entityId,
+			{spaces: light.filteredSpaces, cut: false, subset: true},
+			read.scope.populated,
+			every,
+			async (space) => (every ? ((await deps.geoSpaceOf(space)) ?? null) : space),
+			label,
+		)
+		if (subset.read) {
+			settles.push("membership_only", "filter_completeness")
+			if (!membership.read || subset.mismatch) membership = subset
+		}
+	}
 	const badRelations = membership.read && membership.mismatch
 	const badInfo = propertyInfoMismatches !== undefined
+	// Compare `relations { totalCount }` against the entity's already-read card rows (zero extra geo-db reads).
+	const relationCountMismatches: {key: string; postgres: number; geoDb: number}[] = []
+	const totalPlannedCounts =
+		(plan.card.relationCounts?.length ?? 0) + plan.lists.filter((l) => l.relationCount !== undefined).length
+	if (totalPlannedCounts > 0) {
+		let allSettled = light.relationCounts.length === totalPlannedCounts
+		for (const {plan: rc, count: pgCount} of light.relationCounts) {
+			if (!rc.exact) {
+				allSettled = false
+				continue
+			}
+			let pool: GeoCardRow[]
+			let completeScope: boolean
+			if (rc.spaceIds !== null) {
+				const mappedSpaces: string[] = []
+				let allRead = true
+				for (const s of rc.spaceIds) {
+					if (every) {
+						const geo = await deps.geoSpaceOf(s)
+						if (!geo) {
+							allRead = false
+							break
+						}
+						mappedSpaces.push(geo)
+					} else if (spaces?.includes(s)) {
+						mappedSpaces.push(s)
+					} else {
+						allRead = false
+						break
+					}
+				}
+				if (!allRead) {
+					allSettled = false
+					continue
+				}
+				pool = [...new Set(mappedSpaces)].flatMap((s) => read.bySpace.get(s) ?? [])
+				completeScope = true
+			} else {
+				pool = read.rows
+				completeScope =
+					every ||
+					(light.card.spaceIds !== undefined &&
+						spaces !== null &&
+						light.card.spaceIds.every((s) => spaces.includes(s)))
+			}
+			const types = rc.typeIds ? new Set(rc.typeIds.map((id) => conformingId("entity", id))) : null
+			const targets = rc.toEntityIds ? new Set(rc.toEntityIds.map((id) => conformingId("entity", id))) : null
+			let geoCount = 0
+			for (const row of pool) {
+				if (
+					DERIVED_PROPERTIES.has(row.prop) ||
+					MEMBERSHIP_PROPERTIES.has(row.prop) ||
+					ENTITY_TIME_PROPERTIES.has(row.prop)
+				)
+					continue
+				if (!REFERENCE_RAW.test(row.raw)) continue
+				if (types && !types.has(row.prop)) continue
+				if (targets && !targets.has(row.raw)) continue
+				geoCount++
+			}
+			if (geoCount > pgCount) {
+				relationCountMismatches.push({key: rc.key, postgres: pgCount, geoDb: geoCount})
+			} else if (types !== null && completeScope) {
+				if (geoCount !== pgCount)
+					relationCountMismatches.push({key: rc.key, postgres: pgCount, geoDb: geoCount})
+			} else if (types === null && completeScope) {
+				// Unfiltered count: Postgres may include derived relations that geo-db never holds.
+				if (geoCount < pgCount) allSettled = false
+			} else {
+				allSettled = false
+			}
+		}
+		if (allSettled && relationCountMismatches.length === 0) settles.push("relation_count")
+	}
+	const badRelationCount = relationCountMismatches.length > 0
 	return {
-		result: bad || badRelations || badInfo ? "mismatch" : "match",
+		result: bad || badRelations || badInfo || badRelationCount ? "mismatch" : "match",
 		uncompared,
 		settles,
 		detail: {
@@ -1961,7 +2190,7 @@ export async function checkLight(
 			skipped,
 			derivedMismatches: wrong,
 			parts:
-				bad || badRelations || badInfo
+				bad || badRelations || badInfo || badRelationCount
 					? mismatchPartsOf({
 							missingInGeoDb: missing.length,
 							geoOnlyRows: reverse.geoOnly.length,
@@ -1970,6 +2199,7 @@ export async function checkLight(
 							notInSpace: outsideSpace,
 							propertyInfoMismatches,
 							relationsMembership: badRelations && membership.read ? membership.detail : undefined,
+							relationCountMismatches: badRelationCount ? relationCountMismatches : undefined,
 						})
 					: undefined,
 			unmetFilter: unmet.slice(0, 3),
@@ -1977,6 +2207,7 @@ export async function checkLight(
 			targetsCompared,
 			propertyInfoMismatches,
 			relationsMembership: membership.read ? membership.detail : undefined,
+			relationCountMismatches: badRelationCount ? relationCountMismatches : undefined,
 			geoDbMs: read.ms,
 		},
 	}
@@ -2126,6 +2357,22 @@ export async function runLight(
 			// A question geo-db cannot be asked (flag off, unloaded Space, no budget) leaves the rows uncompared.
 			else backlinkUncompared.add("backlink_rows")
 		}
+		for (const countPlan of plan.card.backlinkCounts ?? []) {
+			const rawCount = asRecord(asRecord(node)?.[countPlan.key])?.[countPlan.totalCountKey]
+			if (typeof rawCount !== "number" || !Number.isInteger(rawCount) || !countPlan.filter.types) {
+				backlinkUncompared.add("backlink_count")
+				continue
+			}
+			const outcome = await compareBacklinkCount(
+				deps,
+				{entityId: id, spaces: countPlan.filter.spaces, types: countPlan.filter.types, postgresCount: rawCount},
+				label,
+			)
+			if (outcome.result === "match") for (const r of outcome.uncompared) backlinkUncompared.add(r)
+			else if (outcome.result === "mismatch" || outcome.result === "failed")
+				checks.push({id, check: outcome, backlink: true})
+			else backlinkUncompared.add("backlink_count")
+		}
 	}
 	const mismatched = checks.filter((c) => c.check.result === "mismatch")
 	if (
@@ -2193,7 +2440,7 @@ export async function runLight(
 	for (const {check} of checks) if (check.result === "match") for (const r of check.uncompared) uncompared.add(r)
 	// A reason every compared entity settled is no longer open. An entity the check could not read leaves it.
 	const matched = checks.filter((c) => c.check.result === "match")
-	for (const reason of ["property_info", "membership_only"] as const)
+	for (const reason of ["property_info", "membership_only", "relation_count"] as const)
 		if (
 			uncompared.has(reason) &&
 			matched.length > 0 &&

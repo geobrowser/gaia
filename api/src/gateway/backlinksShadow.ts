@@ -35,6 +35,7 @@ import {
 } from "./entityShadow"
 import type {LightOutcome} from "./lightShadow"
 import type {UncomparedReason, UnsupportedReason} from "./metrics"
+import {SPACE_ADDRESS_COLUMNS, SPACE_BY_ADDRESS_COLUMNS, SPACE_TOPIC_COLUMNS} from "./spaceServe"
 
 /** Most backlinks one geo-db read asks for. More than PostGraphile's page, so its page fits inside. */
 export const BACKLINKS_LIMIT = 1024
@@ -508,7 +509,15 @@ export async function compareBacklinks(
 	const typeSet = input.types ? new Set(input.types.map((id) => conformingId("entity", id))) : null
 	// Only geo-db holds membership references and derived statements an edit carried; neither is a relation
 	// PostGraphile lists (and PostGraphile's derived relation rows are not ones geo-db can hold).
-	const foreign = (prop: string) => MEMBERSHIP_PROPERTIES.has(prop) || DERIVED_PROPERTIES.has(prop)
+	// The feeder's record columns (Space topic/address, by-address) are geo-db-only too: PostGraphile keeps them in
+	// spaces.topic_id / spaces.address, never as a relation.
+	const record = new Set<string>(
+		[SPACE_TOPIC_COLUMNS, SPACE_ADDRESS_COLUMNS, SPACE_BY_ADDRESS_COLUMNS].flatMap((c) =>
+			Object.values(c).map((id) => conformingId("entity", id)),
+		),
+	)
+	const foreign = (prop: string) =>
+		MEMBERSHIP_PROPERTIES.has(prop) || DERIVED_PROPERTIES.has(prop) || record.has(prop)
 
 	const postgresSet = new Set<string>()
 	const postgresKeyMeta = new Map<string, {rawFrom: string; rawSpace: string | null}>()
@@ -654,5 +663,114 @@ export async function compareBacklinks(
 			onlyPostgres: onlyPostgres.slice(0, SAMPLE),
 			onlyGeoDb: onlyGeoDb.slice(0, SAMPLE),
 		},
+	}
+}
+
+/**
+ * A `backlinks(filter) { totalCount }` field of a light entity selection that geo-db can settle: requires an exact
+ * filter naming at least one non-derived `typeId` (an unfiltered `backlinks { totalCount }` counts derived relations
+ * and unloaded Spaces that geo-db never holds).
+ */
+export type BacklinkCountPlan = {
+	key: string
+	totalCountKey: string
+	filter: BacklinkFilter
+}
+
+/**
+ * Compares PostGraphile's `backlinks(filter) { totalCount }` with geo-db's backlink statement count for one entity.
+ * Requires `filter.exact` and a non-empty, non-derived `filter.types`. Never throws.
+ */
+export async function compareBacklinkCount(
+	deps: EntityShadowDeps,
+	input: {entityId: string; spaces: string[] | null; types: string[]; postgresCount: number},
+	label: string,
+): Promise<LightOutcome> {
+	if (!deps.backlinks || !deps.geoDb.readBacklinks) return {result: "unsupported", reason: "selection"}
+	const {entityId, types, postgresCount} = input
+	let geoSpaces: string[]
+	let everySpace = false
+	if (input.spaces && input.spaces.length === 1) {
+		const geo = await deps.geoSpaceOf(input.spaces[0] as string)
+		if (!geo) return {result: "unsupported", reason: "unmapped_space"}
+		geoSpaces = [geo]
+		if (deps.budget && !deps.budget.tryAcquire(1)) return {result: "unsupported", reason: "throttled"}
+	} else if (input.spaces) {
+		if (input.spaces.length === 0) return {result: "unsupported", reason: "no_space"}
+		if (deps.multiSpace !== true) return {result: "unsupported", reason: "no_space"}
+		geoSpaces = []
+		for (const space of input.spaces) {
+			const geo = await deps.geoSpaceOf(space)
+			if (!geo) return {result: "unsupported", reason: "unmapped_space"}
+			geoSpaces.push(geo)
+		}
+		if (geoSpaces.length > MAX_LINE_SPACES && deps.everySpaceChunks !== true)
+			return {result: "unsupported", reason: "many_spaces"}
+		if (deps.everySpaceBudget && !deps.everySpaceBudget.tryAcquire(Math.ceil(geoSpaces.length / MAX_LINE_SPACES)))
+			return {result: "unsupported", reason: "throttled"}
+	} else {
+		if (!deps.allGeoSpaces || deps.multiSpace !== true) return {result: "unsupported", reason: "no_space"}
+		try {
+			geoSpaces = await deps.allGeoSpaces()
+		} catch (error) {
+			deps.log.warn(`${label} space map unreadable`, {entityId, error: String(error)})
+			return {result: "failed"}
+		}
+		if (geoSpaces.length === 0) return {result: "unsupported", reason: "no_space"}
+		if (geoSpaces.length > MAX_LINE_SPACES && deps.everySpaceChunks !== true)
+			return {result: "unsupported", reason: "many_spaces"}
+		everySpace = true
+		if (deps.everySpaceBudget && !deps.everySpaceBudget.tryAcquire(1))
+			return {result: "unsupported", reason: "throttled"}
+	}
+
+	const typeSet = new Set(types.map((id) => conformingId("entity", id)))
+	const record = new Set<string>(
+		[SPACE_TOPIC_COLUMNS, SPACE_ADDRESS_COLUMNS, SPACE_BY_ADDRESS_COLUMNS].flatMap((c) =>
+			Object.values(c).map((id) => conformingId("entity", id)),
+		),
+	)
+	const foreign = (prop: string) =>
+		MEMBERSHIP_PROPERTIES.has(prop) || DERIVED_PROPERTIES.has(prop) || record.has(prop)
+
+	let geoCount = 0
+	let geoTruncated = false
+	try {
+		const lines: GeoSpaceScope[] = []
+		if (everySpace) lines.push(scopeOfSpaces(geoSpaces))
+		else
+			for (let at = 0; at < geoSpaces.length; at += MAX_LINE_SPACES)
+				lines.push(geoSpaces.slice(at, at + MAX_LINE_SPACES))
+		for (const line of lines) {
+			const got = await readBacklinks(deps, entityId, line, everySpace)
+			if (got.length >= BACKLINKS_LIMIT) geoTruncated = true
+			for (const row of got) {
+				if (foreign(row.prop)) continue
+				if (typeSet.has(row.prop)) geoCount++
+			}
+		}
+	} catch (error) {
+		const reason = error instanceof GeoDbError ? error.reason : "error"
+		if (reason === "unmapped_space") return {result: "unsupported", reason: "unmapped_space"}
+		deps.log.warn(`${label} backlinks count read failed`, {
+			entityId,
+			spaces: geoSpaces.length,
+			reason,
+			error: String(error),
+		})
+		return {result: "failed"}
+	}
+	if (geoTruncated) {
+		// geo-db's backlinks read hit BACKLINKS_LIMIT: cannot settle exact count equality.
+		return {
+			result: "match",
+			uncompared: ["truncated", "backlink_count"],
+			detail: {entityId, postgresCount, geoCount},
+		}
+	}
+	return {
+		result: geoCount === postgresCount ? "match" : "mismatch",
+		uncompared: [],
+		detail: {entityId, spaces: input.spaces, postgresCount, geoCount},
 	}
 }

@@ -12,6 +12,7 @@ import {createFeedExperimentShadow, readFeedExperimentShadowConfig} from "./src/
 import {MIN_INTERNAL_TOKEN_LENGTH, mountInternalRoutes} from "./src/forYou/router"
 import {createBacklinkTypesReader} from "./src/gateway/backlinksShadow"
 import {readGatewayConfig} from "./src/gateway/config"
+import {cardsFirst, createEntitiesCardsResolver} from "./src/gateway/entitiesCardsServe"
 import {createEntitiesConnectionResolver} from "./src/gateway/entitiesConnectionServe"
 import {
 	createEntitiesConnectionShadow,
@@ -21,12 +22,14 @@ import {
 	ENTITIES_ORDERED_CONNECTION_FIELD,
 	ENTITIES_ORDERED_FIELD,
 } from "./src/gateway/entitiesConnectionShadow"
+import {createEntitiesOrderedByPropertyConnectionResolver} from "./src/gateway/entitiesOrderedByPropertyConnectionServe"
 import {createEntitiesOrderedByPropertyResolver} from "./src/gateway/entitiesOrderedByPropertyServe"
 import {createEntitiesResolver} from "./src/gateway/entitiesServe"
 import {createEntityResolver} from "./src/gateway/entityServe"
 import {createEntityShadow, createHoldersGate, ENTITY_FIELD} from "./src/gateway/entityShadow"
 import type {FieldResolver} from "./src/gateway/gateway"
 import {createGateway, createShadowTracker, fieldModeOf, type GatewayDeps} from "./src/gateway/gateway"
+import {createMetasResolver} from "./src/gateway/metasServe"
 import {createMetasShadow, METAS_FIELD} from "./src/gateway/metasShadow"
 import {createPointReadShadows, POINT_READ_FIELDS, RELATION_FIELD} from "./src/gateway/pointReadShadows"
 import {createGatewayProbe, readGatewayProbeConfig} from "./src/gateway/probe"
@@ -47,7 +50,13 @@ import {
 	readAutoRevertConfig,
 } from "./src/gateway/readSourceSwitch"
 import {createRelationResolver} from "./src/gateway/relationServe"
-import {createRelationsResolver} from "./src/gateway/relationsServe"
+import {
+	createRelationsConnectionResolver,
+	createRelationsResolver,
+	readRelationsConnectionEdgesEnabled,
+	readRelationsIdKeysetEnabled,
+	readRelationsRealIdServeEnabled,
+} from "./src/gateway/relationsServe"
 import {createSearchResolver} from "./src/gateway/searchServe"
 import {createSearchShadows, SEARCH_FIELDS} from "./src/gateway/searchShadow"
 import {createSpaceResolver, SPACE_ROOT, SPACES_ROOT} from "./src/gateway/spaceServe"
@@ -83,6 +92,7 @@ import {createFeedRunsShadow, readFeedRunsShadowConfig} from "./src/geodb/feedRu
 import {createGaiaIdMap, idMapQuery} from "./src/geodb/idMap"
 import {readIdMapTwinConfig, withIdMapTwin} from "./src/geodb/idMapTwin"
 import {createKeyedRecordsShadow, readKeyedRecordsShadowConfig} from "./src/geodb/keyedRecordsShadow"
+import {legacyRelationsProbe} from "./src/geodb/legacyRelations"
 import {createMetaShadow, readMetaShadowConfig} from "./src/geodb/metaShadow"
 import {createPrivateReadersShadow, readPrivateReadersShadowConfig} from "./src/geodb/privateReadersShadow"
 import {
@@ -114,6 +124,7 @@ import {createScoresShadow, readScoresShadowConfig} from "./src/geodb/scoresShad
 import {createCliGeoDbSearchClient, readGeoDbSearchConfig} from "./src/geodb/search"
 import {createSearchRelationShadow, readSearchRelationShadowConfig} from "./src/geodb/searchRelationShadow"
 import {readServeGateConfig} from "./src/geodb/serveGate"
+import {createSpacesOf, spaceTypeQuery} from "./src/geodb/spaceInfo"
 import {
 	createPostgresTypeCountsSource,
 	createTypeCountsShadow,
@@ -347,6 +358,9 @@ const gatewayServeEntities = gatewayConfig.mode === "on" && fieldModeOf(gatewayC
 // `entitiesOrderedByProperty=on` has its own resolver (gateway/entitiesOrderedByPropertyServe.ts): a single-Space, single-Type, exact-order page selecting only id, else PostGraphile.
 const gatewayServeEntitiesOrderedByProperty =
 	gatewayConfig.mode === "on" && fieldModeOf(gatewayConfig, ENTITIES_ORDERED_FIELD) === "on"
+// `entitiesOrderedByPropertyConnection=on` serves the same ordered set as a connection (gateway/entitiesOrderedByPropertyConnectionServe.ts), else PostGraphile.
+const gatewayServeEntitiesOrderedByPropertyConnection =
+	gatewayConfig.mode === "on" && fieldModeOf(gatewayConfig, ENTITIES_ORDERED_CONNECTION_FIELD) === "on"
 // `entitiesConnection=on` serves the same type-scan page under `nodes { id }` (gateway/entitiesConnectionServe.ts), else PostGraphile.
 const gatewayServeEntitiesConnection =
 	gatewayConfig.mode === "on" && fieldModeOf(gatewayConfig, ENTITIES_CONNECTION_FIELD) === "on"
@@ -354,6 +368,9 @@ const gatewayServeEntitiesConnection =
 const gatewayServeRelation = gatewayConfig.mode === "on" && fieldModeOf(gatewayConfig, RELATION_FIELD) === "on"
 // `relations=on` has its own resolver (gateway/relationsServe.ts): one entity's relations of some types in one Space, else PostGraphile.
 const gatewayServeRelations = gatewayConfig.mode === "on" && fieldModeOf(gatewayConfig, "relations") === "on"
+// `relationsConnection=on` has its own resolver (gateway/relationsServe.ts): the same slice under nodes/totalCount/pageInfo flags, else PostGraphile.
+const gatewayServeRelationsConnection =
+	gatewayConfig.mode === "on" && fieldModeOf(gatewayConfig, "relationsConnection") === "on"
 // `search` / `searchConnection` =on have their own resolver (gateway/searchServe.ts); it also needs GEODB_SEARCH_SERVE=on (off by default).
 const gatewayServeSearchFields = SEARCH_FIELDS.filter(
 	(field) => gatewayConfig.mode === "on" && fieldModeOf(gatewayConfig, field) === "on",
@@ -361,6 +378,8 @@ const gatewayServeSearchFields = SEARCH_FIELDS.filter(
 // `space=on` / `spaces=on` serve the Space's id and type from its system entity's card (gateway/spaceServe.ts), else PostGraphile.
 const gatewayServeSpace = gatewayConfig.mode === "on" && fieldModeOf(gatewayConfig, SPACE_ROOT) === "on"
 const gatewayServeSpaces = gatewayConfig.mode === "on" && fieldModeOf(gatewayConfig, SPACES_ROOT) === "on"
+// `metas=on` serves the indexer cursors from geo-db's derived collection 10 (gateway/metasServe.ts), else PostGraphile.
+const gatewayServeMetas = gatewayConfig.mode === "on" && fieldModeOf(gatewayConfig, METAS_FIELD) === "on"
 // The ranked reads that GEODB_RANKED_READS_SERVE lists are served at the gateway only when their field is also "on" in
 // GRAPHQL_GATEWAY_FIELDS: two opt-ins, both off by default (gateway/rankedReadsServe.ts). The listing itself is read below, where
 // the serve layer is built, so the env is read here once for the two names.
@@ -397,9 +416,11 @@ const sharedGeoDb =
 	gatewayServeEntity ||
 	gatewayServeEntities ||
 	gatewayServeEntitiesOrderedByProperty ||
+	gatewayServeEntitiesOrderedByPropertyConnection ||
 	gatewayServeEntitiesConnection ||
 	gatewayServeRelation ||
 	gatewayServeRelations ||
+	gatewayServeRelationsConnection ||
 	gatewayServeSearchFields.length > 0 ||
 	gatewayServeSpace ||
 	gatewayServeSpaces ||
@@ -853,6 +874,11 @@ if (sharedGeoDb) {
 	if (gatewayServeEntity || wireForRuntime) {
 		const entityResolver = createEntityResolver({
 			...sharedGeoDb,
+			// GEODB_ENTITY_NESTED_SERVE (off by default): also serve nested toEntity/fromEntity names and cross-space name/description.
+			nested: process.env.GEODB_ENTITY_NESTED_SERVE?.trim().toLowerCase() === "on",
+			// GEODB_ENTITY_LISTS_SERVE (off by default): also serve membership-only relationsList/valuesList and the filtered valuesList with property_info.
+			lists: process.env.GEODB_ENTITY_LISTS_SERVE?.trim().toLowerCase() === "on",
+			allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
 			// GEODB_ID_MAP_TWIN (off by default) also asks geo-db's legacy-id read about each Postgres answer, in the background.
 			gaiaIdsOf: withIdMapTwin(createGaiaIdMap(idMapQuery(db)), {
 				client: sharedGeoDb.geoDb,
@@ -878,9 +904,25 @@ if (sharedGeoDb) {
 			gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
 			typeScan: geoDbCardConfig.typeScan === true,
 			multiSpace: geoDbCardConfig.multiSpaceReads === true,
+			entitiesFilter: geoDbCardConfig.entitiesFilter === true,
 		})
-		if (gatewayServeEntities) gatewayResolvers.set("entities", entitiesResolver)
-		else runtimeGatewayResolvers.set("entities", entitiesResolver)
+		// GEODB_ENTITIES_CARDS_SERVE (default off): pages that select name/description/types go to the card resolver first.
+		const resolvedEntities =
+			geoDbCardConfig.entitiesCards === true
+				? cardsFirst(
+						createEntitiesCardsResolver({
+							...sharedGeoDb,
+							gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+							typeScan: geoDbCardConfig.typeScan === true,
+							multiSpace: geoDbCardConfig.multiSpaceReads === true,
+							entitiesFilter: geoDbCardConfig.entitiesFilter === true,
+							allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
+						}),
+						entitiesResolver,
+					)
+				: entitiesResolver
+		if (gatewayServeEntities) gatewayResolvers.set("entities", resolvedEntities)
+		else runtimeGatewayResolvers.set("entities", resolvedEntities)
 	}
 	if (gatewayServeEntitiesOrderedByProperty || wireForRuntime) {
 		const entitiesOrderedByPropertyResolver = createEntitiesOrderedByPropertyResolver({
@@ -892,12 +934,31 @@ if (sharedGeoDb) {
 			gatewayResolvers.set(ENTITIES_ORDERED_FIELD, entitiesOrderedByPropertyResolver)
 		else runtimeGatewayResolvers.set(ENTITIES_ORDERED_FIELD, entitiesOrderedByPropertyResolver)
 	}
+	if (gatewayServeEntitiesOrderedByPropertyConnection || wireForRuntime) {
+		const entitiesOrderedByPropertyConnectionResolver = createEntitiesOrderedByPropertyConnectionResolver({
+			...sharedGeoDb,
+			gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+			orderPick: geoDbCardConfig.orderPick === true,
+			nodeValues: geoDbCardConfig.nodeValues === true,
+			nodeCards: geoDbCardConfig.nodeCards === true,
+			allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
+		})
+		if (gatewayServeEntitiesOrderedByPropertyConnection)
+			gatewayResolvers.set(ENTITIES_ORDERED_CONNECTION_FIELD, entitiesOrderedByPropertyConnectionResolver)
+		else runtimeGatewayResolvers.set(ENTITIES_ORDERED_CONNECTION_FIELD, entitiesOrderedByPropertyConnectionResolver)
+	}
 	if (gatewayServeEntitiesConnection || wireForRuntime) {
 		const entitiesConnectionResolver = createEntitiesConnectionResolver({
 			...sharedGeoDb,
 			gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
 			typeScan: geoDbCardConfig.typeScan === true,
 			multiSpace: geoDbCardConfig.multiSpaceReads === true,
+			countOnly: geoDbCardConfig.countOnly === true,
+			nodeValues: geoDbCardConfig.nodeValues === true,
+			nodeCards: geoDbCardConfig.nodeCards === true,
+			relationSpacesUnordered: geoDbCardConfig.relationSpacesUnordered === true,
+			allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
+			spacesOf: createSpacesOf(sharedGeoDb.geoSpaceOf.reverse, spaceTypeQuery(db)),
 		})
 		if (gatewayServeEntitiesConnection) gatewayResolvers.set(ENTITIES_CONNECTION_FIELD, entitiesConnectionResolver)
 		else runtimeGatewayResolvers.set(ENTITIES_CONNECTION_FIELD, entitiesConnectionResolver)
@@ -914,17 +975,35 @@ if (sharedGeoDb) {
 		const relationsResolver = createRelationsResolver({
 			...sharedGeoDb,
 			gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+			// GEODB_RELATIONS_ID_KEYSET_SERVE (off by default): the `id greaterThan` + `orderBy: ID_ASC` page.
+			idKeyset: readRelationsIdKeysetEnabled(process.env),
+			// GEODB_RELATIONS_REAL_ID_SERVE (off by default): `id` on the from-entity slice, via readRelationIds.
+			realIds: readRelationsRealIdServeEnabled(process.env),
 		})
 		if (gatewayServeRelations) gatewayResolvers.set("relations", relationsResolver)
 		else runtimeGatewayResolvers.set("relations", relationsResolver)
+	}
+	if (gatewayServeRelationsConnection || wireForRuntime) {
+		const resolver = createRelationsConnectionResolver({
+			...sharedGeoDb,
+			gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+			hasLegacyRelations: legacyRelationsProbe(db),
+			realIds: readRelationsRealIdServeEnabled(process.env),
+			// GEODB_RELATIONS_CONNECTION_EDGES_SERVE (off by default): the backlink page asked as `edges { cursor node }`.
+			edgesServe: readRelationsConnectionEdgesEnabled(process.env),
+		})
+		if (gatewayServeRelationsConnection) gatewayResolvers.set("relationsConnection", resolver)
+		else runtimeGatewayResolvers.set("relationsConnection", resolver)
 	}
 	const wiredSearchFields = wireForRuntime ? SEARCH_FIELDS : gatewayServeSearchFields
 	if (wiredSearchFields.length > 0) {
 		const searchClient = createCliGeoDbSearchClient(geoDbCardConfig, readGeoDbSearchConfig(process.env))
 		const searchGaiaIdsOf = createGaiaIdMap(idMapQuery(db))
 		const searchServeEnvOn = process.env.GEODB_SEARCH_SERVE?.trim().toLowerCase() === "on"
+		const searchEverySpaceServe = process.env.GEODB_SEARCH_SERVE_EVERY_SPACE?.trim().toLowerCase() === "on"
 		for (const field of wiredSearchFields) {
 			const searchResolver = createSearchResolver(field, {
+				everySpaceServe: searchEverySpaceServe,
 				geoSpaceOf: sharedGeoDb.geoSpaceOf,
 				search: searchClient,
 				readCards: sharedGeoDb.geoDb.readCards?.bind(sharedGeoDb.geoDb),
@@ -943,6 +1022,15 @@ if (sharedGeoDb) {
 			...sharedGeoDb,
 			systemSpaceOf: createSystemSpaceLookup(geoDbCardConfig.spaceMapPath),
 			gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+			// GEODB_SPACES_PAGE_TOPIC_SERVE (off by default): also serve page/topic { id name description __typename }; reads
+			// every Space's card and scans for the page entity. Unset leaves the deps exactly as they were.
+			...(process.env.GEODB_SPACES_PAGE_TOPIC_SERVE?.trim().toLowerCase() === "on"
+				? {
+						pageTopic: true,
+						typeScan: geoDbCardConfig.typeScan === true,
+						allGeoSpaces: sharedGeoDb.geoSpaceOf.all,
+					}
+				: {}),
 		}
 		if (gatewayServeSpace || wireForRuntime) {
 			const spaceResolver = createSpaceResolver(spaceDeps, SPACE_ROOT)
@@ -954,6 +1042,11 @@ if (sharedGeoDb) {
 			if (gatewayServeSpaces) gatewayResolvers.set(SPACES_ROOT, spacesResolver)
 			else runtimeGatewayResolvers.set(SPACES_ROOT, spacesResolver)
 		}
+	}
+	if (gatewayServeMetas || wireForRuntime) {
+		const metasResolver = createMetasResolver({reader: createDerivedReader(geoDbCardConfig)})
+		if (gatewayServeMetas) gatewayResolvers.set(METAS_FIELD, metasResolver)
+		else runtimeGatewayResolvers.set(METAS_FIELD, metasResolver)
 	}
 	if (gatewayServeBestOrder) {
 		gatewayResolvers.set(
@@ -1002,6 +1095,7 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										...(geoDbCardConfig.backlinkReads === true
 											? {backlinkTypesOf: createBacklinkTypesReader(db)}
 											: {}),
+										datatypes: geoDbCardConfig.datatypes === true,
 										derivedFields: geoDbCardConfig.derivedFields === true,
 										relationsTypeFilter: geoDbCardConfig.relationsTypeFilter === true,
 										relationFacets: geoDbCardConfig.relationFacets === true,
@@ -1028,6 +1122,7 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							log,
 							budget: wideReadBudget,
 							multiSpace: geoDbCardConfig.multiSpaceReads === true,
+							backlinks: geoDbCardConfig.backlinkReads === true,
 							entitiesBatch: geoDbCardConfig.entitiesBatch === true,
 							derivedFields: geoDbCardConfig.derivedFields === true,
 							orderPick: geoDbCardConfig.orderPick === true,
@@ -1068,12 +1163,16 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										log,
 										budget: wideReadBudget,
 										multiSpace: geoDbCardConfig.multiSpaceReads === true,
+										backlinks: geoDbCardConfig.backlinkReads === true,
 										entitiesBatch: geoDbCardConfig.entitiesBatch === true,
 										derivedFields: geoDbCardConfig.derivedFields === true,
 										orderPick: geoDbCardConfig.orderPick === true,
 										relationsTypeFilter: geoDbCardConfig.relationsTypeFilter === true,
 										relationFacets: geoDbCardConfig.relationFacets === true,
 										countOnly: geoDbCardConfig.countOnly === true,
+										createdAtPage: geoDbCardConfig.createdAtPage === true,
+										datatypes: geoDbCardConfig.datatypes === true,
+										gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
 										...(geoDbCardConfig.everySpaceReads === true &&
 										geoDbCardConfig.everySpaceEntities === true
 											? {
@@ -1091,13 +1190,33 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 									}),
 								] as const,
 						),
-					// spaces =shadow only: the Space list root, compared on held Spaces and their page / topic names.
+					// spaces =shadow only: the Space list root, compared on held Spaces, settings (`type`, `address`, `topicId`) and page / topic names.
 					...(gatewayShadowFields.has(SPACES_FIELD)
-						? [[SPACES_FIELD, createSpacesShadow({...sharedGeoDb, log})] as const]
+						? [
+								[
+									SPACES_FIELD,
+									createSpacesShadow({
+										...sharedGeoDb,
+										log,
+										systemSpaceOf: createSystemSpaceLookup(geoDbCardConfig.spaceMapPath),
+										gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+									}),
+								] as const,
+							]
 						: []),
 					// space =shadow: the single-Space root, the same comparison on one Space.
 					...(gatewayShadowFields.has(SPACE_FIELD)
-						? [[SPACE_FIELD, createSpaceShadow({...sharedGeoDb, log})] as const]
+						? [
+								[
+									SPACE_FIELD,
+									createSpaceShadow({
+										...sharedGeoDb,
+										log,
+										systemSpaceOf: createSystemSpaceLookup(geoDbCardConfig.spaceMapPath),
+										gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
+									}),
+								] as const,
+							]
 						: []),
 					// metas =shadow: the indexer-cursor root, compared with derived collection 10 (`cursors`).
 					...(gatewayShadowFields.has(METAS_FIELD)
@@ -1115,7 +1234,13 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							log,
 							// Unset keeps the defaults (3000 ms, 2 at once, bounded queue). A novel multi-word query is cold on geo-db and can take 2-5 s.
 							search: createCliGeoDbSearchClient(geoDbCardConfig, readGeoDbSearchConfig(process.env)),
-							mode: process.env.GEODB_SEARCH_MODE === "bm25" ? "bm25" : "typeahead",
+							// Unset ranks as the serve does (bm25, then a final-token typeahead leg); "typeahead" or "bm25" pins one mode.
+							mode:
+								process.env.GEODB_SEARCH_MODE === "bm25"
+									? "bm25"
+									: process.env.GEODB_SEARCH_MODE === "typeahead"
+										? "typeahead"
+										: "serve",
 							// GEODB_SEARCH_WORD_LEG=engine: one call, geo-db's own typeahead word leg widens it.
 							wordLeg:
 								process.env.GEODB_SEARCH_WORD_LEG?.trim().toLowerCase() === "engine"

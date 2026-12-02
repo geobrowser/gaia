@@ -14,6 +14,7 @@ const DERIVED_PARTS: Readonly<Record<string, MismatchPart>> = {
 	spaceIds: "space_ids",
 	updatedAt: "updated_at",
 	createdAt: "created_at",
+	datatype: "datatype",
 	allValuesList: "all_values_list",
 	propertyNames: "property_names",
 	typeNames: "type_names",
@@ -48,8 +49,10 @@ export function mismatchPartsOf(detail: Record<string, unknown> | undefined): Mi
 			if (isRecord(d.propertyInfoMismatches) && Object.keys(d.propertyInfoMismatches).length > 0)
 				out.add("property_info")
 			if (d.relationsMembership !== undefined) out.add("relations_membership")
+			if (some(d.relationCountMismatches)) out.add("relation_count")
 			if (some(d.relationFacets) || d.facets !== undefined) out.add("relation_facets")
 			if (d.edge !== undefined) out.add("relation_edge")
+			if (d.relationFromEntity !== undefined) out.add("relation_from_entity")
 			if (some(d.unmetFilter)) out.add("unmet_filter")
 			if (d.notInSpace === true) out.add("not_in_space")
 			if (d.absentInPostgres === true) out.add("absent_in_postgres")
@@ -58,6 +61,7 @@ export function mismatchPartsOf(detail: Record<string, unknown> | undefined): Mi
 		if (d.orderedPage !== undefined) out.add("ordered_page")
 		if (d.typeScan !== undefined) out.add("type_scan")
 		if (d.propertyOrder !== undefined) out.add("property_order")
+		if (isRecord(d.rootRelations)) read(d.rootRelations)
 		if (isRecord(d.first)) read(d.first)
 	}
 	if (detail) read(detail)

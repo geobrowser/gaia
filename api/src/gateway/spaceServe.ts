@@ -5,8 +5,19 @@ import {MAX_LINE_SPACES, MAX_TYPE_SCAN} from "../geodb/client"
 import type {GaiaIdsOf} from "../geodb/idMap"
 import {askGeoDb, type CardDeps} from "../geodb/service"
 import {entityRef, idPart, recordEntityId, textPart} from "../proposals/governance/recordKey"
+import {wholeNumber} from "../proposals/governance/records"
 import type {AnySystemSpaceLookup} from "../proposals/governance/systemSpaces"
-import {argsOf, fieldsOf, parseOperation, responseKeyOf, Unsupported, uuidArg} from "./entityShadow"
+import {onlyValue, readEverySpaceCard} from "./entityServe"
+import {
+	argsOf,
+	DESCRIPTION_PROPERTY,
+	fieldsOf,
+	NAME_PROPERTY,
+	parseOperation,
+	responseKeyOf,
+	Unsupported,
+	uuidArg,
+} from "./entityShadow"
 import type {FieldResolver, ResolveResult} from "./gateway"
 
 /**
@@ -37,7 +48,19 @@ import type {FieldResolver, ResolveResult} from "./gateway"
  *   geo-db holds (`unmapped_space`), no Space is typed as both kinds, and at least one Space is found (`empty`: PostgreSQL
  *   may hold Spaces geo-db has not been fed). `address` and `topicId` need one record read each per Space, so they are served
  *   only for a page of `MAX_SPACES_PER_PAGE` or fewer (else `truncated`); `id` and `type` come from the scans alone.
- * - `page`, `topic`, members, voting settings and the rest decline `selection`: joins and keyed records not read here.
+ * - `members` / `editors` (`{totalCount}` only) and `membersList` / `editorsList` (`{memberSpaceId spaceId}`) come from the
+ *   references the feeder's membership dual write holds on the Space's own card, mapped back through the reverse id map and
+ *   sorted by member id (PostGraphile's primary-key order). A Space with no member and no editor (not yet fed) declines
+ *   `empty`; an unmapped reference declines `legacy_id`. `spaceVotingSetting` is the feeder's keyed record in the
+ *   `governance` Space (BigInt columns as strings, `updatedAt` / `updatedAtBlock` not served): null for a Personal Space
+ *   with no record, `empty` for a DAO with none (or a record that is partial, doubled, not this Space's or not a whole number).
+ *   The connection's and the rows' generated type names are not asserted, so `__typename` on them declines `selection`.
+ * - `page`, `topic` and the rest decline `selection`: joins not read here. With `deps.pageTopic` (GEODB_SPACES_PAGE_TOPIC_SERVE=on, off by
+ *   default) `page { .. }` and `topic { .. }` are served for the leaves `id name description __typename` only: the topic is the
+ *   record's reference, the page the one entity typed Space in that Space (PostGraphile's `spaces_page` is LIMIT 1 without an
+ *   ORDER BY, so none or several decline). `name` and `description` use the entity serve's every-Space rule (one distinct value,
+ *   else `selection`). The app's FullEntity fragment (spaceIds, createdAt/createdAtBlock/updatedAt, types, valuesList and
+ *   relationsList with relation ids, positions and property metadata) is not matchable from a card and declines `selection`.
  *   A filter other than the id list or an address (`members some`) or any paging declines `filter` / `args`.
  * - `spaces(filter: {address: {equalTo | equalToInsensitive: "0x<40 hex>"}})` reads the feeder's reverse index (spaceByAddress,
  *   keyed by the lowercase address, GEODB_SPACE_BY_ADDRESS) for the one Space it names, then that Space's own address record,
@@ -61,6 +84,8 @@ export const MAX_SPACES_PER_PAGE = 50
 const SYSTEM_TYPES_RELATION_TYPE_ID = "88b3d6ad-288c-529c-a212-0e1c24819185"
 const EOA_SPACE_TYPE_ID = "09d28123-178f-5828-b85a-81979389c746"
 const DAO_SPACE_TYPE_ID = "afd76215-db11-5cba-81b9-e7f77f865805"
+/** SystemIds.SPACE_TYPE: PostGraphile's `spaces_page` is an entity of this Type in the Space. */
+const PAGE_TYPE = conformingId("entity", "362c1dbd-dc64-44bb-a3c4-652f38a642d7")
 const KIND_RELATION = conformingId("entity", SYSTEM_TYPES_RELATION_TYPE_ID)
 const EOA = conformingId("entity", EOA_SPACE_TYPE_ID)
 const DAO = conformingId("entity", DAO_SPACE_TYPE_ID)
@@ -81,6 +106,37 @@ export const SPACE_TOPIC_COLUMNS = {
 export const SPACE_BY_ADDRESS_KIND = "87af51da7d7149f4abac0f58bcca4338"
 export const SPACE_BY_ADDRESS_COLUMNS = {space: "510ac26058a54a828ac224f97fe25220"} as const
 
+/** The feeder's `member` and `editor` role properties (ROLE_PROPERTY, geodb-feeder/src/membership.ts; card.ts pins the same pair). */
+export const SPACE_MEMBERSHIP_PROPERTIES = [
+	"dbe3bdf637a5458d9206d737fb104793",
+	"79c3a498486641bc930f3b973de4b4d3",
+] as const
+
+/** The feeder's `space_voting_settings` record (recordKinds.ts spaceVotingSettings); the test holds them to that file. */
+export const SPACE_VOTING_KIND = "7767f888a9a240b18275a7832363f4d9"
+export const SPACE_VOTING_COLUMNS = {
+	space: "15ae9fc7333d4d72aeb372321e58db00",
+	partial: "a97262c9981f4663a20b4208cb2838d2",
+	universal: "4cf81d6cc92b4e0e91f2cb8139d736a2",
+	flat: "fcc01cfa9bee4781940a6be21fa67caa",
+	quorum: "2cf27f7101af401d8e6de528d03b05d7",
+	duration: "4e371d0baf1d46d7a506491c192016ae",
+	disableFastPath: "52570d2d1e95478ab9d31d811371a7dd",
+	grace: "198ba2f858844b668a6126d5bc8a069e",
+} as const
+
+/** `spaceVotingSetting` fields served, by the record column each reads; `spaceId` is the Space itself. */
+export const VOTING_FIELDS = {
+	partialPercentageSupportThreshold: "partial",
+	universalPercentageSupportThreshold: "universal",
+	flatSupportThreshold: "flat",
+	quorum: "quorum",
+	duration: "duration",
+	executionGracePeriod: "grace",
+	disableFastPathAccessForNewMembers: "disableFastPath",
+} as const
+export type VotingColumn = (typeof VOTING_FIELDS)[keyof typeof VOTING_FIELDS]
+
 export type SpaceServeDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	/** The geo-db id of the feeder's `governance` system Space, where the address and topic records live. */
 	systemSpaceOf?: AnySystemSpaceLookup
@@ -92,12 +148,31 @@ export type SpaceServeDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	multiSpace?: boolean
 	/** Unfiltered `spaces`: every geo-db Space id the space map holds (the Spaces the scans read). */
 	allGeoSpaces?: () => Promise<string[]>
+	/** GEODB_SPACES_PAGE_TOPIC_SERVE=on: also serve `page { .. }` and `topic { .. }` (id, name, description, __typename). Needs `readCards`, `typeScan`. */
+	pageTopic?: boolean
 }
+
+export type Role = "member" | "editor"
+type PlanField =
+	| {key: string; name: "id" | "type" | "__typename" | "address" | "topicId"}
+	/** `page { .. }` / `topic { .. }`: the leaves of the entity. */
+	| {
+			key: string
+			name: "entity"
+			of: "page" | "topic"
+			sub: {key: string; name: "id" | "name" | "description" | "__typename"}[]
+	  }
+	/** `members` / `editors`: the connection, of which only `totalCount` is served. */
+	| {key: string; name: "count"; role: Role; sub: {key: string}[]}
+	/** `membersList` / `editorsList`. */
+	| {key: string; name: "list"; role: Role; sub: {key: string; name: "memberSpaceId" | "spaceId"}[]}
+	/** `spaceVotingSetting`. */
+	| {key: string; name: "voting"; sub: {key: string; name: keyof typeof VOTING_FIELDS | "spaceId" | "__typename"}[]}
 
 type Plan = {
 	root: typeof SPACE_ROOT | typeof SPACES_ROOT
 	key: string
-	fields: {key: string; name: "id" | "type" | "__typename" | "address" | "topicId"}[]
+	fields: PlanField[]
 	/** The Spaces asked for, sorted; null for the unfiltered list and for an address lookup. */
 	ids: string[] | null
 	/** `spaces(filter: {address})`: the address asked for and whether the match ignores case. */
@@ -112,6 +187,7 @@ export function planSpaceServe(
 	operationName: string | null,
 	variables: Record<string, unknown>,
 	root: typeof SPACE_ROOT | typeof SPACES_ROOT,
+	pageTopic = false,
 ): Plan {
 	const parsed = parseOperation(document, operationName, variables)
 	const [node] = parsed.roots as FieldNode[]
@@ -174,9 +250,63 @@ export function planSpaceServe(
 			!field.selectionSet
 		)
 			fields.push({key: responseKeyOf(field), name})
-		else throw new Unsupported("selection")
+		else if (pageTopic && (name === "page" || name === "topic")) {
+			if (field.arguments?.length) throw new Unsupported("args")
+			const sub = subFields(field, parsed.fragments)
+			for (const f of sub)
+				if (!["id", "name", "description", "__typename"].includes(f.name)) throw new Unsupported("selection")
+			fields.push({
+				key: responseKeyOf(field),
+				name: "entity",
+				of: name,
+				sub: sub as Extract<PlanField, {name: "entity"}>["sub"],
+			})
+		} else if (name === "members" || name === "editors" || name === "membersList" || name === "editorsList") {
+			if (field.arguments?.length) throw new Unsupported("args")
+			const role: Role = name.startsWith("member") ? "member" : "editor"
+			const sub = subFields(field, parsed.fragments)
+			if (name === "members" || name === "editors") {
+				// Only `totalCount`: the connection's own type name and its other fields are not asserted here.
+				if (sub.some((f) => f.name !== "totalCount")) throw new Unsupported("selection")
+				fields.push({key: responseKeyOf(field), name: "count", role, sub: sub.map((f) => ({key: f.key}))})
+			} else {
+				if (sub.some((f) => f.name !== "memberSpaceId" && f.name !== "spaceId"))
+					throw new Unsupported("selection")
+				fields.push({
+					key: responseKeyOf(field),
+					name: "list",
+					role,
+					sub: sub as {key: string; name: "memberSpaceId" | "spaceId"}[],
+				})
+			}
+		} else if (name === "spaceVotingSetting") {
+			if (field.arguments?.length) throw new Unsupported("args")
+			const sub = subFields(field, parsed.fragments)
+			for (const f of sub)
+				if (!Object.hasOwn(VOTING_FIELDS, f.name) && f.name !== "spaceId" && f.name !== "__typename")
+					throw new Unsupported("selection")
+			fields.push({
+				key: responseKeyOf(field),
+				name: "voting",
+				sub: sub as Extract<PlanField, {name: "voting"}>["sub"],
+			})
+		} else throw new Unsupported("selection")
 	}
 	return {root, key: responseKeyOf(node), fields, ids, ...(address ? {address} : {})}
+}
+
+/** The plain fields of a nested selection, at least one, no arguments, no directives, no further nesting. */
+function subFields(field: FieldNode, fragments: Parameters<typeof fieldsOf>[1]): {key: string; name: string}[] {
+	if (!field.selectionSet) throw new Unsupported("selection")
+	const out: {key: string; name: string}[] = []
+	for (const inner of fieldsOf(field.selectionSet, fragments)) {
+		if (inner.directives?.length) throw new Unsupported("directives")
+		if (inner.arguments?.length) throw new Unsupported("args")
+		if (inner.selectionSet) throw new Unsupported("selection")
+		out.push({key: responseKeyOf(inner), name: inner.name.value})
+	}
+	if (out.length === 0) throw new Unsupported("selection")
+	return out
 }
 
 /** `Personal` / `DAO` from the card of a Space's system entity, or null when the kind relation is absent or ambiguous. */
@@ -289,19 +419,89 @@ async function spaceOfAddress(
 	return space
 }
 
+/**
+ * One Space's voting settings from its governance record: the number columns whole (an unreadable number, a missing
+ * column, two values in one column or a record that is not this Space's decline). `null` when a Personal Space has no
+ * record (kg-indexer folds `VOTING_SETTINGS_UPDATED` of DAO Spaces only); `undefined` to decline, which includes a DAO
+ * with no record (the feeder may not have reached it).
+ */
+export async function votingOf(
+	deps: Pick<SpaceServeDeps, "geoDb">,
+	governance: string,
+	space: string,
+	type: "PERSONAL" | "DAO",
+): Promise<Record<VotingColumn, bigint | boolean> | null | undefined> {
+	const rows = await deps.geoDb.readCard({
+		geoSpaceId: governance,
+		entityId: recordEntityId(SPACE_VOTING_KIND, [idPart(space)]),
+	})
+	if (rows.length === 0) return type === "PERSONAL" ? null : undefined
+	const out: Partial<Record<VotingColumn, bigint | boolean>> = {}
+	try {
+		if (recordColumn(rows, SPACE_VOTING_COLUMNS.space, space, SPACE_VOTING_COLUMNS.space) === undefined)
+			return undefined
+		for (const column of Object.values(VOTING_FIELDS)) {
+			const held = [...new Set(rows.filter((r) => r.prop === SPACE_VOTING_COLUMNS[column]).map((r) => r.raw))]
+			if (held.length !== 1) return undefined
+			const raw = held[0] as string
+			if (column === "disableFastPath") {
+				if (raw !== "true" && raw !== "false") return undefined
+				out[column] = raw === "true"
+			} else out[column] = wholeNumber(raw)
+		}
+	} catch {
+		return undefined
+	}
+	return out as Record<VotingColumn, bigint | boolean>
+}
+
+/**
+ * The gaia ids of a Space's members and of its editors, each sorted (PostGraphile's primary key is (member, space), so
+ * a list with no orderBy comes in member id order; undashed lowercase hex sorts like the bytes). From the Space's own
+ * card, where the feeder's membership dual write holds one active reference per role. A Space with neither is a Space the
+ * feeder has not reached (every Space has an editor): `empty`. A reference the reverse id map does not know: `legacy_id`.
+ */
+export async function rolesOf(
+	deps: Pick<SpaceServeDeps, "gaiaIdsOf">,
+	rows: readonly GeoCardRow[],
+): Promise<Record<Role, string[]> | string> {
+	const refs: Record<Role, string[]> = {
+		member: [...new Set(rows.filter((r) => r.prop === SPACE_MEMBERSHIP_PROPERTIES[0]).map((r) => r.raw))],
+		editor: [...new Set(rows.filter((r) => r.prop === SPACE_MEMBERSHIP_PROPERTIES[1]).map((r) => r.raw))],
+	}
+	if (refs.member.length === 0 && refs.editor.length === 0) return "empty"
+	const all = [...new Set([...refs.member, ...refs.editor])]
+	if (!deps.gaiaIdsOf) return "legacy_id"
+	const named = await deps.gaiaIdsOf(all)
+	const out: Record<Role, string[]> = {member: [], editor: []}
+	for (const role of ["member", "editor"] as const) {
+		for (const ref of refs[role]) {
+			const gaia = named.get(ref)
+			if (!gaia) return "legacy_id"
+			out[role].push(gaia)
+		}
+		out[role].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+	}
+	return out
+}
+
 export function createSpaceResolver(deps: SpaceServeDeps, root: typeof SPACE_ROOT | typeof SPACES_ROOT): FieldResolver {
 	return async ({params, document, signal}) => {
 		let plan: Plan
 		try {
-			plan = planSpaceServe(document, params.operationName, params.variables ?? {}, root)
+			plan = planSpaceServe(document, params.operationName, params.variables ?? {}, root, deps.pageTopic === true)
 		} catch (error) {
 			if (error instanceof Unsupported) return decline(error.reason)
 			throw error
 		}
 		const wantAddress = plan.fields.some((f) => f.name === "address")
-		const wantTopic = plan.fields.some((f) => f.name === "topicId")
+		const entityField = (of: "page" | "topic") =>
+			plan.fields.find((f): f is Extract<PlanField, {name: "entity"}> => f.name === "entity" && f.of === of)
+		const wantTopic = plan.fields.some((f) => f.name === "topicId") || entityField("topic") !== undefined
+		const wantVoting = plan.fields.some((f) => f.name === "voting")
+		const wantRoles = plan.fields.some((f) => f.name === "count" || f.name === "list")
 		let governance: string | null = null
-		if (wantAddress || wantTopic || plan.address) {
+		if (wantAddress || wantTopic || wantVoting || plan.address) {
 			governance = (await deps.systemSpaceOf?.("governance")) ?? null
 			if (!governance) return decline("not_enabled")
 		}
@@ -316,21 +516,24 @@ export function createSpaceResolver(deps: SpaceServeDeps, root: typeof SPACE_ROO
 		if (asked === null) {
 			const listed = await listSpaces(deps, signal)
 			if (!Array.isArray(listed)) return listed
-			if ((wantAddress || wantTopic) && listed.length > MAX_SPACES_PER_PAGE) return decline("truncated")
+			if ((wantAddress || wantTopic || wantVoting || wantRoles) && listed.length > MAX_SPACES_PER_PAGE)
+				return decline("truncated")
 			known = new Map(listed)
 		}
 		for (const id of asked ?? [...(known?.keys() ?? [])]) {
 			let type: "PERSONAL" | "DAO" | null
-			if (known) type = known.get(id) ?? null
+			let own: GeoCardRow[] = []
+			if (known && !wantRoles) type = known.get(id) ?? null
 			else {
 				// A Space geo-db has not founded throws GeoDbError("unmapped_space"); the gateway names it as the reason.
-				const rows = await askGeoDb(deps, conformingId("entity", id), id)
+				own = await askGeoDb(deps, conformingId("entity", id), id)
 				if (signal.aborted) return decline("timeout")
-				type = spaceTypeOf(rows)
+				type = known ? (known.get(id) ?? null) : spaceTypeOf(own)
 			}
 			if (type === null) return decline("empty")
 			let address: string | null | undefined
 			let topic: string | null | undefined
+			let topicGeo: string | null = null
 			try {
 				if (wantAddress && governance) {
 					const record = recordEntityId(SPACE_ADDRESS_KIND, [idPart(id)])
@@ -349,6 +552,7 @@ export function createSpaceResolver(deps: SpaceServeDeps, root: typeof SPACE_ROO
 						if (!deps.gaiaIdsOf) return decline("legacy_id")
 						const gaia = (await deps.gaiaIdsOf([topic])).get(topic)
 						if (!gaia) return decline("legacy_id")
+						topicGeo = topic
 						topic = gaia
 					}
 				}
@@ -356,19 +560,104 @@ export function createSpaceResolver(deps: SpaceServeDeps, root: typeof SPACE_ROO
 				if (error instanceof Ambiguous) return decline("empty")
 				throw error
 			}
+			let voting: Record<VotingColumn, bigint | boolean> | null | undefined
+			if (wantVoting && governance) {
+				voting = await votingOf(deps, governance, id, type)
+				if (voting === undefined) return decline("empty")
+			}
+			let roles: Record<Role, string[]> | null = null
+			if (wantRoles) {
+				const found = await rolesOf(deps, own)
+				if (typeof found === "string") return decline(found)
+				roles = found
+			}
+			const entities: Record<string, Record<string, unknown> | null> = {}
+			for (const f of plan.fields) {
+				if (f.name !== "entity") continue
+				let gaiaId: string | null = null
+				let geoId: string | null = null
+				if (f.of === "topic") {
+					// `topic` is the record's reference, mapped to its gaia id above.
+					if (topic === null || topic === undefined) {
+						entities[f.key] = null
+						continue
+					}
+					gaiaId = topic
+					geoId = topicGeo
+				} else {
+					const readTypeScan = deps.geoDb.readTypeScan?.bind(deps.geoDb)
+					if (!deps.typeScan || !readTypeScan) return decline("not_enabled")
+					const geoSpace = await deps.geoSpaceOf(id)
+					if (!geoSpace) return decline("unmapped_space")
+					// spaces_page is LIMIT 1 with no ORDER BY: only a Space with exactly one such entity has one answer.
+					const found = await readTypeScan({geoSpaceIds: [geoSpace], typeIds: [PAGE_TYPE], first: 2})
+					if (found.length === 0) return decline("empty")
+					if (found.length > 1) return decline("selection")
+					geoId = found[0] as string
+					if (!deps.gaiaIdsOf) return decline("legacy_id")
+					gaiaId = (await deps.gaiaIdsOf([geoId])).get(geoId) ?? null
+					if (!gaiaId) return decline("legacy_id")
+				}
+				if (!geoId) return decline("empty")
+				const out: Record<string, unknown> = {}
+				const wantsText = f.sub.some((g) => g.name === "name" || g.name === "description")
+				let texts: GeoCardRow[] = []
+				if (wantsText) {
+					const read = await readEverySpaceCard(deps, geoId, false)
+					if (typeof read === "string") return decline(read)
+					texts = read
+				}
+				for (const g of f.sub) {
+					if (g.name === "id") out[g.key] = gaiaId
+					else if (g.name === "__typename") out[g.key] = "Entity"
+					else {
+						// PostGraphile takes a name from an arbitrary Space: only a value every Space agrees on is its answer.
+						const value = onlyValue(texts, g.name === "name" ? NAME_PROPERTY : DESCRIPTION_PROPERTY)
+						if (value === null) return decline("selection")
+						out[g.key] = value
+					}
+				}
+				entities[f.key] = out
+			}
 			if (signal.aborted) return decline("timeout")
 			const item: Record<string, unknown> = {}
-			for (const f of plan.fields)
-				item[f.key] =
-					f.name === "id"
-						? id
-						: f.name === "type"
-							? type
-							: f.name === "address"
-								? address
-								: f.name === "topicId"
-									? topic
-									: spaceTypename()
+			for (const f of plan.fields) {
+				if (f.name === "entity") item[f.key] = entities[f.key]
+				else if (f.name === "count" || f.name === "list") {
+					const held = (roles as Record<Role, string[]>)[f.role]
+					if (f.name === "count") item[f.key] = Object.fromEntries(f.sub.map((s) => [s.key, held.length]))
+					else
+						item[f.key] = held.map((m) =>
+							Object.fromEntries(f.sub.map((s) => [s.key, s.name === "spaceId" ? id : m])),
+						)
+				} else if (f.name === "voting") {
+					item[f.key] =
+						voting === null || voting === undefined
+							? null
+							: Object.fromEntries(
+									f.sub.map((s) => [
+										s.key,
+										s.name === "spaceId"
+											? id
+											: s.name === "__typename"
+												? "SpaceVotingSetting"
+												: typeof voting?.[VOTING_FIELDS[s.name]] === "bigint"
+													? String(voting[VOTING_FIELDS[s.name]])
+													: voting[VOTING_FIELDS[s.name]],
+									]),
+								)
+				} else
+					item[f.key] =
+						f.name === "id"
+							? id
+							: f.name === "type"
+								? type
+								: f.name === "address"
+									? address
+									: f.name === "topicId"
+										? topic
+										: spaceTypename()
+			}
 			items.push(item)
 		}
 		return {ok: true, data: {[plan.key]: plan.root === SPACE_ROOT ? items[0] : items}}

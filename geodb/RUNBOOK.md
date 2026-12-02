@@ -541,6 +541,50 @@ only run on the node the feeder pod is on (seen 11-12: both on the same node). C
   `geodb-client pipe did not start (... connect: IoError)` and the Job fails. A failed Job resumes from its cursor when
   deleted and applied again.
 
+### 2b-quinquies. Value-claims (unit, float kind and original text for values geo-db already holds)
+
+The Space backfill never overwrites a cell geo-db holds, and `GEODB_VALUE_CLAIMS` covers only the edits the stream carries,
+so the entities of every Space loaded before the flag have no `.unit`, `.kind` or `.original` claim and the card's value
+cells read `none` for them (and the time and schedule values the claim-less backfill skipped are not in geo-db at all).
+`BACKFILL_MODE=value-claims` (job `geodb-value-claims`, `geodb/k8s/v2/geodb-value-claims-job.yaml`,
+`geodb-feeder/src/valueClaims.ts`) fills them. Default off: nothing runs it but this Job, applied by hand.
+
+Why standalone `add` claims and not a re-`set` through the client's `.unit`/`.kind`/`.original` keys: a `set` rewrites the held
+value from Postgres (an overwrite of what geo-db holds) and the client stages its claims with random statement ids, so a rerun
+would mint duplicates. The claim content is still translate.ts's own (`valueZon(v, true)`), the same builder the live feeder
+uses, and the three property ids are geo-db's `sys_ids.of(.unit | .value_kind | .value_original)`, the properties
+tools/client.zig's `bodyClaimProperty` writes (pinned in `valueClaims.test.ts`, which also asserts the mode and a live `set`
+carry the same claims). Values geo-db lacks (time, schedule) are written whole through translate.ts's `set` itself.
+
+- For each entity of each Space in `BACKFILL_SPACES` (`mapped`, or a comma list; never `all`: it founds nothing) it reads
+  Postgres and geo-db's card with its claims, and writes only (1) an `add` of each claim a held value implies and its
+  statement lacks (a claim about the statement, under `sys.Unit` / `sys.ValueKind` / `sys.ValueOriginal`, with an id derived
+  from the statement and the property), and (2) a value geo-db has no row for (time, schedule), with its claims. It never
+  `set`s or `unset`s a held value, creates no entity, writes no relation, founds no Space. A property with more than one
+  statement on the entity is skipped and counted (`cellsAmbiguous`).
+- Idempotent and resumable: a claim written is held, so a rerun writes nothing (`claimsToWrite` 0); the cursor is per Space
+  and per batch in `/data/feeder/value-claims/` (own entity lists, else the backfill's frozen ones), apart from the backfill's.
+- `DRY_RUN=1` (required, no default): reads and counts, writes nothing of any kind, skips the Kafka check, needs no stopped
+  feeder (it still mounts the RWO state volume, so it lands on the feeder's node). `DRY_RUN=0` needs the feeder at 0, the
+  ordering precondition as §2b, and a geodb-client with geo-db's card value cells (24a777ece5 or later): bump the init image's
+  `geodb:` pin to the rolled one first, or serve refuses the claim keys and the whole edit.
+- **Order: after the pin roll and after the 69-Space backfill, and before `GEODB_VALUE_CLAIMS` goes on for the live feeder.**
+  A replayed live `set` over a cell without its claims would otherwise be written without them.
+- Final line `value-claims done`: `entities`, `valuesHeld`, `claimsToWrite` (what a real run writes), `claimsAlreadyHeld`,
+  `valuesMissing`, `cellsAmbiguous`, `entitiesAbsent`, `spacesUnmapped`, `claimsWritten`, `deadLettered` (must be 0).
+- Runtime (see the PR for the derivation): about 0.7k entities/s measured for the read-only card pass, so the dry run over the
+  mapped Spaces (~1.18M entities in the backfill's lists) is about 30 to 45 minutes; a real run 1 to 1.5 hours, at most about
+  2.5 hours if the public `entitiesConnection` counts (2.35M entity-in-Space pairs) are the real list sizes. The largest Space
+  (647,765 by that count) is about a quarter of it; `BACKFILL_MAX_ENTITIES` stages a first run.
+
+```bash
+sed -e "s|geodb-feeder:latest|geodb-feeder:$TAG|" -e "s|geodb:9fb1312796|geodb:$NEWPIN|" \
+    -e "s|__DRY_RUN__|1|" -e "s|__SPACES__|mapped|" geodb/k8s/v2/geodb-value-claims-job.yaml | $K apply -f -
+$K logs -f job/geodb-value-claims   # "value-claims plan", per-Space lines, "value-claims done"
+$K delete job geodb-value-claims
+# real run: feeder to 0 (as §2b steps 0-1), same sed with __DRY_RUN__ -> 0, optionally BACKFILL_MAX_ENTITIES for a staged first run.
+```
+
 ### 2b-quater. Relation-seed (records for relations that predate GEODB_RELATION_POSITIONS)
 
 With `GEODB_RELATION_POSITIONS` on, the feeder moves a relation's position with `set_position`, which names the relation's

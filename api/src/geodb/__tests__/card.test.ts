@@ -5,6 +5,7 @@ import {
 	conformingId,
 	DERIVED_PROPERTIES,
 	diffCards,
+	entitySpacesFromGeoDbOutput,
 	isEmptyDiff,
 	MEMBERSHIP_PROPERTIES,
 	pageRowsFromGeoDbOutput,
@@ -71,10 +72,49 @@ describe("statementsFromPostgres", () => {
 	})
 })
 
+describe("rowsFromGeoDbOutput statementCells", () => {
+	it("keeps each batch row's statement and entity without a claims read", () => {
+		const T = "8f151ba4de204e3c9cb499ddf96f48f1"
+		const V = "6b9f649e38b24b9a8e3c1b6a0b3c3c3a"
+		const S = "0d4f1a2b3c4d4e5f8a6b7c8d9e0f1a2b"
+		const E = "3d4f1a2b3c4d4e5f8a6b7c8d9e0f1a2b"
+		const out = `${T}\t${V}\t${S}\t${E}\t1\n`
+		expect(rowsFromGeoDbOutput(out, null, {statementCells: true})).toEqual([
+			{prop: T, raw: V, entity: E, statement: S},
+		])
+		expect(rowsFromGeoDbOutput(out, null)).toEqual([{prop: T, raw: V, entity: E}])
+	})
+})
+
 describe("rowsFromGeoDbOutput", () => {
 	it("keeps the entity's own rows and unescapes text cells", () => {
 		const out = `${PROP}\ta\\tb\\nc\\\\d\tstmt1\t${ENTITY}\t1\n${PROP}\tother\tstmt2\tffffffffffffffffffffffffffffffff\t1\n\n`
 		expect(rowsFromGeoDbOutput(out, ENTITY)).toEqual([{prop: PROP, raw: "a\tb\nc\\d"}])
+	})
+})
+
+describe("rowsFromGeoDbOutput with datatypes", () => {
+	it("reads the datatype cell last, after the claims and the names, before the weight", () => {
+		const out = `${PROP}\tv\ts1\t${ENTITY}\t-\t-\tProp\t-\treference\t1\n`
+		expect(rowsFromGeoDbOutput(out, ENTITY, {names: true, claims: true, datatypes: true})).toEqual([
+			{prop: PROP, raw: "v", propName: "Prop", targetName: null, datatype: "reference"},
+		])
+		expect(rowsFromGeoDbOutput(`${PROP}\tv\ts1\t${ENTITY}\ttext\t1\n`, ENTITY, {datatypes: true})).toEqual([
+			{prop: PROP, raw: "v", datatype: "text"},
+		])
+		expect(
+			rowsFromGeoDbOutput(`${PROP}\tv\ts1\t${ENTITY}\tA\t-\tinteger\t1\n`, ENTITY, {
+				names: true,
+				datatypes: true,
+			})[0]?.datatype,
+		).toBe("integer")
+	})
+
+	it("leaves the datatype absent on a row too short to hold it, or when not asked", () => {
+		expect(
+			rowsFromGeoDbOutput(`${PROP}\tv\ts1\t${ENTITY}\t1\n`, ENTITY, {datatypes: true})[0]?.datatype,
+		).toBeUndefined()
+		expect(rowsFromGeoDbOutput(`${PROP}\tv\ts1\t${ENTITY}\ttext\t1\n`, ENTITY)[0]).toEqual({prop: PROP, raw: "v"})
 	})
 })
 
@@ -330,5 +370,17 @@ describe("statement rows in geo-db output", () => {
 		expect(timeOnlySpaces([row(CREATED), row(PROP)], [SP_A]).size).toBe(0)
 		// No row at all: nothing is said, so the Space stays a holder.
 		expect(timeOnlySpaces([], [SP_A]).size).toBe(0)
+	})
+})
+
+describe("entitySpacesFromGeoDbOutput", () => {
+	const E = "073ff16be7fe4591a984c325d629d92d"
+	const S = "22222222222242228222222222222222"
+	it("reads one (entity, Space) a row and refuses a row for another entity or no Space", () => {
+		const row = ["-", S, "-", E, "1"].join("\t")
+		expect(entitySpacesFromGeoDbOutput(`${row}\n`, new Set([E]))).toEqual([{entity: E, space: S}])
+		expect(entitySpacesFromGeoDbOutput("", new Set([E]))).toEqual([])
+		expect(() => entitySpacesFromGeoDbOutput(`${row}\n`, new Set(["1".repeat(32)]))).toThrow(/not a Space/)
+		expect(() => entitySpacesFromGeoDbOutput(["-", "nope", "-", E].join("\t"), new Set([E]))).toThrow(/not a Space/)
 	})
 })

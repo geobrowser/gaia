@@ -405,7 +405,14 @@ export type RelationsPointPlan = {
 
 export type PointPlan =
 	| {field: typeof ENTITIES_FIELD; key: string; ids: string[]; card: EntityCardPlan; uncompared: UncomparedReason[]}
-	| {field: typeof RELATION_FIELD; key: string; id: string; relation: RelationPlan}
+	| {
+			field: typeof RELATION_FIELD
+			key: string
+			id: string
+			relation: RelationPlan
+			/** `relation(id) { id fromEntityId }`: checked via `readRelationEntity` when the full edge and entity card are absent. */
+			fromEntityLookup?: true
+	  }
 	| RelationsPointPlan
 	| {field: typeof RELATIONS_CONNECTION_FIELD; plans: RelationsPointPlan[]}
 
@@ -552,7 +559,11 @@ export function analyzePointRead(
 		if (field === RELATION_FIELD) {
 			if (Object.keys(args).length !== 1 || !("id" in args)) return {ok: false, reason: "args"}
 			const id = typeof args.id === "string" && isValidUuid(args.id) ? normalizeUuid(args.id) : refuse("args")
-			const relation = finishRelationPlan(planRelation(root.selectionSet, fragments, card))
+			const planned = planRelation(root.selectionSet, fragments, card)
+			if (!edgeCheckable(planned) && !planned.entity && planned.fromEntityId !== null) {
+				return {ok: true, plan: {field, key: keyOf(root), id, relation: planned, fromEntityLookup: true}}
+			}
+			const relation = finishRelationPlan(planned)
 			return {ok: true, plan: {field, key: keyOf(root), id, relation}}
 		}
 		if (field === RELATIONS_FIELD) {
@@ -596,6 +607,13 @@ type Item =
 			spaceId: string
 			typeIds: string[]
 			edges: {typeId: string; toEntityId: string}[]
+	  }
+	/** `relation(id) { id fromEntityId }`: checked via geo-db's `readRelationEntity` lookup. */
+	| {
+			kind: "relation_from_entity"
+			relationId: string
+			/** Null when PostGraphile returned `null` (relation absent/closed in Postgres). */
+			fromEntityId: string | null
 	  }
 
 /** The relation's own entity as geo-db holds it (a conformed entity id), null for anything that is not an id. */
@@ -759,6 +777,47 @@ async function judge(deps: EntityShadowDeps, item: Item, label: string, reads: C
 			return {result: "failed", uncompared: []}
 		}
 	}
+	if (item.kind === "relation_from_entity") {
+		const readRelationEntity = deps.geoDb.readRelationEntity?.bind(deps.geoDb)
+		if (!readRelationEntity) return {result: "unsupported", uncompared: [], reason: "selection"}
+		try {
+			const rows = await readRelationEntity({
+				relationId: conformingId("entity", item.relationId),
+				...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
+			})
+			const entities = [...new Set(rows.map((row) => row.entity).filter((id): id is string => Boolean(id)))]
+			if (item.fromEntityId === null) {
+				return entities.length === 0
+					? {result: "match", uncompared: []}
+					: {
+							result: "mismatch",
+							uncompared: [],
+							detail: {absentInPostgres: true, relationId: item.relationId, geoEntities: entities.length},
+						}
+			}
+			const expected = conformingId("entity", item.fromEntityId)
+			return entities.length === 1 && entities[0] === expected
+				? {result: "match", uncompared: []}
+				: {
+						result: "mismatch",
+						uncompared: [],
+						detail: {
+							relationFromEntity: {
+								relationId: item.relationId,
+								postgres: item.fromEntityId,
+								geoEntities: entities.length,
+							},
+						},
+					}
+		} catch (error) {
+			deps.log.warn(`${label} read failed`, {
+				relationId: item.relationId,
+				reason: error instanceof GeoDbError ? error.reason : "error",
+				error: String(error),
+			})
+			return {result: "failed", uncompared: []}
+		}
+	}
 	// A derived relation type (ranking position) is written straight to Postgres and never held by geo-db.
 	if (DERIVED_PROPERTIES.has(conformingId("entity", item.typeId)))
 		return {result: "match", uncompared: ["relation_edge"]}
@@ -854,7 +913,20 @@ function collectItems(
 		answer = connection[plan.nodesKey ?? "nodes"]
 	}
 	if (plan.field === RELATION_FIELD) {
-		// geo-db cannot look a relation up by id: a relation PostGraphile lacks has nothing to compare.
+		if (plan.fromEntityLookup) {
+			if (answer === null) {
+				return {
+					items: [{kind: "relation_from_entity", relationId: plan.id, fromEntityId: null}],
+					truncated: false,
+				}
+			}
+			const node = asRecord(answer)
+			if (!node) return null
+			const fromEntityId = pathValue(node, plan.relation.fromEntityId)
+			if (!fromEntityId) return null
+			return {items: [{kind: "relation_from_entity", relationId: plan.id, fromEntityId}], truncated: false}
+		}
+		// Without a relation-by-id lookup plan, a relation PostGraphile lacks has nothing to compare.
 		return answer === null ? null : itemsOfRelation(answer, plan.relation)
 	}
 	if (!Array.isArray(answer)) return null
@@ -910,6 +982,76 @@ function collectItems(
 		else items.push({kind: "card", entityId: id, plan: plan.card, card})
 	}
 	return {items, truncated}
+}
+
+export type RootRelationsCheck =
+	| {checked: false}
+	| {
+			checked: true
+			result: "match" | "mismatch"
+			uncompared: UncomparedReason[]
+			detail?: Record<string, unknown>
+	  }
+
+/**
+ * Checks every co-root `relations(...)` field in a multi-root `entity` operation (e.g. `EntityPage`) against geo-db,
+ * reusing the `relations` shadow's planner, extractor and judge. Returns `{checked: false}` if any `relations` root
+ * cannot be planned, extracted or read (so the `entity` card comparison keeps `root_relations` uncompared and is never
+ * downgraded to unsupported or failed).
+ */
+export async function checkRelationsRoots(
+	deps: EntityShadowDeps,
+	document: Parameters<typeof parseOperation>[0],
+	operationName: string | null,
+	variables: Args,
+	body: unknown,
+	label: string,
+): Promise<RootRelationsCheck> {
+	let plans: RelationsPointPlan[]
+	try {
+		const {fragments, variables: resolved, roots} = parseOperation(document, operationName, variables)
+		const relationRoots = roots.filter((r) => r.name.value === RELATIONS_FIELD)
+		if (relationRoots.length === 0) return {checked: false}
+		const card = (set: SelectionSetNode, uncompared: Set<UncomparedReason>) =>
+			planEntitySelection(set, fragments, resolved, uncompared)
+		plans = relationRoots.map((root) => planRelationsRoot(root, false, fragments, resolved, card))
+	} catch {
+		return {checked: false}
+	}
+	const items: Item[] = []
+	const uncompared = new Set<UncomparedReason>()
+	for (const plan of plans) {
+		const collected = collectItems(plan, body, deps.relationFacets === true)
+		if (!collected || collected.truncated) return {checked: false}
+		items.push(...collected.items)
+		for (const r of plan.relation.uncompared) uncompared.add(r)
+		for (const r of collected.uncompared ?? []) uncompared.add(r)
+	}
+	let toJudge = items
+	if (items.length > MAX_BATCH_IDS) {
+		uncompared.add("sampled_rows")
+		toJudge = spread(items, MAX_BATCH_IDS)
+	}
+	if (toJudge.length === 0) return {checked: true, result: "match", uncompared: [...uncompared]}
+	const reads: CardReads = new Map()
+	const judged = await Promise.all(toJudge.map((item) => judge(deps, item, label, reads)))
+	if (judged.some((j) => j.result === "failed" || j.result === "unsupported")) return {checked: false}
+	for (const j of judged) for (const r of j.uncompared) uncompared.add(r)
+	const mismatched = judged.filter((j) => j.result === "mismatch")
+	if (mismatched.length > 0) {
+		return {
+			checked: true,
+			result: "mismatch",
+			uncompared: [...uncompared],
+			detail: {
+				items: judged.length,
+				mismatches: mismatched.length,
+				first: mismatched[0]?.detail,
+				parts: [...new Set(mismatched.flatMap((j) => mismatchPartsOf(j.detail)))],
+			},
+		}
+	}
+	return {checked: true, result: "match", uncompared: [...uncompared]}
 }
 
 // ---------------------------------------------------------------------------------------------------------

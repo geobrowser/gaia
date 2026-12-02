@@ -42,6 +42,14 @@ export const UNSUPPORTED_REASONS = [
 	"bad_layout",
 	/** `entitiesConnection` asking nothing but `totalCount` (alone or as several aliased roots): geo-db holds no count of a filtered set, and no card is returned to judge. */
 	"count_only",
+	/** A `totalCount`-only `entitiesConnection` root that names more than one Type (e.g. `typeIds: {overlaps: [A, B]}` or two type clauses): geo-db's count form takes one `.type`. */
+	"count_only_multi_type",
+	/** A `totalCount`-only `entitiesConnection` root whose relation filter names more than 4 target entities: geo-db's count `.where` `in` set holds at most 4. */
+	"count_only_targets_over_4",
+	/** A `totalCount`-only `entitiesConnection` root carrying a vote filter (`votedBy`, `votedByKinds`, `votedByTypes`): geo-db holds no count form over user votes. */
+	"count_only_voted_by",
+	/** A `totalCount`-only `entitiesConnection` root whose relation filter also names the Space of the relation (`relations: {some: {spaceId, typeId, toEntityId}}`): geo-db's count form holds no Space of the relation. */
+	"count_only_edge_space",
 	/** A `totalCount`-only `entitiesConnection` lowered to geo-db's count form that the serve refused (`.args.count` with `.where` is geo-db DR-154 item 8 or later): the serve has not rolled yet. */
 	"count_refused",
 	/** A `totalCount`-only `entitiesConnection` lowered to the count form whose walk did not reach the end within the pages the tool fetched, so the sum is not the count. */
@@ -54,6 +62,10 @@ export const UNSUPPORTED_REASONS = [
 	"filter_operator",
 	/** The pool refused to try the read: it was backing off after a worker that exited before ready (`failed{reason=cooling_down}` before; the read never reached geo-db, so it says nothing about geo-db's answer). */
 	"cooling_down",
+	/** An `entitiesConnection` createdAt range / order page the store refused (`.where` on an instant needs geo-db bea6d50c97): the serve has not rolled yet. */
+	"created_at_refused",
+	/** An `entitiesConnection` createdAt page holding an entity geo-db has no gaia id for (a legacy id Postgres has not got yet), so its rows cannot be named. */
+	"created_at_legacy_id",
 ] as const
 
 /** Why a sampled shadow was not run at all: the gateway's own cap on shadows at once, the geo-db pool already saturated, or the per-pod every-Space typeahead concurrency cap reached. */
@@ -72,13 +84,16 @@ export const UNCOMPARED_REASONS = [
 	"property_info",
 	"membership_only",
 	"relation_names",
+	/** A list hit PostGraphile's `first` / `PAGE_CAP` (1000) cap or `offset > 0`, or geo-db's backlinks hit `BACKLINKS_LIMIT` (1024): the omitted tail cannot be checked for completeness without changing the client query. */
 	"truncated",
+	/** A co-root `relations` field beside `entity` that could not be planned, extracted, or read from geo-db (when checkable, `checkRelationsRoots` verifies it and drops this reason). */
 	"root_relations",
 	"relation_edge",
 	"created_at",
 	"relation_count",
+	/** `backlinks { totalCount }` without an exact non-derived `typeId` filter (unfiltered counts include derived relations and unloaded Spaces geo-db does not hold), or when backlinks reads are off / truncated. */
 	"backlink_count",
-	/** `backlinks { nodes }` / `backlinksList` rows: the relations pointing at the entity, which a card does not hold. */
+	/** `backlinks { nodes }` / `backlinksList` rows that omit `fromEntityId` / `fromEntity { id }`, or when backlinks reads are disabled/unmapped/throttled. */
 	"backlink_rows",
 	"partial_values",
 	"filter_completeness",
@@ -123,6 +138,10 @@ export const UNCOMPARED_REASONS = [
 	"relation_facets",
 	/** `relationsConnection { pageInfo }`: the cursor and has-next flag are Postgres' own paging, which geo-db has no view of. */
 	"page_info",
+	/** A value geo-db renders by a datatype that does not render identically to PostGraphile's column (integer, decimal, instant, date, point, bytes ..): its datatype is known, its value is not compared. */
+	"datatype_unrendered",
+	/** The datatype read could not say what a value is: the store refused `.args.datatypes` (geo-db 5f5ebe4736 or later) or a row carried no datatype cell. */
+	"datatype_unknown",
 ] as const
 
 /**
@@ -147,8 +166,10 @@ export const MISMATCH_PARTS = [
 	"nested_entity",
 	"property_info",
 	"relations_membership",
+	"relation_count",
 	"relation_facets",
 	"relation_edge",
+	"relation_from_entity",
 	"backlink_rows",
 	"unmet_filter",
 	"not_in_space",
@@ -157,6 +178,18 @@ export const MISMATCH_PARTS = [
 	"type_scan",
 	"property_order",
 	"absent_in_postgres",
+	"space_type",
+	"space_address",
+	"space_topic_id",
+	"space_members",
+	"space_editors",
+	"space_voting",
+	/** An `entitiesConnection` createdAt page: PostGraphile's `pageInfo.hasNextPage` differed from the page geo-db's rows make. */
+	"page_info",
+	/** An `entitiesConnection` createdAt page: PostGraphile's `pageInfo.endCursor` differed from the cursor of geo-db's last row. */
+	"page_cursor",
+	/** A value geo-db's datatype renders as one thing (text, boolean, reference) and PostGraphile holds as another (a text that reads as an id against a relation, a column of another type). */
+	"datatype",
 	"other",
 ] as const
 
@@ -174,6 +207,7 @@ const shapes = new Map<string, number>()
 const mismatchParts = new Map<string, number>()
 const requests = new Map<string, number>()
 const skipped = new Map<string, number>()
+const onWithoutResolver = new Map<string, number>()
 // gaia_api_gateway_requests_total: every operation the gateway routed to a field in mode shadow or on, whichever way it was answered.
 const fieldRequestFields = new Set<string>()
 const fieldRequests = new Map<string, number>()
@@ -253,6 +287,11 @@ export function recordGatewayShadowSkipped(field: string, reason: SkippedReason 
 	bump(skipped, `${field}\t${reason}`)
 }
 
+/** Counts an operation for a field set to "on" that has no serve resolver, so is answered by Postgres and shadowed. */
+export function recordGatewayOnWithoutResolver(field: string): void {
+	bump(onWithoutResolver, field)
+}
+
 /** Counts a shadowable operation for `field` as it arrives, before the sample decides whether to compare it. */
 export function recordGatewayRequest(field: string): void {
 	bump(requests, field)
@@ -313,8 +352,19 @@ export function recordGatewayUnsupportedShape(field: string, reason: Unsupported
 	bump(shapes, key)
 }
 
+function renderOnWithoutResolver(): string {
+	if (onWithoutResolver.size === 0) return ""
+	const lines = [
+		"# HELP gaia_api_gateway_on_without_resolver_total Operations for a field whose mode is on but that has no serve resolver: answered by Postgres and shadowed as if in shadow, by root field. Any value means a flip that serves nothing.",
+		"# TYPE gaia_api_gateway_on_without_resolver_total counter",
+	]
+	for (const [field, count] of onWithoutResolver)
+		lines.push(`gaia_api_gateway_on_without_resolver_total{field="${field}"} ${count}`)
+	return `${lines.join("\n")}\n`
+}
+
 export function renderGatewayMetrics(): string {
-	if (fields.size === 0) return `${renderFieldRequests()}${renderSearchMetrics()}`
+	if (fields.size === 0) return `${renderFieldRequests()}${renderSearchMetrics()}${renderOnWithoutResolver()}`
 	const build = geodbBuildLabel()
 	const lines = [
 		"# HELP gaia_api_gateway_shadow_total Gateway shadow comparisons by root field and result: match, mismatch, unsupported_selection (geo-db cannot answer the selection), refused_busy (the serve refused the read at once because its share of the worker pool for it was taken; not a read failure) or failed (geo-db read failed). Carries geodb_build, the geo-db pin the pod runs against.",
@@ -439,7 +489,7 @@ export function renderGatewayMetrics(): string {
 			`gaia_api_gateway_shadow_unsupported_shape_total{field="${field}",reason="${reason}",shape="${shape}"} ${count}`,
 		)
 	}
-	return `${lines.join("\n")}\n${renderFieldRequests()}${renderSearchMetrics()}`
+	return `${lines.join("\n")}\n${renderFieldRequests()}${renderSearchMetrics()}${renderOnWithoutResolver()}`
 }
 
 /** Reset accumulated state. Tests only. */
@@ -453,6 +503,7 @@ export function __resetGatewayMetricsForTests(): void {
 	mismatchParts.clear()
 	requests.clear()
 	skipped.clear()
+	onWithoutResolver.clear()
 	fieldRequestFields.clear()
 	fieldRequests.clear()
 	postgresLatency.clear()

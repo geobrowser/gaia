@@ -58,10 +58,25 @@ describe("pgAdapter", () => {
 	})
 
 	it("points are lat,lon[,alt] in Postgres", () => {
-		expect(pointValue("51.5, -0.12")).toEqual({type: "point", lat: 51.5, lon: -0.12, alt: null})
-		expect(pointValue("1,2,3")).toEqual({type: "point", lat: 1, lon: 2, alt: 3})
+		expect(pointValue("51.5, -0.12")).toEqual({type: "point", lat: 51.5, lon: -0.12, alt: null, text: "-0.12, 51.5"})
+		expect(pointValue("1,2,3")).toEqual({type: "point", lat: 1, lon: 2, alt: 3, text: "2, 1, 3"})
 		expect(pointValue("1")).toBeNull()
 		expect(pointValue("a,b")).toBeNull()
+	})
+
+	it("a point keeps its Postgres digits as text, lon first, and time, schedule and unit come back", () => {
+		expect(pointValue("51.50, -0.120")).toEqual({type: "point", lat: 51.5, lon: -0.12, alt: null, text: "-0.120, 51.50"})
+		expect(pointValue("1,2,3.50")).toEqual({type: "point", lat: 1, lon: 2, alt: 3.5, text: "2, 1, 3.50"})
+		expect(grcValue(value(ent(1), PROP, {time: "10:00:00Z"}))).toEqual({type: "time", value: "10:00:00Z"})
+		expect(grcValue(value(ent(1), PROP, {schedule: "RRULE:FREQ=DAILY"}))).toEqual({type: "schedule", value: "RRULE:FREQ=DAILY"})
+		expect(grcValue(value(ent(1), PROP, {integer: "3", unit: ent(5)}))).toEqual({type: "integer", value: 3n, unit: hex(5)})
+		expect(grcValue(value(ent(1), PROP, {float: "1.5", unit: ent(5)}))).toEqual({type: "float", value: 1.5, unit: hex(5)})
+		expect(grcValue(value(ent(1), PROP, {decimal: "1.50", unit: ent(5)}))).toEqual({
+			type: "decimal",
+			mantissa: {type: "i64", value: 150n},
+			exponent: -2,
+			unit: hex(5),
+		})
 	})
 
 	const rows = [value(ent(1), PROP, {text: "a"}), value(ent(1), PROP2, {integer: "3"})]

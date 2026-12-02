@@ -1,11 +1,17 @@
 import {parse} from "graphql"
 import {describe, expect, it, vi} from "vitest"
 import {conformingId} from "../../geodb/card"
-import {MAX_TYPE_SCAN} from "../../geodb/client"
+import {GeoDbError, MAX_TYPE_SCAN} from "../../geodb/client"
 import {readGatewayConfig} from "../config"
-import {createEntitiesConnectionResolver, planEntitiesConnectionServe} from "../entitiesConnectionServe"
+import {checkCountOnly} from "../countOnlyShadow"
+import {
+	createEntitiesConnectionResolver,
+	type EntitiesConnectionServeDeps as EntitiesConnectionDeps,
+	planEntitiesConnectionServe,
+} from "../entitiesConnectionServe"
 import type {EntitiesServeDeps} from "../entitiesServe"
 import {createGateway, type ResolveContext} from "../gateway"
+import {analyzeCountOnly} from "../lightShadow"
 import {__resetServeMetricsForTests, renderServeMetrics} from "../serveMetrics"
 
 const SPACE = "25a8a6b8c33b4b6ab8f3c2e0a2b1c0d9"
@@ -80,7 +86,7 @@ describe("planEntitiesConnectionServe", () => {
 			),
 		).toBe("selection")
 		expect(
-			reason(`{ entitiesConnection(spaceId: "${SPACE}", typeId: "${TYPE}", first: 10) { nodes { id name } } }`),
+			reason(`{ entitiesConnection(spaceId: "${SPACE}", typeId: "${TYPE}", first: 10) { nodes { id votes } } }`),
 		).toBe("selection")
 		expect(
 			reason(
@@ -245,5 +251,340 @@ describe("entitiesConnection=on through the gateway", () => {
 		expect(renderServeMetrics()).toContain(
 			'gaia_api_gateway_serve_fallback_total{field="entitiesConnection",reason="selection"} 1',
 		)
+	})
+})
+
+describe("entitiesConnection totalCount-only serve (topic page counters)", () => {
+	const REL = "5f151ba4de204e3c9cb499ddf96f48f1"
+	const TARGET = "6f151ba4de204e3c9cb499ddf96f48f1"
+	const COUNT = `{ a: entitiesConnection(spaceId: "${SPACE}", filter: {and: [{typeIds: {overlaps: ["${TYPE}"]}}, {relations: {some: {typeId: {is: "${REL}"}, toEntityId: {in: ["${TARGET}"]}}}}]}) { totalCount __typename } b: entitiesConnection(spaceId: "${SPACE}", filter: {typeIds: {overlaps: ["${TYPE}"]}}) { n: totalCount } }`
+
+	const makeCount = (
+		members: number,
+		over: Partial<EntitiesServeDeps & {countOnly: boolean; allGeoSpaces: () => Promise<string[]>}> = {},
+	) => {
+		const readTypeCount = vi.fn(async (_args: unknown) => ({members, scanned: members, complete: true}))
+		const deps = {
+			geoDb: {readTypeCount} as unknown as EntitiesServeDeps["geoDb"],
+			geoSpaceOf: async (s: string) => s,
+			gaiaIdsOf: identity,
+			typeScan: true,
+			multiSpace: true,
+			countOnly: true,
+			...over,
+		}
+		return {deps, readTypeCount}
+	}
+	const countContext = (query: string): ResolveContext => ({
+		...context(query),
+		classification: {operationName: null, operationType: "query", rootFields: ["entitiesConnection"]},
+	})
+
+	it("serves each aliased root's totalCount from the count form, keeping aliases and __typename", async () => {
+		const {deps, readTypeCount} = makeCount(7)
+		expect(await createEntitiesConnectionResolver(deps)(countContext(COUNT))).toEqual({
+			ok: true,
+			data: {a: {totalCount: 7, __typename: "EntitiesConnection"}, b: {n: 7}},
+		})
+		expect(readTypeCount).toHaveBeenCalledWith({
+			geoSpaceIds: [SPACE],
+			typeId: TYPE,
+			where: {property: REL, targets: [TARGET]},
+		})
+		expect(readTypeCount).toHaveBeenCalledTimes(2)
+	})
+
+	it("is parity-equal with the shadow comparator: the served count is judged a match", async () => {
+		const {deps} = makeCount(42)
+		const plain = COUNT.replace("n: totalCount", "totalCount")
+		const served = await createEntitiesConnectionResolver(deps)(countContext(plain))
+		if (!served.ok) throw new Error("declined")
+		const analysis = analyzeCountOnly(parse(plain), null, {})
+		if (!analysis.ok) throw new Error("not lowerable")
+		const shadowDeps = {...deps, log: {warn: vi.fn()}} as never
+		const outcome = await checkCountOnly(shadowDeps, analysis.plan, {data: served.data}, "entitiesConnection")
+		expect(outcome.result).toBe("match")
+	})
+
+	it("declines (never errors) when disabled, incomplete, refused, unmapped, or a metas root sits beside", async () => {
+		const run = (deps: Parameters<typeof createEntitiesConnectionResolver>[0], q = COUNT) =>
+			createEntitiesConnectionResolver(deps)(countContext(q))
+		expect(await run(makeCount(1, {countOnly: false}).deps)).toEqual({ok: false, reason: "not_enabled"})
+		expect(await run(makeCount(1, {geoSpaceOf: async () => null}).deps)).toEqual({
+			ok: false,
+			reason: "unmapped_space",
+		})
+		const refused = makeCount(1)
+		refused.readTypeCount.mockRejectedValue(new GeoDbError("client_failed", "MalformedRequest"))
+		expect(await run(refused.deps)).toEqual({ok: false, reason: "client_failed"})
+		const partial = makeCount(1)
+		partial.readTypeCount.mockResolvedValue({members: 1, scanned: 1, complete: false})
+		expect(await run(partial.deps)).toEqual({ok: false, reason: "count_incomplete"})
+		const everyQ = `{ entitiesConnection(filter: {typeIds: {overlaps: ["${TYPE}"]}}) { totalCount } }`
+		expect(await run(makeCount(1).deps, everyQ)).toEqual({ok: false, reason: "no_space"})
+		const every = makeCount(3, {allGeoSpaces: async () => [SPACE]})
+		expect(await run(every.deps, everyQ)).toEqual({ok: true, data: {entitiesConnection: {totalCount: 3}}})
+		expect(every.readTypeCount).toHaveBeenCalledWith({geoSpaceIds: "every", typeId: TYPE})
+	})
+
+	it("still declines a totalCount beside nodes (page form) and leaves nodes-only pages to the type scan", async () => {
+		const mixed = `{ entitiesConnection(spaceId: "${SPACE}", typeId: "${TYPE}", first: 10) { totalCount nodes { id } } }`
+		expect(await createEntitiesConnectionResolver(makeCount(1).deps)(countContext(mixed))).toEqual({
+			ok: false,
+			reason: "selection",
+		})
+	})
+})
+
+describe("node spacesIn and relationsList { spaceId }", () => {
+	const GEO_A = "aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa"
+	const GEO_B = "bbbbbbbbbbbb4bbb8bbbbbbbbbbbbbbb"
+	const GAIA_A = "11111111111141118111111111111111"
+	const GAIA_B = "22222222222242228222222222222222"
+	const REL = "98012398829d48b083738f2589675894"
+	const TARGET = "073ff16be7fe4591a984c325d629d92d"
+	const TIME = "74d9c34835444345969a3c9d70362ea5"
+	const info = new Map<string, {id: string; type: "DAO" | "PERSONAL"}>([
+		[GEO_A, {id: GAIA_A, type: "DAO"}],
+		[GEO_B, {id: GAIA_B, type: "PERSONAL"}],
+	])
+	const SPACES_IN = `{ entitiesConnection(spaceId: "${SPACE}", typeId: "${TYPE}", first: 10) { nodes { id spacesIn { id type } } } }`
+	const REL_LIST = `{ entitiesConnection(spaceId: "${SPACE}", typeId: "${TYPE}", first: 10) { nodes { id m: relationsList(filter: {typeId: {is: "${REL}"}, toEntityId: {is: "${TARGET}"}}) { spaceId } } } }`
+
+	const build = (
+		options: {
+			holders?: {entity: string; space: string}[]
+			related?: {entity: string; space: string}[]
+			cards?: {prop: string; raw: string; entity: string; space: string}[]
+			spacesOf?: EntitiesConnectionDeps["spacesOf"]
+		} = {},
+	) => {
+		const readHoldersOf = vi.fn(async (_a: unknown) => options.holders ?? [])
+		const readRelationSpaces = vi.fn(async (_a: unknown) => options.related ?? [])
+		const readCards = vi.fn(async (_a: unknown) => options.cards ?? [])
+		const base = make([A, B])
+		const deps = {
+			...base.deps,
+			geoDb: {readTypeScan: base.readTypeScan, readHoldersOf, readRelationSpaces, readCards},
+			spacesOf:
+				options.spacesOf ??
+				(async (ids: string[]) => new Map(ids.flatMap((i) => (info.has(i) ? [[i, info.get(i)]] : [])))),
+		} as unknown as EntitiesConnectionDeps
+		return {deps, readHoldersOf, readRelationSpaces, readCards}
+	}
+	const row = (entity: string, space: string, prop = "55555555555545558555555555555555") => ({
+		prop,
+		raw: "v",
+		entity,
+		space,
+	})
+
+	it("plans spacesIn and filtered relationsList, and declines other shapes", () => {
+		const reason = (q: string) => {
+			try {
+				planEntitiesConnectionServe(parse(q), null, {})
+				return "ok"
+			} catch (e) {
+				return (e as {reason?: string}).reason
+			}
+		}
+		expect(reason(SPACES_IN)).toBe("ok")
+		expect(reason(REL_LIST)).toBe("ok")
+		const wrap = (node: string) =>
+			`{ entitiesConnection(spaceId: "${SPACE}", typeId: "${TYPE}", first: 10) { nodes { ${node} } } }`
+		expect(reason(wrap("spacesIn { id name }"))).toBe("selection")
+		expect(reason(wrap("spacesIn(first: 2) { id }"))).toBe("selection")
+		expect(reason(wrap("relationsList { spaceId }"))).toBe("filter")
+		expect(reason(wrap(`relationsList(filter: {typeId: {is: "${REL}"}}, first: 2) { spaceId }`))).toBe("args")
+		expect(reason(wrap(`relationsList(filter: {typeId: {in: ["${REL}"]}}) { spaceId }`))).toBe("filter")
+		expect(reason(wrap(`relationsList(filter: {toEntityId: {is: "${TARGET}"}}) { spaceId }`))).toBe("filter")
+		expect(reason(wrap(`relationsList(filter: {typeId: {is: "${REL}"}}) { spaceId toEntity { id } }`))).toBe(
+			"selection",
+		)
+	})
+
+	it("serves spacesIn { id type } once a Space, in Space id order, typed from gaia's Space table", async () => {
+		const {deps, readHoldersOf, readCards} = build({
+			holders: [
+				{entity: A, space: GEO_B},
+				{entity: A, space: GEO_A},
+				{entity: B, space: GEO_A},
+			],
+			cards: [row(A, GEO_B), row(A, GEO_A), row(B, GEO_A)],
+		})
+		expect(await createEntitiesConnectionResolver(deps)(context(SPACES_IN))).toEqual({
+			ok: true,
+			data: {
+				entitiesConnection: {
+					nodes: [
+						{
+							id: A,
+							spacesIn: [
+								{id: GAIA_A, type: "DAO"},
+								{id: GAIA_B, type: "PERSONAL"},
+							],
+						},
+						{id: B, spacesIn: [{id: GAIA_A, type: "DAO"}]},
+					],
+				},
+			},
+		})
+		expect(readHoldersOf).toHaveBeenCalledWith({geoSpaceIds: "every", entityIds: [A, B]})
+		expect(readCards).toHaveBeenCalledTimes(1)
+	})
+
+	it("drops a Space holding only the reserved time statements", async () => {
+		const {deps} = build({
+			holders: [
+				{entity: A, space: GEO_A},
+				{entity: A, space: GEO_B},
+			],
+			cards: [row(A, GEO_A, TIME), row(A, GEO_B)],
+		})
+		expect(await createEntitiesConnectionResolver(deps)(context(SPACES_IN))).toEqual({
+			ok: true,
+			data: {
+				entitiesConnection: {
+					nodes: [
+						{id: A, spacesIn: [{id: GAIA_B, type: "PERSONAL"}]},
+						{id: B, spacesIn: []},
+					],
+				},
+			},
+		})
+	})
+
+	it("declines spacesIn on an unmapped Space, an old store, a missing dep, or too many Spaces", async () => {
+		const held = {holders: [{entity: A, space: GEO_A}], cards: [row(A, GEO_A)]}
+		expect(
+			await createEntitiesConnectionResolver(build({...held, spacesOf: async () => new Map()}).deps)(
+				context(SPACES_IN),
+			),
+		).toEqual({ok: false, reason: "unmapped_space"})
+		const old = build(held)
+		old.readHoldersOf.mockRejectedValue(new GeoDbError("client_failed", "MalformedRequest"))
+		expect(await createEntitiesConnectionResolver(old.deps)(context(SPACES_IN))).toEqual({
+			ok: false,
+			reason: "client_failed",
+		})
+		const exhausted = build(held)
+		exhausted.readHoldersOf.mockRejectedValue(new GeoDbError("client_failed", "ResourceExhausted"))
+		expect(await createEntitiesConnectionResolver(exhausted.deps)(context(SPACES_IN))).toEqual({
+			ok: false,
+			reason: "client_failed",
+		})
+		const bare = build(held)
+		;(bare.deps as {spacesOf?: unknown}).spacesOf = undefined
+		expect(await createEntitiesConnectionResolver(bare.deps)(context(SPACES_IN))).toEqual({
+			ok: false,
+			reason: "not_enabled",
+		})
+		const many = build({
+			holders: Array.from({length: 1025}, (_, i) => ({entity: A, space: (i + 1).toString(16).padStart(32, "0")})),
+		})
+		expect(await createEntitiesConnectionResolver(many.deps)(context(SPACES_IN))).toEqual({
+			ok: false,
+			reason: "many_spaces",
+		})
+	})
+
+	it("serves relationsList { spaceId } when each entity has no Space or one Space with one statement", async () => {
+		const {deps, readRelationSpaces, readCards} = build({
+			related: [{entity: A, space: GEO_A}],
+			cards: [row(A, GEO_A, conformingId("entity", REL))],
+		})
+		expect(await createEntitiesConnectionResolver(deps)(context(REL_LIST))).toEqual({
+			ok: true,
+			data: {
+				entitiesConnection: {
+					nodes: [
+						{id: A, m: [{spaceId: GAIA_A}]},
+						{id: B, m: []},
+					],
+				},
+			},
+		})
+		expect(readRelationSpaces).toHaveBeenCalledWith({
+			geoSpaceIds: "every",
+			entityIds: [A, B],
+			typeId: conformingId("entity", REL),
+			toEntityId: conformingId("entity", TARGET),
+		})
+		expect(readCards).toHaveBeenCalledWith({
+			geoSpaceIds: [GEO_A],
+			entityIds: [A],
+			property: conformingId("entity", REL),
+		})
+	})
+
+	it("serves a multi-Space relationsList in Space id order when relationSpacesUnordered is set (Postgres orders rows by relation id)", async () => {
+		const rel = conformingId("entity", REL)
+		const related = [
+			{entity: A, space: GEO_B},
+			{entity: A, space: GEO_A},
+			{entity: B, space: GEO_A},
+		]
+		const cards = [row(A, GEO_B, rel), row(A, GEO_A, rel), row(B, GEO_A, rel)]
+		const expected = {
+			ok: true,
+			data: {
+				entitiesConnection: {
+					nodes: [
+						{id: A, m: [{spaceId: GAIA_A}, {spaceId: GAIA_B}]},
+						{id: B, m: [{spaceId: GAIA_A}]},
+					],
+				},
+			},
+		}
+		const on = build({related, cards})
+		on.deps.relationSpacesUnordered = true
+		expect(await createEntitiesConnectionResolver(on.deps)(context(REL_LIST))).toEqual(expected)
+		const off = build({related, cards})
+		expect(await createEntitiesConnectionResolver(off.deps)(context(REL_LIST))).toEqual({
+			ok: false,
+			reason: "order",
+		})
+	})
+
+	it("declines relationsList it cannot order or count exactly (several Spaces, several statements, a refusal)", async () => {
+		const two = build({
+			related: [
+				{entity: A, space: GEO_A},
+				{entity: A, space: GEO_B},
+			],
+		})
+		expect(await createEntitiesConnectionResolver(two.deps)(context(REL_LIST))).toEqual({
+			ok: false,
+			reason: "order",
+		})
+		// Even with the flag on, a Space with two statements is a count geo-db's distinct Spaces cannot say.
+		const dup = build({
+			related: [
+				{entity: A, space: GEO_A},
+				{entity: A, space: GEO_B},
+			],
+			cards: [
+				row(A, GEO_A, conformingId("entity", REL)),
+				row(A, GEO_A, conformingId("entity", REL)),
+				row(A, GEO_B, conformingId("entity", REL)),
+			],
+		})
+		dup.deps.relationSpacesUnordered = true
+		expect(await createEntitiesConnectionResolver(dup.deps)(context(REL_LIST))).toEqual({
+			ok: false,
+			reason: "order",
+		})
+		const rel = conformingId("entity", REL)
+		const twice = build({related: [{entity: A, space: GEO_A}], cards: [row(A, GEO_A, rel), row(A, GEO_A, rel)]})
+		expect(await createEntitiesConnectionResolver(twice.deps)(context(REL_LIST))).toEqual({
+			ok: false,
+			reason: "order",
+		})
+		const refused = build()
+		refused.readRelationSpaces.mockRejectedValue(new GeoDbError("client_failed", "ResourceExhausted"))
+		expect(await createEntitiesConnectionResolver(refused.deps)(context(REL_LIST))).toEqual({
+			ok: false,
+			reason: "client_failed",
+		})
 	})
 })

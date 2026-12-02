@@ -1,8 +1,18 @@
 import {parse} from "graphql"
 import {beforeEach, describe, expect, it, vi} from "vitest"
-import {conformingId} from "../../geodb/card"
+import {conformingId, type GeoCardRow} from "../../geodb/card"
+import {entityRef, idPart, recordEntityId} from "../../proposals/governance/recordKey"
 import {createMetasShadow} from "../metasShadow"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
+import {
+	SPACE_ADDRESS_COLUMNS,
+	SPACE_ADDRESS_KIND,
+	SPACE_MEMBERSHIP_PROPERTIES,
+	SPACE_TOPIC_COLUMNS,
+	SPACE_TOPIC_KIND,
+	SPACE_VOTING_COLUMNS,
+	SPACE_VOTING_KIND,
+} from "../spaceServe"
 import {analyzeSpaces, createSpaceShadow, createSpacesShadow, runSpaces} from "../spacesShadow"
 
 const NAME = conformingId("entity", "a126ca53-0c8e-48d5-b888-82c734c38935")
@@ -50,12 +60,21 @@ const metric = (name: string, labels: string) => {
 beforeEach(() => __resetGatewayMetricsForTests())
 
 describe("analyzeSpaces", () => {
-	it("plans the id, the page name and the uncompared parts", () => {
+	it("plans the id, the page name, comparable settings and the uncompared parts", () => {
 		const a = analyze(QUERY)
 		expect(a.ok).toBe(true)
 		if (!a.ok) return
 		expect(a.plan.parts.page).toEqual({key: "page", idKey: "id"})
-		expect([...a.plan.uncompared].sort()).toEqual(["filter_completeness", "space_members", "space_settings"].sort())
+		expect(a.plan.settings).toEqual({typeKey: "type", topicIdKey: "topicId"})
+		// membersList is compared now, so only the page's own completeness stays uncompared.
+		expect([...a.plan.uncompared]).toEqual(["filter_completeness"])
+		// A voting sub-field geo-db cannot be asked (`id`, `updatedAt`) is the only thing left uncompared.
+		const voting = analyze(`{ spaces { id spaceVotingSetting { id } } }`)
+		expect(voting.ok && voting.plan.uncompared).toEqual(["space_settings"])
+		const comparable = analyze(`{ spaces { id spaceVotingSetting { flatSupportThreshold } } }`)
+		expect(comparable.ok && comparable.plan.uncompared).toEqual([])
+		const connection = analyze(`{ spaces { id members { nodes { spaceId } } } }`)
+		expect(connection.ok && connection.plan.uncompared).toEqual(["space_members"])
 	})
 
 	it.each([
@@ -88,7 +107,8 @@ describe("runSpaces", () => {
 		const d = deps()
 		const out = await runSpaces(d, plan(), answer([space(SPACE_A)]))
 		expect(out).toMatchObject({result: "match"})
-		expect(d.readCard).toHaveBeenCalledTimes(1)
+		// One read for the Space's system entity card (`type`) and one for its `page` card.
+		expect(d.readCard).toHaveBeenCalledTimes(2)
 	})
 
 	it("mismatches when PostgreSQL has no name and geo-db holds one", async () => {
@@ -133,7 +153,8 @@ describe("runSpaces", () => {
 		const d = deps({held: [SPACE_A, SPACE_B]})
 		const many = Array.from({length: 7}, (_, i) => space(i % 2 ? SPACE_A : SPACE_B))
 		const out = await runSpaces(d, plan(), answer(many))
-		expect(d.readCard).toHaveBeenCalledTimes(3)
+		// 3 sampled Spaces * 2 card reads each (system entity for `type`, plus `page`).
+		expect(d.readCard).toHaveBeenCalledTimes(6)
 		expect((out as {uncompared: string[]}).uncompared).toContain("sampled_rows")
 	})
 
@@ -165,6 +186,7 @@ describe("createSpacesShadow", () => {
 		const d = deps()
 		await run(d, QUERY, answer([space(SPACE_A)]))
 		expect(metric("gaia_api_gateway_shadow_total", 'field="spaces",result="match"')).toBe(1)
+		// geo-db holds no member or editor for the Space: a gap the feeder has not filled, counted uncompared.
 		expect(metric("gaia_api_gateway_shadow_uncompared_total", 'field="spaces",reason="space_members"')).toBe(1)
 
 		await run(deps({name: "Beta"}), QUERY, answer([space(SPACE_A, null)]))
@@ -215,7 +237,8 @@ describe("space(id)", () => {
 	it("plans one Space with no page-completeness parts, and refuses other args or roots", () => {
 		const a = analyzeSpaces(parse(SQ), null, {id: SPACE_A}, "space")
 		expect(a.ok && a.plan.single).toBe(true)
-		expect(a.ok && a.plan.uncompared).toEqual(["space_settings"])
+		expect(a.ok && a.plan.settings).toEqual({typeKey: "type"})
+		expect(a.ok && a.plan.uncompared).toEqual([])
 		expect(analyzeSpaces(parse(`{ space(id: "x", first: 1) { id } }`), null, {}, "space")).toEqual({
 			ok: false,
 			reason: "args",
@@ -262,6 +285,142 @@ describe("space(id)", () => {
 		expect(metric("gaia_api_gateway_shadow_unsupported_total", 'field="space",reason="unmapped_space"')).toBe(1)
 		await run(deps(), SQ, {data: {space: null}})
 		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="match"')).toBe(0)
+	})
+})
+
+describe("space / spaces settings comparison (type, address, topicId)", () => {
+	const GOV = "ab".repeat(16)
+	const KIND = conformingId("entity", "88b3d6ad-288c-529c-a212-0e1c24819185")
+	const EOA = conformingId("entity", "09d28123-178f-5828-b85a-81979389c746")
+	const DAO = conformingId("entity", "afd76215-db11-5cba-81b9-e7f77f865805")
+	const ADDRESS = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
+	const TOPIC_GEO = "0d4f1a2b3c4d4e5f8a6b7c8d9e0f1a2b"
+	const TOPIC_GAIA = "7e57c0de7e57c0de7e57c0de7e57c0de"
+	const addressRec = recordEntityId(SPACE_ADDRESS_KIND, [idPart(SPACE_A)])
+	const topicRec = recordEntityId(SPACE_TOPIC_KIND, [idPart(SPACE_A)])
+
+	const makeSettingsDeps = (
+		opts: {
+			kind?: string | null
+			address?: string | null | "absent"
+			topic?: string | null | "absent"
+			gov?: string | null
+			gaiaTopic?: string | null
+		} = {},
+	) => {
+		const gov = opts.gov === undefined ? GOV : opts.gov
+		const readCard = vi.fn(
+			async ({geoSpaceId, entityId}: {geoSpaceId: string; entityId: string}): Promise<GeoCardRow[]> => {
+				if (geoSpaceId === GOV) {
+					if (entityId === addressRec) {
+						if (opts.address === "absent") return []
+						return [
+							{prop: SPACE_ADDRESS_COLUMNS.space, raw: entityRef(SPACE_A)},
+							...(opts.address === null
+								? []
+								: [{prop: SPACE_ADDRESS_COLUMNS.address, raw: opts.address ?? ADDRESS}]),
+						]
+					}
+					if (entityId === topicRec) {
+						if (opts.topic === "absent") return []
+						return [
+							{prop: SPACE_TOPIC_COLUMNS.space, raw: entityRef(SPACE_A)},
+							...(opts.topic === null
+								? []
+								: [{prop: SPACE_TOPIC_COLUMNS.topic, raw: opts.topic ?? TOPIC_GEO}]),
+						]
+					}
+					return []
+				}
+				if (entityId === conformingId("entity", SPACE_A)) {
+					return opts.kind === null ? [] : [{prop: KIND, raw: opts.kind ?? EOA}]
+				}
+				return cardRows("Alpha")
+			},
+		)
+		const gaiaIdsOf = vi.fn(async (ids: readonly string[]) => {
+			if (opts.gaiaTopic === null) return new Map<string, string>()
+			return new Map(ids.map((i) => [i, opts.gaiaTopic ?? TOPIC_GAIA]))
+		})
+		return {
+			geoDb: {readCard} as never,
+			geoSpaceOf: vi.fn(async (id: string) => (id === SPACE_A ? `geo-${id}` : null)),
+			systemSpaceOf: gov === null ? undefined : vi.fn(async () => gov),
+			gaiaIdsOf,
+			log: {info: vi.fn(), warn: vi.fn()},
+			readCard,
+		}
+	}
+
+	const runOne = async (d: ReturnType<typeof makeSettingsDeps>, query: string, body: unknown) => {
+		await createSpaceShadow(d)({
+			classification: {operationName: null, operationType: "query", rootFields: ["space"]},
+			params: {query, operationName: null, variables: {id: SPACE_A}},
+			document: parse(query),
+			response: new Response(JSON.stringify(body), {headers: {"content-type": "application/json"}}),
+		})
+	}
+
+	const SETTINGS_Q = `query S($id: UUID!) { space(id: $id) { id type address topicId } }`
+
+	it("matches type, address and topicId without reporting space_settings uncompared", async () => {
+		const d = makeSettingsDeps()
+		await runOne(d, SETTINGS_Q, {
+			data: {space: {id: SPACE_A, type: "PERSONAL", address: ADDRESS, topicId: TOPIC_GAIA}},
+		})
+		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="match"')).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_uncompared_total", 'field="space",reason="space_settings"')).toBe(0)
+	})
+
+	it("matches null topicId when the governance topic record exists and holds no topic", async () => {
+		const d = makeSettingsDeps({topic: null})
+		await runOne(d, `query S($id: UUID!) { space(id: $id) { id topicId } }`, {
+			data: {space: {id: SPACE_A, topicId: null}},
+		})
+		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="match"')).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_uncompared_total", 'field="space",reason="space_settings"')).toBe(0)
+	})
+
+	it("reports space_type, space_address and space_topic_id mismatch parts and never logs values", async () => {
+		const d = makeSettingsDeps({kind: DAO, address: ADDRESS.toLowerCase(), topic: null})
+		await runOne(d, SETTINGS_Q, {
+			data: {space: {id: SPACE_A, type: "PERSONAL", address: ADDRESS, topicId: TOPIC_GAIA}},
+		})
+		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="mismatch"')).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_mismatch_total", 'field="space",part="space_type"')).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_mismatch_total", 'field="space",part="space_address"')).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_mismatch_total", 'field="space",part="space_topic_id"')).toBe(1)
+		const logged = JSON.stringify(d.log.warn.mock.calls)
+		expect(logged).not.toContain(SPACE_A)
+		expect(logged).not.toContain(ADDRESS)
+		expect(logged).not.toContain(TOPIC_GAIA)
+	})
+
+	it("keeps space_settings uncompared when governance or records are absent (matching spaceServe decline)", async () => {
+		const d = makeSettingsDeps({kind: null, address: "absent", topic: "absent"})
+		await runOne(d, SETTINGS_Q, {
+			data: {space: {id: SPACE_A, type: "PERSONAL", address: ADDRESS, topicId: TOPIC_GAIA}},
+		})
+		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="match"')).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_uncompared_total", 'field="space",reason="space_settings"')).toBe(1)
+	})
+
+	it("also compares type, address and topicId on spaces list root", async () => {
+		const d = makeSettingsDeps({kind: DAO})
+		const q = `query L($ids: [UUID!]!) { spaces(filter: {id: {in: $ids}}) { id type address topicId } }`
+		await createSpacesShadow(d)({
+			classification: {operationName: null, operationType: "query", rootFields: ["spaces"]},
+			params: {query: q, operationName: null, variables: {ids: [SPACE_A]}},
+			document: parse(q),
+			response: new Response(
+				JSON.stringify({
+					data: {spaces: [{id: SPACE_A, type: "PERSONAL", address: ADDRESS, topicId: TOPIC_GAIA}]},
+				}),
+				{headers: {"content-type": "application/json"}},
+			),
+		})
+		expect(metric("gaia_api_gateway_shadow_total", 'field="spaces",result="mismatch"')).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_mismatch_total", 'field="spaces",part="space_type"')).toBe(1)
 	})
 })
 
@@ -341,5 +500,153 @@ describe("createMetasShadow with a derived reader", () => {
 		)
 		expect(result("match")).toBe(1)
 		expect(metric("gaia_api_gateway_shadow_uncompared_total", 'field="metas",reason="meta_filter"')).toBe(1)
+	})
+})
+
+describe("space / spaces members, editors and voting settings", () => {
+	const GOV = "ab".repeat(16)
+	const KIND = conformingId("entity", "88b3d6ad-288c-529c-a212-0e1c24819185")
+	const EOA = conformingId("entity", "09d28123-178f-5828-b85a-81979389c746")
+	const DAO = conformingId("entity", "afd76215-db11-5cba-81b9-e7f77f865805")
+	const [MEMBER, EDITOR] = SPACE_MEMBERSHIP_PROPERTIES
+	const M1 = "11111111111141118111111111111111"
+	const M2 = "22222222222242228222222222222222"
+	const M3 = "00000000000040008000000000000003"
+	const geoOf = (g: string) => `geo${g.slice(3)}`
+	const votingRec = recordEntityId(SPACE_VOTING_KIND, [idPart(SPACE_A)])
+	const votingRows = (over: Record<string, string> = {}): GeoCardRow[] => {
+		const v: Record<string, string> = {
+			partial: "50",
+			universal: "60",
+			flat: "3",
+			quorum: "2",
+			duration: "86400",
+			disableFastPath: "false",
+			grace: "7",
+			...over,
+		}
+		return [
+			{prop: SPACE_VOTING_COLUMNS.space, raw: entityRef(SPACE_A)},
+			...Object.entries(v).map(([k, raw]) => ({
+				prop: SPACE_VOTING_COLUMNS[k as keyof typeof v & keyof typeof SPACE_VOTING_COLUMNS],
+				raw,
+			})),
+		]
+	}
+	const make = (opts: {kind?: string; roles?: [string, string][]; voting?: GeoCardRow[]; gov?: boolean} = {}) => {
+		const readCard = vi.fn(
+			async ({geoSpaceId, entityId}: {geoSpaceId: string; entityId: string}): Promise<GeoCardRow[]> => {
+				if (geoSpaceId === GOV) return entityId === votingRec ? (opts.voting ?? []) : []
+				if (entityId === conformingId("entity", SPACE_A))
+					return [
+						{prop: KIND, raw: opts.kind ?? DAO},
+						...(opts.roles ?? []).map(([prop, g]) => ({prop, raw: geoOf(g)})),
+					]
+				return cardRows("Alpha")
+			},
+		)
+		const gaiaIdsOf = vi.fn(async (ids: readonly string[]) => {
+			const out = new Map<string, string>()
+			for (const i of ids) for (const g of [M1, M2, M3]) if (geoOf(g) === i) out.set(i, g)
+			return out
+		})
+		return {
+			geoDb: {readCard} as never,
+			geoSpaceOf: vi.fn(async (id: string) => (id === SPACE_A ? `geo-${id}` : null)),
+			systemSpaceOf: opts.gov === false ? undefined : vi.fn(async () => GOV),
+			gaiaIdsOf,
+			log: {info: vi.fn(), warn: vi.fn()},
+			readCard,
+		}
+	}
+	const Q = `query S($id: UUID!) { space(id: $id) { id members { totalCount } editors { totalCount } membersList { memberSpaceId } editorsList { memberSpaceId } spaceVotingSetting { flatSupportThreshold quorum disableFastPathAccessForNewMembers } } }`
+	const served = (over: Record<string, unknown> = {}) => ({
+		id: SPACE_A,
+		members: {totalCount: 2},
+		editors: {totalCount: 1},
+		membersList: [{memberSpaceId: M2}, {memberSpaceId: M1}],
+		editorsList: [{memberSpaceId: M3}],
+		spaceVotingSetting: {flatSupportThreshold: "3", quorum: "2", disableFastPathAccessForNewMembers: false},
+		...over,
+	})
+	const roles: [string, string][] = [
+		[MEMBER, M1],
+		[MEMBER, M2],
+		[EDITOR, M3],
+	]
+	const run = async (d: ReturnType<typeof make>, body: unknown, query = Q) => {
+		await createSpaceShadow(d)({
+			classification: {operationName: null, operationType: "query", rootFields: ["space"]},
+			params: {query, operationName: null, variables: {id: SPACE_A}},
+			document: parse(query),
+			response: new Response(JSON.stringify({data: {space: body}}), {
+				headers: {"content-type": "application/json"},
+			}),
+		})
+	}
+	const m = (labels: string) => metric("gaia_api_gateway_shadow_mismatch_total", `field="space",${labels}`)
+	const unc = (reason: string) =>
+		metric("gaia_api_gateway_shadow_uncompared_total", `field="space",reason="${reason}"`)
+
+	it("matches when counts, id sets (any order) and settings agree, with nothing uncompared", async () => {
+		await run(make({roles, voting: votingRows()}), served())
+		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="match"')).toBe(1)
+		expect(unc("space_members")).toBe(0)
+		expect(unc("space_settings")).toBe(0)
+	})
+	it("names member, editor and voting mismatches as their own bounded parts", async () => {
+		const d = make({roles, voting: votingRows({flat: "4"})})
+		await run(d, served({membersList: [{memberSpaceId: M1}], editors: {totalCount: 2}}))
+		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="mismatch"')).toBe(1)
+		expect(m('part="space_members"')).toBe(1)
+		expect(m('part="space_editors"')).toBe(1)
+		expect(m('part="space_voting"')).toBe(1)
+		const logged = JSON.stringify(d.log.warn.mock.calls)
+		for (const v of [SPACE_A, M1, M2, M3]) expect(logged).not.toContain(v)
+	})
+	it("reports how many members PostgreSQL holds that geo-db lacks and the reverse, counts only", async () => {
+		const d = make({
+			roles: [
+				[MEMBER, M1],
+				[EDITOR, M3],
+			],
+			voting: votingRows(),
+		})
+		await run(d, served({members: {totalCount: 2}}))
+		expect(d.log.warn.mock.calls[0]?.[1]).toMatchObject({membersMissingInGeoDb: 1, membersExtraInGeoDb: 0})
+	})
+	it("counts a Space geo-db holds no member or editor for uncompared, not a mismatch (a feeder gap)", async () => {
+		await run(make({voting: votingRows()}), served())
+		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="match"')).toBe(1)
+		expect(unc("space_members")).toBe(1)
+	})
+	it("is uncompared when an id has no gaia name", async () => {
+		const d = make({
+			roles: [
+				[MEMBER, M1],
+				[MEMBER, "ff".repeat(16)],
+				[EDITOR, M3],
+			],
+			voting: votingRows(),
+		})
+		await run(d, served())
+		expect(unc("space_members")).toBe(1)
+		expect(m('part="space_members"')).toBe(0)
+	})
+	it("voting: null on both sides for a Personal Space with no record; a record PostgreSQL lacks is a mismatch", async () => {
+		const q = `query S($id: UUID!) { space(id: $id) { id spaceVotingSetting { flatSupportThreshold } } }`
+		await run(make({kind: EOA, roles}), {id: SPACE_A, spaceVotingSetting: null}, q)
+		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="match"')).toBe(1)
+		await run(make({kind: EOA, roles, voting: votingRows()}), {id: SPACE_A, spaceVotingSetting: null}, q)
+		expect(m('part="space_voting"')).toBe(1)
+	})
+	it("voting: a DAO with no record in geo-db is uncompared; ungoverned or malformed records too", async () => {
+		const q = `query S($id: UUID!) { space(id: $id) { id spaceVotingSetting { flatSupportThreshold } } }`
+		const body = {id: SPACE_A, spaceVotingSetting: {flatSupportThreshold: "3"}}
+		await run(make({roles}), body, q)
+		await run(make({roles, voting: votingRows({flat: "x"})}), body, q)
+		await run(make({roles, voting: votingRows(), gov: false}), body, q)
+		expect(unc("space_settings")).toBe(3)
+		expect(m('part="space_voting"')).toBe(0)
 	})
 })

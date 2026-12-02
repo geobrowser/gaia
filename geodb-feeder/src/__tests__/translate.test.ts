@@ -72,6 +72,74 @@ describe("valueZon", () => {
 	})
 })
 
+// GEODB-CARD-VALUE-CELLS: with the value claims on, a value carries what geo-db's value cannot as claims about its
+// statement (`.unit`, `.kind`, `.original` on the `set`), so a card's datatypes cells print them.
+describe("valueZon with value claims", () => {
+	const on = (v: Parameters<typeof valueZon>[0]) => valueZon(v, true)
+	it("keeps a float apart from a decimal", () => {
+		expect(on({type: "float", value: 1.5})).toEqual({zon: '.{ .decimal = "15,-1" }', kind: "float"})
+		expect(on({type: "decimal", mantissa: {type: "i64", value: 15n}, exponent: -1})).toEqual({zon: '.{ .decimal = "15,-1" }'})
+	})
+	it("keeps a decimal's written digits where its canonical form drops them", () => {
+		expect(on({type: "decimal", mantissa: {type: "i64", value: 150n}, exponent: -2})).toEqual({zon: '.{ .decimal = "15,-1" }', original: "1.50"})
+		expect(on({type: "decimal", mantissa: {type: "i64", value: 1200n}, exponent: 0})).toEqual({zon: '.{ .decimal = "12,2" }', original: "1200"})
+		expect(on({type: "decimal", mantissa: {type: "i64", value: -5n}, exponent: -3})).toEqual({zon: '.{ .decimal = "-5,-3" }'})
+		expect(on({type: "decimal", mantissa: {type: "i64", value: 5000n}, exponent: -4})).toEqual({zon: '.{ .decimal = "5,-1" }', original: "0.5000"})
+	})
+	it("carries a number's unit as a uuid", () => {
+		expect(on({type: "integer", value: 42, unit: id(5)})).toEqual({zon: ".{ .number = 42 }", unit: hex(5)})
+		expect(on({type: "float", value: 2, unit: hex(5)})).toEqual({zon: '.{ .decimal = "2,0" }', kind: "float", unit: hex(5)})
+		expect(on({type: "integer", value: 42})).toEqual({zon: ".{ .number = 42 }"})
+	})
+	it("keeps the text of a date, a datetime and a point as written", () => {
+		expect(on({type: "datetime", value: "2020-01-01T00:00:00.5Z"})).toEqual({zon: '.{ .instant = "1577836800500000" }', original: "2020-01-01T00:00:00.5Z"})
+		expect(on({type: "date", value: "2020-05-17Z"})).toEqual({zon: '.{ .date = "2,2020,5,17" }', original: "2020-05-17Z"})
+		expect(on({type: "point", lon: 23.808333333333, lat: 52.402833333333})).toEqual({
+			zon: '.{ .point = "23.808333333, 52.402833333" }',
+			original: "23.808333333333, 52.402833333333",
+		})
+		expect(on({type: "point", lon: 1, lat: 2, alt: 3, text: "1.00, 2.0, 3.50"})).toEqual({zon: '.{ .point = "1, 2, 3" }', original: "1.00, 2.0, 3.50"})
+		// A number JS prints with an exponent has no digit text to keep.
+		expect(on({type: "point", lon: 1e-12, lat: 2})).toEqual({zon: '.{ .point = "0, 2" }'})
+	})
+	it("carries a time and a schedule as text of their kind", () => {
+		expect(on({type: "time", value: "10:00:00Z"})).toEqual({zon: '.{ .text = "10:00:00Z" }', kind: "time"})
+		expect(on({type: "schedule", value: "DTSTART:20200101T000000Z"})).toEqual({zon: '.{ .text = "DTSTART:20200101T000000Z" }', kind: "schedule"})
+	})
+	it("is today's valueZon with the claims off", () => {
+		expect(valueZon({type: "time", value: "10:00:00Z"})).toEqual({skip: "value-time"})
+		expect(valueZon({type: "schedule", value: "x"})).toEqual({skip: "value-schedule"})
+		expect(valueZon({type: "float", value: 1.5})).toEqual({zon: '.{ .decimal = "15,-1" }'})
+		expect(valueZon({type: "integer", value: 42, unit: id(5)})).toEqual({zon: ".{ .number = 42 }"})
+	})
+})
+
+describe("translateOps with value claims", () => {
+	const edit = (...values: {type: string; [k: string]: unknown}[]): GrcOp[] => [
+		{type: "createEntity", id: id(1), values: values.map((value, i) => ({property: id(20 + i), value}))},
+	]
+	it("writes the unit, kind and original on the set, in that order after the language", () => {
+		const r = translateOps(edit({type: "float", value: 1.5, unit: id(5)}, {type: "time", value: "10:00:00Z"}, {type: "date", value: "2020-05-17Z"}), context().ctx, {valueClaims: true})
+		const set = (n: number, value: string, claims: string) => `.{ .set = .{ .entity = "${hex(1)}", .property = "${hex(20 + n)}", .value = ${value}${claims} } }`
+		expect(r.intents.slice(1)).toEqual([
+			set(0, '.{ .decimal = "15,-1" }', `, .unit = "${hex(5)}", .kind = "float"`),
+			`.{ .unset = .{ .entity = "${hex(1)}", .property = "${hex(21)}" } }`,
+			set(1, '.{ .text = "10:00:00Z" }', ', .kind = "time"'),
+			set(2, '.{ .date = "2,2020,5,17" }', ', .original = "2020-05-17Z"'),
+		])
+		expect(r.stats["values-set"]).toBe(3)
+	})
+	it("writes none of it with the claims off, and a time and a schedule are skipped as before", () => {
+		const r = translateOps(edit({type: "float", value: 1.5, unit: id(5)}, {type: "time", value: "10:00:00Z"}), context().ctx)
+		expect(r.intents.slice(1)).toEqual([`.{ .set = .{ .entity = "${hex(1)}", .property = "${hex(20)}", .value = .{ .decimal = "15,-1" } } }`])
+		expect(r.stats["skip:value-time"]).toBe(1)
+	})
+	it("a text's language still comes first", () => {
+		const r = translateOps(edit({type: "text", value: "hi", language: languageIdOf("en")}), context().ctx, {valueClaims: true})
+		expect(r.intents[r.intents.length - 1]).toContain('.language = "en"')
+	})
+})
+
 describe("zigString", () => {
 	it("escapes quotes, backslashes and control characters", () => {
 		expect(zigString('a"b\\c\nd\te\u0001')).toBe('"a\\"b\\\\c\\nd\\te\\x01"')

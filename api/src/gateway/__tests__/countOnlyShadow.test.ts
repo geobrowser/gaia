@@ -56,14 +56,82 @@ describe("analyzeCountOnly", () => {
 		expect(a.ok && a.plan.roots[0]?.edge?.targets).toEqual([T1])
 	})
 
-	it("refuses what the count form cannot state", () => {
-		const refused = {ok: false, reason: "count_only"}
+	it("splits unlowerable count-only roots by which constraint broke the form", () => {
 		// five targets (the form holds four)
-		expect(plan(counter("n", "", `["${T1}", "${T2}", "${T3}", "${T4}", "${T5}"]`, "in"))).toEqual(refused)
-		// two types: a union
+		expect(plan(counter("n", "", `["${T1}", "${T2}", "${T3}", "${T4}", "${T5}"]`, "in"))).toEqual({
+			ok: false,
+			reason: "count_only_targets_over_4",
+		})
+		// multi-root: first root is lowerable, second root exceeds 4 targets
+		expect(
+			plan(
+				`${counter("a", "", `"${T1}"`)} ${counter("b", "", `["${T1}", "${T2}", "${T3}", "${T4}", "${T5}"]`, "in")}`,
+			),
+		).toEqual({
+			ok: false,
+			reason: "count_only_targets_over_4",
+		})
+		// two types: a union in filter.typeIds
 		expect(
 			plan(`n: entitiesConnection(filter: {typeIds: {overlaps: ["${TYPE}", "${TYPE_B}"]}}) { totalCount }`),
-		).toEqual(refused)
+		).toEqual({
+			ok: false,
+			reason: "count_only_multi_type",
+		})
+		// two types in root typeIds arg
+		expect(plan(`n: entitiesConnection(typeIds: {in: ["${TYPE}", "${TYPE_B}"]}) { totalCount }`)).toEqual({
+			ok: false,
+			reason: "count_only_multi_type",
+		})
+		// two separate type clauses (root typeId + filter.typeIds)
+		expect(
+			plan(
+				`n: entitiesConnection(typeId: "${TYPE}", filter: {typeIds: {overlaps: ["${TYPE_B}"]}}) { totalCount }`,
+			),
+		).toEqual({
+			ok: false,
+			reason: "count_only_multi_type",
+		})
+		// multi-root: first root is lowerable, second root has a second type
+		expect(
+			plan(
+				`${counter("a", "", `"${T1}"`)} b: entitiesConnection(filter: {typeIds: {overlaps: ["${TYPE}", "${TYPE_B}"]}}) { totalCount }`,
+			),
+		).toEqual({
+			ok: false,
+			reason: "count_only_multi_type",
+		})
+		// vote-filtered count (votedBy / votedByKinds / votedByTypes)
+		expect(
+			plan(
+				`n: entitiesConnection(votedBy: "${T1}", votedByKinds: [0], votedByTypes: ["${TYPE}"]) { totalCount }`,
+			),
+		).toEqual({
+			ok: false,
+			reason: "count_only_voted_by",
+		})
+		expect(plan(`${counter("a", "", `"${T1}"`)} b: entitiesConnection(votedBy: "${T1}") { totalCount }`)).toEqual({
+			ok: false,
+			reason: "count_only_voted_by",
+		})
+	})
+
+	it("names a relation filter that also pins the Space of the relation (count_only_edge_space)", () => {
+		// The live shape: `relations(some(spaceId(in), toEntityId(is), typeId(is))), spaceIds(overlaps), typeIds(overlaps)`.
+		expect(
+			plan(
+				`n: entitiesConnection(filter: {relations: {some: {spaceId: {in: ["${SPACE}"]}, toEntityId: {is: "${T1}"}, typeId: {is: "${EDGE}"}}}, spaceIds: {overlaps: ["${SPACE}"]}, typeIds: {overlaps: ["${TYPE}"]}}) { totalCount }`,
+			),
+		).toEqual({ok: false, reason: "count_only_edge_space"})
+		expect(
+			plan(
+				`n: entitiesConnection(filter: {and: [{relations: {some: {spaceId: {is: "${SPACE}"}, typeId: {is: "${EDGE}"}, toEntityId: {is: "${T1}"}}}}, {typeIds: {overlaps: ["${TYPE}"]}}]}) { totalCount }`,
+			),
+		).toEqual({ok: false, reason: "count_only_edge_space"})
+	})
+
+	it("keeps other unlowerable count-only shapes under count_only", () => {
+		const refused = {ok: false, reason: "count_only"}
 		// two relation types
 		expect(
 			plan(
@@ -239,6 +307,30 @@ describe("the entitiesConnection shadow with the count-only shape", () => {
 		await run(deps(read, {countOnly: false}), body(3))
 		expect(series("gaia_api_gateway_shadow_unsupported_total")).toEqual({count_only: 1})
 		expect(read).not.toHaveBeenCalled()
+	})
+
+	it("with the flag on records the specific count_only subreason when analyzeCountOnly refuses a root", async () => {
+		const runQuery = (query: string) =>
+			createEntitiesConnectionShadow(deps(vi.fn()))({
+				classification: {operationName: null, operationType: "query", rootFields: []},
+				params: {query, operationName: null, variables: {}},
+				document: parse(query),
+				response: Response.json(body(3)),
+			} as never)
+
+		await runQuery(
+			`query { n: entitiesConnection(filter: {typeIds: {overlaps: ["${TYPE}", "${TYPE_B}"]}}) { totalCount } }`,
+		)
+		await runQuery(`query { ${counter("n", "", `["${T1}", "${T2}", "${T3}", "${T4}", "${T5}"]`, "in")} }`)
+		await runQuery(`query { n: entitiesConnection(votedBy: "${T1}", votedByKinds: [0]) { totalCount } }`)
+		await runQuery(`query { n: entitiesConnection(spaceId: "${SPACE}") { totalCount } }`)
+
+		expect(series("gaia_api_gateway_shadow_unsupported_total")).toEqual({
+			count_only_multi_type: 1,
+			count_only_targets_over_4: 1,
+			count_only_voted_by: 1,
+			count_only: 1,
+		})
 	})
 })
 

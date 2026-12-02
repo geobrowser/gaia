@@ -1,0 +1,206 @@
+# geo-db value-claims: a one-shot Job that gives the values geo-db already holds their unit, float kind and exact
+# original-text claims (`.unit`, `.kind`, `.original`), for the Spaces the Space backfill loaded before GEODB_VALUE_CLAIMS
+# (which covers only new edits). It adds claims about held statements and writes the values geo-db has no row for
+# (time, schedule); it never overwrites a value, creates no entity and founds no Space. Same image, volume, keys and
+# guards as geodb-backfill-job.yaml, mode BACKFILL_MODE=value-claims. Its cursor is /data/feeder/value-claims/.
+# See geodb/RUNBOOK.md §2b-quater and geodb-feeder/src/valueClaims.ts.
+#
+# NOT in deploy-v2 and NEVER before the pin roll: the init container's geodb-client must know geo-db's card value cells
+# (a client that predates them refuses the claim keys and the whole edit), so bump the geodb pin below to the rolled one
+# (and run the 69-Space backfill first). It runs by hand. DRY_RUN "1" reads and logs counts only (it still mounts the
+# feeder's RWO volume, so it runs on the feeder's node); "0" writes, and then the feeder must be scaled to 0. Three
+# placeholders are replaced at run time; the Job refuses to start if one is left in:
+#   sed -e "s|geodb-feeder:latest|geodb-feeder:$TAG|" -e "s|geodb:9fb1312796|geodb:$NEWPIN|" \
+#       -e "s|__DRY_RUN__|1|" -e "s|__SPACES__|mapped|" geodb-value-claims-job.yaml | kubectl apply -f -
+#
+# Reruns are safe (a cursor resumes it; a claim written is held, so a rerun writes nothing more). Delete the Job
+# before applying it again: a Job's pod template is immutable.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: geodb-value-claims
+  namespace: gaia
+  labels:
+    app: geodb-value-claims
+spec:
+  # A failure stops here and is read from the logs; a rerun is a deliberate, fresh apply.
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 604800
+  template:
+    metadata:
+      labels:
+        geodb-client: "true"
+        app: geodb-value-claims
+    spec:
+      serviceAccountName: geodb
+      enableServiceLinks: false
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001
+      imagePullSecrets:
+        - name: geo
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: geodb-feeder-state
+        - name: geodb-bin
+          emptyDir: {}
+        - name: space-map
+          configMap:
+            name: geodb-space-map
+            optional: true
+        - name: writer-key
+          secret:
+            secretName: geodb-writer-key
+            defaultMode: 0440
+            items:
+              - key: key
+                path: writer.key
+        # The read-back of known entities uses the api's read-only key: the same grant the card route reads with.
+        - name: reader-key
+          secret:
+            secretName: geodb-reader-key
+            defaultMode: 0440
+            items:
+              - key: key
+                path: reader.key
+      initContainers:
+        # Same as the feeder's: the pinned geodb-client and a binding to serve's node id.
+        - name: geodb-setup
+          image: registry.digitalocean.com/geo/geodb:9fb1312796
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              cp /usr/local/bin/geodb-client /geodb/geodb-client
+              node=$(cat /etc/geodb/space-map/node-id 2>/dev/null) || node=
+              ip=$(getent hosts geodb.gaia.svc.cluster.local | cut -d' ' -f1)
+              if [ -z "$node" ] || [ -z "$ip" ]; then
+                echo "geodb-setup: serve has not published node-id yet, or no geodb Service"
+                exit 1
+              fi
+              printf 'version = 1\nlisten = tcp:%s:7447\nnode = %s\n' "$ip" "$node" > /geodb/binding.txt
+          volumeMounts:
+            - name: geodb-bin
+              mountPath: /geodb
+            - name: space-map
+              mountPath: /etc/geodb/space-map
+              readOnly: true
+          resources:
+            requests:
+              memory: "16Mi"
+              cpu: "10m"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+      containers:
+        - name: value-claims
+          image: registry.digitalocean.com/geo/geodb-feeder:latest
+          imagePullPolicy: Always
+          command: ["node", "dist/backfill-main.js"]
+          ports:
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+          env:
+            - name: BACKFILL_MODE
+              value: value-claims
+            # "1": counts only, no write of any kind, no Kafka check. "0": write. Replaced at apply time.
+            - name: DRY_RUN
+              value: "__DRY_RUN__"
+            # "mapped" (every Space geo-db has) or a comma list of gaia space ids. Never "all": this founds nothing.
+            - name: BACKFILL_SPACES
+              value: "__SPACES__"
+            - name: BACKFILL_BATCH
+              value: "100"
+            - name: BACKFILL_PAUSE_MS
+              value: "100"
+            # 0 = no limit. Set it for a staged first run.
+            - name: BACKFILL_MAX_ENTITIES
+              value: "0"
+            # The Store loads the feeder's whole journals (about 1.2M entities): the backfill Job's heap and limits, not held-repair's.
+            - name: NODE_OPTIONS
+              value: "--max-old-space-size=6144"
+            - name: ENVIRONMENT
+              value: testnet
+            - name: KAFKA_GROUP_ID
+              value: geodb-feeder-v1-testnet
+            - name: INDEXER_GROUP_ID
+              value: kg-indexer-v8-testnet
+            - name: DATA_DIR
+              value: /data
+            - name: GEODB_CLIENT_BIN
+              value: /geodb/geodb-client
+            - name: GEODB_KEY_PATH
+              value: /etc/geodb/writer-key/writer.key
+            - name: GEODB_READER_KEY_PATH
+              value: /etc/geodb/reader-key/reader.key
+            - name: GEODB_BINDING_PATH
+              value: /geodb/binding.txt
+            - name: GEODB_SEALER_FILE
+              value: /etc/geodb/space-map/sealer-id
+            - name: METRICS_PORT
+              value: "9090"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: api-secrets
+                  key: DATABASE_URL
+            - name: DATABASE_SSL_CA
+              valueFrom:
+                secretKeyRef:
+                  name: api-secrets
+                  key: DATABASE_SSL_CA
+            - name: KAFKA_BROKER
+              valueFrom:
+                secretKeyRef:
+                  name: geodb-feeder-kafka
+                  key: KAFKA_BROKER
+            - name: KAFKA_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: geodb-feeder-kafka
+                  key: KAFKA_USERNAME
+            - name: KAFKA_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: geodb-feeder-kafka
+                  key: KAFKA_PASSWORD
+            - name: KAFKA_SSL_CA_PEM
+              valueFrom:
+                secretKeyRef:
+                  name: geodb-feeder-kafka
+                  key: KAFKA_SSL_CA_PEM
+          volumeMounts:
+            - name: state
+              mountPath: /data
+            - name: geodb-bin
+              mountPath: /geodb
+              readOnly: true
+            - name: space-map
+              mountPath: /etc/geodb/space-map
+              readOnly: true
+            - name: writer-key
+              mountPath: /etc/geodb/writer-key
+              readOnly: true
+            - name: reader-key
+              mountPath: /etc/geodb/reader-key
+              readOnly: true
+          resources:
+            requests:
+              memory: "3Gi"
+              cpu: "200m"
+            limits:
+              memory: "7Gi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL

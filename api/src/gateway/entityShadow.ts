@@ -68,16 +68,19 @@ import {
 } from "../geodb/card"
 import {GeoDbError, type GeoSpaceScope, isHoldersUnknownArgument, MAX_LINE_SPACES} from "../geodb/client"
 import {notedFailReason} from "../geodb/failReason"
+import type {GaiaIdsOf} from "../geodb/idMap"
 import {observeGeoDbRead} from "../geodb/metrics"
 import {askGeoDb, askGeoDbRelationClaims, askGeoDbSpaces, type CardDeps, type CardLogger} from "../geodb/service"
 import {isValidUuid, normalizeUuid} from "../utils/uuid"
 import {
 	analyzeBacklinks,
+	type BacklinkCountPlan,
 	type BacklinkRowsPlan,
 	type BacklinkTypesLookup,
 	readBacklinkFilter,
 	runBacklinks,
 } from "./backlinksShadow"
+import {checkDatatypes} from "./datatypeShadow"
 import type {FieldShadow} from "./gateway"
 import {analyzeLightEntityMulti, type LightOutcome, noteUnsupported, runLightEntitiesMulti} from "./lightShadow"
 import {
@@ -99,6 +102,7 @@ import {
 	type NestedObjectName,
 	planNestedEntity,
 } from "./nestedEntity"
+import {checkRelationsRoots} from "./pointReadShadows"
 import {
 	checkPropertyInfo,
 	checkRelationsMembership,
@@ -122,7 +126,13 @@ export const NAME_PROPERTY = conformingId("entity", "a126ca53-0c8e-48d5-b888-82c
 export const DESCRIPTION_PROPERTY = conformingId("entity", "9b1f76ff-9711-404c-861e-59dc3fa7d037")
 export const TYPES_PROPERTY = conformingId("entity", "8f151ba4-de20-4e3c-9cb4-99ddf96f48f1")
 
-/** Entity fields PostGraphile computes from Postgres votes and comments; geo-db holds none of them. */
+/**
+ * Entity fields PostGraphile computes from Postgres votes, comments and feed/ranking tables.
+ * These are not statements in an entity's geo-db card, so the entity card comparator cannot check them and leaves
+ * `derived_fields` uncompared. Ranking/score columns are shadowed separately against geo-db's derived collections
+ * (2/3/4/21) by `GEODB_ENTITY_COLUMNS_SHADOW` / `GEODB_SCORES_SHADOW` / `GEODB_RANKING_SCORES_SHADOW`, and votes by
+ * `GEODB_USER_VOTES_TWIN`.
+ */
 export const DERIVED_FIELDS = [
 	"upvotes",
 	"downvotes",
@@ -253,6 +263,70 @@ export type EntityCardPlan = {
 	relations: ListPlan
 	/** Light selections only: the `backlinks` / `backlinksList` fields whose rows geo-db settles (`backlink_rows` otherwise). */
 	backlinkRows?: BacklinkRowsPlan[]
+	/** Light selections only: `relations { totalCount }` fields compared against the entity's card rows. */
+	relationCounts?: RelationCountPlan[]
+	/** Light selections only: `backlinks(filter) { totalCount }` with an exact non-derived `typeId` filter (`backlink_count` otherwise). */
+	backlinkCounts?: BacklinkCountPlan[]
+}
+
+export type RelationCountPlan = {
+	/** Response key of the `relations` connection field on the entity. */
+	key: string
+	/** Response key of `totalCount` inside that connection. */
+	countKey: string
+	/** Filter's `spaceId` (`is` / `equalTo` / `in`), normalized gaia ids; null when unfiltered by Space. */
+	spaceIds: string[] | null
+	/** Filter's `typeId` (`is` / `equalTo` / `in`), normalized gaia ids; null when unfiltered by Type. */
+	typeIds: string[] | null
+	/** Filter's `toEntityId` (`is` / `equalTo` / `in`), normalized gaia ids; null when unfiltered by target. */
+	toEntityIds: string[] | null
+	/** True when the filter has no other clauses and no derived relation Types. */
+	exact: boolean
+}
+
+function relationCountUuidFilter(clause: unknown): string[] | null {
+	const rec = asRecord(clause)
+	if (!rec) return null
+	const keys = Object.keys(rec)
+	if (keys.length !== 1) return null
+	const [op] = keys
+	if (op === "is" || op === "equalTo") {
+		return typeof rec[op] === "string" && isValidUuid(rec[op]) ? [normalizeUuid(rec[op])] : null
+	}
+	if (op === "in" && Array.isArray(rec.in) && rec.in.length > 0) {
+		if (!rec.in.every((id) => typeof id === "string" && isValidUuid(id))) return null
+		return [...new Set((rec.in as string[]).map((id) => normalizeUuid(id)))]
+	}
+	return null
+}
+
+/** Extracts exact `spaceId`/`typeId`/`toEntityId` bounds from a `relations(filter: ...)` connection for card-based counting. */
+export function planRelationCountFilter(
+	filter: unknown,
+): Pick<RelationCountPlan, "spaceIds" | "typeIds" | "toEntityIds" | "exact"> {
+	if (filter === undefined || filter === null) return {spaceIds: null, typeIds: null, toEntityIds: null, exact: true}
+	const rec = asRecord(filter)
+	if (!rec) return {spaceIds: null, typeIds: null, toEntityIds: null, exact: false}
+	let spaceIds: string[] | null = null
+	let typeIds: string[] | null = null
+	let toEntityIds: string[] | null = null
+	for (const [key, value] of Object.entries(rec)) {
+		if (value === undefined || value === null) continue
+		if (key === "spaceId") {
+			spaceIds = relationCountUuidFilter(value)
+			if (!spaceIds) return {spaceIds: null, typeIds: null, toEntityIds: null, exact: false}
+		} else if (key === "typeId") {
+			typeIds = relationCountUuidFilter(value)
+			if (!typeIds || typeIds.some((id) => DERIVED_PROPERTIES.has(conformingId("entity", id))))
+				return {spaceIds: null, typeIds: null, toEntityIds: null, exact: false}
+		} else if (key === "toEntityId") {
+			toEntityIds = relationCountUuidFilter(value)
+			if (!toEntityIds) return {spaceIds: null, typeIds: null, toEntityIds: null, exact: false}
+		} else {
+			return {spaceIds: null, typeIds: null, toEntityIds: null, exact: false}
+		}
+	}
+	return {spaceIds, typeIds, toEntityIds, exact: true}
 }
 
 export type EntityPlan = EntityCardPlan & {
@@ -783,6 +857,8 @@ export function planEntitySelection(
 	let allRelations: EntityPlan["allRelations"] = null
 	let backlinkRows = false
 	const backlinkPlans: BacklinkRowsPlan[] = []
+	const relationCountPlans: RelationCountPlan[] = []
+	const backlinkCounts: BacklinkCountPlan[] = []
 	const seen = new Set<string>()
 	const valueSpec = {
 		columns: ["propertyId", ...VALUE_COLUMNS],
@@ -827,9 +903,42 @@ export function planEntitySelection(
 			// entity card, so the field is counted uncompared and the rest of the entity is still judged.
 			uncompared.add("topic_spaces")
 		} else if (isCountOnly(field, fragments, directiveVars)) {
-			// `relations { totalCount }`: a count of rows geo-db cannot be asked for without the list. Likewise
-			// `backlinks { totalCount }` (the tiebreaker queries): the count is not compared, the rest of the card is.
-			uncompared.add(fieldName === "backlinks" ? "backlink_count" : "relation_count")
+			// `relations { totalCount }`: compared against the entity's card rows in light mode when the filter is exact.
+			// `backlinks(filter) { totalCount }`: checkable in light mode when the filter is exact and names at least one
+			// non-derived `typeId`; unfiltered `backlinks { totalCount }` counts derived relations and unloaded Spaces
+			// geo-db never holds, so it stays `backlink_count`.
+			if (light && fieldName === "backlinks" && field.selectionSet) {
+				const args = argsOf(field, resolved)
+				const filter = readBacklinkFilter(args.filter)
+				const totalCountField = fieldsOf(field.selectionSet, fragments, 0, [], directiveVars).find(
+					(f) => f.name.value === "totalCount",
+				)
+				if (
+					totalCountField &&
+					filter.exact &&
+					filter.types &&
+					filter.types.length > 0 &&
+					filter.types.every((t) => !DERIVED_PROPERTIES.has(conformingId("entity", t)))
+				) {
+					backlinkCounts.push({key, totalCountKey: responseKeyOf(totalCountField), filter})
+				} else {
+					uncompared.add("backlink_count")
+				}
+			} else {
+				uncompared.add(fieldName === "backlinks" ? "backlink_count" : "relation_count")
+				if (light && fieldName === "relations" && field.selectionSet) {
+					const countField = fieldsOf(field.selectionSet, fragments, 0, [], directiveVars).find(
+						(f) => f.name.value === "totalCount" && isPlainField(f),
+					)
+					if (countField) {
+						relationCountPlans.push({
+							key,
+							countKey: responseKeyOf(countField),
+							...planRelationCountFilter(argsOf(field, resolved).filter),
+						})
+					}
+				}
+			}
 		} else if (
 			fieldName === "types" &&
 			field.selectionSet &&
@@ -901,6 +1010,8 @@ export function planEntitySelection(
 			values: NO_LIST,
 			relations: NO_LIST,
 			backlinkRows: backlinkPlans,
+			relationCounts: relationCountPlans,
+			...(backlinkCounts.length > 0 ? {backlinkCounts} : {}),
 		}
 	}
 	// A card does not say which rows are values and which relations, so it can settle both lists or neither.
@@ -1267,16 +1378,29 @@ export function compareDerived(
 	textField("description", DESCRIPTION_PROPERTY)
 
 	if (card.types !== undefined) {
-		const postgres = new Set(card.types.map((id) => conformingId("entity", id)))
-		const geoTypes = new Set(geo.filter((row) => row.prop === TYPES_PROPERTY).map((row) => row.raw))
+		// `entities_types` has no ORDER BY and gives one row per relation, so its order is the planner's and a Type held
+		// in two Spaces (or by a doubled relation) appears twice: the lists are compared as multisets, order ignored.
+		const postgresCount = new Map<string, number>()
+		for (const id of card.types) {
+			const conforming = conformingId("entity", id)
+			postgresCount.set(conforming, (postgresCount.get(conforming) ?? 0) + 1)
+		}
+		const geoCount = new Map<string, number>()
+		for (const row of geo) if (row.prop === TYPES_PROPERTY) geoCount.set(row.raw, (geoCount.get(row.raw) ?? 0) + 1)
 		// A scoped list leaves out the Types that live in other Spaces, so geo-db holding more is no difference.
-		const missing = plan.types?.scoped !== true && [...geoTypes].some((id) => !postgres.has(id))
-		const extra = [...postgres].some((id) => !geoTypes.has(id))
+		const scoped = plan.types?.scoped === true
+		const missing = !scoped && [...geoCount.keys()].some((id) => !postgresCount.has(id))
+		const extra = [...postgresCount.keys()].some((id) => !geoCount.has(id))
+		// Both hold the Type, but Postgres has more rows for it than geo-db's Spaces do (the rest are in Spaces geo-db
+		// has not read); geo-db holding more rows than Postgres is a relation Postgres lacks.
+		const moreInGeo = !scoped && [...geoCount].some(([id, n]) => n > (postgresCount.get(id) ?? 0))
+		const moreInPostgres = [...postgresCount].some(([id, n]) => geoCount.has(id) && n > (geoCount.get(id) ?? 0))
 		// A scoped plan is only ever read across every Space, so a listed Type none of them holds is a difference,
 		// once geo-db holds anything at all for the entity.
-		const heldNowhere = plan.types?.scoped === true && populated.length > 0
-		if (missing || (extra && (onlyThisSpace || heldNowhere))) checks.types = "mismatch"
-		else if (extra) {
+		const heldNowhere = scoped && populated.length > 0
+		if (missing || moreInGeo || ((extra || moreInPostgres) && (onlyThisSpace || heldNowhere)))
+			checks.types = "mismatch"
+		else if (extra || moreInPostgres) {
 			checks.types = "inconclusive"
 			uncompared.add("cross_space")
 		} else checks.types = "ok"
@@ -1485,6 +1609,19 @@ export type EntityShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	 * Needs a serve from geo-db c2f9d09cfa; an older one refuses the argument, counted `type_scan_refused`.
 	 */
 	typeScan?: boolean
+	/**
+	 * Compare an `entitiesConnection` page narrowed by a createdAt range and ordered by createdAt (`nodes { id createdAt }`,
+	 * `pageInfo`) against geo-db's createdAt page read, the form `entitiesConnectionCreatedAtServe.ts` serves
+	 * (`GEODB_CREATED_AT_PAGE_SHADOW`; createdAtPageShadow.ts). Needs a serve from geo-db bea6d50c97 and `gaiaIdsOf`; an older one refuses the read, counted `created_at_refused`.
+	 */
+	createdAtPage?: boolean
+	/** The reverse id map (geo-db id -> gaia id), for the createdAt page's rows. */
+	gaiaIdsOf?: GaiaIdsOf
+	/**
+	 * Read each single-Space card a second time asking its values' datatypes (`.args.datatypes = true`) and hold PostGraphile's
+	 * columns to them (`GEODB_DATATYPE_SHADOW`; datatypeShadow.ts). Needs geo-db 5f5ebe4736; an older serve refuses it, counted `datatype_unknown`.
+	 */
+	datatypes?: boolean
 	/** Lower a `totalCount`-only `entitiesConnection` to geo-db's entities count form and compare the counts (`GEODB_COUNT_ONLY_SHADOW`; countOnlyShadow.ts). */
 	countOnly?: boolean
 	/** Compare a `totalCount`-only `relationsConnection` by a target set's summed relations counts or a from entity's card (`GEODB_RELATIONS_COUNT_SHADOW`; relationsCountShadow.ts). */
@@ -2003,7 +2140,13 @@ export async function checkCard(
 	// The relations' `toSpaceId` / `verified` against geo-db's facet claims (`GEODB_RELATION_FACETS_SHADOW`).
 	const facets =
 		deps.relationFacets === true ? await compareRelationFacets(deps, plan.spaceId, postgres, entityId) : null
+	// Each value held to the datatype geo-db names for it (`GEODB_DATATYPE_SHADOW`; single-Space reads only).
+	const datatypes = plan.spaceId
+		? await checkDatatypes(deps, plan.spaceId, entityId, postgres.values, postgres.relations, label)
+		: null
 	const uncompared = [...derived.uncompared]
+	for (const reason of datatypes?.uncompared ?? []) if (!uncompared.includes(reason)) uncompared.push(reason)
+	if (datatypes?.mismatches.length) wrong.push("datatype")
 	if (facets?.uncompared && !uncompared.includes("relation_facets")) uncompared.push("relation_facets")
 	if (facets?.mismatches.length) wrong.push("relationFacets")
 	return {
@@ -2013,6 +2156,7 @@ export async function checkCard(
 			entityId,
 			spaceId: plan.spaceId,
 			spaces: spaces.length,
+			...(datatypes?.mismatches.length ? {datatypeMismatches: datatypes.mismatches} : {}),
 			...(facets?.mismatches.length ? {relationFacets: facets.mismatches.slice(0, SAMPLE)} : {}),
 			onlyPostgres: diff.onlyPostgres.length,
 			onlyGeoDb: diff.onlyGeoDb.length,
@@ -2071,15 +2215,38 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 					} catch {
 						return
 					}
-					await countLight(
-						deps,
-						ENTITY_FIELD,
-						await runLightEntitiesMulti(deps, light.plan, lightBody, "gateway entity shadow"),
-						{
-							operationName: classification.operationName,
-							...(entityId ? {entityId} : {}),
-						},
-					)
+					let outcome = await runLightEntitiesMulti(deps, light.plan, lightBody, "gateway entity shadow")
+					if (
+						(outcome.result === "match" || outcome.result === "mismatch") &&
+						outcome.uncompared.includes("root_relations")
+					) {
+						const rr = await checkRelationsRoots(
+							deps,
+							document,
+							classification.operationName,
+							params.variables ?? {},
+							lightBody,
+							"gateway entity shadow",
+						)
+						if (rr.checked) {
+							const merged = new Set(outcome.uncompared)
+							merged.delete("root_relations")
+							for (const r of rr.uncompared) merged.add(r)
+							if (rr.result === "mismatch") {
+								outcome = {
+									result: "mismatch",
+									uncompared: [...merged],
+									detail: {...outcome.detail, rootRelations: rr.detail},
+								}
+							} else {
+								outcome = {...outcome, uncompared: [...merged]}
+							}
+						}
+					}
+					await countLight(deps, ENTITY_FIELD, outcome, {
+						operationName: classification.operationName,
+						...(entityId ? {entityId} : {}),
+					})
 					return
 				}
 				const backlinks = deps.backlinks
@@ -2198,6 +2365,24 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 							result = "mismatch"
 							detail = {...detail, relationsMembership: verdict.detail}
 						}
+					}
+				}
+			}
+			if (reasons.has("root_relations")) {
+				const rr = await checkRelationsRoots(
+					deps,
+					document,
+					classification.operationName,
+					params.variables ?? {},
+					body,
+					"gateway entity shadow",
+				)
+				if (rr.checked) {
+					reasons.delete("root_relations")
+					for (const r of rr.uncompared) reasons.add(r)
+					if (rr.result === "mismatch") {
+						result = "mismatch"
+						detail = {...detail, rootRelations: rr.detail}
 					}
 				}
 			}

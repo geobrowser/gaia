@@ -162,6 +162,11 @@ export type GeoCardRow = {
 	propName?: string | null
 	/** The value's target's display name (a reference value only); null for `-`; absent as `propName`. */
 	targetName?: string | null
+	/**
+	 * The value's datatype tag (`text integer decimal boolean point reference instant date bytes content embedding
+	 * extension`, or `none` for a cell holding no value); present only when the read asked `.args.datatypes = true`.
+	 */
+	datatype?: string
 	/** The geo-db Space holding the statement; present only on a multi-Space read (`spaces: true`). */
 	space?: string
 	/** The entity owning the row; present only on a batch read of several entities' cards (`readCards`). */
@@ -180,10 +185,14 @@ export type CardOutputOptions = {
 	names?: boolean
 	/** The read asked `.args.claims = true`: two claim columns come before the names. */
 	claims?: boolean
+	/** The read asked `.args.datatypes = true`: one more text cell follows the names (or the claims), before the weight. */
+	datatypes?: boolean
 	/** Also keep each row's statement and claim (`GeoCardRow.statement` / `claim`); needs `claims`. */
 	claimCells?: boolean
 	/** The read named several Spaces: the statement cell is `<space>:<statement>`, and each row carries its `space`. */
 	spaces?: boolean
+	/** Keep each row's statement (the third cell's trailing 32 hex) without a claims read: a backlink page's relation id. */
+	statementCells?: boolean
 }
 
 /** The entity cell of a row about a statement (`statement:` and the statement's 32 hex digits). */
@@ -195,7 +204,7 @@ const nameCell = (cell: string): string | null => (cell === "-" ? null : unescap
 /**
  * geodb-client `query` output for an entity card: one row a line, cells tab-separated, columns
  * (property, value, statement id, entity), then with `claims` the claim property and value, then with
- * `names` the property's name and the target's name, and last the weight the client appends. Keeps only
+ * `names` the property's name and the target's name, with `datatypes` the value's datatype tag, and last the weight the client appends. Keeps only
  * the rows of the entity asked for (a card query also returns the entities its backlinks name).
  *
  * Without options the answer is `{prop, raw}` rows exactly as before. A row too short to hold the names
@@ -227,6 +236,8 @@ export function rowsFromGeoDbOutput(
 				if (!space) throw new Error(`a multi-space row has no space prefix: ${(cells[2] ?? "").slice(0, 40)}`)
 				row.space = space
 			}
+			if (options.statementCells && !options.claims)
+				row.statement = /([0-9a-f]{32})$/.exec(cells[2] ?? "")?.[1] ?? ""
 			if (options.claims && options.claimCells) {
 				row.statement = /([0-9a-f]{32})$/.exec(cells[2] ?? "")?.[1] ?? ""
 				// geodb-client prints `-` in both claim cells of a statement with no claim.
@@ -237,6 +248,10 @@ export function rowsFromGeoDbOutput(
 				row.propName = nameCell(cells[nameAt] ?? "-")
 				row.targetName = nameCell(cells[nameAt + 1] ?? "-")
 			}
+			// The datatype cell is the last before the weight; a row too short to hold it leaves it absent.
+			const datatypeAt = nameAt + (options.names ? 2 : 0)
+			if (options.datatypes && cells.length >= datatypeAt + 2 && cells[datatypeAt])
+				row.datatype = cells[datatypeAt]
 			return row
 		})
 }
@@ -256,6 +271,29 @@ export function holderSpacesFromGeoDbOutput(output: string, entityId: string): s
 			if (cells[3] !== entityId || !/^[0-9a-f]{32}$/.test(cells[1] ?? ""))
 				throw new Error(`a holders row is not a Space of the entity: ${line.slice(0, 60)}`)
 			return cells[1] as string
+		})
+}
+
+/** One Space an entity is in, from a batched Spaces read (`.args.relation_spaces` / `.args.holders_of`). */
+export type EntitySpace = {entity: string; space: string}
+
+/**
+ * geodb-client output for a batched per-entity Spaces read (`.args.relation_spaces`, `.args.holders_of`): one row an
+ * (entity, Space) in the card's columns (property and statement `none`, the value a reference to the Space, the entity
+ * the asked one). A row that names an entity not asked for, or no Space, is refused, never skipped, so a store that
+ * answered something else is never read as a Spaces list.
+ */
+export function entitySpacesFromGeoDbOutput(output: string, entityIds: ReadonlySet<string>): EntitySpace[] {
+	return output
+		.split("\n")
+		.filter((line) => line !== "")
+		.map((line) => {
+			const cells = line.split("\t")
+			const entity = cells[3] ?? ""
+			const space = cells[1] ?? ""
+			if (!entityIds.has(entity) || !/^[0-9a-f]{32}$/.test(space))
+				throw new Error(`a Spaces row is not a Space of an asked entity: ${line.slice(0, 60)}`)
+			return {entity, space}
 		})
 }
 
@@ -589,6 +627,10 @@ export function pageRowsFromGeoDbOutput(output: string): GeoPageRow[] {
 		.filter((line) => line !== "")
 		.map((line) => {
 			const cells = line.split("\t")
+			// A page of one selected instant property (the createdAt range read) prints the entity and the value alone:
+			// `<entity>\t<instant>\t1`, where a property page prints a card's four cells.
+			if (/^[0-9a-f]{32}$/.test(cells[0] ?? "") && /^instant:/.test(cells[1] ?? "") && cells[3] === undefined)
+				return {entity: cells[0] as string, prop: CREATED_AT_PROPERTY, raw: cells[1] as string}
 			const entity = cells[3] ?? ""
 			// A claim matching the page's filter prints `statement:<hex>`: legal, and no object of the page.
 			if (STATEMENT_CELL.test(entity)) return null
@@ -655,6 +697,58 @@ export function relationGroupsFromGeoDbOutput(output: string): {target: string; 
 				throw new Error(`a grouped relations row is not a target and a count: ${line.slice(0, 60)}`)
 			return {target: target as string, count: Number(count)}
 		})
+}
+
+/**
+ * geodb-client output for a `relation_page` read (`.args.relation_page` with `.args.relation_type`): one row a reference
+ * statement in the card's four columns (the property, the target entity, the statement as `<space>:<id>` or the bare id,
+ * the from-entity). A row that is not that (a target or from-entity that is not 32 hex digits, no statement id) is an
+ * error, never skipped, so a store that answered something else is not read as a relations page.
+ */
+export function relationRowsFromGeoDbOutput(output: string): {statement: string; from: string; to: string}[] {
+	return output
+		.split("\n")
+		.filter((line) => line !== "" && !line.startsWith("# plan") && !line.startsWith("partial:"))
+		.map((line) => {
+			const cells = line.split("\t")
+			const statement = /([0-9a-f]{32})$/.exec(cells[2] ?? "")?.[1]
+			if (!statement || !/^[0-9a-f]{32}$/.test(cells[1] ?? "") || !/^[0-9a-f]{32}$/.test(cells[3] ?? ""))
+				throw new Error(`a relation page row is not a statement, target and from-entity: ${line.slice(0, 60)}`)
+			return {statement, from: cells[3] as string, to: cells[1] as string}
+		})
+}
+
+/**
+ * geodb-client output for a `legacy_of` read over relation statement ids: a mapped statement answers its original id as
+ * the value (32 hex digits, a `Bytes` value) with the entity cell `statement:<id>`; a statement the map does not hold
+ * answers its own id as a plain entity cell, native. Returns the statement id -> relation id of the ids placed: a mapped one
+ * to its original, a native one to itself. A line that is neither is an error. An id answered two different originals
+ * (two Spaces map it differently) has no entry, never a guess.
+ */
+export function relationIdsFromGeoDbOutput(output: string): Map<string, string> {
+	const found = new Map<string, string | null>()
+	for (const line of output.split("\n")) {
+		if (line === "" || line.startsWith("# plan") || line.startsWith("partial:")) continue
+		const cells = line.split("\t")
+		const entity = cells[3] ?? ""
+		const mapped = /^statement:([0-9a-f]{32})$/.exec(entity)?.[1]
+		let statement: string
+		let real: string
+		if (mapped) {
+			if (!/^[0-9a-f]{32}$/.test(cells[1] ?? ""))
+				throw new Error(`a legacy relation row has no original id: ${line.slice(0, 60)}`)
+			statement = mapped
+			real = cells[1] as string
+		} else if (/^[0-9a-f]{32}$/.test(entity)) {
+			statement = entity
+			real = entity
+		} else throw new Error(`a legacy relation row is not a statement: ${line.slice(0, 60)}`)
+		const before = found.get(statement)
+		found.set(statement, before === undefined || before === real ? real : null)
+	}
+	const placed = new Map<string, string>()
+	for (const [statement, real] of found) if (real !== null) placed.set(statement, real)
+	return placed
 }
 
 /**

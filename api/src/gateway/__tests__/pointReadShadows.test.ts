@@ -414,6 +414,51 @@ describe("relation shadow", () => {
 		await run(shadows, "relation", RELATION, {data: {relation: node(cardOf(A, "Ada"), {spaceId: other})}}, vars)
 		expect(totals("relation")).toEqual({failed: 1})
 	})
+
+	it("compares relation(id) { id fromEntityId } via readRelationEntity (the shape relationServe answers)", async () => {
+		const q = `query Q($id: UUID!) { relation(id: $id) { id fromEntityId __typename } }`
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const readRelationEntity = vi.fn(async () => [{prop: REL_TYPE, raw: "", entity: hex(B)}])
+		const shadows = createPointReadShadows({
+			geoDb: {readCard: vi.fn(async () => []), readRelationEntity},
+			geoSpaceOf: async () => GEO_SPACE,
+			log,
+			shadowPointReadTimeoutMs: 1200,
+		})
+		await run(shadows, "relation", q, {data: {relation: {id: A, fromEntityId: B, __typename: "Relation"}}}, {id: A})
+		expect(totals("relation")).toEqual({match: 1})
+		expect(totals("relation", "gaia_api_gateway_shadow_uncompared_total")).toEqual({})
+		expect(readRelationEntity).toHaveBeenCalledWith({relationId: hex(A), timeoutMs: 1200})
+
+		// Wrong fromEntityId -> mismatch with part relation_from_entity
+		readRelationEntity.mockResolvedValueOnce([{prop: REL_TYPE, raw: "", entity: hex(C)}])
+		await run(shadows, "relation", q, {data: {relation: {id: A, fromEntityId: B, __typename: "Relation"}}}, {id: A})
+		expect(totals("relation")).toEqual({match: 1, mismatch: 1})
+		expect(renderGatewayMetrics()).toContain(
+			'gaia_api_gateway_shadow_mismatch_total{field="relation",part="relation_from_entity"} 1',
+		)
+
+		// Postgres returns null while geo-db still holds a live row -> mismatch with part absent_in_postgres
+		readRelationEntity.mockResolvedValueOnce([{prop: REL_TYPE, raw: "", entity: hex(B)}])
+		await run(shadows, "relation", q, {data: {relation: null}}, {id: A})
+		expect(totals("relation")).toEqual({match: 1, mismatch: 2})
+		expect(renderGatewayMetrics()).toContain(
+			'gaia_api_gateway_shadow_mismatch_total{field="relation",part="absent_in_postgres"} 1',
+		)
+
+		// Postgres returns null and geo-db also returns empty -> match
+		readRelationEntity.mockResolvedValueOnce([])
+		await run(shadows, "relation", q, {data: {relation: null}}, {id: A})
+		expect(totals("relation")).toEqual({match: 2, mismatch: 2})
+	})
+
+	it("marks relation(id) { id fromEntityId } unsupported when readRelationEntity is absent on the client", async () => {
+		const q = `query Q($id: UUID!) { relation(id: $id) { id fromEntityId } }`
+		const {shadows} = setup(outputs())
+		await run(shadows, "relation", q, {data: {relation: {id: A, fromEntityId: B}}}, {id: A})
+		expect(totals("relation")).toEqual({unsupported_selection: 1})
+		expect(totals("relation", "gaia_api_gateway_shadow_unsupported_total")).toEqual({selection: 1})
+	})
 })
 
 describe("relations shadow", () => {

@@ -60,6 +60,7 @@ async function main(): Promise<void> {
 				facets: config.relationFacets,
 				entityTimes: config.entityTimes,
 				legacyMap: config.legacyIdMap,
+		valueClaims: config.valueClaims,
 				allowPut: config.recordKeys,
 				deadLetters,
 			},
