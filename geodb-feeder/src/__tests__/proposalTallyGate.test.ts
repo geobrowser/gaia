@@ -47,9 +47,7 @@ describe("proposal tally gate", () => {
 		const [pg, geo] = files([`${P}\t1\t2\t1\t0`], [row(P, 1, value(1, 2, 0))])
 		const r = gateProposalTallies(pg, geo)
 		expect(r.matched).toBe(0)
-		expect(r.countDiffs).toEqual([
-			{proposal: P, version: 1, pg: {yes: 2, no: 1, abstain: 0}, geo: {yes: 1, no: 2, abstain: 0}},
-		])
+		expect(r.countDiffs).toEqual([{proposal: P, version: 1, pg: {yes: 2, no: 1, abstain: 0}, geo: {yes: 1, no: 2, abstain: 0}}])
 	})
 
 	it("separates a version geo-db lacks from one only geo-db holds", () => {

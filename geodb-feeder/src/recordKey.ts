@@ -45,8 +45,7 @@ function idBytes(id: string): Uint8Array {
 
 /** The preimage `kind || role || parts`, exported so a test can hold it to the vectors' `preimage` too. */
 export function recordKeyPreimage(kind: string, role: RecordKeyRole, parts: readonly RecordKeyPart[]): Uint8Array {
-	if (parts.length > RECORD_KEY_PARTS_MAX)
-		throw new Error(`record key: ${parts.length} parts, at most ${RECORD_KEY_PARTS_MAX}`)
+	if (parts.length > RECORD_KEY_PARTS_MAX) throw new Error(`record key: ${parts.length} parts, at most ${RECORD_KEY_PARTS_MAX}`)
 	const chunks: Uint8Array[] = [idBytes(kind), Uint8Array.of(ROLE_BYTE[role])]
 	for (const p of parts) {
 		if ("id" in p) chunks.push(Uint8Array.of(TAG_ID), idBytes(p.id))
@@ -81,12 +80,10 @@ export function recordKeyId(kind: string, role: RecordKeyRole, parts: readonly R
 }
 
 /** A record row's entity id: `recordKeyId(kind, entity, keys)`. */
-export const recordEntityId = (kind: string, parts: readonly RecordKeyPart[]): string =>
-	recordKeyId(kind, "entity", parts)
+export const recordEntityId = (kind: string, parts: readonly RecordKeyPart[]): string => recordKeyId(kind, "entity", parts)
 
 /** A keyed statement id: an edge `(subject, role, target)`, a key reference `(record, property, target)`, or a column `(record, property, value)`. */
-export const recordStatementId = (kind: string, parts: readonly RecordKeyPart[]): string =>
-	recordKeyId(kind, "statement", parts)
+export const recordStatementId = (kind: string, parts: readonly RecordKeyPart[]): string => recordKeyId(kind, "statement", parts)
 
 /** Canonical dashed UUID text for a compact id (the vectors' form). */
 export function dashed(id: string): string {

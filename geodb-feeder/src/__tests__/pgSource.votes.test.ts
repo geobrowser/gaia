@@ -43,15 +43,10 @@ describe.skipIf(!url)("readUserVoteRows on a real Postgres", () => {
 				const o = randomUUID()
 				const s = randomUUID()
 				for (const kind of [-1, 0, 3]) {
-					await c.query("INSERT INTO user_votes VALUES ($1, $2, $3, $4, $5, $6, to_timestamp($7))", [
-						u,
-						o,
-						i % 2,
-						s,
-						kind,
-						i % 3,
-						1_700_000_000 + i,
-					])
+					await c.query(
+						"INSERT INTO user_votes VALUES ($1, $2, $3, $4, $5, $6, to_timestamp($7))",
+						[u, o, i % 2, s, kind, i % 3, 1_700_000_000 + i],
+					)
 					inserted.push(`${u}|${o}|${i % 2}|${s}|${kind}`)
 				}
 			}

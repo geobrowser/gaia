@@ -12,10 +12,7 @@ import {handleVoteMessage, type KeyedVotesDeps} from "./votesKeyed.js"
 
 export type VotesBatch = KeyedBatch
 
-const votesStream = (
-	metrics: Metrics,
-	handle: KeyedStream<KeyedVotesDeps>["handle"] = handleVoteMessage,
-): KeyedStream<KeyedVotesDeps> => ({
+const votesStream = (metrics: Metrics, handle: KeyedStream<KeyedVotesDeps>["handle"] = handleVoteMessage): KeyedStream<KeyedVotesDeps> => ({
 	name: "votes",
 	handle,
 	events: metrics.voteEvents,

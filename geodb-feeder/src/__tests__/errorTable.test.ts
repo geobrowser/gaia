@@ -1,6 +1,6 @@
 import {readFileSync} from "node:fs"
 import {describe, expect, it} from "vitest"
-import {classify, type Failure} from "../geodb.js"
+import {type Failure, classify} from "../geodb.js"
 import {
 	CLIENT_ERRORS,
 	CONN_ERRORS,
@@ -219,11 +219,7 @@ const STD: Record<string, Failure> = {
 }
 
 const codeCategory = (code: string) =>
-	code === "ResourceExhausted"
-		? "ResourceExhausted"
-		: code === "OutcomeUnknown"
-			? "OutcomeUnknown"
-			: "DefiniteRefusal"
+	code === "ResourceExhausted" ? "ResourceExhausted" : code === "OutcomeUnknown" ? "OutcomeUnknown" : "DefiniteRefusal"
 
 describe("geodb-client error table: coverage", () => {
 	it("names every error the vendored client enumeration lists, and nothing else", () => {

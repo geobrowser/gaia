@@ -2,19 +2,18 @@ import {existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync} from "n
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 import {describe, expect, it} from "vitest"
-import {type Decode, handleMessage} from "../handle.js"
 import {cid} from "../ids.js"
+import {type Decode, handleMessage} from "../handle.js"
 import {createMetrics} from "../metrics.js"
-import {applySpaceEntity, PendingSpaces, type SpaceRegistered, sweepPending} from "../spaceEntities.js"
 import {ensureSpace} from "../spaces.js"
-import {backfilledSpaces, renderSpaceMap, Store} from "../state.js"
+import {applySpaceEntity, PendingSpaces, sweepPending, type SpaceRegistered} from "../spaceEntities.js"
+import {Store, backfilledSpaces, renderSpaceMap} from "../state.js"
 import type {GrcOp} from "../translate.js"
 
 const GAIA = "a19c345ab9866679b001d7d2138d88a1"
 const OTHER = "b29c345ab9866679b001d7d2138d88a2"
 const GEO = "daf0bc83ca744e1a9ee0377967846846"
-const id = (n: number) =>
-	new Uint8Array(Array.from({length: 16}, (_, i) => (i === 0 ? n : i === 6 ? 0x40 : i === 8 ? 0x80 : i)))
+const id = (n: number) => new Uint8Array(Array.from({length: 16}, (_, i) => (i === 0 ? n : i === 6 ? 0x40 : i === 8 ? 0x80 : i)))
 const hex = (n: number) => Buffer.from(id(n)).toString("hex")
 const tmp = () => mkdtempSync(join(tmpdir(), "feeder-live-"))
 const ok = {rc: 0, out: "", err: ""}
@@ -48,16 +47,11 @@ function setup(opts: {cursor?: boolean} = {}) {
 		sleep: async () => {},
 		publish: (t: string) => published.push(t),
 		pending: new PendingSpaces(tmp()),
-		decode: (async (): Promise<{ops: GrcOp[]}> => ({
-			ops: [{type: "createEntity", id: id(1), values: [{property: id(2), value: {type: "integer", value: 1}}]}],
-		})) as Decode,
+		decode: (async (): Promise<{ops: GrcOp[]}> => ({ops: [{type: "createEntity", id: id(1), values: [{property: id(2), value: {type: "integer", value: 1}}]}]})) as Decode,
 		chunk: 200,
 		signal: undefined,
 	}
-	const edit = (offset: string) => ({
-		offset,
-		value: Uint8Array.from([0x1a, 1, 1, 0x32, 16, ...Buffer.from(GAIA, "hex")]),
-	})
+	const edit = (offset: string) => ({offset, value: Uint8Array.from([0x1a, 1, 1, 0x32, 16, ...Buffer.from(GAIA, "hex")])})
 	const listed = () => readFileSync(`${dir}/backfill/entities-${GAIA}.txt`, "utf8").split("\n").filter(Boolean)
 	const cursor = () => JSON.parse(readFileSync(`${dir}/backfill/cursor.json`, "utf8"))
 	return {dir, store, deps, published, applied, edit, listed, cursor}
@@ -99,9 +93,7 @@ describe("a Space the live feeder founds with no history loads itself", () => {
 		const t = setup()
 		await handleMessage(t.deps, 0, t.edit("1"))
 		await applySpaceEntity(t.deps, ev, {partition: 0, offset: "9"})
-		const more: Decode = async () => ({
-			ops: [{type: "createEntity", id: id(7), values: [{property: id(2), value: {type: "integer", value: 1}}]}],
-		})
+		const more: Decode = async () => ({ops: [{type: "createEntity", id: id(7), values: [{property: id(2), value: {type: "integer", value: 1}}]}]})
 		await handleMessage({...t.deps, decode: more}, 0, t.edit("2"))
 		await handleMessage({...t.deps, decode: more}, 0, t.edit("3")) // same entity again: listed once
 		expect(t.listed()).toContain(hex(7))
@@ -127,10 +119,7 @@ describe("a Space the live feeder founds with no history loads itself", () => {
 		await applySpaceEntity(t.deps, ev, {partition: 0, offset: "9"})
 		expect(backfilledSpaces(t.dir)?.has(GAIA)).toBe(false)
 		expect(existsSync(`${t.dir}/backfill/entities-${GAIA}.txt`)).toBe(false)
-		expect(JSON.parse(renderSpaceMap(t.store.spaces, backfilledSpaces(t.dir)))[GAIA]).toEqual({
-			geo: GEO,
-			loaded: false,
-		})
+		expect(JSON.parse(renderSpaceMap(t.store.spaces, backfilledSpaces(t.dir)))[GAIA]).toEqual({geo: GEO, loaded: false})
 	})
 
 	it("does not create a cursor where no backfill has run (that would turn every other Space unloaded)", async () => {
@@ -147,9 +136,7 @@ describe("a Space the live feeder founds with no history loads itself", () => {
 		await applySpaceEntity(t.deps, ev, {partition: 0, offset: "9"})
 		const re = new Store(t.dir)
 		expect(re.spaces[GAIA]?.fresh).toBe(true)
-		const more: Decode = async () => ({
-			ops: [{type: "createEntity", id: id(8), values: [{property: id(2), value: {type: "integer", value: 1}}]}],
-		})
+		const more: Decode = async () => ({ops: [{type: "createEntity", id: id(8), values: [{property: id(2), value: {type: "integer", value: 1}}]}]})
 		await handleMessage({...t.deps, store: re, decode: more}, 0, t.edit("2"))
 		expect(t.listed()).toContain(hex(8))
 		expect(backfilledSpaces(t.dir)?.has(GAIA)).toBe(true)

@@ -39,8 +39,7 @@ export type ParsedIntent =
 	| {kind: "relation_retract"; statement: string}
 	| {kind: "other"}
 
-const field = (intent: string, name: string): string | undefined =>
-	new RegExp(`\\.${name}\\s*=\\s*"([^"]*)"`).exec(intent)?.[1]
+const field = (intent: string, name: string): string | undefined => new RegExp(`\\.${name}\\s*=\\s*"([^"]*)"`).exec(intent)?.[1]
 
 /** The intent's kind and the target its pairs compare; `other` for every kind no pair involves. */
 export function parseIntent(intent: string): ParsedIntent {
@@ -56,16 +55,9 @@ export function parseIntent(intent: string): ParsedIntent {
 		case "delete_entity":
 			return {kind: "delete_entity", entity: /^\.\{\s*\.delete_entity\s*=\s*"([^"]*)"/.exec(intent)?.[1] ?? ""}
 		case "set_position":
-			return {
-				kind: "relation_move",
-				entity: field(intent, "entity") ?? "",
-				statement: field(intent, "id") ?? "",
-				replacement: field(intent, "replacement") ?? "",
-			}
+			return {kind: "relation_move", entity: field(intent, "entity") ?? "", statement: field(intent, "id") ?? "", replacement: field(intent, "replacement") ?? ""}
 		case "set_active":
-			return /\.active\s*=\s*false/.test(intent)
-				? {kind: "relation_retract", statement: field(intent, "statement") ?? ""}
-				: {kind: "other"}
+			return /\.active\s*=\s*false/.test(intent) ? {kind: "relation_retract", statement: field(intent, "statement") ?? ""} : {kind: "other"}
 		default:
 			return {kind: "other"}
 	}
@@ -86,8 +78,7 @@ export const HAZARD_PAIRS: readonly HazardPair[] = [
 
 export const pairName = (p: HazardPair): string => `${p.earlier};${p.later}`
 
-const cellOf = (i: ParsedIntent): string | null =>
-	i.kind === "put" || i.kind === "unset" ? `${i.entity}|${i.property}` : null
+const cellOf = (i: ParsedIntent): string | null => (i.kind === "put" || i.kind === "unset" ? `${i.entity}|${i.property}` : null)
 const entityOf = (i: ParsedIntent): string | null =>
 	i.kind === "put" || i.kind === "unset" || i.kind === "delete_entity" || i.kind === "relation_move" ? i.entity : null
 /** A relation's statements: a move names the statement it closes and the replacement it opens. */
@@ -120,8 +111,7 @@ export function findHazardPairs(intents: readonly string[]): PairHit[] {
 			const a = parsed[i] as ParsedIntent
 			if (a.kind === "other") continue
 			for (const p of HAZARD_PAIRS) {
-				if (a.kind === p.earlier && b.kind === p.later && sameTarget(p.same, a, b))
-					hits.push({pair: pairName(p), earlier: i, later: j, prefixOnly: p.prefixOnly})
+				if (a.kind === p.earlier && b.kind === p.later && sameTarget(p.same, a, b)) hits.push({pair: pairName(p), earlier: i, later: j, prefixOnly: p.prefixOnly})
 			}
 		}
 	}
@@ -164,11 +154,7 @@ export type ChunkPlan = {
  * edit's dead-lettered intent texts, or null when no record can be keyed (no `--edit`): then every chunk counts as
  * applied.
  */
-export function planChunks(
-	intents: readonly string[],
-	chunk: number,
-	deadLetters: Map<string, number> | null,
-): ChunkPlan[] {
+export function planChunks(intents: readonly string[], chunk: number, deadLetters: Map<string, number> | null): ChunkPlan[] {
 	if (!(chunk > 0)) throw new Error("chunk must be positive")
 	const left = new Map(deadLetters ?? [])
 	const plans: ChunkPlan[] = []
@@ -211,9 +197,7 @@ export function refusingHazardPairs<A extends (doc: string) => Promise<unknown>>
 	return (async (doc: string) => {
 		const hits = findHazardPairs(intentsOfZonDoc(doc))
 		if (hits.length > 0) {
-			throw new Error(
-				`refusing to replay a chunk that holds ${[...new Set(hits.map((h) => h.pair))].join(", ")} (ISS-679-318); it may already have applied`,
-			)
+			throw new Error(`refusing to replay a chunk that holds ${[...new Set(hits.map((h) => h.pair))].join(", ")} (ISS-679-318); it may already have applied`)
 		}
 		return apply(doc)
 	}) as A

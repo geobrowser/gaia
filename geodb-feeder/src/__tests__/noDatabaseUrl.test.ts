@@ -67,10 +67,7 @@ describe("feeder without DATABASE_URL", () => {
 		expect(shadowComparePg({DATABASE_URL: "", DATABASE_SSL_CA: "ca"})).toBeNull()
 		const lines = out.mock.calls.map((c) => JSON.parse(String(c[0])))
 		expect(lines).toHaveLength(2)
-		expect(lines[0]).toMatchObject({
-			level: "error",
-			msg: expect.stringContaining("GEODB_MEMBERSHIP_SHADOW_COMPARE"),
-		})
+		expect(lines[0]).toMatchObject({level: "error", msg: expect.stringContaining("GEODB_MEMBERSHIP_SHADOW_COMPARE")})
 	})
 
 	it("the shadow compare still opens a handle when DATABASE_URL is set (nothing connects until a read)", () => {

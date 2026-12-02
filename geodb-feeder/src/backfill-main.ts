@@ -38,26 +38,19 @@ import kafkajs from "kafkajs"
 import {excludeFrom, parseScope, runBackfill} from "./backfill.js"
 import {loadConfig} from "./config.js"
 import {GeoDb, spawnRunner} from "./geodb.js"
-import {PipeReader} from "./geodbPipe.js"
 import {runHeldRepair} from "./heldRepair.js"
+import {runRelationLegacyMap} from "./relationLegacyMap.js"
+import {runRelationSeed} from "./relationSeed.js"
+import {runValueClaims} from "./valueClaims.js"
+import {PipeReader} from "./geodbPipe.js"
 import {errorFields, log} from "./log.js"
 import {createMetrics} from "./metrics.js"
 import {checkOrdering, type OffsetsAdmin} from "./ordering.js"
-import {
-	pgBackfillSource,
-	pgConfig,
-	pgHeldRepairSource,
-	pgRelationLegacyMapSource,
-	pgRelationSeedSource,
-	ReadOnlyPg,
-} from "./pgSource.js"
-import {kubeConfigMapPut, SpaceMapPublisher} from "./publish.js"
-import {runRelationLegacyMap} from "./relationLegacyMap.js"
-import {runRelationSeed} from "./relationSeed.js"
+import {ReadOnlyPg, pgBackfillSource, pgConfig, pgHeldRepairSource, pgRelationLegacyMapSource, pgRelationSeedSource} from "./pgSource.js"
+import {SpaceMapPublisher, kubeConfigMapPut} from "./publish.js"
 import {startServer} from "./server.js"
 import {readSealer} from "./spaces.js"
-import {backfilledSpaces, renderSpaceMap, Store} from "./state.js"
-import {runValueClaims} from "./valueClaims.js"
+import {Store, backfilledSpaces, renderSpaceMap} from "./state.js"
 
 const {Kafka, logLevel} = kafkajs
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
@@ -93,20 +86,12 @@ async function main(): Promise<void> {
 		throw new Error('DRY_RUN is required ("1" counts only, "0" writes); the manifest placeholder was not replaced')
 	}
 	const dryRun = env.DRY_RUN === "1"
-	if (dryRun && !heldRepair)
-		throw new Error(
-			'DRY_RUN is only for BACKFILL_MODE="held-repair", "relation-seed", "value-claims" or "relation-legacy-map"',
-		)
-	if (
-		valueClaims &&
-		(!env.BACKFILL_SPACES || env.BACKFILL_SPACES.includes("__") || env.BACKFILL_SPACES.trim() === "all")
-	) {
+	if (dryRun && !heldRepair) throw new Error('DRY_RUN is only for BACKFILL_MODE="held-repair", "relation-seed", "value-claims" or "relation-legacy-map"')
+	if (valueClaims && (!env.BACKFILL_SPACES || env.BACKFILL_SPACES.includes("__") || env.BACKFILL_SPACES.trim() === "all")) {
 		throw new Error('BACKFILL_SPACES is required for value-claims ("mapped" or a comma list, never "all")')
 	}
 	if (!heldRepair && (!env.BACKFILL_SPACES || env.BACKFILL_SPACES.includes("__"))) {
-		throw new Error(
-			'BACKFILL_SPACES is required ("mapped", "all" or a comma list); the manifest placeholder was not replaced',
-		)
+		throw new Error('BACKFILL_SPACES is required ("mapped", "all" or a comma list); the manifest placeholder was not replaced')
 	}
 	const scope = parseScope(heldRepair && !valueClaims ? "mapped" : env.BACKFILL_SPACES)
 	const databaseUrl = env.DATABASE_URL
@@ -177,19 +162,13 @@ async function main(): Promise<void> {
 		if (skipOrdering || Date.now() - lastGuard < 60_000) return
 		lastGuard = Date.now()
 		const g = (await admin.describeGroups([config.kafka.groupId])).groups[0]
-		if (g && g.members.length > 0)
-			throw new Error(`feeder group ${config.kafka.groupId} has ${g.members.length} members again: stopping`)
+		if (g && g.members.length > 0) throw new Error(`feeder group ${config.kafka.groupId} has ${g.members.length} members again: stopping`)
 	}
 
 	const pg = new ReadOnlyPg(pgConfig(databaseUrl, env.DATABASE_SSL_CA))
 	const db = new GeoDb(
 		{runDir: config.runDir},
-		spawnRunner({
-			clientBin: config.clientBin,
-			keyPath: config.keyPath,
-			bindingPath: config.bindingPath,
-			cwd: config.runDir,
-		}),
+		spawnRunner({clientBin: config.clientBin, keyPath: config.keyPath, bindingPath: config.bindingPath, cwd: config.runDir}),
 	)
 	// Reads use the api's read-only key, the same grant and path the card route reads with.
 	const reader = new PipeReader({
@@ -241,13 +220,7 @@ async function main(): Promise<void> {
 		} else if (relationSeed) {
 			const stats = await runRelationSeed(
 				{source: pgRelationSeedSource(pg), reader, store, guard, signal: abort.signal},
-				{
-					batch: opts.batch,
-					pauseMs: opts.pauseMs,
-					maxEntities: opts.maxEntities,
-					dryRun,
-					notOpenOnly: env.RELATION_SEED_NOT_OPEN_ONLY === "1",
-				},
+				{batch: opts.batch, pauseMs: opts.pauseMs, maxEntities: opts.maxEntities, dryRun, notOpenOnly: env.RELATION_SEED_NOT_OPEN_ONLY === "1"},
 			)
 			log("info", "relation-seed done", {...stats, seconds: Math.round((Date.now() - t0) / 1000)})
 		} else if (heldRepair) {

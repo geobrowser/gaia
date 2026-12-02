@@ -69,8 +69,8 @@ import {
 	type KeyedRecordDeps,
 	keyColumn,
 } from "./keyedRecord.js"
-import {headerText, i64, id16, lastFields, num} from "./proposalActionsKeyed.js"
 import {applyProposalEscalation, PROPOSAL_SETTINGS_UPDATED, parseProposalEscalation} from "./proposalEscalationKeyed.js"
+import {headerText, i64, id16, lastFields, num} from "./proposalActionsKeyed.js"
 import {bytesPart, idPart, intPart, recordEntityId, recordStatementId} from "./recordKey.js"
 import {RECORD_COLUMNS, RECORD_KINDS} from "./recordKinds.js"
 import {putIntent, zigString} from "./translate.js"
@@ -137,8 +137,7 @@ export function deriveProposalName(actions: Uint8Array[]): string | undefined {
 		let body: Uint8Array = new Uint8Array(0)
 		for (const [n, v] of parseFields(a)) {
 			if (n >= 10 && n <= 26) {
-				if (!(v instanceof Uint8Array))
-					throw new Error("proposal version: action member has an invalid wire type")
+				if (!(v instanceof Uint8Array)) throw new Error("proposal version: action member has an invalid wire type")
 				member = n
 				body = v
 			}
@@ -146,8 +145,7 @@ export function deriveProposalName(actions: Uint8Array[]): string | undefined {
 		if (member === null) return "Unknown Action"
 		if (member !== 15) return LABELS[member] as string
 		const name = lastFields(body).get(3)
-		if (name !== undefined && !(name instanceof Uint8Array))
-			throw new Error("proposal version: publish name has an invalid wire type")
+		if (name !== undefined && !(name instanceof Uint8Array)) throw new Error("proposal version: publish name has an invalid wire type")
 		// prost decodes every string of the message, so a content_uri that is not UTF-8 fails the whole message.
 		const uri = lastFields(body).get(1)
 		if (uri instanceof Uint8Array) utf8.decode(uri)
@@ -234,30 +232,12 @@ export function proposalVersionIntents(v: ProposalVersion, storeProposerSpace = 
 	const proposal = cid("entity", v.proposal)
 	const out = [
 		`.{ .create_entity = "${record}" }`,
-		...keyColumn(
-			recordStatementId(KIND, [idPart(record), idPart(COL.proposal), idPart(proposal)]),
-			record,
-			COL.proposal,
-			`.{ .reference = "${proposal}" }`,
-		),
-		...keyColumn(
-			recordStatementId(KIND, [idPart(record), idPart(COL.block), bits(v.block)]),
-			record,
-			COL.block,
-			`.{ .number = ${BigInt.asIntN(64, v.block)} }`,
-		),
+		...keyColumn(recordStatementId(KIND, [idPart(record), idPart(COL.proposal), idPart(proposal)]), record, COL.proposal, `.{ .reference = "${proposal}" }`),
+		...keyColumn(recordStatementId(KIND, [idPart(record), idPart(COL.block), bits(v.block)]), record, COL.block, `.{ .number = ${BigInt.asIntN(64, v.block)} }`),
 	]
 	const put = (property: string, key: ReturnType<typeof intPart>, value: string) =>
-		out.push(
-			putIntent({
-				id: recordStatementId(KIND, [idPart(record), idPart(property), key]),
-				entity: record,
-				property,
-				value,
-			}),
-		)
-	const text = (property: string, t: string) =>
-		put(property, bytesPart(new TextEncoder().encode(t)), `.{ .text = ${zigString(t)} }`)
+		out.push(putIntent({id: recordStatementId(KIND, [idPart(record), idPart(property), key]), entity: record, property, value}))
+	const text = (property: string, t: string) => put(property, bytesPart(new TextEncoder().encode(t)), `.{ .text = ${zigString(t)} }`)
 	const n = (property: string, x: bigint | undefined) => {
 		if (x !== undefined) put(property, bits(x), `.{ .number = ${x} }`)
 	}
@@ -275,14 +255,7 @@ export function proposalVersionIntents(v: ProposalVersion, storeProposerSpace = 
 		const ref = (property: string, id: string | undefined) => {
 			if (id === undefined) return
 			const target = cid("entity", id)
-			out.push(
-				putIntent({
-					id: recordStatementId(KIND, [idPart(record), idPart(property), idPart(target)]),
-					entity: record,
-					property,
-					value: `.{ .reference = "${target}" }`,
-				}),
-			)
+			out.push(putIntent({id: recordStatementId(KIND, [idPart(record), idPart(property), idPart(target)]), entity: record, property, value: `.{ .reference = "${target}" }`}))
 		}
 		ref(COL.proposer, v.proposer)
 		ref(COL.space, v.space)
@@ -296,15 +269,8 @@ export type KeyedProposalVersionsDeps = KeyedRecordDeps & {
 }
 
 /** The `governance` system Space holds every version; the apply's `space` is the proposal's, for dead-letter context. */
-export const applyProposalVersion = (
-	deps: KeyedProposalVersionsDeps,
-	v: ProposalVersion,
-	meta: {partition: number; offset: string},
-): Promise<KeyedOutcome> =>
-	applyKeyedRecord(deps, FAMILY, proposalVersionIntents(v, deps.storeProposerSpace === true), {
-		...meta,
-		space: v.proposal,
-	})
+export const applyProposalVersion = (deps: KeyedProposalVersionsDeps, v: ProposalVersion, meta: {partition: number; offset: string}): Promise<KeyedOutcome> =>
+	applyKeyedRecord(deps, FAMILY, proposalVersionIntents(v, deps.storeProposerSpace === true), {...meta, space: v.proposal})
 
 export async function handleProposalVersionMessage(
 	deps: KeyedProposalVersionsDeps,
@@ -364,15 +330,13 @@ const compact = (id: string) => id.replaceAll("-", "").toLowerCase()
 const I64 = /^-?\d+$/
 
 const big = (k: string, v: string): bigint => {
-	if (!I64.test(v) || BigInt.asIntN(64, BigInt(v)) !== BigInt(v))
-		throw new Error(`proposal_versions: ${k} ${JSON.stringify(v)}`)
+	if (!I64.test(v) || BigInt.asIntN(64, BigInt(v)) !== BigInt(v)) throw new Error(`proposal_versions: ${k} ${JSON.stringify(v)}`)
 	return BigInt(v)
 }
 
 /** A Postgres row as the version an event wrote. Throws on a value no event could have written. */
 export function proposalVersionFromRow(r: ProposalVersionRow): ProposalVersion {
-	if (r.voting_mode !== "Fast" && r.voting_mode !== "Slow")
-		throw new Error(`proposal_versions: voting_mode ${JSON.stringify(r.voting_mode)}`)
+	if (r.voting_mode !== "Fast" && r.voting_mode !== "Slow") throw new Error(`proposal_versions: voting_mode ${JSON.stringify(r.voting_mode)}`)
 	return {
 		proposal: compact(r.proposal_id),
 		block: BigInt.asUintN(64, big("block", r.block)),
@@ -408,8 +372,7 @@ export const backfillProposalVersions = (
 			topic: "space.governance",
 			fromRow: (r) => {
 				const v = proposalVersionFromRow(r)
-				if (deps.storeProposerSpace && (v.proposer === undefined || v.space === undefined))
-					throw new Error(`proposal_versions: proposal ${v.proposal} has no proposals row`)
+				if (deps.storeProposerSpace && (v.proposer === undefined || v.space === undefined)) throw new Error(`proposal_versions: proposal ${v.proposal} has no proposals row`)
 				return v
 			},
 			apply: (d, v) => applyProposalVersion(d, v, {partition: -1, offset: "backfill"}),

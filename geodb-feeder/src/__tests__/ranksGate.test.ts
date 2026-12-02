@@ -14,13 +14,7 @@ function setup(geoWeight: string, extraGeo = false) {
 	const dir = mkdtempSync(join(tmpdir(), "ranks-gate-"))
 	const rec = rankingItemRecordId(R, E, S)
 	const pgRow: Record<string, string> = {ranking: R, entity: E, space: S, position: "a0", weight: "1.50"}
-	const geo: Record<string, string> = {
-		ranking: cid("entity", R),
-		entity: cid("entity", E),
-		space: cid("entity", S),
-		position: "a0",
-		weight: geoWeight,
-	}
+	const geo: Record<string, string> = {ranking: cid("entity", R), entity: cid("entity", E), space: cid("entity", S), position: "a0", weight: geoWeight}
 	for (const [n, v] of Object.entries(geo)) {
 		const lines = [`${rec}\t${v}\t1`]
 		if (extraGeo) lines.push(`${"a".repeat(32)}\t${v}\t1`)

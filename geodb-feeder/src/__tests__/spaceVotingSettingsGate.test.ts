@@ -12,28 +12,12 @@ function setup(geoQuorum: string, extraGeo = false) {
 	const dir = mkdtempSync(join(tmpdir(), "svs-gate-"))
 	const rec = spaceVotingSettingsRecordId(S)
 	const pgRow: Record<string, string> = {
-		space: S,
-		partial: "500000",
-		universal: "750000",
-		flat: "3",
-		quorum: "2",
-		duration: "86400",
-		disable_fast_path: "f",
-		grace: "3600",
-		updated_at: "1700000000",
-		updated_at_block: "123",
+		space: S, partial: "500000", universal: "750000", flat: "3", quorum: "2", duration: "86400",
+		disable_fast_path: "f", grace: "3600", updated_at: "1700000000", updated_at_block: "123",
 	}
 	const geo: Record<string, string> = {
-		space: cid("entity", S),
-		partial: "500000",
-		universal: "750000",
-		flat: "3",
-		quorum: geoQuorum,
-		duration: "86400",
-		disable_fast_path: "false",
-		grace: "3600",
-		updated_at: "instant:1700000000.000000",
-		updated_at_block: "123",
+		space: cid("entity", S), partial: "500000", universal: "750000", flat: "3", quorum: geoQuorum, duration: "86400",
+		disable_fast_path: "false", grace: "3600", updated_at: "instant:1700000000.000000", updated_at_block: "123",
 	}
 	for (const [n, v] of Object.entries(geo)) {
 		const lines = [`${rec}\t${v}\t1`]
