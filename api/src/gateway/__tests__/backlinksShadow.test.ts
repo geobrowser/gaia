@@ -357,6 +357,30 @@ describe("entity shadow, backlinks", () => {
 		expect(results()).toEqual({match: 1})
 	})
 
+	it("ignores the feeder's vote and ranking record rows that reference the entity (user_votes object column)", async () => {
+		// Postgres keeps votes in user_votes, never as a relation; geo-db holds each as a keyed record whose `object`
+		// column references the voted entity (seen live as statements_extra on EntityBacklinksPage, 12-02).
+		const USER_VOTE_OBJECT = "46e83cb03e0c46a4a874d7deeb5889dd"
+		const RANKING_ITEM_ENTITY = "3b05db08120843459c70cde796f14b68"
+		const extra = [USER_VOTE_OBJECT, RANKING_ITEM_ENTITY]
+			.map((prop, i) => ref("541518d14cd045a0ac98ecede2cd4902", prop, 30 + i))
+			.join("")
+		const s = setup({[geoSpace(SPACE)]: fixtureRefs() + extra})
+		await call(s.shadow as never, FIXTURE.request.variables)
+		expect(results()).toEqual({match: 1})
+	})
+
+	it("names the property behind a geo-only backlink row in the mismatch log", async () => {
+		const unknownProp = "ffffffffffffffffffffffffffffffff"
+		const s = setup({[geoSpace(SPACE)]: fixtureRefs() + ref("541518d14cd045a0ac98ecede2cd4902", unknownProp, 40)})
+		await call(s.shadow as never, FIXTURE.request.variables)
+		expect(results()).toEqual({mismatch: 1})
+		expect(s.log.warn).toHaveBeenCalledWith(
+			expect.stringContaining("shadow mismatch"),
+			expect.objectContaining({entityId: ENTITY, onlyGeoDbProps: [unknownProp]}),
+		)
+	})
+
 	it("checks only PostGraphile's rows against geo-db when its page was full", async () => {
 		const page = Array.from({length: 100}, (_, i) => ({
 			spaceId: SPACE,
