@@ -34,7 +34,7 @@ const ops: GrcOp[] = [
 ]
 
 /** geo-db holds entity 1 (with the given updatedAt, if any) and nothing else. */
-function world(updatedAt: string | null | "garbage") {
+function world(updatedAt: string | null | "garbage", opts: {refuse?: boolean} = {}) {
 	const rows = new Map<string, GeoDbRow[]>()
 	const held: GeoDbRow[] = [{prop: cid("entity", PROP), value: "old", statement: "s1", entity: ent(1)}]
 	if (updatedAt !== null) held.push({prop: UPDATED_AT_PROPERTY, value: updatedAt === "garbage" ? "2025-01-01" : updatedAt, statement: "s2", entity: ent(1)})
@@ -50,6 +50,7 @@ function world(updatedAt: string | null | "garbage") {
 	const applied: string[] = []
 	const db = {
 		apply: async (zon: string) => {
+			if (opts.refuse) return {rc: 1, out: "", err: "refused: DefiniteRefusal MalformedRequest span 0..1"}
 			applied.push(zon)
 			return {rc: 0, out: "", err: ""}
 		},
@@ -94,6 +95,14 @@ describe("replay-edit dry run", () => {
 		expect(w.applied[0]).toContain(`"${ent(1)}"`)
 		expect(w.applied[0]).toContain(`"${ent(2)}"`)
 		expect(w.store.hasEntity(GAIA, ent(2))).toBe(true)
+	})
+
+	it("--apply does not journal an edit that dead-lettered, so a rerun can write it", async () => {
+		const w = world(micros(EDIT_SECONDS - 60), {refuse: true})
+		const r = await runReplayEdit(w.deps, args({apply: true}), w.store)
+		expect(r).toMatchObject({outcome: "applied", applied: 0})
+		// geo-db refused entity 2's create, so the journal must not say it holds it: a rerun would skip it as known.
+		expect(w.store.hasEntity(GAIA, ent(2))).toBe(false)
 	})
 
 	it("an equal updatedAt is the edit itself and passes", async () => {

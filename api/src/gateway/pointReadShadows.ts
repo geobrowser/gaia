@@ -50,7 +50,7 @@ import {
 	statementsFromPostgres,
 } from "../geodb/card"
 import {GeoDbError} from "../geodb/client"
-import {askGeoDb, askGeoDbRelationClaims} from "../geodb/service"
+import {askGeoDb, askGeoDbCards, askGeoDbRelationClaims} from "../geodb/service"
 import {defaultLimitForDepth} from "../kg/paginationCapPlugin"
 import {isValidUuid, normalizeUuid} from "../utils/uuid"
 import {
@@ -701,6 +701,70 @@ type Judged = {
 /** One operation's card reads, by entity and space: many rows of one answer share a from entity. */
 type CardReads = Map<string, Promise<GeoCardRow[]>>
 
+/**
+ * Prefetches all single-space card reads an operation needs, batched per Space into one `readCards` round trip
+ * whenever a Space has two or more distinct entities (combining edge/slice reads and single-space entity card reads).
+ * When a Space has only one entity shared by both an edge/slice and a card check, a single `readCard(..., {names: true})`
+ * serves both. Falls back to per-entity `readCard` when `deps.geoDb.readCards` is absent.
+ */
+function prefetchSpaceCards(deps: EntityShadowDeps, items: Item[]): {reads: CardReads; cardReads: CardReads} {
+	const reads: CardReads = new Map()
+	const cardReads: CardReads = new Map()
+	const bySpace = new Map<string, {entityIds: Set<string>; edgeEntities: Set<string>; cardEntities: Set<string>}>()
+	const groupOf = (spaceId: string) => {
+		let group = bySpace.get(spaceId)
+		if (!group) {
+			group = {entityIds: new Set(), edgeEntities: new Set(), cardEntities: new Set()}
+			bySpace.set(spaceId, group)
+		}
+		return group
+	}
+	for (const item of items) {
+		if (item.kind === "edge") {
+			if (DERIVED_PROPERTIES.has(conformingId("entity", item.typeId))) continue
+			const group = groupOf(item.spaceId)
+			group.entityIds.add(item.fromEntityId)
+			group.edgeEntities.add(item.fromEntityId)
+		} else if (item.kind === "slice") {
+			if (item.typeIds.every((id) => DERIVED_PROPERTIES.has(conformingId("entity", id)))) continue
+			const group = groupOf(item.spaceId)
+			group.entityIds.add(item.fromEntityId)
+			group.edgeEntities.add(item.fromEntityId)
+		} else if (item.kind === "card" && item.plan.spaceId !== null) {
+			const group = groupOf(item.plan.spaceId)
+			group.entityIds.add(item.entityId)
+			group.cardEntities.add(item.entityId)
+		}
+	}
+	const timeoutOpt = deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}
+	for (const [spaceId, group] of bySpace) {
+		const entityIds = [...group.entityIds]
+		const needsNames = group.cardEntities.size > 0
+		if (deps.geoDb.readCards && entityIds.length >= 2) {
+			const conformed = entityIds.map((id) => conformingId("entity", id))
+			const batch = askGeoDbCards(deps, conformed, [spaceId], {names: needsNames, ...timeoutOpt})
+			for (let i = 0; i < entityIds.length; i++) {
+				const entityId = entityIds[i] as string
+				const geoId = conformed[i] as string
+				const key = `${entityId}\t${spaceId}`
+				const rowPromise = batch.then((byEntity) => byEntity.get(geoId) ?? [])
+				reads.set(key, rowPromise)
+				if (group.cardEntities.has(entityId)) cardReads.set(key, rowPromise)
+			}
+			continue
+		}
+		// Single-entity space (or client without readCards): share one `names: true` read when both edge and card need the same entity.
+		for (const entityId of group.cardEntities) {
+			if (!group.edgeEntities.has(entityId)) continue
+			const key = `${entityId}\t${spaceId}`
+			const rowPromise = askGeoDb(deps, conformingId("entity", entityId), spaceId, {names: true, ...timeoutOpt})
+			reads.set(key, rowPromise)
+			cardReads.set(key, rowPromise)
+		}
+	}
+	return {reads, cardReads}
+}
+
 function readOnce(deps: EntityShadowDeps, reads: CardReads, entityId: string, spaceId: string) {
 	const key = `${entityId}\t${spaceId}`
 	let read = reads.get(key)
@@ -757,9 +821,16 @@ async function judgeSlice(
 	}
 }
 
-async function judge(deps: EntityShadowDeps, item: Item, label: string, reads: CardReads = new Map()): Promise<Judged> {
+async function judge(
+	deps: EntityShadowDeps,
+	item: Item,
+	label: string,
+	reads: CardReads = new Map(),
+	cardReads: CardReads = new Map(),
+): Promise<Judged> {
 	if (item.kind === "card") {
-		const check: CardCheck = await checkCard(deps, item.plan, item.card, item.entityId, label)
+		const prefetched = item.plan.spaceId ? cardReads.get(`${item.entityId}\t${item.plan.spaceId}`) : undefined
+		const check: CardCheck = await checkCard(deps, item.plan, item.card, item.entityId, label, prefetched)
 		if (check.result === "failed") return {result: "failed", uncompared: []}
 		if (check.result === "unsupported") return {result: "unsupported", uncompared: [], reason: check.reason}
 		return {result: check.result, uncompared: check.uncompared, detail: check.detail}
@@ -1033,8 +1104,8 @@ export async function checkRelationsRoots(
 		toJudge = spread(items, MAX_BATCH_IDS)
 	}
 	if (toJudge.length === 0) return {checked: true, result: "match", uncompared: [...uncompared]}
-	const reads: CardReads = new Map()
-	const judged = await Promise.all(toJudge.map((item) => judge(deps, item, label, reads)))
+	const {reads, cardReads} = prefetchSpaceCards(deps, toJudge)
+	const judged = await Promise.all(toJudge.map((item) => judge(deps, item, label, reads, cardReads)))
 	if (judged.some((j) => j.result === "failed" || j.result === "unsupported")) return {checked: false}
 	for (const j of judged) for (const r of j.uncompared) uncompared.add(r)
 	const mismatched = judged.filter((j) => j.result === "mismatch")
@@ -1153,8 +1224,8 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 				return
 			}
 			if (collected.items.length === 0) return
-			const reads: CardReads = new Map()
-			const judged = await Promise.all(collected.items.map((item) => judge(deps, item, label, reads)))
+			const {reads, cardReads} = prefetchSpaceCards(deps, collected.items)
+			const judged = await Promise.all(collected.items.map((item) => judge(deps, item, label, reads, cardReads)))
 			const mismatched = judged.filter((j) => j.result === "mismatch")
 			const planned =
 				plan.field === RELATION_FIELD || plan.field === RELATIONS_FIELD

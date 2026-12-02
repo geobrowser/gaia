@@ -306,6 +306,11 @@ spec:
             # GATEWAY_SHADOW_READS_PER_SECOND below and GRAPHQL_GATEWAY_SHADOW_MAX_IN_FLIGHT (default 32 per pod).
             - name: GRAPHQL_GATEWAY_SHADOW_SAMPLE
               value: "0.05"
+            # 12-02: thin fields cannot reach a meaningful compared count at 5% by Friday, so they get their own
+            # fraction (field=fraction). Eligible rates are small (see PR), so the added geo-db reads stay far below
+            # the per-pod GATEWAY_SHADOW_READS_PER_SECOND bucket. Unlisted fields keep the 5% above.
+            - name: GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD
+              value: "entitiesOrderedByPropertyConnection=0.5,relations=0.25,relationsConnection=0.25"
             # space = spaces' comparison on one Space; metas (indexer cursors) has no geo-db home and is only counted unsupported.
             - name: GRAPHQL_GATEWAY_FIELDS
               value: "entity=shadow,entities=shadow,relation=shadow,relations=shadow,relationsConnection=shadow,search=shadow,searchConnection=shadow,entitiesConnection=shadow,entitiesOrderedByProperty=shadow,entitiesOrderedByPropertyConnection=shadow,spaces=shadow,space=shadow,metas=shadow"
@@ -434,6 +439,16 @@ spec:
             # CREATED_AT/UPDATED_AT ordered pages via `.pick`/`.ties`; needs serve at or past geo-db d3967dffbf
             # (serve runs 6b34f9feda).
             - name: GEODB_ORDER_PICK_SHADOW
+              value: "on"
+            # An entitiesConnection createdAt range / CREATED_AT order page (the RecentDebateAgendas read, explore index pages) is
+            # also read from geo-db by the serve's plan and compared whole: ids in order, createdAt, pageInfo. Needs serve at or
+            # past geo-db bea6d50c97 (24a777ece5 has it as f05288f8e7). Shadow only; never changes a response.
+            - name: GEODB_CREATED_AT_PAGE_SHADOW
+              value: "on"
+            # A single-Space card check reads the card a second time asking each value's datatype and holds the rows to the
+            # statement the serve would render. Needs serve at or past geo-db 5f5ebe4736 (24a777ece5 has it as f64c97d442).
+            # Shadow only; never changes a response.
+            - name: GEODB_DATATYPE_SHADOW
               value: "on"
             # Relation targets' own valuesList vs geo-db cards of the targets, read in one batch (#1214); needs serve
             # at or past geo-db 8df213cbac (serve runs 17be320ede). Shadow-only; set "off" if entity shadow failures pass ~5%.

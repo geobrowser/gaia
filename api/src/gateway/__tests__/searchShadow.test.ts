@@ -6,15 +6,23 @@ import {withFailureScope} from "../../geodb/failReason"
 import {createCliGeoDbSearchClient, parseSearchOutput} from "../../geodb/search"
 import {normalizeUuid} from "../../utils/uuid"
 import {readGatewayConfig} from "../config"
-import {TYPES_PROPERTY} from "../entityShadow"
+import {NAME_PROPERTY, TYPES_PROPERTY} from "../entityShadow"
 import {createGateway} from "../gateway"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
-import {compareRanked, judgeCompared, overlapBucket, resultCountBucket} from "../searchMetrics"
+import {
+	__resetSearchMetricsForTests,
+	classifyDegraded,
+	compareRanked,
+	judgeCompared,
+	overlapBucket,
+	resultCountBucket,
+} from "../searchMetrics"
 import {
 	analyzeSearchOperation,
 	createSearchShadows,
 	EXCLUDED_TYPES,
 	extractRankedIds,
+	parseSearchFilter,
 	queryTokens,
 	searchWithWordFallback,
 	withoutExcludedTypes,
@@ -74,7 +82,10 @@ const metric = (name: string) =>
 			]),
 	)
 
-beforeEach(() => __resetGatewayMetricsForTests())
+beforeEach(() => {
+	__resetGatewayMetricsForTests()
+	__resetSearchMetricsForTests()
+})
 
 describe("analyzeSearchOperation", () => {
 	it("accepts search and searchConnection with a space", () => {
@@ -90,7 +101,12 @@ describe("analyzeSearchOperation", () => {
 	})
 
 	it.each([
-		["a filter", SEARCH.replace("first: 10", "first: 10, filter: {typeIds: {in: []}}"), "filter"],
+		["a filter on another key", SEARCH.replace("first: 10", 'first: 10, filter: {name: {is: "x"}}'), "filter"],
+		[
+			"an empty typeIds list",
+			SEARCH.replace("first: 10", "first: 10, filter: {typeIds: {in: []}}"),
+			"filter_operator",
+		],
 		["an offset", SEARCH.replace("first: 10", "first: 10, offset: 3"), "args"],
 		["a similarity threshold", SEARCH.replace("first: 10", "first: 10, similarityThreshold: 0.3"), "args"],
 		["no id selected", SEARCH.replace("id name", "name"), "selection"],
@@ -175,6 +191,109 @@ describe("judged verdict (ok or degraded) of a compared search", () => {
 	})
 })
 
+describe("classifyDegraded", () => {
+	it("classes PostGraphile's exact-name first result geo-db lacks as exact_name_missing", () => {
+		expect(
+			classifyDegraded({query: "Sydney Kamlager-Dove", postgresName: "sydney  kamlager-dove", geodbName: "x"}),
+		).toEqual({
+			verdict: "degraded",
+			class: "exact_name_missing",
+		})
+	})
+	it("classes a prefix or partial PostGraphile name as fuzzy_candidate", () => {
+		expect(classifyDegraded({query: "Chioma Ayogu", postgresName: "Chima", geodbName: "Other"})).toEqual({
+			verdict: "degraded",
+			class: "fuzzy_candidate",
+		})
+	})
+	it("classes a long statement as pg_post_top1", () => {
+		expect(
+			classifyDegraded({
+				query: "Ian Buck",
+				postgresName: "JUST IN: $NVDA's Ian Buck announces a new thing today",
+				geodbName: "Other",
+			}),
+		).toEqual({verdict: "degraded", class: "pg_post_top1"})
+	})
+	it("classes Proposal <uuid> as proposal_uuid", () => {
+		expect(
+			classifyDegraded({query: "Proposal c08105dd-336d-4012-be88-6e5686dac424", postgresName: "00378-4012-01"})
+				.class,
+		).toBe("proposal_uuid")
+	})
+	it("is class other when names are unreadable", () => {
+		expect(classifyDegraded({query: "ada"})).toEqual({verdict: "degraded", class: "other"})
+	})
+	it("judges ok_exact when geo-db's first result is the exact name and PostGraphile's is not", () => {
+		expect(
+			classifyDegraded({query: "Shisir Khanal", postgresName: "busy morning!", geodbName: "Shisir  Khanal"}),
+		).toEqual({
+			verdict: "ok_exact",
+			class: "fuzzy_candidate",
+		})
+	})
+	it("stays degraded when both first results are exact-name matches", () => {
+		expect(classifyDegraded({query: "ada", postgresName: "Ada", geodbName: "ada"}).verdict).toBe("degraded")
+	})
+})
+
+describe("degraded search names and sampling", () => {
+	const nameRow = (entity: string, raw: string) => ({prop: NAME_PROPERTY, raw, entity})
+	function shadowWith(rows: Array<{prop: string; raw: string; entity: string}> | Error) {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const shadows = createSearchShadows({
+			search: {searchLexical: vi.fn(async () => ids(60).slice(40, 50).map(geo))},
+			mode: "typeahead",
+			allGeoSpaces: async () => [GEO_SPACE],
+			geoSpaceOf: async () => GEO_SPACE,
+			log,
+			readCards: vi.fn(async () => {
+				if (rows instanceof Error) throw rows
+				return rows
+			}),
+		})
+		return {log, shadows}
+	}
+	const pg = ids(10)
+	const body = (name: string) => ({data: {search: pg.map((id, i) => ({id, name: i === 0 ? name : "n"}))}})
+	const q = {q: "Shisir Khanal", spaceId: SPACE}
+
+	it("judges ok_exact and warns nothing when geo-db's top1 is the exact name", async () => {
+		const {shadows, log} = shadowWith([nameRow(geo(ids(60)[40] as string), "Shisir Khanal")])
+		await run(shadows, "search", SEARCH, body("busy morning!"), q)
+		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
+			"field=search,verdict=ok_exact,class=fuzzy_candidate": 1,
+		})
+		expect(log.warn).not.toHaveBeenCalled()
+	})
+
+	it("classes a degraded search and logs the first, then 1 in 50, with the query and both top1 ids", async () => {
+		const {shadows, log} = shadowWith([nameRow(geo(ids(60)[40] as string), "Someone else")])
+		for (let i = 0; i < 51; i++) await run(shadows, "search", SEARCH, body("Chima"), q)
+		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
+			"field=search,verdict=degraded,class=fuzzy_candidate": 51,
+		})
+		expect(log.warn).toHaveBeenCalledTimes(2)
+		expect(log.warn).toHaveBeenCalledWith(
+			expect.stringContaining("degraded"),
+			expect.objectContaining({
+				query: "Shisir Khanal",
+				class: "fuzzy_candidate",
+				postgresTop1: geo(pg[0] as string),
+				geodbTop1: geo(ids(60)[40] as string),
+			}),
+		)
+	})
+
+	it("stays degraded, class other, when the name read fails", async () => {
+		const {shadows} = shadowWith(new GeoDbError("timeout", "slow"))
+		await run(shadows, "search", SEARCH, {data: {search: pg.map((id) => ({id}))}}, q)
+		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
+			"field=search,verdict=degraded,class=other": 1,
+		})
+	})
+})
+
 describe("extractRankedIds", () => {
 	it("reads a list and a connection in rank order, conformed, distinct", () => {
 		const plan = {field: "search", key: "search", query: "ada", spaceId: SPACE} as const
@@ -216,10 +335,18 @@ describe("search shadow", () => {
 		setup([])
 		const text = renderGatewayMetrics()
 		for (const field of ["search", "searchConnection"])
-			for (const verdict of ["ok", "degraded"])
-				expect(text).toContain(
-					`gaia_api_gateway_shadow_search_judged_total{field="${field}",verdict="${verdict}"} 0`,
-				)
+			for (const verdict of ["ok", "ok_exact", "degraded"])
+				for (const cls of [
+					"none",
+					"exact_name_missing",
+					"fuzzy_candidate",
+					"pg_post_top1",
+					"proposal_uuid",
+					"other",
+				])
+					expect(text).toContain(
+						`gaia_api_gateway_shadow_search_judged_total{field="${field}",verdict="${verdict}",class="${cls}"} 0`,
+					)
 		expect(text).toContain('gaia_api_gateway_shadow_search_total{field="searchConnection",outcome="compared"} 0')
 	})
 
@@ -227,13 +354,15 @@ describe("search shadow", () => {
 		const pg = ids(10)
 		const bad = setup(ids(60).slice(40, 50).map(geo))
 		await run(bad.shadows, "search", SEARCH, {data: {search: pg.map((id) => ({id}))}})
-		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({"field=search,verdict=degraded": 1})
+		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
+			"field=search,verdict=degraded,class=other": 1,
+		})
 		const good = setup(pg.map(geo))
 		await run(good.shadows, "searchConnection", CONNECTION, {
 			data: {searchConnection: {nodes: pg.map((id) => ({id}))}},
 		})
 		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toMatchObject({
-			"field=searchConnection,verdict=ok": 1,
+			"field=searchConnection,verdict=ok,class=none": 1,
 		})
 		const empty = setup([])
 		await run(empty.shadows, "search", SEARCH, {data: {search: [{id: pg[0]}]}})
@@ -1271,5 +1400,116 @@ describe("every_space typeahead concurrency cap", () => {
 		b2.resolve(pg.map(geo))
 		await Promise.all([bp1, bp2])
 		expect(metric("gaia_api_gateway_shadow_skipped_total")).toEqual({})
+	})
+})
+
+describe("a Type filter on search and searchConnection", () => {
+	const TYPE_A = "44444444-4444-4444-8444-444444444444"
+	const TYPE_B = "55555555-5555-4555-8555-555555555555"
+	const CLAIM = "96f859ef-a1ca-4b22-9372-c86ad58b694b"
+	const typeRow = (entity: string, type: string) => ({prop: TYPES_PROPERTY, raw: geo(type), entity})
+	const conn = (filter: string) =>
+		`query C($q: String!) { searchConnection(query: $q, first: 20, filter: ${filter}) { nodes { id } } }`
+
+	it.each([
+		["in", `{typeIds: {in: ["${TYPE_A}"]}}`, {typeIds: [geo(TYPE_A)], all: false}],
+		[
+			"overlaps",
+			`{typeIds: {overlaps: ["${TYPE_A}", "${TYPE_B}"]}}`,
+			{typeIds: [geo(TYPE_A), geo(TYPE_B)], all: false},
+		],
+		["anyEqualTo", `{typeIds: {anyEqualTo: "${TYPE_A}"}}`, {typeIds: [geo(TYPE_A)], all: false}],
+		[
+			"contains",
+			`{typeIds: {contains: ["${TYPE_A}", "${TYPE_B}"]}}`,
+			{typeIds: [geo(TYPE_A), geo(TYPE_B)], all: true},
+		],
+	])("plans typeIds %s", (_, filter, typeFilter) => {
+		expect(analyze("searchConnection", conn(filter))).toMatchObject({ok: true, plan: {typeFilter}})
+	})
+
+	it("refuses filters it cannot apply", () => {
+		const reason = (filter: unknown) => {
+			try {
+				parseSearchFilter(filter)
+				return "ok"
+			} catch (error) {
+				return (error as {reason: string}).reason
+			}
+		}
+		expect(reason({typeIds: {in: ["nope"]}})).toBe("filter_operator")
+		expect(reason({typeIds: {isNull: true}})).toBe("filter_operator")
+		expect(reason({typeIds: {in: [TYPE_A], overlaps: [TYPE_B]}})).toBe("filter_operator")
+		expect(reason({typeIds: {in: Array.from({length: 17}, () => TYPE_A)}})).toBe("filter_operator")
+		expect(reason({spaceIds: {anyEqualTo: SPACE}})).toBe("filter")
+		expect(reason({typeIds: {in: [TYPE_A]}, name: {is: "x"}})).toBe("filter")
+		expect(reason({and: [{typeIds: {in: [TYPE_A]}}]})).toBe("filter")
+		expect(reason("x")).toBe("filter")
+		expect(reason({})).toBe("ok")
+		expect(reason(null)).toBe("ok")
+	})
+
+	it("keeps entities holding any (or all) of the Types, drops the Type-less, and keeps a named excluded Type", async () => {
+		const [a, b, c, d] = ids(4).map(geo) as [string, string, string, string]
+		const readCards = vi.fn(async () => [
+			typeRow(a, TYPE_A),
+			typeRow(b, TYPE_B),
+			typeRow(b, TYPE_A),
+			typeRow(d, CLAIM),
+		])
+		const hits = [a, b, c, d]
+		const run = (typeFilter: Parameters<typeof withoutExcludedTypes>[5]) =>
+			withoutExcludedTypes(readCards, [GEO_SPACE], hits, 20, undefined, typeFilter)
+		expect(await run({typeIds: [geo(TYPE_A)], all: false})).toEqual([a, b])
+		expect(await run({typeIds: [geo(TYPE_A), geo(TYPE_B)], all: true})).toEqual([b])
+		expect(await run({typeIds: [geo(TYPE_B)], all: false})).toEqual([b])
+		// Without the Claim named, d is excluded; naming Claim keeps it.
+		expect(await run({typeIds: [geo(CLAIM)], all: false})).toEqual([d])
+		expect(await withoutExcludedTypes(readCards, [GEO_SPACE], hits, 20)).toEqual([a, b, c])
+	})
+
+	it("shadows a filtered searchConnection and compares the filtered list instead of refusing", async () => {
+		const [a, b] = ids(2)
+		const readCards = vi.fn(async () => [typeRow(geo(a as string), TYPE_A), typeRow(geo(b as string), TYPE_B)])
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const searchLexical = vi.fn(async () => ids(12).map(geo))
+		const shadows = createSearchShadows({
+			search: {searchLexical},
+			mode: "typeahead",
+			allGeoSpaces: async () => [GEO_SPACE],
+			geoSpaceOf: async () => GEO_SPACE,
+			log,
+			excludeTypes: true,
+			readCards,
+		})
+		const q = conn(`{typeIds: {in: ["${TYPE_A}"]}}`)
+		await run(
+			shadows as ReturnType<typeof setup>["shadows"],
+			"searchConnection",
+			q,
+			{data: {searchConnection: {nodes: [{id: a}]}}},
+			{q: "ada"},
+		)
+		expect(metric("gaia_api_gateway_shadow_total")).toEqual({})
+		expect(metric("gaia_api_gateway_shadow_unsupported_total")).toEqual({})
+		expect(log.info).toHaveBeenCalledWith(expect.stringContaining("compared"), expect.objectContaining({geodb: 1}))
+	})
+
+	it("counts a filtered shadow as unsupported (filter) when no card read is wired, and records its shape", async () => {
+		const {shadows} = setup(ids(3).map(geo))
+		await run(
+			shadows,
+			"searchConnection",
+			conn(`{typeIds: {in: ["${TYPE_A}"]}}`),
+			{data: {searchConnection: {nodes: [{id: ids(1)[0]}]}}},
+			{q: "ada"},
+		)
+		expect(metric("gaia_api_gateway_shadow_unsupported_total")).toEqual({
+			"field=searchConnection,reason=filter": 1,
+		})
+		await run(shadows, "searchConnection", conn(`{typeIds: {isNull: true}}`), {data: {}}, {q: "ada"})
+		expect(metric("gaia_api_gateway_shadow_unsupported_shape_total")).toEqual({
+			"field=searchConnection,reason=filter_operator,shape=args=filter,first,query;filter=typeIds(isNull);sel=nodes": 1,
+		})
 	})
 })

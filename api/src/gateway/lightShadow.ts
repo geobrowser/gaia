@@ -2189,6 +2189,7 @@ export async function checkLight(
 			sampleGeoOnly: reverse.geoOnly.slice(0, 5),
 			skipped,
 			derivedMismatches: wrong,
+			typesDetail: derived.typesDetail,
 			parts:
 				bad || badRelations || badInfo || badRelationCount
 					? mismatchPartsOf({
