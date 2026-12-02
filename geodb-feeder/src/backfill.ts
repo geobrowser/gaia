@@ -81,6 +81,7 @@ export type BackfillOptions = {
 	facets?: boolean
 	/** Write the legacy id map statements (GEODB_LEGACY_ID_MAP). */
 	legacyMap?: boolean
+	valueClaims?: boolean
 	/** Stop after this many entities this run (0: no limit). For a measured first run. */
 	maxEntities: number
 	/**
@@ -289,7 +290,7 @@ export async function runBackfill(deps: BackfillDeps, opts: BackfillOptions): Pr
 				stats.excludedRows += r.excluded
 				ops.push(...r.ops)
 			}
-			const {intents, stats: tstats} = translateOps(ops, overlay, {positions: opts.positions, facets: opts.facets, legacyMap: opts.legacyMap})
+			const {intents, stats: tstats} = translateOps(ops, overlay, {positions: opts.positions, facets: opts.facets, legacyMap: opts.legacyMap, valueClaims: opts.valueClaims})
 			const result = await applyIntents(
 				applyDeps,
 				geoSpace,

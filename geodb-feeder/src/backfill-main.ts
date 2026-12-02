@@ -81,6 +81,7 @@ async function main(): Promise<void> {
 		positions: config.relationPositions,
 		facets: config.relationFacets,
 		legacyMap: config.legacyIdMap,
+		valueClaims: config.valueClaims,
 		maxEntities: intEnv(env, "BACKFILL_MAX_ENTITIES", 0, 0),
 		relist: env.BACKFILL_RELIST === "1",
 	}

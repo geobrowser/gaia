@@ -7,7 +7,7 @@ import {Overlay} from "./state.js"
 import {type GrcOp, translateOps} from "./translate.js"
 
 export type Decode = (payload: Uint8Array) => Promise<{ops: GrcOp[]}>
-export type HandleDeps = ApplyDeps & SpaceDeps & {decode: Decode; chunk: number; positions?: boolean; facets?: boolean; entityTimes?: boolean; legacyMap?: boolean; appliedBlock?: Pick<AppliedBlockWriter, "note" | "hold">}
+export type HandleDeps = ApplyDeps & SpaceDeps & {decode: Decode; chunk: number; positions?: boolean; facets?: boolean; entityTimes?: boolean; legacyMap?: boolean; valueClaims?: boolean; appliedBlock?: Pick<AppliedBlockWriter, "note" | "hold">}
 export type Outcome = "applied" | "empty" | "dead_letter"
 
 /**
@@ -59,6 +59,7 @@ export async function handleMessage(
 		positions: deps.positions,
 		facets: deps.facets,
 		legacyMap: deps.legacyMap,
+		valueClaims: deps.valueClaims,
 		blockSeconds: deps.entityTimes ? blockSeconds : undefined,
 	})
 	const from = Math.min(deps.store.progress(partition, offset), intents.length)

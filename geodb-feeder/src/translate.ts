@@ -71,6 +71,13 @@ export type TranslateOptions = {
 	 * id. Off, nothing is written or counted.
 	 */
 	legacyMap?: boolean
+	/**
+	 * Write a value's unit, its float / time / schedule kind and its exact original text as claims on the value's
+	 * statement (geodb-client's `.unit`, `.kind`, `.original` on a `set`, geo-db docs/api/04 GEODB-CARD-VALUE-CELLS),
+	 * and carry a time and a schedule as text of that kind. Off, they are dropped (a time and a schedule counted).
+	 * A geodb-client older than that change refuses the unknown keys, so this is on only once geodb is rolled.
+	 */
+	valueClaims?: boolean
 }
 
 /**
@@ -193,7 +200,7 @@ export function floatToDecimal(x: number): [bigint, number] | null {
 }
 
 /** `tag` is a text's BCP 47 primary subtag; `lang` marks a language that has no tag, whose text goes in untagged. */
-type Zon = {zon: string; tag?: string; lang?: boolean} | {skip: string}
+type Zon = {zon: string; tag?: string; lang?: boolean; kind?: string; unit?: string; original?: string} | {skip: string}
 
 /**
  * One point component in geo-db's canonical text: rounded to `digits` fractional digits (geo-db keeps
@@ -210,8 +217,56 @@ export function pointText(lon: unknown, lat: unknown, alt?: unknown): string {
 	return `${fixed(lon, 9)}, ${fixed(lat, 9)}${alt != null ? `, ${fixed(alt, 6)}` : ""}`
 }
 
-/** One GRC-20 value -> its ZON value form, or a skip reason. */
-export function valueZon(v: GrcValue): Zon {
+/** A decimal as plain digits: 150 and -2 is "1.50", -5 and -3 is "-0.005", 12 and 2 is "1200". */
+function plainDecimal(c: bigint, e: number): string {
+	const neg = c < 0n
+	let digits = (neg ? -c : c).toString()
+	if (e >= 0) digits += "0".repeat(e)
+	else {
+		digits = digits.padStart(-e + 1, "0")
+		digits = `${digits.slice(0, digits.length + e)}.${digits.slice(digits.length + e)}`
+	}
+	return (neg ? "-" : "") + digits
+}
+
+/**
+ * One GRC-20 value -> its ZON value form, or a skip reason. With `claims`, the result also carries what geo-db's value
+ * cannot: `kind` ("float", "time", "schedule"), a number's `unit` (32 hex digits) and the `original` text where the
+ * value's own form drops digits (a decimal's trailing zeros, a point's beyond 9 and 6, a datetime's or date's text).
+ */
+export function valueZon(v: GrcValue, claims = false): Zon {
+	if (claims && (v.type === "time" || v.type === "schedule")) return timeLike(v)
+	const r = valueZonBase(v)
+	if (!claims || "skip" in r) return r
+	const out: Zon = {...r}
+	const unit = v.unit
+	if (unit != null && (v.type === "integer" || v.type === "float" || v.type === "decimal")) out.unit = cid("entity", unit as string | Uint8Array)
+	switch (v.type) {
+		case "float":
+			out.kind = "float"
+			break
+		case "decimal": {
+			const m = v.mantissa as {value: bigint | number | string}
+			const c = BigInt(m.value)
+			const [nc, ne] = normDecimal(c, v.exponent as number)
+			if (nc !== c || ne !== Number(v.exponent)) out.original = plainDecimal(c, Number(v.exponent))
+			break
+		}
+		case "datetime":
+		case "date":
+			out.original = String(v.value)
+			break
+		case "point": {
+			const text = typeof v.text === "string" ? v.text : [v.lon, v.lat, v.alt].filter((n) => n != null).map(String).join(", ")
+			const exp = typeof v.text === "string" ? false : /e/i.test(text)
+			if (!exp && text !== pointText(v.lon, v.lat, v.alt)) out.original = text
+			break
+		}
+	}
+	return out
+}
+
+function valueZonBase(v: GrcValue): Zon {
 	switch (v.type) {
 		case "text": {
 			const zon = `.{ .text = ${zigString(String(v.value))} }`
@@ -249,6 +304,11 @@ export function valueZon(v: GrcValue): Zon {
 		default:
 			return {skip: `value-${v.type}`}
 	}
+}
+
+/** A time or a schedule: its text, kind-tagged so a card prints it as the kind it was. */
+function timeLike(v: GrcValue): Zon {
+	return {zon: `.{ .text = ${zigString(String(v.value))} }`, kind: String(v.type)}
 }
 
 export function translateOps(ops: GrcOp[], ctx: TranslateContext, opts: TranslateOptions = {}): Translation {
@@ -303,18 +363,23 @@ export function translateOps(ops: GrcOp[], ctx: TranslateContext, opts: Translat
 				bump("duplicate-value-superseded")
 				continue
 			}
-			const r = valueZon(pv.value ?? {type: "missing"})
+			const r = valueZon(pv.value ?? {type: "missing"}, opts.valueClaims === true)
 			if ("skip" in r) {
 				bump(`skip:${r.skip}`)
 				continue
 			}
 			if (r.lang) bump("text-language-dropped")
-			const language = r.tag ? `, .language = "${r.tag}"` : ""
-			if (pv.value?.type === "text") {
+			const claims =
+				(r.tag ? `, .language = "${r.tag}"` : "") +
+				(r.unit ? `, .unit = "${r.unit}"` : "") +
+				(r.kind ? `, .kind = "${r.kind}"` : "") +
+				(r.original != null ? `, .original = ${zigString(r.original)}` : "")
+			const t = pv.value?.type
+			if (t === "text" || t === "time" || t === "schedule") {
 				intents.push(`.{ .unset = .{ .entity = "${e}", .property = "${p}" } }`)
 				bump("text-cell-cleared")
 			}
-			intents.push(`.{ .set = .{ .entity = "${e}", .property = "${p}", .value = ${r.zon}${language} } }`)
+			intents.push(`.{ .set = .{ .entity = "${e}", .property = "${p}", .value = ${r.zon}${claims} } }`)
 			if (r.tag) bump("text-language-kept")
 			bump("values-set")
 		}

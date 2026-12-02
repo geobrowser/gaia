@@ -178,7 +178,7 @@ export function pgBackfillSource(db: ReadOnlyPg): BackfillSource {
 			const values = await db.read<PgValueRow>(
 				`SELECT entity_id::text AS entity_id, property_id::text AS property_id, text, language,
 				        integer::text AS integer, float::text AS float, decimal::text AS decimal, boolean,
-				        datetime, date, point
+				        datetime, date, point, "time", schedule, unit::text AS unit
 				 FROM "values" WHERE space_id = $1::uuid AND entity_id = ANY($2::uuid[])`,
 				[dashed(space), ids],
 			)
