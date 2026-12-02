@@ -689,6 +689,71 @@ describe("space / spaces members, editors and voting settings", () => {
 		expect(unc("space_settings")).toBe(3)
 		expect(m('part="space_voting"')).toBe(0)
 	})
+	it("issues a Space's independent geo-db reads together, not one after another", async () => {
+		const d = make({roles, keyed: roles, voting: votingRows()})
+		let inFlight = 0
+		let peak = 0
+		const inner = d.readCard
+		const geoDb = {
+			readCard: async (args: Parameters<typeof inner>[0]) => {
+				inFlight++
+				peak = Math.max(peak, inFlight)
+				try {
+					await new Promise((r) => setTimeout(r, 15))
+					return await inner(args)
+				} finally {
+					inFlight--
+				}
+			},
+		} as never
+		await run({...d, geoDb}, served())
+		// The Space card, the governance membership card and the voting card: three reads in flight at once.
+		expect(peak).toBeGreaterThanOrEqual(3)
+		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="match"')).toBe(1)
+	})
+	it("starts the sampled Spaces' reads together on the spaces root", async () => {
+		const d = make({roles, keyed: roles, voting: votingRows()})
+		let inFlight = 0
+		let peak = 0
+		const inner = d.readCard
+		const geoDb = {
+			readCard: async (args: Parameters<typeof inner>[0]) => {
+				inFlight++
+				peak = Math.max(peak, inFlight)
+				try {
+					await new Promise((r) => setTimeout(r, 15))
+					return await inner(args)
+				} finally {
+					inFlight--
+				}
+			},
+		} as never
+		const q = `query S { spaces { id membersList { memberSpaceId } } }`
+		const rows = [1, 2, 3].map(() => ({id: SPACE_A, membersList: [{memberSpaceId: M2}, {memberSpaceId: M1}]}))
+		const a = analyze(q)
+		if (!a.ok) throw new Error("no plan")
+		const outcome = await runSpaces({...d, geoDb}, a.plan, {data: {spaces: rows}})
+		expect(outcome.result).not.toBe("failed")
+		// Three Spaces, each a Space card and a governance membership card: the old loop never had more than one in flight.
+		expect(peak).toBeGreaterThanOrEqual(6)
+	})
+	it("gives the governance membership read the shadow timeout, like its sibling reads", async () => {
+		const d = make({roles, keyed: roles, voting: votingRows()})
+		const withTimeout = {...d, shadowPointReadTimeoutMs: 1500}
+		await run(withTimeout, served())
+		const membership = d.readCard.mock.calls.find(
+			([a]) => a.geoSpaceId === GOV && a.entityId === conformingId("entity", SPACE_A),
+		)
+		expect(membership?.[0]).toMatchObject({timeoutMs: 1500})
+	})
+	it("records the cards and idmap stage series for space and spaces, and no read/compare stage", async () => {
+		createSpacesShadow(make())
+		expect(renderGatewayMetrics()).toContain('shadow_stage_seconds_count{field="spaces",stage="idmap"} 0')
+		await run(make({roles, keyed: roles, voting: votingRows()}), served())
+		expect(metric("gaia_api_gateway_shadow_stage_seconds_count", 'field="space",stage="cards"')).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_stage_seconds_count", 'field="space",stage="idmap"')).toBe(1)
+		expect(renderGatewayMetrics()).not.toContain('field="space",stage="read"')
+	})
 })
 
 describe("spacesShadow governance membership read edge cases", () => {
