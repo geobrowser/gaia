@@ -1653,7 +1653,9 @@ describe("top1 by normalized name", () => {
 			{prop: NAME_PROPERTY, raw: "  bitcoin ", entity: s.geoHits[0] as string},
 		])
 		await go(s)
-		expect(metric("gaia_api_gateway_shadow_search_top1_total")).toEqual({"field=search,origin=organic,result=different": 1})
+		expect(metric("gaia_api_gateway_shadow_search_top1_total")).toEqual({
+			"field=search,origin=organic,result=different": 1,
+		})
 		expect(nameMetric()).toEqual({"field=search,result=same": 1})
 		const compared = s.log.info.mock.calls.find(([m]) => String(m).includes("compared"))
 		expect(compared?.[1]).toMatchObject({top1Same: false, top1NameSame: true})
@@ -1679,6 +1681,8 @@ describe("top1 by normalized name", () => {
 		})
 		await go(s)
 		expect(nameMetric()).toEqual({"field=search,result=unresolved": 1})
-		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({"field=search,origin=organic,outcome=compared": 1})
+		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({
+			"field=search,origin=organic,outcome=compared": 1,
+		})
 	})
 })
