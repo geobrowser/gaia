@@ -3444,6 +3444,57 @@ describe("entitiesOrderedByPropertyConnection shadow", () => {
 		expect(skipped()).toEqual({unreadable_row: 1})
 	})
 
+	describe("an empty Postgres page is compared with the page geo-db serves", () => {
+		const TYPE = "e550fe517e904b2c8fffdf13408f5634"
+		const servable = `${args}, typeIds: ["${TYPE}"]`
+		const pageRow = (n: number) => ({
+			entity: conformingId("entity", `${n.toString(16).padStart(2, "0")}${HEX.slice(2)}`),
+			prop: conformingId("entity", PROPERTY),
+			raw: String(n),
+		})
+		const emptySetup = (rows: ReturnType<typeof pageRow>[]) => {
+			const s = setup({})
+			const readEntitiesPage = vi.fn(async (_args: unknown) => rows)
+			const gaiaIdsOf = async (ids: readonly string[]) =>
+				new Map(ids.map((id) => [id, `gaia-${id}`] as [string, string]))
+			const deps = {...s.deps, orderPick: true, gaiaIdsOf, geoDb: {...s.deps.geoDb, readEntitiesPage}}
+			return {readEntitiesPage, shadow: createEntitiesOrderedConnectionShadow(deps as never)}
+		}
+
+		it("counts a match when geo-db serves an empty page too", async () => {
+			const s = emptySetup([])
+			await call(
+				s.shadow as never,
+				connection(servable, "pageInfo { endCursor }"),
+				{},
+				{data: {[ROOT]: {nodes: []}}},
+			)
+			expect(s.readEntitiesPage).toHaveBeenCalledTimes(1)
+			// The same read serving issues: one Space, one Type, `first` rows (no whole-set count asked).
+			expect(s.readEntitiesPage.mock.calls[0]?.[0]).toMatchObject({
+				geoSpaceIds: [geoSpace(SPACE_A)],
+				direction: "desc",
+				first: 5,
+			})
+			expect(results()).toEqual({match: 1})
+			expect(skipped()).toEqual({})
+		})
+
+		it("asks for the whole set when the selection needs its size, as serving does", async () => {
+			const s = emptySetup([])
+			await call(s.shadow as never, connection(servable), {}, {data: {[ROOT]: {nodes: []}}})
+			expect(s.readEntitiesPage.mock.calls[0]?.[0]).toMatchObject({first: 100})
+			expect(results()).toEqual({match: 1})
+		})
+
+		it("counts a mismatch when geo-db serves rows for a page Postgres left empty", async () => {
+			const s = emptySetup([pageRow(1), pageRow(2)])
+			await call(s.shadow as never, connection(servable), {}, {data: {[ROOT]: {nodes: []}}})
+			expect(results()).toEqual({mismatch: 1})
+			expect(skipped()).toEqual({})
+		})
+	})
+
 	describe("a sampled answer with nothing to compare is counted skipped, never dropped", () => {
 		it("an empty page", async () => {
 			const shadow = createEntitiesOrderedConnectionShadow(setup({}).deps)

@@ -41,6 +41,7 @@ import {GeoDbError} from "../geodb/client"
 import {askGeoDbCards} from "../geodb/service"
 import {isValidUuid, normalizeUuid} from "../utils/uuid"
 import {type BacklinkRowsPlan, compareBacklinkCount, compareBacklinks, extractBacklinkRows} from "./backlinksShadow"
+import {checkEmptyOrderedPage} from "./emptyOrderedPage"
 import {
 	argsOf,
 	asRecord,
@@ -386,6 +387,12 @@ export type LightEntitiesPlan = LightPlan & {
 	edges?: {edgesKey: string; nodeKey: string}
 	/** `entitiesOrderedByProperty` whose order geo-db can place (see PropertyOrder); null otherwise. */
 	propertyOrder?: PropertyOrder | null
+	/**
+	 * What the geo-db serve of the property-ordered roots reads beyond the page: the connection's `after` cursor, and
+	 * whether the selection needs the whole set's size (`totalCount`, `pageInfo { hasNextPage }`). The empty-page
+	 * comparison (emptyOrderedPage.ts) issues the read serving would.
+	 */
+	orderedServe?: {after: string | null; wholeSet: boolean; connection: boolean; narrowed: boolean}
 }
 
 /**
@@ -1146,6 +1153,7 @@ function planEntitiesRoot(
 	let entitySet = root.selectionSet
 	let nodesKey: string | null = null
 	let edges: {edgesKey: string; nodeKey: string} | undefined
+	let wholeSet = false
 	if (options.connection) {
 		let nodes: FieldNode | null = null
 		let edgeField: FieldNode | null = null
@@ -1153,9 +1161,13 @@ function planEntitiesRoot(
 		for (const child of fieldsOf(root.selectionSet, fragments, 0, [], directiveVars)) {
 			const name = child.name.value
 			if (name === "__typename") continue
-			if (name === "totalCount" && isPlainField(child)) uncompared.add("total_count")
-			else if (name === "pageInfo" && child.selectionSet && !child.arguments?.length) continue
-			else if (name === "nodes" && child.selectionSet && !child.arguments?.length && !nodes && !edgeField)
+			if (name === "totalCount" && isPlainField(child)) {
+				uncompared.add("total_count")
+				wholeSet = true
+			} else if (name === "pageInfo" && child.selectionSet && !child.arguments?.length) {
+				const info = fieldsOf(child.selectionSet, fragments, 0, [], directiveVars)
+				if (info.some((f) => f.name.value === "hasNextPage")) wholeSet = true
+			} else if (name === "nodes" && child.selectionSet && !child.arguments?.length && !nodes && !edgeField)
 				nodes = child
 			else if (name === "edges" && child.selectionSet && !child.arguments?.length && !nodes && !edgeField) {
 				// `edges { node { .. } cursor }`: the node is the entity; the cursor is PostGraphile's own.
@@ -1221,6 +1233,19 @@ function planEntitiesRoot(
 			...(nodesKey !== null ? {nodesKey} : {}),
 			...(edges ? {edges} : {}),
 			...(options.ordered ? {propertyOrder} : {}),
+			...(options.ordered
+				? {
+						orderedServe: {
+							after: typeof after === "string" ? after : null,
+							wholeSet,
+							connection: options.connection === true,
+							// A filter, vote or id narrowing: serving declines these.
+							narrowed: ["filter", "votedBy", "votedByKinds", "votedByTypes", "entityIds"].some(
+								(name) => args[name] !== undefined && args[name] !== null,
+							),
+						},
+					}
+				: {}),
 			uncompared: [...uncompared],
 		},
 	}
@@ -2320,7 +2345,11 @@ export async function runLight(
 		entities.push({id: plan.entityId, node: answer})
 	} else {
 		if (!Array.isArray(answer)) return {result: "skip", reason: "unreadable_row"}
-		if (answer.length === 0) return {result: "skip", reason: "empty_answer"}
+		if (answer.length === 0) {
+			// An empty page is a real answer: where serving would read the same page from geo-db, compare it.
+			const empty = plan.orderedServe ? await checkEmptyOrderedPage(deps, plan, label) : null
+			return empty ?? {result: "skip", reason: "empty_answer"}
+		}
 		const idKey = plan.card.idKey ?? ""
 		const ids: string[] = []
 		for (const node of answer) {
