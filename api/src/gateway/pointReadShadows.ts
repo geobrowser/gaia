@@ -780,6 +780,27 @@ function readOnce(deps: EntityShadowDeps, reads: CardReads, entityId: string, sp
 	return read
 }
 
+/**
+ * The from-entity's statements of one relation property, for the edge check: a `readCards` read of that property alone
+ * (`.args.property`), so the store reads no other property's statements or detached values. A whole-card read of a hub
+ * from-entity is the slow tail of the relation shadow. Reuses a whole-card read already made for the same entity and
+ * Space (a card or slice item needs it); a client without `readCards` reads the whole card.
+ */
+function readEdgeOnce(deps: EntityShadowDeps, reads: CardReads, entityId: string, spaceId: string, typeId: string) {
+	if (reads.has(`${entityId}\t${spaceId}`) || !deps.geoDb.readCards) return readOnce(deps, reads, entityId, spaceId)
+	const key = `${entityId}\t${spaceId}\t${typeId}`
+	let read = reads.get(key)
+	if (!read) {
+		const geoId = conformingId("entity", entityId)
+		read = askGeoDbCards(deps, [geoId], [spaceId], {
+			property: conformingId("entity", typeId),
+			...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
+		}).then((byEntity) => byEntity.get(geoId) ?? [])
+		reads.set(key, read)
+	}
+	return read
+}
+
 /** One operation's relation-claims reads, by entity and space, beside the card reads. */
 function readClaimsOnce(deps: EntityShadowDeps, reads: CardReads, entityId: string, spaceId: string) {
 	const key = `claims\t${entityId}\t${spaceId}`
@@ -898,7 +919,7 @@ async function judge(
 	if (DERIVED_PROPERTIES.has(conformingId("entity", item.typeId)))
 		return {result: "match", uncompared: ["relation_edge"]}
 	try {
-		const rows = await readOnce(deps, reads, item.fromEntityId, item.spaceId)
+		const rows = await readEdgeOnce(deps, reads, item.fromEntityId, item.spaceId, item.typeId)
 		const type = conformingId("entity", item.typeId)
 		const to = conformingId("entity", item.toEntityId)
 		const found = rows.some((row) => row.prop === type && row.raw === to)
