@@ -218,7 +218,7 @@ function fakeSource(world: Record<string, World>): BackfillSource & {batches: nu
 }
 
 /** geo-db as a set of rows per (geo space, entity), filled by parsing the intents the backfill applies. */
-function fakeGeo(opts: {failAfter?: number} = {}) {
+function fakeGeo(opts: {failAfter?: number; refuse?: RegExp} = {}) {
 	const rows = new Map<string, GeoDbRow[]>()
 	const created = new Set<string>()
 	const applied: string[] = []
@@ -226,6 +226,7 @@ function fakeGeo(opts: {failAfter?: number} = {}) {
 	const db = {
 		apply: async (zon: string) => {
 			if (opts.failAfter !== undefined && calls >= opts.failAfter) throw new Error("killed")
+			if (opts.refuse?.test(zon)) return {rc: 1, out: "", err: "refused: DefiniteRefusal MalformedRequest span 0..1"}
 			calls++
 			applied.push(zon)
 			const geo = /\.space = "([0-9a-f]{32})"/.exec(zon)?.[1] ?? GEO
@@ -321,6 +322,32 @@ describe("runBackfill", () => {
 		expect(all).not.toContain(`.entity = "${hex(1)}", .property = "${cid("entity", PROP.replaceAll("-", ""))}"`)
 		expect(all).toContain(`.entity = "${hex(1)}", .property = "${cid("entity", PROP2.replaceAll("-", ""))}"`)
 		expect(all).not.toContain(`.id = "${cid("statement", rel(1).replaceAll("-", ""))}"`)
+	})
+
+	it("a journaled entity geo-db holds nothing for was deleted, so it is skipped, not written back", async () => {
+		const store = mappedStore()
+		const geo = fakeGeo()
+		// entity 1 was created by the live stream and later deleted (delete_entity closes every cell); Postgres keeps its
+		// values because kg-indexer does not apply DeleteEntity. Writing them would resurrect it as a partial card.
+		store.commitMarks([`${SPACE}|${hex(1)}`], [])
+		const stats = await runBackfill(deps(store, fakeSource({[SPACE]: world(2)}), geo), OPTS)
+		expect(stats.knownEntitiesEmpty).toBe(1)
+		expect(stats.knownEntities).toBe(0)
+		expect(stats.unknownEntities).toBe(1)
+		const all = geo.applied.join("\n")
+		expect(all).not.toContain(`.entity = "${hex(1)}"`)
+		expect(all).toContain(`.create_entity = "${hex(2)}"`)
+	})
+
+	it("does not journal a batch that dead-lettered an intent, so a rerun can write it", async () => {
+		const store = mappedStore()
+		const refused = cid("statement", rel(2).replaceAll("-", ""))
+		const geo = fakeGeo({refuse: new RegExp(`\\.id = "${refused}"`)})
+		const src = fakeSource({[SPACE]: world(2)})
+		const stats = await runBackfill(deps(store, src, geo), OPTS)
+		expect(stats.deadLettered).toBe(1)
+		// geo-db refused the relation, so the journals must not claim it: a rerun would skip a "known" statement.
+		expect(store.hasStatement(refused)).toBe(false)
 	})
 
 	it("a rerun after it finished writes nothing", async () => {

@@ -9,6 +9,8 @@
 #   GeoDbFeederLagHigh     more than 5000 messages behind for 30m (a first catch-up from the start of
 #                          the topic trips this once; it should clear)
 #   GeoDbFeederDeadLetters the feeder skipped a message or intent (errors.jsonl on the volume)
+#   GeoDbFeederAppliedAgeHigh  lag waiting and last applied message over 120s old for 10m (card-shadow only_postgres then is lag)
+#   GeoDbFeederDeadLettersGrowing  more than 10 dead letters in 30m (replayable; only_postgres then is not proof of loss)
 #   GeoDbFeederMembershipStalled  space.membership messages have waited unapplied for 30m
 #   GeoDbFeederVotesStalled  curation.votes messages waiting and none applied for 30m
 #   GeoDbFeederProposalVotesStalled  space.governance messages waiting and none handled by the proposal-votes consumer for 30m
@@ -389,3 +391,49 @@ spec:
               serve roll, this catches a feeder wedged on a refused write or checkpoint loop while staying silent
               when sts/geodb is scaled to 0/0 for a planned migrate. Inspect kubectl -n gaia logs deploy/geodb-feeder
               and /data/feeder/errors.jsonl.
+
+        - alert: GeoDbFeederAppliedAgeHigh
+          # An earlier, softer cousin of GeoDbFeederStalled (900s for 5m). The lag gate is required: an idle
+          # feeder with nothing to apply has an unbounded last-applied age (about 20m at rest on 12-02), so age
+          # alone would fire all day. With the gate it was true for 6 minutes in the 48h to 12-02 21:00Z.
+          expr: |
+            sum(geodb_feeder_consumer_lag{namespace="gaia", job="geodb-feeder"}) > 0
+            and
+            (time() - max(geodb_feeder_last_applied_timestamp_seconds{namespace="gaia", job="geodb-feeder"})) > 120
+          for: 10m
+          labels:
+            severity: warning
+            service: geodb-feeder
+            namespace: gaia
+          annotations:
+            summary: The geo-db feeder is behind - its last applied message is over 120s old with lag waiting
+            description: >-
+              The feeder has applied nothing for over 120s for 10m while the topic is ahead. While this fires,
+              a card-shadow only_postgres diff is lag, not data loss: the edit has not reached geo-db yet.
+              Do not read it as a missing write until the alert has cleared and the diff persists. Check
+              kubectl -n gaia get deploy geodb-feeder (a feeder at 0 replicas during a backfill looks the
+              same) and its log. GeoDbFeederStalled escalates the same condition at 15m.
+
+        - alert: GeoDbFeederDeadLettersGrowing
+          # GeoDbFeederDeadLetters fires on any single skip; this one says the journal is growing fast. Same
+          # absent-series arm as that rule: a burst from a counter that did not exist 30m ago makes increase()
+          # return 0. The journal itself (errors.jsonl on the volume) has no size metric, the counter is its proxy.
+          expr: |
+            sum(increase(geodb_feeder_dead_letters_total{namespace="gaia", job="geodb-feeder"}[30m])) > 10
+            or
+            sum(geodb_feeder_dead_letters_total{namespace="gaia", job="geodb-feeder"}) > 10
+            unless
+            sum(geodb_feeder_dead_letters_total{namespace="gaia", job="geodb-feeder"} offset 30m)
+          labels:
+            severity: warning
+            service: geodb-feeder
+            namespace: gaia
+          annotations:
+            summary: The geo-db feeder's dead-letter journal grew by more than 10 entries in 30m
+            description: >-
+              More than 10 messages or intents were dead-lettered (errors.jsonl) in 30m, a rate that is a
+              systemic refusal, not a stray bad message. While this fires, a card-shadow only_postgres diff is
+              lag or a skipped item, not proof of data loss: each skipped item is held verbatim in
+              /data/feeder/errors.jsonl and can be replayed (geodb/RUNBOOK.md 2b-quater-replay). Read it with
+              kubectl -n gaia exec deploy/geodb-feeder -- tail /data/feeder/errors.jsonl, fix the cause (usually
+              serve refusing or a Space cap), then replay.

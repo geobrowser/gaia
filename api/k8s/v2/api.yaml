@@ -309,8 +309,14 @@ spec:
             # 12-02: thin fields cannot reach a meaningful compared count at 5% by Friday, so they get their own
             # fraction (field=fraction). Eligible rates are small (see PR), so the added geo-db reads stay far below
             # the per-pod GATEWAY_SHADOW_READS_PER_SECOND bucket. Unlisted fields keep the 5% above.
+            # search/searchConnection: organic GraphQL search is ~0.2/s fleet-wide, each shadow is 2 every-Space legs, so 0.5 adds
+            # ~0.2 reads/s cluster-wide (budget 1/s); the synthetic probe already forces sample 1 and is unaffected.
             - name: GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD
-              value: "entitiesOrderedByPropertyConnection=0.5,relations=0.25,relationsConnection=0.25"
+              value: "metas=0.15,entitiesConnection=0.25,space=0.1,spaces=0.1,relations=0.6,relationsConnection=1,entitiesOrderedByProperty=0.2,entitiesOrderedByPropertyConnection=1,search=1,searchConnection=1"
+            # 12-02 (second raise): the 48 h forecast (W-ZAZJ) put these fields under 10k compared at the old rates, so each now
+            # samples enough for >= 10k on the lower of two rate estimates. Added load is ~0.9 shadows/s cluster-wide (~5% of
+            # geo-db's ~200 req/s). entitiesOrderedByProperty is the largest contributor (~3.2k eligible/h): 0.2 (4x its
+            # 0.065 need) instead of 1, which would have added ~0.85 shadows/s alone. pool_busy skips are ~1% of shadows.
             # space = spaces' comparison on one Space; metas (indexer cursors) has no geo-db home and is only counted unsupported.
             - name: GRAPHQL_GATEWAY_FIELDS
               value: "entity=shadow,entities=shadow,relation=shadow,relations=shadow,relationsConnection=shadow,search=shadow,searchConnection=shadow,entitiesConnection=shadow,entitiesOrderedByProperty=shadow,entitiesOrderedByPropertyConnection=shadow,spaces=shadow,space=shadow,metas=shadow"
@@ -330,6 +336,14 @@ spec:
               value: "0.1"
             - name: GEODB_READ_SOURCE_MAX_LATENCY_MS
               value: "250"
+            # Circuit breaker on geo-db health for served fields and the card route (api/src/gateway/serveBreaker.ts):
+            # after THRESHOLD consecutive failures requests go straight to Postgres; one probe per cooldown.
+            - name: GEODB_SERVE_BREAKER_THRESHOLD
+              value: "5"
+            - name: GEODB_SERVE_BREAKER_OPEN_MS
+              value: "2000"
+            - name: GEODB_SERVE_BREAKER_MAX_OPEN_MS
+              value: "30000"
             - name: GEODB_CLIENT_BIN
               value: /geodb/geodb-client
             - name: GEODB_KEY_PATH

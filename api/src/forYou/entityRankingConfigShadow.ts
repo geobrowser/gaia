@@ -11,6 +11,7 @@
  * so gave next to no samples; it now costs a request nothing. Never changes a response; every error is swallowed into a
  * counter: `failed` is geo-db's, `reference_timeout` / `reference_failed` are the Postgres read's (referenceSide.ts).
  */
+import {withReadCaller} from "../geodb/caller"
 import type {GeoCardRow} from "../geodb/card"
 import {type GeoDbCardClient, GeoDbError} from "../geodb/client"
 import {createIntervalSampler, type IntervalSampler, readIntervalSamplerConfig} from "../geodb/intervalSampler"
@@ -114,32 +115,36 @@ export function createEntityRankingConfigShadow(deps: {
 	let logged = 0
 
 	async function pass() {
-		try {
-			const served = (await viaReference(read(db))).tauSeconds
-			const geoSpaceId = await systemSpaceOf("config")
-			if (!geoSpaceId) throw new Unsupported("system_space_missing")
-			const held = decodeTauSeconds(await geoDb.readCard({geoSpaceId, entityId: entityRankingConfigRecordId()}))
-			if (held === null) throw new Unsupported("record_missing")
-			const match = served === held
-			bump(results, match ? "match" : "mismatch")
-			if (!match && logged < 20) {
-				logged++
-				log.warn("entity-ranking config shadow mismatch", {tauSeconds: {served, geoDb: held}})
+		return withReadCaller("config_shadow", async () => {
+			try {
+				const served = (await viaReference(read(db))).tauSeconds
+				const geoSpaceId = await systemSpaceOf("config")
+				if (!geoSpaceId) throw new Unsupported("system_space_missing")
+				const held = decodeTauSeconds(
+					await geoDb.readCard({geoSpaceId, entityId: entityRankingConfigRecordId()}),
+				)
+				if (held === null) throw new Unsupported("record_missing")
+				const match = served === held
+				bump(results, match ? "match" : "mismatch")
+				if (!match && logged < 20) {
+					logged++
+					log.warn("entity-ranking config shadow mismatch", {tauSeconds: {served, geoDb: held}})
+				}
+			} catch (error) {
+				if (error instanceof Unsupported) {
+					bump(results, "unsupported")
+					bump(unsupported, error.reason)
+				} else if (error instanceof AmbiguousConfigError) {
+					bump(results, "unsupported")
+					bump(unsupported, "ambiguous_record")
+				} else {
+					const result = failureResult(error)
+					bump(results, result)
+					if (result !== "failed" || !(error instanceof GeoDbError))
+						log.warn("entity-ranking config shadow failed", {result, error: String(error)})
+				}
 			}
-		} catch (error) {
-			if (error instanceof Unsupported) {
-				bump(results, "unsupported")
-				bump(unsupported, error.reason)
-			} else if (error instanceof AmbiguousConfigError) {
-				bump(results, "unsupported")
-				bump(unsupported, "ambiguous_record")
-			} else {
-				const result = failureResult(error)
-				bump(results, result)
-				if (result !== "failed" || !(error instanceof GeoDbError))
-					log.warn("entity-ranking config shadow failed", {result, error: String(error)})
-			}
-		}
+		})
 	}
 
 	return createIntervalSampler({

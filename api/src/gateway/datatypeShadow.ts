@@ -47,7 +47,10 @@ export async function checkDatatypes(
 	if (deps.budget && !deps.budget.tryAcquire(1)) return null
 	let rows: GeoCardRow[]
 	try {
-		rows = await askGeoDb(deps, conformingId("entity", entityId), spaceId, {datatypes: true})
+		rows = await askGeoDb(deps, conformingId("entity", entityId), spaceId, {
+			datatypes: true,
+			...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
+		})
 	} catch (error) {
 		// A store older than geo-db 5f5ebe4736 refuses the argument; that is the only refusal counted, never a failed check.
 		if (

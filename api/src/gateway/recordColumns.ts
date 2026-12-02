@@ -1,8 +1,10 @@
+import {conformingId} from "../geodb/card"
+
 /**
  * Every column of the feeder's keyed records (geodb-feeder/src/recordKinds.ts, RECORD_COLUMNS) that holds a reference to
- * an entity. Postgres keeps those rows in tables (`user_votes`, `ranks.*`, `proposal_votes`, `spaces`, ...), never as
- * relations, so a geo-db backlink row carried by one of these properties is geo-db-only and no backlinks shadow may
- * count it as a statement Postgres lacks. A test holds this list to the feeder file.
+ * an entity. Postgres keeps those rows in tables (`user_votes`, `ranks.*`, `proposal_votes`, `spaces`, `subspaces`, ...),
+ * never as relations, so a geo-db row carried by one of these properties is geo-db-only and neither backlinks shadows nor
+ * gateway serve resolvers may treat it as a KG relation or value. A test holds this list to the feeder file.
  */
 export const RECORD_REFERENCE_COLUMNS: readonly string[] = [
 	// rankingBlock
@@ -41,4 +43,13 @@ export const RECORD_REFERENCE_COLUMNS: readonly string[] = [
 	"c42be9e340d14566b2b9f084004c748b",
 	"e35197b9528d4b04a7e8583d0c20a5b9",
 	"e95e27260a364e95877b3973746a9ca6",
+	// subspace, subspaceTopic
+	"2c527e632f3645cdbbc2c2a9806dfc05",
+	"ba99f0b8bf4646ed9cdb404da918e5e1",
+	"90ee068ad2d44a8b95cf939d2d1ceabb",
 ]
+
+/** Conformed entity-id set of `RECORD_REFERENCE_COLUMNS` for O(1) exclusion in gateway serve and shadow paths. */
+export const RECORD_REFERENCE_COLUMN_SET: ReadonlySet<string> = new Set(
+	RECORD_REFERENCE_COLUMNS.map((id) => conformingId("entity", id)),
+)

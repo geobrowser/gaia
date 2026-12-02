@@ -215,3 +215,99 @@ tests:
                 when sts/geodb is scaled to 0/0 for a planned migrate. Inspect kubectl -n gaia logs deploy/geodb-feeder
                 and /data/feeder/errors.jsonl.
       - {eval_time: 45m, alertname: GeoDbFeederStalledBehindReadyServe, exp_alerts: []}
+
+  - name: applied age over 120s with lag waiting fires after 10m and clears when caught up
+    interval: 1m
+    input_series:
+      # Applied at t=0 only; lag waits from minute 5 to minute 40, then 0.
+      - series: 'geodb_feeder_last_applied_timestamp_seconds{namespace="gaia", job="geodb-feeder"}'
+        values: '0x60'
+      - series: 'geodb_feeder_consumer_lag{namespace="gaia", job="geodb-feeder"}'
+        values: '0x4 30x35 0x30'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: GeoDbFeederAppliedAgeHigh, exp_alerts: []}
+      - eval_time: 20m
+        alertname: GeoDbFeederAppliedAgeHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: The geo-db feeder is behind - its last applied message is over 120s old with lag waiting
+              description: >-
+                The feeder has applied nothing for over 120s for 10m while the topic is ahead. While this fires,
+                a card-shadow only_postgres diff is lag, not data loss: the edit has not reached geo-db yet.
+                Do not read it as a missing write until the alert has cleared and the diff persists. Check
+                kubectl -n gaia get deploy geodb-feeder (a feeder at 0 replicas during a backfill looks the
+                same) and its log. GeoDbFeederStalled escalates the same condition at 15m.
+      - {eval_time: 55m, alertname: GeoDbFeederAppliedAgeHigh, exp_alerts: []}
+
+  - name: applied age over 120s with no lag stays silent (idle feeder)
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_last_applied_timestamp_seconds{namespace="gaia", job="geodb-feeder"}'
+        values: '0x60'
+      - series: 'geodb_feeder_consumer_lag{namespace="gaia", job="geodb-feeder"}'
+        values: '0x60'
+    alert_rule_test:
+      - {eval_time: 50m, alertname: GeoDbFeederAppliedAgeHigh, exp_alerts: []}
+
+  - name: applied age with lag but a recent apply stays silent
+    interval: 1m
+    input_series:
+      # Applied every minute: the age is at most 60s.
+      - series: 'geodb_feeder_last_applied_timestamp_seconds{namespace="gaia", job="geodb-feeder"}'
+        values: '0+60x60'
+      - series: 'geodb_feeder_consumer_lag{namespace="gaia", job="geodb-feeder"}'
+        values: '500x60'
+    alert_rule_test:
+      - {eval_time: 50m, alertname: GeoDbFeederAppliedAgeHigh, exp_alerts: []}
+
+  - name: dead letters growing by more than 10 in 30m fires and clears
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_dead_letters_total{namespace="gaia", job="geodb-feeder", kind="intent"}'
+        values: '4x20 4+2x20 44x60'
+    alert_rule_test:
+      # 4 -> 44 over minutes 20-40; at minute 30 the 30m increase is 24.
+      - eval_time: 32m
+        alertname: GeoDbFeederDeadLettersGrowing
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: The geo-db feeder's dead-letter journal grew by more than 10 entries in 30m
+              description: >-
+                More than 10 messages or intents were dead-lettered (errors.jsonl) in 30m, a rate that is a
+                systemic refusal, not a stray bad message. While this fires, a card-shadow only_postgres diff is
+                lag or a skipped item, not proof of data loss: each skipped item is held verbatim in
+                /data/feeder/errors.jsonl and can be replayed (geodb/RUNBOOK.md 2b-quater-replay). Read it with
+                kubectl -n gaia exec deploy/geodb-feeder -- tail /data/feeder/errors.jsonl, fix the cause (usually
+                serve refusing or a Space cap), then replay.
+      - {eval_time: 100m, alertname: GeoDbFeederDeadLettersGrowing, exp_alerts: []}
+
+  - name: dead letters, 10 or fewer in 30m stays silent for GeoDbFeederDeadLettersGrowing
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_dead_letters_total{namespace="gaia", job="geodb-feeder", kind="message"}'
+        values: '4x20 9x60'
+    alert_rule_test:
+      - {eval_time: 40m, alertname: GeoDbFeederDeadLettersGrowing, exp_alerts: []}
+
+  - name: dead letters, a burst of 192 from an absent series fires GeoDbFeederDeadLettersGrowing
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_dead_letters_total{namespace="gaia", job="geodb-feeder", kind="intent"}'
+        values: '_x25 192x75'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: GeoDbFeederDeadLettersGrowing, exp_alerts: []}
+      - eval_time: 30m
+        alertname: GeoDbFeederDeadLettersGrowing
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: The geo-db feeder's dead-letter journal grew by more than 10 entries in 30m
+              description: >-
+                More than 10 messages or intents were dead-lettered (errors.jsonl) in 30m, a rate that is a
+                systemic refusal, not a stray bad message. While this fires, a card-shadow only_postgres diff is
+                lag or a skipped item, not proof of data loss: each skipped item is held verbatim in
+                /data/feeder/errors.jsonl and can be replayed (geodb/RUNBOOK.md 2b-quater-replay). Read it with
+                kubectl -n gaia exec deploy/geodb-feeder -- tail /data/feeder/errors.jsonl, fix the cause (usually
+                serve refusing or a Space cap), then replay.

@@ -17,6 +17,7 @@
  */
 import {createHash} from "node:crypto"
 import {sql} from "drizzle-orm"
+import {withReadCaller} from "../geodb/caller"
 import type {GeoCardRow} from "../geodb/card"
 import {type GeoDbCardClient, GeoDbError} from "../geodb/client"
 import {createIntervalSampler, type IntervalSampler, readIntervalSamplerConfig} from "../geodb/intervalSampler"
@@ -226,8 +227,10 @@ export function createFeedExperimentShadow(deps: {
 	}
 
 	async function pass() {
-		await one(async () => randomUserId())
-		await one(() => sampleMember(db))
+		await withReadCaller("config_shadow", async () => {
+			await one(async () => randomUserId())
+			await one(() => sampleMember(db))
+		})
 	}
 
 	return createIntervalSampler({

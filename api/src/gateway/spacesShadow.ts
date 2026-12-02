@@ -22,8 +22,8 @@
  * `space(id)` is the same comparison on one Space (SPACE_FIELD). It names its Space in the argument, so a selection
  * that omits `id` (`space(id) { type }`, `{ topicId }`, `{ membersList .. }`, `{ subspaceTopics .. }`) is still compared:
  * geo-db is asked whether it holds that Space. `subspaceTopics` is counted `space_subspace_topics`. Each runs only when GRAPHQL_GATEWAY_FIELDS names
- * `spaces=shadow` / `space=shadow`; off by default. It never changes a response and
- * logs counts only, never an id or a name.
+ * `spaces=shadow` / `space=shadow`; off by default. It never changes a response. It logs counts, and for a
+ * mismatch the ids of the Spaces that differ (`spaceIds`, public chain ids) so cases can be itemised; never a name.
  */
 
 import {SystemIds} from "@geoprotocol/geo-sdk"
@@ -32,6 +32,7 @@ import {conformingId, type GeoCardRow} from "../geodb/card"
 import {GeoDbError} from "../geodb/client"
 import type {GaiaIdsOf} from "../geodb/idMap"
 import {askGeoDb, type CardDeps, type CardLogger} from "../geodb/service"
+import {defaultLimitForDepth} from "../kg/paginationCapPlugin"
 import {entityRef, idPart, recordEntityId} from "../proposals/governance/recordKey"
 import type {AnySystemSpaceLookup} from "../proposals/governance/systemSpaces"
 import {argsOf, fieldsOf, parseOperation, responseKeyOf, Unsupported} from "./entityShadow"
@@ -259,6 +260,8 @@ export type SpacesShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	systemSpaceOf?: AnySystemSpaceLookup
 	/** geo-db id -> gaia id, for `topicId`; without it `topicId` stays uncompared (`space_settings`). */
 	gaiaIdsOf?: GaiaIdsOf
+	/** Timeout in ms for space shadow point reads (`GEODB_SHADOW_POINT_READ_TIMEOUT_MS`). */
+	shadowPointReadTimeoutMs?: number
 }
 
 /**
@@ -286,6 +289,8 @@ type Outcome =
 			result: "match" | "mismatch"
 			uncompared: UncomparedReason[]
 			parts: MismatchPart[]
+			/** The compact ids of the sampled Spaces that differ in any part. */
+			spaceIds: string[]
 			detail: Record<string, number>
 	  }
 
@@ -311,13 +316,32 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 	let editorsMismatch = 0
 	let votingMismatch = 0
 	const listDiff = {member: {missing: 0, extra: 0}, editor: {missing: 0, extra: 0}}
+	const total = () =>
+		nameMismatch +
+		typeMismatch +
+		addressMismatch +
+		topicIdMismatch +
+		membersMismatch +
+		editorsMismatch +
+		votingMismatch
+	// The Spaces that differ: each iteration's tally is compared with the one before it (the loop has many `continue`s).
+	const differing: string[] = []
+	let open: {id: string; before: number} | null = null
+	const closeSpace = () => {
+		if (open && total() > open.before) differing.push(open.id)
+		open = null
+	}
 	try {
-		const needGov = Boolean(plan.settings.addressKey || plan.settings.topicIdKey || plan.voting)
+		const needGov = Boolean(
+			plan.settings.addressKey || plan.settings.topicIdKey || plan.voting || plan.roles.length > 0,
+		)
 		const governance = needGov ? ((await deps.systemSpaceOf?.("governance")) ?? null) : null
 		for (const space of spaces) {
 			const record = space as Record<string, unknown> | null
 			const spaceId = plan.idKey === null ? plan.spaceId : compact(record?.[plan.idKey])
+			closeSpace()
 			if (!spaceId) return {result: "failed"}
+			open = {id: spaceId, before: total()}
 			if (!(await deps.geoSpaceOf(spaceId))) {
 				notHeld++
 				continue
@@ -326,7 +350,12 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 			if (plan.settings.typeKey || plan.roles.length > 0 || plan.voting) {
 				let rows: GeoCardRow[]
 				try {
-					rows = await askGeoDb(deps, conformingId("entity", spaceId), spaceId)
+					rows = await askGeoDb(
+						deps,
+						conformingId("entity", spaceId),
+						spaceId,
+						deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {},
+					)
 				} catch (error) {
 					if (error instanceof GeoDbError && error.reason === "unmapped_space") {
 						notHeld++
@@ -345,10 +374,7 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 				}
 				if (plan.roles.length > 0) {
 					// No member and no editor held is a Space the feeder has not reached, not a difference.
-					const geo = await rolesOf(
-						deps,
-						await membershipRowsOf(deps, (await deps.systemSpaceOf?.("governance")) ?? null, spaceId, rows),
-					)
+					const geo = await rolesOf(deps, await membershipRowsOf(deps, governance, spaceId, rows))
 					if (typeof geo === "string") uncompared.add("space_members")
 					else
 						for (const sel of plan.roles) {
@@ -377,7 +403,14 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 								const have = new Set(held)
 								const got = new Set(ids as string[])
 								const missing = [...got].filter((id) => !have.has(id)).length
-								const extra = [...have].filter((id) => !got.has(id)).length
+								// The client asked for no `first`, so PostGraphile answered one default page (100 for `space(id)`, 25 inside
+								// `spaces`: paginationCapPlugin). A list that fills the page may be the head of a longer set: the tail
+								// geo-db holds is not an extra, and the totalCount field compares the whole set.
+								const pageCap = defaultLimitForDepth(plan.single ? 0 : 1)
+								const extra =
+									ids.length >= pageCap && held.length > ids.length
+										? 0
+										: [...have].filter((id) => !got.has(id)).length
 								listDiff[sel.role].missing += missing
 								listDiff[sel.role].extra += extra
 								differs = missing + extra > 0
@@ -394,7 +427,7 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 					const geo =
 						!governance || geoType === null || served === undefined
 							? undefined
-							: await votingOf(deps, governance, spaceId, geoType)
+							: await votingOf(deps, governance, spaceId, geoType, deps.shadowPointReadTimeoutMs)
 					if (geo === undefined) uncompared.add("space_settings")
 					else if (served === null) {
 						// PostgreSQL holds no settings row: geo-db holding one is a difference, holding none agrees.
@@ -427,6 +460,7 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 					const rows = await deps.geoDb.readCard({
 						geoSpaceId: governance,
 						entityId: recordEntityId(SPACE_ADDRESS_KIND, [idPart(spaceId)]),
+						...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
 					})
 					const geoAddress = recordColumn(
 						rows,
@@ -448,6 +482,7 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 					const rows = await deps.geoDb.readCard({
 						geoSpaceId: governance,
 						entityId: recordEntityId(SPACE_TOPIC_KIND, [idPart(spaceId)]),
+						...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
 					})
 					const geoTopicRaw = recordColumn(
 						rows,
@@ -484,7 +519,12 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 				}
 				let rows: GeoCardRow[]
 				try {
-					rows = await askGeoDb(deps, conformingId("entity", entityId), spaceId)
+					rows = await askGeoDb(
+						deps,
+						conformingId("entity", entityId),
+						spaceId,
+						deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {},
+					)
 				} catch (error) {
 					if (error instanceof GeoDbError && error.reason === "unmapped_space") {
 						notHeld++
@@ -505,6 +545,7 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 				}
 			}
 		}
+		closeSpace()
 	} catch (error) {
 		if (!(error instanceof GeoDbError))
 			deps.log.warn(`gateway ${plan.single ? SPACE_FIELD : SPACES_FIELD} shadow errored`, {error: String(error)})
@@ -513,18 +554,11 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 	if (notHeld > 0) uncompared.add("space_not_held")
 	if (held === 0) return {result: "unsupported", reason: "unmapped_space"}
 	if (list.length > spaces.length) uncompared.add("sampled_rows")
-	const totalMismatch =
-		nameMismatch +
-		typeMismatch +
-		addressMismatch +
-		topicIdMismatch +
-		membersMismatch +
-		editorsMismatch +
-		votingMismatch
 	return {
-		result: totalMismatch === 0 ? "match" : "mismatch",
+		result: total() === 0 ? "match" : "mismatch",
 		uncompared: [...uncompared],
 		parts: [...mismatchParts],
+		spaceIds: differing,
 		detail: {
 			sampled: spaces.length,
 			held,
@@ -578,6 +612,7 @@ function createSpaceRootShadow(field: typeof SPACES_FIELD | typeof SPACE_FIELD, 
 				recordGatewayMismatchParts(field, outcome.parts)
 				deps.log.warn(`gateway ${field} shadow mismatch`, {
 					operationName: classification.operationName,
+					spaceIds: outcome.spaceIds.join(","),
 					...outcome.detail,
 				})
 			}

@@ -69,6 +69,7 @@ export async function checkCreatedAtPage(
 	if (!pg) return {result: "skip"}
 	if (deps.budget && !deps.budget.tryAcquire(1)) return {result: "unsupported", reason: "throttled"}
 	const started = performance.now()
+	const timeoutMs = plan.spaceIds === null ? deps.everySpaceTimeoutMs : deps.shadowPointReadTimeoutMs
 	const served = await serveCreatedAt(
 		{
 			geoDb: deps.geoDb,
@@ -80,6 +81,7 @@ export async function checkCreatedAtPage(
 		},
 		plan,
 		AbortSignal.timeout(deps.everySpaceTimeoutMs ?? 10_000),
+		timeoutMs,
 	)
 	observeGeoDbRead((performance.now() - started) / 1000, served.ok ? "ok" : "error")
 	if (!served.ok) {

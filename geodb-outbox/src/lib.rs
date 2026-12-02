@@ -167,6 +167,8 @@ pub enum MirrorError {
     BadUnit(String),
     #[error("cooling down after a failure")]
     CoolingDown,
+    #[error("poison-request guard: in-flight request dropped after retry: {0}")]
+    PoisonRequest(#[source] Box<MirrorError>),
     /// The `has` probe is not available: the client in the image predates it, the node answers
     /// `UnknownOpcode`, or no geo-db connection is configured. Not a fault; the caller falls back.
     #[error("has probe unavailable: {0}")]
@@ -410,11 +412,35 @@ impl Drop for Pipe {
     }
 }
 
+/// Maximum backoff ceiling for reconnect cooldowns (full jitter draws from `[1ms, ceiling]`).
+const COOLDOWN_CAP: Duration = Duration::from_secs(30);
+
+fn jitter_unit() -> f64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let bits = RandomState::new().build_hasher().finish();
+    (bits as f64) / (u64::MAX as f64)
+}
+
+/// Full-jitter exponential backoff delay in `[1ms, min(cap, base * 2^failures)]` (`ZERO` when `base` is zero).
+fn backoff_delay(base: Duration, cap: Duration, failures: u32, unit_random: f64) -> Duration {
+    if base.is_zero() {
+        return Duration::ZERO;
+    }
+    let effective_cap = cap.max(base);
+    let factor = 1u32.checked_shl(failures.min(30)).unwrap_or(u32::MAX);
+    let ceiling = base.saturating_mul(factor).min(effective_cap);
+    let r = unit_random.clamp(0.0, 1.0);
+    let jittered = Duration::from_secs_f64(ceiling.as_secs_f64() * r);
+    jittered.max(Duration::from_millis(1).min(ceiling))
+}
+
 /// Owns the `work pipe` child (started on first use). Used from one task.
 pub(crate) struct Worker {
     pub(crate) cfg: Config,
     pipe: Option<Pipe>,
-    failed_at: Option<Instant>,
+    backoff_until: Option<Instant>,
+    consecutive_failures: u32,
 }
 
 impl Worker {
@@ -422,8 +448,37 @@ impl Worker {
         Worker {
             cfg,
             pipe: None,
-            failed_at: None,
+            backoff_until: None,
+            consecutive_failures: 0,
         }
+    }
+
+    fn record_failure(&mut self, unit_random: f64) -> Duration {
+        let now = Instant::now();
+        if let Some(until) = self.backoff_until
+            && now < until
+        {
+            return until.saturating_duration_since(now);
+        }
+        let delay = backoff_delay(
+            self.cfg.cooldown,
+            COOLDOWN_CAP,
+            self.consecutive_failures,
+            unit_random,
+        );
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.backoff_until = (!delay.is_zero()).then(|| now + delay);
+        delay
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.backoff_until = None;
+    }
+
+    fn is_cooling_down(&self) -> bool {
+        self.backoff_until
+            .is_some_and(|until| Instant::now() < until)
     }
 
     async fn enter(&mut self, unit: &Unit) -> Result<Entered, MirrorError> {
@@ -474,8 +529,16 @@ impl Worker {
                     error = %e,
                     "held work pipe was dead; reopening and replaying the unit"
                 );
-                self.failed_at = None;
-                self.call(line, max_body).await
+                self.backoff_until = None;
+                match self.call(line, max_body).await {
+                    Err(e2)
+                        if !matches!(e2, MirrorError::CoolingDown)
+                            && (!e2.is_coded_refusal() || e2.is_session_lost()) =>
+                    {
+                        Err(MirrorError::PoisonRequest(Box::new(e2)))
+                    }
+                    other => other,
+                }
             }
             other => other,
         }
@@ -500,13 +563,10 @@ impl Worker {
                 "work pipe is near its grant expiry; replacing it"
             );
             self.pipe = None;
-            self.failed_at = None;
+            self.record_success();
         }
         if self.pipe.is_none() {
-            if self
-                .failed_at
-                .is_some_and(|t| t.elapsed() < self.cfg.cooldown)
-            {
+            if self.is_cooling_down() {
                 return Err(MirrorError::CoolingDown);
             }
             match tokio::time::timeout(self.cfg.timeout, spawn(&self.cfg)).await {
@@ -518,11 +578,11 @@ impl Worker {
                     self.pipe = Some(p);
                 }
                 Ok(Err(e)) => {
-                    self.failed_at = Some(Instant::now());
+                    self.record_failure(jitter_unit());
                     return Err(e);
                 }
                 Err(_) => {
-                    self.failed_at = Some(Instant::now());
+                    self.record_failure(jitter_unit());
                     return Err(MirrorError::Timeout(self.cfg.timeout));
                 }
             }
@@ -535,13 +595,13 @@ impl Worker {
         };
         match res {
             Ok(body) => {
-                self.failed_at = None;
+                self.record_success();
                 Ok(body)
             }
             Err(e) if e.is_coded_refusal() && !e.is_session_lost() => {
                 // The client answered `-code=<Token> ...` and is still serving the pipe: keep the
                 // child, with no cool-down. The caller sees the refusal.
-                self.failed_at = None;
+                self.record_success();
                 Err(e)
             }
             Err(e) => {
@@ -549,7 +609,7 @@ impl Worker {
                 // exits), leaves the pipe unusable; drop it (kill on drop) and respawn after the
                 // cool-down.
                 self.pipe = None;
-                self.failed_at = Some(Instant::now());
+                self.record_failure(jitter_unit());
                 Err(e)
             }
         }
@@ -1555,5 +1615,54 @@ mod tests {
             _ => None,
         };
         assert_eq!(expiry_from_vars(bad), Expiry::default());
+    }
+
+    #[test]
+    fn backoff_is_exponential_with_full_jitter_and_cap() {
+        let base = Duration::from_millis(100);
+        let cap = Duration::from_millis(500);
+        let delays: Vec<Duration> = [0, 1, 2, 3, 4]
+            .into_iter()
+            .map(|k| backoff_delay(base, cap, k, 0.5))
+            .collect();
+        assert_eq!(
+            delays,
+            vec![
+                Duration::from_millis(50),
+                Duration::from_millis(100),
+                Duration::from_millis(200),
+                Duration::from_millis(250),
+                Duration::from_millis(250),
+            ]
+        );
+        assert_eq!(backoff_delay(base, cap, 0, 0.2), Duration::from_millis(20));
+        assert_eq!(backoff_delay(base, cap, 0, 0.8), Duration::from_millis(80));
+        assert_eq!(backoff_delay(Duration::ZERO, cap, 3, 0.5), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn poison_request_guard_retries_at_most_once_on_repeated_session_drop() {
+        let log = tmp("poison-outbox");
+        let flag = tmp("poison-outbox-flag");
+        let script = format!(
+            "echo spawn >> {log}; echo ready; first=0; [ -e {f} ] || {{ first=1; : > {f}; }}; \
+             n=0; while IFS= read -r l; do \
+             if [ $first = 1 ] && [ $n = 0 ]; then n=1; printf '+8\\nentered\\n'; continue; fi; \
+             printf -- '-43\\ncode=TransportClosed error: TransportClosed'; exit 1; done",
+            log = log.display(),
+            f = flag.display(),
+        );
+        let mut w = worker(&script, Duration::from_secs(60));
+        assert_eq!(w.enter(&unit()).await.unwrap(), Entered::New);
+        let err = w.enter(&unit()).await.unwrap_err();
+        assert!(matches!(err, MirrorError::PoisonRequest(_)), "{err}");
+        let spawns = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(spawns.matches("spawn").count(), 2, "{spawns}");
+        assert!(matches!(
+            w.enter(&unit()).await.unwrap_err(),
+            MirrorError::CoolingDown
+        ));
+        let _ = std::fs::remove_file(&log);
+        let _ = std::fs::remove_file(&flag);
     }
 }

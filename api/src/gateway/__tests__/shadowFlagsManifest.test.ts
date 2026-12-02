@@ -74,6 +74,18 @@ const isGatewayFieldsList = (raw: string): boolean => {
 	return true
 }
 
+const isSampleByFieldList = (raw: string): boolean => {
+	if (raw.trim() === "") return true
+	for (const entry of raw.split(",")) {
+		const parts = entry.split("=")
+		if (parts.length !== 2) return false
+		const [field, fraction] = parts
+		if (!field || !/^[_A-Za-z][_0-9A-Za-z]*$/.test(field.trim())) return false
+		if (!fraction || !isNumberIn(0, 1)(fraction)) return false
+	}
+	return true
+}
+
 /**
  * Full documented registry of every env flag read by the GraphQL gateway and its shadow/serve config modules
  * (`api/src/gateway/**`, `api/src/geodb/config.ts`, `api/src/geodb/search.ts`, and gateway wiring in `api/main.ts`).
@@ -105,6 +117,13 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 		validate: isNumberIn(0, 1),
 	},
 	{
+		name: "GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD",
+		reader: "gateway/config.ts",
+		kind: "shadow",
+		recognised: "comma-separated field=fraction, fraction in [0, 1] (default empty)",
+		validate: isSampleByFieldList,
+	},
+	{
 		name: "GRAPHQL_GATEWAY_SERVE_TIMEOUT_MS",
 		reader: "gateway/config.ts",
 		kind: "config",
@@ -124,6 +143,29 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 		kind: "shadow",
 		recognised: "integer in [0, 10000] (default 4)",
 		validate: isIntIn(0, 10_000),
+	},
+
+	// api/src/gateway/serveBreaker.ts (readServeBreakerConfig)
+	{
+		name: "GEODB_SERVE_BREAKER_THRESHOLD",
+		reader: "gateway/serveBreaker.ts",
+		kind: "config",
+		recognised: "integer in [0, 10000]; 0 turns the breaker off (default 5)",
+		validate: isIntIn(0, 10_000),
+	},
+	{
+		name: "GEODB_SERVE_BREAKER_OPEN_MS",
+		reader: "gateway/serveBreaker.ts",
+		kind: "config",
+		recognised: "integer in [1, 600000] (default 2000)",
+		validate: isIntIn(1, 600_000),
+	},
+	{
+		name: "GEODB_SERVE_BREAKER_MAX_OPEN_MS",
+		reader: "gateway/serveBreaker.ts",
+		kind: "config",
+		recognised: "integer in [1, 3600000] (default 30000)",
+		validate: isIntIn(1, 3_600_000),
 	},
 
 	// api/src/gateway/readSourceSwitch.ts (readAutoRevertConfig)

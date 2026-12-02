@@ -115,6 +115,8 @@ export type BackfillStats = {
 	unknownEntities: number
 	knownEntities: number
 	knownEntitiesFilled: number
+	/** Journaled entities geo-db holds no row for: deleted by the live stream, so left alone (Postgres keeps a deleted entity's values). */
+	knownEntitiesEmpty: number
 	values: number
 	relations: number
 	intents: number
@@ -192,6 +194,7 @@ export async function runBackfill(deps: BackfillDeps, opts: BackfillOptions): Pr
 		unknownEntities: 0,
 		knownEntities: 0,
 		knownEntitiesFilled: 0,
+		knownEntitiesEmpty: 0,
 		values: 0,
 		relations: 0,
 		intents: 0,
@@ -274,7 +277,15 @@ export async function runBackfill(deps: BackfillDeps, opts: BackfillOptions): Pr
 				let held: Held | null = null
 				if (known || suspect) {
 					const geo = await readWithRetry(deps.reader, geoSpace.geo, e, sleep)
-					if (known || geo.length > 0) {
+					if (known && geo.length === 0) {
+						// The live stream created it and a later DeleteEntity closed every cell. kg-indexer does not apply
+						// DeleteEntity (KG_INDEXER_APPLY_DELETE_ENTITY), so Postgres still holds its values: writing them
+						// would bring the entity back as a partial card without its create or its times.
+						stats.entities++
+						stats.knownEntitiesEmpty++
+						continue
+					}
+					if (geo.length > 0) {
 						held = heldOf(geo, rows.relations)
 						// Applied by the interrupted run but not journaled yet: known from here on.
 						if (!known) overlay.markEntity(e)
@@ -300,7 +311,10 @@ export async function runBackfill(deps: BackfillDeps, opts: BackfillOptions): Pr
 				0,
 				() => {},
 			)
-			overlay.commit()
+			// Same rule as the live path (handle.ts): a journaled statement is skipped on every later pass, so journaling one
+			// geo-db refused would hide it from the backfill for good. The cursor still moves on; a rerun reads geo-db back.
+			if (result.deadLettered === 0) overlay.commit()
+			else log("warn", "overlay not committed: batch has dead-lettered intents", {space, from, to, deadLettered: result.deadLettered})
 			state.cursor.done[space] = to
 			state.cursor.inflight = null
 			state.save()

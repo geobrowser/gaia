@@ -110,6 +110,16 @@ describe("runHeldRepair", () => {
 		expect(w.applied[0]).not.toContain(PROP.replaceAll("-", ""))
 	})
 
+	it("a journaled entity geo-db holds nothing for was deleted, so it is skipped, not written back", async () => {
+		const s = store()
+		const w = world()
+		// entity 1 was journaled, then deleted: geo-db holds no row for it, Postgres still has its values.
+		w.reader.entityRows = async (g, e) => (e === hex(1) ? [] : (await world().reader.entityRows(g, e)))
+		const stats = await runHeldRepair(mk(s, source(), w), OPTS)
+		expect(stats).toMatchObject({entitiesKnownEmpty: 1, entitiesAbsent: 1, entitiesToRepair: 0, valuesWritten: 0})
+		expect(w.applied.join("\n")).not.toContain(hex(1))
+	})
+
 	it("a dry run counts and writes nothing: no apply, no cursor, no list file", async () => {
 		const s = store()
 		const w = world()

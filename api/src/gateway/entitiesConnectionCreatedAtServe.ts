@@ -256,6 +256,7 @@ export async function serveCreatedAt(
 	deps: CreatedAtServeDeps,
 	plan: CreatedAtPlan,
 	signal: AbortSignal,
+	timeoutMs?: number,
 ): Promise<ResolveResult> {
 	const readTypeCreatedAt = deps.geoDb.readTypeCreatedAt?.bind(deps.geoDb)
 	if (!readTypeCreatedAt) return decline("not_enabled")
@@ -295,6 +296,7 @@ export async function serveCreatedAt(
 			...(gte !== null ? {gteMicros: `${gte}000000`} : {}),
 			...(lt !== null && Number.isFinite(lt) ? {ltMicros: `${lt}000000`} : {}),
 			first: MAX_PAGE,
+			...(timeoutMs ? {timeoutMs} : {}),
 		})
 	} catch (error) {
 		// An older store refuses the form, a slow one times out: PostGraphile answers either way.

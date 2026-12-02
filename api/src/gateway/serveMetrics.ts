@@ -46,6 +46,8 @@ export const SERVE_FALLBACK_REASONS = [
 	"name_form",
 	// A ranked read (geodb/rankedReadsServe.ts) went to Postgres; its own counters say why (gaia_api_ranked_read_serve_fallback_total).
 	"ranked_read_fallback",
+	// The per-process circuit breaker (serveBreaker.ts) is open after a run of geo-db failures: geo-db was not asked.
+	"circuit_open",
 	// geo-db could not answer in time, or at all.
 	"timeout",
 	"overloaded",

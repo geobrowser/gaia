@@ -9,10 +9,16 @@ import {RELATION_QUERY} from "../../gateway/probe"
 import {analyzeSearchOperation} from "../../gateway/searchShadow"
 import {
 	createSearchRelationShadow,
+	NO_HIT_QUERY,
+	PROBE_SHAPES,
+	planProbeQueries,
 	readSearchRelationShadowConfig,
 	SEARCH_CONNECTION_QUERY,
+	SEARCH_CONNECTION_SCOPED_QUERY,
 	SEARCH_QUERY,
+	SEARCH_SCOPED_QUERY,
 	sampleSearchQueries,
+	withTypo,
 } from "../searchRelationShadow"
 
 type Database = NodePgDatabase<Record<string, unknown>>
@@ -55,6 +61,11 @@ describe("operations", () => {
 		expect(analyzeSearchOperation("searchConnection", parse(SEARCH_CONNECTION_QUERY), null, {q: "paris"}).ok).toBe(
 			true,
 		)
+		const scope = {q: "paris", spaceId: ID}
+		expect(analyzeSearchOperation("search", parse(SEARCH_SCOPED_QUERY), null, scope).ok).toBe(true)
+		expect(analyzeSearchOperation("searchConnection", parse(SEARCH_CONNECTION_SCOPED_QUERY), null, scope).ok).toBe(
+			true,
+		)
 		expect(analyzePointRead("relation", parse(RELATION_QUERY), null, {id: ID}).ok).toBe(true)
 	})
 })
@@ -62,19 +73,85 @@ describe("operations", () => {
 describe("sampleSearchQueries", () => {
 	it("keeps usable, distinct names (2 to 250 chars, not a flag) up to the limit", async () => {
 		const db = names(["Paris", "paris ", "-x", "a", "Berlin", "x".repeat(251), "Rome", "Oslo"])
-		expect(await sampleSearchQueries(db, "p", 3)).toEqual(["Paris", "Berlin", "Rome"])
+		expect((await sampleSearchQueries(db, "p", 3)).map((n) => n.text)).toEqual(["Paris", "Berlin", "Rome"])
 	})
 	it("wraps to the start when the pivot is near the end", async () => {
 		const calls: string[][] = [["Rome"], ["Oslo", "Rome"]]
 		const db = {execute: vi.fn(async () => ({rows: (calls.shift() ?? []).map((text) => ({text}))}))} as never
-		expect(await sampleSearchQueries(db, "p", 2)).toEqual(["Rome", "Oslo"])
+		expect((await sampleSearchQueries(db, "p", 2)).map((n) => n.text)).toEqual(["Rome", "Oslo"])
+	})
+	it("carries each name's Space and puts a multi-word name first when the over-read has one", async () => {
+		const db = {
+			execute: vi.fn(async () => ({
+				rows: [
+					{text: "Paris", space_id: "s1"},
+					{text: "Saint Denis Basilica", space_id: "s2"},
+					{text: "Berlin"},
+				],
+			})),
+		} as never
+		expect(await sampleSearchQueries(db, "p", 2)).toEqual([
+			{text: "Saint Denis Basilica", spaceId: "s2"},
+			{text: "Paris", spaceId: "s1"},
+		])
+	})
+})
+
+describe("planProbeQueries", () => {
+	const names = [
+		{text: "Saint Denis Basilica", spaceId: "s1"},
+		{text: "Berlin", spaceId: "s2"},
+		{text: "Paris", spaceId: null},
+	]
+	const shapesOf = (pass: number) => planProbeQueries(names, pass).map((p) => p.shape)
+
+	it("covers every shape within two passes at the default sample", () => {
+		const seen = new Set([...shapesOf(0), ...shapesOf(1)])
+		for (const shape of PROBE_SHAPES) expect(seen.has(shape) || shape === "every_space").toBe(true)
+		expect(seen.has("every_space")).toBe(true)
+	})
+	it("builds each shape from the sampled name or from code, never from outside input", () => {
+		const first = planProbeQueries(names, 0)
+		expect(first[0]).toEqual({shape: "multi_word", q: "Saint Denis Basilica", spaceId: null})
+		expect(first[1]).toEqual({shape: "prefix", q: "Berl", spaceId: null})
+		expect(first[2]?.shape).toBe("typo")
+		expect(first[2]?.q).not.toBe("Paris")
+		expect(first[2]?.q).toHaveLength("Paris".length)
+		const second = planProbeQueries(names, 1)
+		expect(second[0]).toEqual({shape: "no_hit", q: NO_HIT_QUERY, spaceId: null})
+		expect(second[1]).toEqual({shape: "scoped", q: "Berlin", spaceId: "s2"})
+		expect(second[2]).toEqual({shape: "every_space", q: "Paris", spaceId: null})
+	})
+	it("keeps prefixes 2 to 4 characters and typos one swap", () => {
+		expect(planProbeQueries([{text: "Ab", spaceId: null}], 1)[0]?.q).toBe("Ab")
+		expect(planProbeQueries([{text: "Aberdeen", spaceId: null}], 1)[0]?.q).toBe("Aber")
+		expect(withTypo("Paris")).toBe("Prais")
+		expect(withTypo("abc")).toBe("abc")
+	})
+	it("falls back to the exact name when a shape needs more than the name offers", () => {
+		expect(planProbeQueries([{text: "Paris", spaceId: null}], 0)[0]).toEqual({
+			shape: "every_space",
+			q: "Paris",
+			spaceId: null,
+		})
+		expect(planProbeQueries([{text: "Paris", spaceId: null}], 4)[0]).toEqual({
+			shape: "every_space",
+			q: "Paris",
+			spaceId: null,
+		})
+	})
+	it("returns one query per name, so the read budget does not grow", () => {
+		for (let pass = 0; pass < 8; pass++) expect(planProbeQueries(names, pass)).toHaveLength(names.length)
 	})
 })
 
 describe("createSearchRelationShadow pass", () => {
 	const make = (over: {send?: (r: Request) => Promise<Response>; db?: Database; ids?: string[]; sample?: number}) => {
 		const send = over.send ?? vi.fn(async () => new Response("{}"))
-		const sampleQueries = vi.fn(async () => ["Paris", "Berlin"])
+		const sampleQueries = vi.fn(async () => [
+			{text: "Paris", spaceId: null},
+			{text: "Berlin", spaceId: null},
+		])
 		const sampleIds = vi.fn(async () => over.ids ?? [ID])
 		const shadow = createSearchRelationShadow({
 			config: {enabled: true, intervalMs: 1000, sample: over.sample ?? 3},
@@ -102,8 +179,38 @@ describe("createSearchRelationShadow pass", () => {
 			"searchConnection",
 			"relation",
 		])
-		expect(sent[0]?.variables).toEqual({q: "Paris"})
+		expect(sent[0]?.variables).toEqual({q: "Paris"}) // no second word to probe: falls back to the exact name
 		expect(sent[4]?.variables).toEqual({id: ID})
+	})
+	it("rotates shapes across passes and sends a scoped query with its spaceId, still 6 search operations", async () => {
+		const send = vi.fn(async (_r: Request) => new Response("{}"))
+		const shadow = createSearchRelationShadow({
+			config: {enabled: true, intervalMs: 1000, sample: 3},
+			db: {} as Database,
+			send,
+			log,
+			sampleQueries: async () => [
+				{text: "Saint Denis", spaceId: "s1"},
+				{text: "Berlin", spaceId: "s2"},
+				{text: "Paris", spaceId: "s3"},
+			],
+			sampleIds: async () => [],
+		})
+		await shadow.runOnce()
+		await shadow.runOnce()
+		const sent = await bodies(send)
+		expect(sent).toHaveLength(12)
+		expect(sent.slice(6).map((b) => b.variables)).toEqual([
+			{q: NO_HIT_QUERY},
+			{q: NO_HIT_QUERY},
+			{q: "Berlin", spaceId: "s2"},
+			{q: "Berlin", spaceId: "s2"},
+			{q: "Paris"},
+			{q: "Paris"},
+		])
+		expect(sent[8]?.query).toBe(SEARCH_SCOPED_QUERY)
+		expect(sent[9]?.query).toBe(SEARCH_CONNECTION_SCOPED_QUERY)
+		for (const [r] of send.mock.calls) expect((r as Request).headers.get("x-gateway-probe")).toBe("1")
 	})
 	it("asks for at most `sample` queries and ids", async () => {
 		const {shadow, sampleQueries, sampleIds} = make({sample: 2})

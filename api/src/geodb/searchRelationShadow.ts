@@ -55,31 +55,100 @@ export function readSearchRelationShadowConfig(env: Record<string, string | unde
 export const SEARCH_QUERY = "query ProbeSearch($q: String!) { search(query: $q, first: 10) { id } }"
 export const SEARCH_CONNECTION_QUERY =
 	"query ProbeSearchConnection($q: String!) { searchConnection(query: $q, first: 10) { nodes { id } } }"
+export const SEARCH_SCOPED_QUERY =
+	"query ProbeSearchScoped($q: String!, $spaceId: UUID) { search(query: $q, spaceId: $spaceId, first: 10) { id } }"
+export const SEARCH_CONNECTION_SCOPED_QUERY =
+	"query ProbeSearchConnectionScoped($q: String!, $spaceId: UUID) { searchConnection(query: $q, spaceId: $spaceId, first: 10) { nodes { id } } }"
+
+/** The probe's query shapes, in rotation order. */
+export const PROBE_SHAPES = ["multi_word", "prefix", "typo", "no_hit", "scoped", "every_space"] as const
+export type ProbeShape = (typeof PROBE_SHAPES)[number]
+/** A string no entity name contains. Code-defined, so it needs no sample and captures nothing. */
+export const NO_HIT_QUERY = "zqxjvkwpqzv"
+const MAX_MULTI_WORD = 3
+
+export type ProbeName = {text: string; spaceId: string | null}
+export type ProbeQuery = {shape: ProbeShape; q: string; spaceId: string | null}
 
 const usable = (text: string): boolean =>
 	text.length >= MIN_QUERY_LENGTH && text.length <= MAX_QUERY_LENGTH && !text.startsWith("-")
 
 /** Up to `limit` distinct entity names from the primary-key position `pivot`, wrapping to the start when short. */
-export async function sampleSearchQueries(db: Database, pivot: string, limit: number): Promise<string[]> {
-	const read = async (from: string | null): Promise<string[]> => {
+export async function sampleSearchQueries(db: Database, pivot: string, limit: number): Promise<ProbeName[]> {
+	const read = async (from: string | null): Promise<ProbeName[]> => {
 		const over = limit * 4
 		const result = await db.execute(
 			from === null
-				? sql`SELECT v.text FROM public.values v WHERE v.property_id = ${NAME_PROPERTY_ID}::uuid AND v.text IS NOT NULL
+				? sql`SELECT v.text, v.space_id::text AS space_id FROM public.values v WHERE v.property_id = ${NAME_PROPERTY_ID}::uuid AND v.text IS NOT NULL
 					ORDER BY v.id LIMIT ${over}`
-				: sql`SELECT v.text FROM public.values v WHERE v.property_id = ${NAME_PROPERTY_ID}::uuid AND v.text IS NOT NULL
+				: sql`SELECT v.text, v.space_id::text AS space_id FROM public.values v WHERE v.property_id = ${NAME_PROPERTY_ID}::uuid AND v.text IS NOT NULL
 					AND v.id >= ${from} ORDER BY v.id LIMIT ${over}`,
 		)
-		const rows = ((result as {rows?: unknown}).rows as {text: unknown}[] | undefined) ?? []
-		return rows.flatMap((r) => (typeof r.text === "string" ? [r.text.trim()] : []))
+		const rows = ((result as {rows?: unknown}).rows as {text: unknown; space_id?: unknown}[] | undefined) ?? []
+		return rows.flatMap((r) =>
+			typeof r.text === "string"
+				? [{text: r.text.trim(), spaceId: typeof r.space_id === "string" ? r.space_id : null}]
+				: [],
+		)
 	}
-	const seen = new Map<string, string>()
+	const seen = new Map<string, ProbeName>()
 	for (const from of [pivot, null])
-		for (const text of await read(from)) {
-			if (seen.size >= limit) break
-			if (usable(text) && !seen.has(text.toLowerCase())) seen.set(text.toLowerCase(), text)
+		for (const name of await read(from)) {
+			if (seen.size >= limit * 4) break
+			if (usable(name.text) && !seen.has(name.text.toLowerCase())) seen.set(name.text.toLowerCase(), name)
 		}
-	return [...seen.values()].slice(0, limit)
+	// A multi-word name first when the over-read found one, so the multi_word shape has something to probe.
+	const all = [...seen.values()]
+	const multi = all.find((n) => wordsOf(n.text).length >= 2 && wordsOf(n.text).length <= MAX_MULTI_WORD)
+	return (multi ? [multi, ...all.filter((n) => n !== multi)] : all).slice(0, limit)
+}
+
+const wordsOf = (text: string): string[] => text.split(/\s+/).filter((w) => w.length > 0)
+
+/** The same word with its two middle characters swapped; the word itself when it is too short to carry a typo. */
+export const withTypo = (word: string): string => {
+	const chars = [...word]
+	if (chars.length < 4) return word
+	const i = Math.floor(chars.length / 2) - 1
+	;[chars[i], chars[i + 1]] = [chars[i + 1] as string, chars[i] as string]
+	const swapped = chars.join("")
+	return swapped === word ? `${word}${chars[chars.length - 1]}` : swapped
+}
+
+/**
+ * The `names.length` probe queries for pass number `pass`: item i takes shape (pass * names.length + i) mod 6. A shape
+ * that needs more than its name offers falls back to the exact name over every Space (shape every_space).
+ */
+export function planProbeQueries(names: readonly ProbeName[], pass: number): ProbeQuery[] {
+	return names.map((name, i) => {
+		const shape = PROBE_SHAPES[(pass * names.length + i) % PROBE_SHAPES.length] as ProbeShape
+		const words = wordsOf(name.text)
+		const exact: ProbeQuery = {shape: "every_space", q: name.text, spaceId: null}
+		switch (shape) {
+			case "multi_word":
+				return words.length >= 2 && words.length <= MAX_MULTI_WORD
+					? {shape, q: words.join(" "), spaceId: null}
+					: exact
+			case "prefix": {
+				const first = [...(words[0] ?? "")]
+				return first.length >= 2
+					? {shape, q: first.slice(0, Math.min(4, first.length)).join(""), spaceId: null}
+					: exact
+			}
+			case "typo": {
+				const longest = words.reduce((a, b) => (b.length > a.length ? b : a), "")
+				return longest.length >= 4
+					? {shape, q: name.text.replace(longest, withTypo(longest)), spaceId: null}
+					: exact
+			}
+			case "no_hit":
+				return {shape, q: NO_HIT_QUERY, spaceId: null}
+			case "scoped":
+				return name.spaceId ? {shape, q: name.text, spaceId: name.spaceId} : exact
+			default:
+				return exact
+		}
+	})
 }
 
 const post = (query: string, variables: Record<string, unknown>) =>
@@ -106,6 +175,7 @@ export function createSearchRelationShadow(deps: {
 	const sampleQueries = deps.sampleQueries ?? sampleSearchQueries
 	const sampleIds = deps.sampleIds ?? sampleRelationIds
 
+	let passNumber = 0
 	const ask = async (request: Request) => {
 		try {
 			// Drain the body: the shadow compares a clone, and an unread response would hold its stream.
@@ -116,7 +186,7 @@ export function createSearchRelationShadow(deps: {
 	}
 
 	async function pass(): Promise<void> {
-		let queries: string[] = []
+		let queries: ProbeName[] = []
 		let ids: string[] = []
 		try {
 			queries = await sampleQueries(db, pivotOf(), config.sample)
@@ -128,9 +198,13 @@ export function createSearchRelationShadow(deps: {
 		} catch (error) {
 			log.warn("search relation shadow: the Postgres relation sample failed", {error: String(error)})
 		}
-		for (const q of queries) {
-			await ask(post(SEARCH_QUERY, {q}))
-			await ask(post(SEARCH_CONNECTION_QUERY, {q}))
+		const plan = planProbeQueries(queries, passNumber)
+		passNumber += 1
+		for (const {q, spaceId} of plan) {
+			await ask(post(spaceId ? SEARCH_SCOPED_QUERY : SEARCH_QUERY, spaceId ? {q, spaceId} : {q}))
+			await ask(
+				post(spaceId ? SEARCH_CONNECTION_SCOPED_QUERY : SEARCH_CONNECTION_QUERY, spaceId ? {q, spaceId} : {q}),
+			)
 		}
 		for (const id of ids) await ask(post(RELATION_QUERY, {id}))
 	}

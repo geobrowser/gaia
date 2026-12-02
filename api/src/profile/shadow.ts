@@ -18,6 +18,7 @@
  */
 
 import {ContentIds, SystemIds} from "@geoprotocol/geo-sdk"
+import {withReadCaller} from "../geodb/caller"
 import {conformingId, type GeoCardRow} from "../geodb/card"
 import {type GeoDbCardClient, GeoDbError} from "../geodb/client"
 import {FAIL_REASONS, failReason} from "../geodb/failReason"
@@ -127,7 +128,8 @@ export function createProfileShadow(deps: {
 	let inFlight = 0
 	let logged = 0
 
-	const read = (geoSpaceId: string, entityId: string): Promise<GeoCardRow[]> => geoDb.readCard({geoSpaceId, entityId})
+	const read = (geoSpaceId: string, entityId: string): Promise<GeoCardRow[]> =>
+		withReadCaller("profile_shadow", () => geoDb.readCard({geoSpaceId, entityId}))
 
 	/** Postgres serves an empty text as a name; geo-db holds no empty text, so both mean none. */
 	const textOf = (rows: GeoCardRow[], prop: string): string[] => rows.filter((r) => r.prop === prop).map((r) => r.raw)

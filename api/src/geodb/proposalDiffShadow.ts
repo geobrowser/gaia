@@ -43,6 +43,7 @@
  * `..._base_total{resolved}`: how a historical base was found, edit_id, timestamp, edit_miss or edit_unsupported.
  */
 
+import {withReadCaller} from "./caller"
 import {conformingId, type GeoCardRow} from "./card"
 import {type GeoDbCardClient, GeoDbError, MAX_CARD_IDS} from "./client"
 
@@ -367,7 +368,7 @@ export function createProposalDiffShadow(deps: {
 				if (inFlight >= config.maxInFlight) return recordUnsupported("busy")
 				windowCount++
 				inFlight++
-				void compare(served, base)
+				void withReadCaller("versioned_shadow", () => compare(served, base))
 					.catch(() => {})
 					.finally(() => {
 						inFlight--
