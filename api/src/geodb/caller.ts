@@ -52,3 +52,17 @@ export function withReadCaller<T>(name: ReadCaller, run: () => T): T {
 export function currentReadCaller(): ReadCaller {
 	return scope.getStore() ?? "other"
 }
+
+/** Callers that are served reads: a response is built from them. Every other caller is a shadow comparison or a timer. */
+const SERVED_CALLERS: ReadonlySet<ReadCaller> = new Set<ReadCaller>(["serve", "card_route", "other"])
+
+/**
+ * `served` for a read a response waits on (`serve`, `card_route`, and any unlabelled caller, which is never assumed
+ * to be a shadow), `shadow` for a gateway field comparison or a named shadow/twin/timer.
+ */
+export type ReadClass = "served" | "shadow"
+export const READ_CLASSES: readonly ReadClass[] = ["served", "shadow"]
+
+export function readClassOf(caller: ReadCaller): ReadClass {
+	return SERVED_CALLERS.has(caller) ? "served" : "shadow"
+}
