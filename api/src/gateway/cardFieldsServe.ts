@@ -23,9 +23,8 @@ import type {ResolveResult} from "./gateway"
  *   it) is the answer, none is null, several are a choice Postgres makes arbitrarily: `cross_space`. A value that
  *   reads as 32 hex digits cannot be told from a reference by the card, so it declines `name_form`.
  * - `types` is `entities_types`, a join of the entity's Types relations in every Space, one row per relation with no ORDER BY
- *   (so its order is the planner's, not a stable one). No Type serves `[]`, one serves that Type; two or more distinct Types
- *   decline `order`, and the same Type twice (two Spaces, or a doubled relation) declines `duplicate`. Each Type's own `name`
- *   follows the rule above.
+ *   (so its order is the planner's, and a Type repeats for each relation naming it). Any order is a right answer, so serve
+ *   emits one row per relation (a Type held in two Spaces twice), in Type id order. Each Type's own `name` follows the rule above.
  * - The Spaces read are every Space geo-db holds (`allGeoSpaces`), as the shadow's cross-Space names are: a value held only
  *   in a Space it has not loaded would read as absent.
  * - More than MAX_CARD_PAGE entities decline `truncated`: each card read spans every Space.
@@ -128,15 +127,11 @@ export async function readCardFields(
 	])
 	if (signal.aborted) return no("timeout")
 
-	// Each entity's one Type (geo id), refusing what Postgres would order or repeat on its own.
-	const typeOf = new Map<string, string | null>()
-	for (const geo of geoIds) {
-		const targets = typeRows.get(geo) ?? []
-		if (targets.length > 1 && new Set(targets).size < targets.length) return no("duplicate")
-		if (targets.length > 1) return no("order")
-		typeOf.set(geo, targets[0] ?? null)
-	}
-	const typeGeoIds = [...new Set([...typeOf.values()].filter((t): t is string => t !== null))]
+	// Each entity's Types (geo ids), one per relation as Postgres's join emits them. Postgres gives no order, so any is
+	// right; this one is stable: by Type id (the card rows carry no relation position).
+	const typeOf = new Map<string, string[]>()
+	for (const geo of geoIds) typeOf.set(geo, [...(typeRows.get(geo) ?? [])].sort())
+	const typeGeoIds = [...new Set([...typeOf.values()].flat())]
 	const typeNames: Held = wantTypeNames && typeGeoIds.length > 0 ? await read(typeGeoIds, NAME_PROPERTY) : new Map()
 	if (signal.aborted) return no("timeout")
 	const gaiaTypes = typeGeoIds.length > 0 ? await gaiaIdsOf(typeGeoIds) : new Map<string, string>()
@@ -152,25 +147,24 @@ export async function readCardFields(
 				item[field.key] = text.value
 				continue
 			}
-			const target = typeOf.get(geo) ?? null
-			if (target === null) {
-				item[field.key] = []
-				continue
-			}
-			const gaia = gaiaTypes.get(target)
-			// A Type Postgres has no entity for is no join row there; one the map cannot place is unknown here.
-			if (!gaia) return no("legacy_id")
-			const leaf: Record<string, unknown> = {}
-			for (const l of field.leaves) {
-				if (l.name === "id") leaf[l.key] = gaia
-				else if (l.name === "__typename") leaf[l.key] = "Entity"
-				else {
-					const text = textOf(typeNames.get(target))
-					if (!text.ok) return no(text.reason)
-					leaf[l.key] = text.value
+			const leaves: Record<string, unknown>[] = []
+			for (const target of typeOf.get(geo) ?? []) {
+				const gaia = gaiaTypes.get(target)
+				// A Type Postgres has no entity for is no join row there; one the map cannot place is unknown here.
+				if (!gaia) return no("legacy_id")
+				const leaf: Record<string, unknown> = {}
+				for (const l of field.leaves) {
+					if (l.name === "id") leaf[l.key] = gaia
+					else if (l.name === "__typename") leaf[l.key] = "Entity"
+					else {
+						const text = textOf(typeNames.get(target))
+						if (!text.ok) return no(text.reason)
+						leaf[l.key] = text.value
+					}
 				}
+				leaves.push(leaf)
 			}
-			item[field.key] = [leaf]
+			item[field.key] = leaves
 		}
 	}
 	return {ok: true, items}

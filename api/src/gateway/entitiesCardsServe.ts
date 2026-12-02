@@ -34,9 +34,8 @@ import {typeScanWindow} from "./typeScanShadow"
  *   with no ORDER BY. They are read across every Space geo-db has loaded. One distinct value (however many Spaces repeat
  *   it) is the answer, none is null, several are a choice Postgres makes arbitrarily: `cross_space`. A value that
  *   reads as 32 hex digits cannot be told from a reference by the card, so it declines `name_form`.
- * - `types` is a join of the entity's Types relations in every Space, one row per relation and in no stated order. No
- *   Type serves `[]`, one serves that Type; two or more distinct Types decline `order`, and the same Type twice (two
- *   Spaces, or a doubled relation) declines `duplicate`. Each Type's own `name` follows the rule above.
+ * - `types` is a join of the entity's Types relations in every Space, one row per relation and in no stated order. Serve
+ *   emits one row per relation, in Type id order (any order is a right answer). Each Type's own `name` follows the rule above.
  * - The Spaces read are every Space geo-db holds (`allGeoSpaces`), as the shadow's cross-Space names are: a value held only
  *   in a Space it has not loaded would read as absent.
  * - A page of more than MAX_CARD_PAGE entities declines `args`: each card read spans every Space.

@@ -118,11 +118,22 @@ describe("entitiesConnection nodes: name, description, types", () => {
 		expect(await serveConnection("name", rows)).toEqual({ok: false, reason: "cross_space"})
 	})
 
-	it("declines an entity with two Types, and a repeated Type", async () => {
-		const two = {[TYPES_PROPERTY]: [row(A, TYPES_PROPERTY, T1), row(A, TYPES_PROPERTY, B)]}
-		expect(await serveConnection("types { id }", two)).toEqual({ok: false, reason: "order"})
+	const typesOfFirst = (out: Awaited<ReturnType<typeof serveConnection>>) => {
+		if (!out.ok) throw new Error(`declined: ${out.reason}`)
+		const nodes = (out.data as {entitiesConnection: {nodes: {types: {id: string}[]}[]}}).entitiesConnection.nodes
+		return nodes[0]?.types.map((t) => t.id)
+	}
+
+	it("serves several Types in Type id order, whatever order geo-db returned them", async () => {
+		const forward = {[TYPES_PROPERTY]: [row(A, TYPES_PROPERTY, T1), row(A, TYPES_PROPERTY, B)]}
+		const backward = {[TYPES_PROPERTY]: [row(A, TYPES_PROPERTY, B), row(A, TYPES_PROPERTY, T1)]}
+		expect(typesOfFirst(await serveConnection("types { id }", forward))).toEqual([B, T1])
+		expect(typesOfFirst(await serveConnection("types { id }", backward))).toEqual([B, T1])
+	})
+
+	it("serves a repeated Type once per relation, as Postgres's join does", async () => {
 		const twice = {[TYPES_PROPERTY]: [row(A, TYPES_PROPERTY, T1), row(A, TYPES_PROPERTY, T1)]}
-		expect(await serveConnection("types { id }", twice)).toEqual({ok: false, reason: "duplicate"})
+		expect(typesOfFirst(await serveConnection("types { id }", twice))).toEqual([T1, T1])
 	})
 
 	it("declines a type arguments or an unknown node field", async () => {
@@ -265,9 +276,12 @@ describe("entitiesOrderedByPropertyConnection nodes: name, description, types", 
 		expect(out).toEqual({ok: false, reason: "not_enabled"})
 	})
 
-	it("declines a multi-Type entity as order", async () => {
+	it("serves a multi-Type entity in Type id order", async () => {
 		const rows = {[TYPES_PROPERTY]: [row(A, TYPES_PROPERTY, T1), row(A, TYPES_PROPERTY, B)]}
 		const out = await ordered(rows)(context(EOBP("nodes { types { id } }"), "entitiesOrderedByPropertyConnection"))
-		expect(out).toEqual({ok: false, reason: "order"})
+		expect(out).toEqual({
+			ok: true,
+			data: {entitiesOrderedByPropertyConnection: {nodes: [{types: []}, {types: [{id: B}, {id: T1}]}]}},
+		})
 	})
 })
