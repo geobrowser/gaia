@@ -52,7 +52,7 @@ function fakePg() {
 				rows = [...rows, ...open]
 			}
 			if (from) rows = rows.filter((r) => from.includes(r.from_entity_id))
-			return /AS from_entity_id/.test(text) ? rows : rows.map((r) => ({id: r.from_entity_id}))
+			return !/AS id FROM "values"/.test(text) ? rows : rows.map((r) => ({id: r.from_entity_id}))
 		},
 	}
 	return {db: db as unknown as ReadOnlyPg, queries}
