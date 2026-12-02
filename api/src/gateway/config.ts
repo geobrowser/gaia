@@ -51,6 +51,7 @@ export type GatewayConfig = {
 	shadowShedQueue?: number
 }
 
+export const DEFAULT_FIELD_MODE: FieldMode = "off"
 export const DEFAULT_SHADOW_SAMPLE_RATE = 0.01
 export const DEFAULT_SERVE_TIMEOUT_MS = 250
 export const DEFAULT_SHADOW_MAX_IN_FLIGHT = 32
@@ -125,7 +126,7 @@ export function parseGatewayMode(raw: string | undefined): GatewayMode {
 
 export function parseFieldMode(raw: string | undefined): FieldMode {
 	const value = raw?.trim().toLowerCase()
-	return value === "on" || value === "shadow" ? value : "off"
+	return value === "on" || value === "shadow" ? value : DEFAULT_FIELD_MODE
 }
 
 /** Parses `field=mode,field=mode`. An entry without a valid field name is dropped; an unknown mode is "off". */
