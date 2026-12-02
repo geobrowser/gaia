@@ -55,6 +55,7 @@ import {isValidUuid, normalizeUuid} from "../utils/uuid"
 import {
 	asRecord,
 	type EntityShadowDeps,
+	NAME_PROPERTY,
 	parseOperation,
 	scopeOfSpaces,
 	TYPES_PROPERTY,
@@ -72,11 +73,13 @@ import {
 } from "./metrics"
 import {
 	activateSearchMetrics,
+	compareRanked,
 	GEODB_LIMIT,
 	GEODB_OVERFETCH,
 	recordSearchComparison,
 	recordSearchFailure,
 	recordTypeFilter,
+	sampleDegraded,
 } from "./searchMetrics"
 
 export const SEARCH_FIELD = "search"
@@ -385,6 +388,39 @@ export function extractRankedIds(body: unknown, plan: SearchPlan, idKey: string,
 	return [...new Set(ids)]
 }
 
+/** The `name` PostGraphile returned for its first result, when the operation selected it. */
+export function extractTop1Name(body: unknown, plan: SearchPlan, nodesKey?: string): string | undefined {
+	let list = asRecord(asRecord(body)?.data)?.[plan.key]
+	if (nodesKey !== undefined) list = asRecord(list)?.[nodesKey]
+	const name = Array.isArray(list) ? asRecord(list[0])?.name : undefined
+	return typeof name === "string" ? name : undefined
+}
+
+/** The Names geo-db holds for the given entities (geo ids), one read; undefined when the read is unavailable or fails. */
+async function readTop1Names(
+	readCards: NonNullable<GeoDbCardClient["readCards"]>,
+	geoSpaceIds: string[],
+	entityIds: string[],
+	everySpaceTimeoutMs?: number,
+): Promise<Map<string, string> | undefined> {
+	try {
+		const scope = scopeOfSpaces(geoSpaceIds)
+		const rows = await readCards({
+			geoSpaceIds: scope,
+			entityIds,
+			property: NAME_PROPERTY,
+			...(scope === "every" && everySpaceTimeoutMs ? {timeoutMs: everySpaceTimeoutMs} : {}),
+		})
+		const names = new Map<string, string>()
+		for (const row of rows)
+			if (row.prop === NAME_PROPERTY && row.entity !== undefined && !names.has(row.entity))
+				names.set(row.entity, row.raw)
+		return names
+	} catch {
+		return undefined
+	}
+}
+
 /** The words of a query that can be searched alone (two code points or more, not a flag), distinct, in order. */
 export function queryTokens(text: string): string[] {
 	const seen = new Set<string>()
@@ -670,7 +706,39 @@ function createSearchShadow(
 				}
 			} else if (deps.excludeTypes === true) recordTypeFilter(field, "unavailable")
 			const compareStart = performance.now()
-			const verdict = recordSearchComparison(field, postgres, geodb)
+			// A degraded verdict is refined by the first results' names (class, and ok_exact); an unreadable name leaves it degraded, class other.
+			let names: {query: string; postgresName?: string; geodbName?: string} | undefined
+			if (compareRanked(postgres, geodb).verdict === "degraded") {
+				const pgName = extractTop1Name(body, plan, analysis.nodesKey)
+				const pgTop = postgres[0] as string
+				const geoTop = geodb[0] as string
+				names = {query: plan.query, ...(pgName !== undefined ? {postgresName: pgName} : {})}
+				if (readCards) {
+					const got = await timedRead(() =>
+						readTop1Names(
+							readCards,
+							searched,
+							pgName === undefined ? [pgTop, geoTop] : [geoTop],
+							deps.everySpaceTimeoutMs,
+						),
+					)
+					const geoName = got?.get(geoTop)
+					const readPg = pgName ?? got?.get(pgTop)
+					names = {
+						query: plan.query,
+						...(readPg !== undefined ? {postgresName: readPg} : {}),
+						...(geoName !== undefined ? {geodbName: geoName} : {}),
+					}
+				}
+			}
+			const verdict = recordSearchComparison(field, postgres, geodb, names)
+			if (verdict.verdict === "degraded" && sampleDegraded())
+				deps.log.warn(`${label} degraded (sampled 1 in 50)`, {
+					query: plan.query,
+					class: verdict.class,
+					postgresTop1: postgres[0],
+					geodbTop1: geodb[0],
+				})
 			compareMs += performance.now() - compareStart
 			compared = true
 			deps.log.info(`${label} compared`, {

@@ -6,10 +6,17 @@ import {withFailureScope} from "../../geodb/failReason"
 import {createCliGeoDbSearchClient, parseSearchOutput} from "../../geodb/search"
 import {normalizeUuid} from "../../utils/uuid"
 import {readGatewayConfig} from "../config"
-import {TYPES_PROPERTY} from "../entityShadow"
+import {NAME_PROPERTY, TYPES_PROPERTY} from "../entityShadow"
 import {createGateway} from "../gateway"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
-import {compareRanked, judgeCompared, overlapBucket, resultCountBucket} from "../searchMetrics"
+import {
+	__resetSearchMetricsForTests,
+	classifyDegraded,
+	compareRanked,
+	judgeCompared,
+	overlapBucket,
+	resultCountBucket,
+} from "../searchMetrics"
 import {
 	analyzeSearchOperation,
 	createSearchShadows,
@@ -75,7 +82,10 @@ const metric = (name: string) =>
 			]),
 	)
 
-beforeEach(() => __resetGatewayMetricsForTests())
+beforeEach(() => {
+	__resetGatewayMetricsForTests()
+	__resetSearchMetricsForTests()
+})
 
 describe("analyzeSearchOperation", () => {
 	it("accepts search and searchConnection with a space", () => {
@@ -181,6 +191,109 @@ describe("judged verdict (ok or degraded) of a compared search", () => {
 	})
 })
 
+describe("classifyDegraded", () => {
+	it("classes PostGraphile's exact-name first result geo-db lacks as exact_name_missing", () => {
+		expect(
+			classifyDegraded({query: "Sydney Kamlager-Dove", postgresName: "sydney  kamlager-dove", geodbName: "x"}),
+		).toEqual({
+			verdict: "degraded",
+			class: "exact_name_missing",
+		})
+	})
+	it("classes a prefix or partial PostGraphile name as fuzzy_candidate", () => {
+		expect(classifyDegraded({query: "Chioma Ayogu", postgresName: "Chima", geodbName: "Other"})).toEqual({
+			verdict: "degraded",
+			class: "fuzzy_candidate",
+		})
+	})
+	it("classes a long statement as pg_post_top1", () => {
+		expect(
+			classifyDegraded({
+				query: "Ian Buck",
+				postgresName: "JUST IN: $NVDA's Ian Buck announces a new thing today",
+				geodbName: "Other",
+			}),
+		).toEqual({verdict: "degraded", class: "pg_post_top1"})
+	})
+	it("classes Proposal <uuid> as proposal_uuid", () => {
+		expect(
+			classifyDegraded({query: "Proposal c08105dd-336d-4012-be88-6e5686dac424", postgresName: "00378-4012-01"})
+				.class,
+		).toBe("proposal_uuid")
+	})
+	it("is class other when names are unreadable", () => {
+		expect(classifyDegraded({query: "ada"})).toEqual({verdict: "degraded", class: "other"})
+	})
+	it("judges ok_exact when geo-db's first result is the exact name and PostGraphile's is not", () => {
+		expect(
+			classifyDegraded({query: "Shisir Khanal", postgresName: "busy morning!", geodbName: "Shisir  Khanal"}),
+		).toEqual({
+			verdict: "ok_exact",
+			class: "fuzzy_candidate",
+		})
+	})
+	it("stays degraded when both first results are exact-name matches", () => {
+		expect(classifyDegraded({query: "ada", postgresName: "Ada", geodbName: "ada"}).verdict).toBe("degraded")
+	})
+})
+
+describe("degraded search names and sampling", () => {
+	const nameRow = (entity: string, raw: string) => ({prop: NAME_PROPERTY, raw, entity})
+	function shadowWith(rows: Array<{prop: string; raw: string; entity: string}> | Error) {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const shadows = createSearchShadows({
+			search: {searchLexical: vi.fn(async () => ids(60).slice(40, 50).map(geo))},
+			mode: "typeahead",
+			allGeoSpaces: async () => [GEO_SPACE],
+			geoSpaceOf: async () => GEO_SPACE,
+			log,
+			readCards: vi.fn(async () => {
+				if (rows instanceof Error) throw rows
+				return rows
+			}),
+		})
+		return {log, shadows}
+	}
+	const pg = ids(10)
+	const body = (name: string) => ({data: {search: pg.map((id, i) => ({id, name: i === 0 ? name : "n"}))}})
+	const q = {q: "Shisir Khanal", spaceId: SPACE}
+
+	it("judges ok_exact and warns nothing when geo-db's top1 is the exact name", async () => {
+		const {shadows, log} = shadowWith([nameRow(geo(ids(60)[40] as string), "Shisir Khanal")])
+		await run(shadows, "search", SEARCH, body("busy morning!"), q)
+		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
+			"field=search,verdict=ok_exact,class=fuzzy_candidate": 1,
+		})
+		expect(log.warn).not.toHaveBeenCalled()
+	})
+
+	it("classes a degraded search and logs the first, then 1 in 50, with the query and both top1 ids", async () => {
+		const {shadows, log} = shadowWith([nameRow(geo(ids(60)[40] as string), "Someone else")])
+		for (let i = 0; i < 51; i++) await run(shadows, "search", SEARCH, body("Chima"), q)
+		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
+			"field=search,verdict=degraded,class=fuzzy_candidate": 51,
+		})
+		expect(log.warn).toHaveBeenCalledTimes(2)
+		expect(log.warn).toHaveBeenCalledWith(
+			expect.stringContaining("degraded"),
+			expect.objectContaining({
+				query: "Shisir Khanal",
+				class: "fuzzy_candidate",
+				postgresTop1: geo(pg[0] as string),
+				geodbTop1: geo(ids(60)[40] as string),
+			}),
+		)
+	})
+
+	it("stays degraded, class other, when the name read fails", async () => {
+		const {shadows} = shadowWith(new GeoDbError("timeout", "slow"))
+		await run(shadows, "search", SEARCH, {data: {search: pg.map((id) => ({id}))}}, q)
+		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
+			"field=search,verdict=degraded,class=other": 1,
+		})
+	})
+})
+
 describe("extractRankedIds", () => {
 	it("reads a list and a connection in rank order, conformed, distinct", () => {
 		const plan = {field: "search", key: "search", query: "ada", spaceId: SPACE} as const
@@ -222,10 +335,18 @@ describe("search shadow", () => {
 		setup([])
 		const text = renderGatewayMetrics()
 		for (const field of ["search", "searchConnection"])
-			for (const verdict of ["ok", "degraded"])
-				expect(text).toContain(
-					`gaia_api_gateway_shadow_search_judged_total{field="${field}",verdict="${verdict}"} 0`,
-				)
+			for (const verdict of ["ok", "ok_exact", "degraded"])
+				for (const cls of [
+					"none",
+					"exact_name_missing",
+					"fuzzy_candidate",
+					"pg_post_top1",
+					"proposal_uuid",
+					"other",
+				])
+					expect(text).toContain(
+						`gaia_api_gateway_shadow_search_judged_total{field="${field}",verdict="${verdict}",class="${cls}"} 0`,
+					)
 		expect(text).toContain('gaia_api_gateway_shadow_search_total{field="searchConnection",outcome="compared"} 0')
 	})
 
@@ -233,13 +354,15 @@ describe("search shadow", () => {
 		const pg = ids(10)
 		const bad = setup(ids(60).slice(40, 50).map(geo))
 		await run(bad.shadows, "search", SEARCH, {data: {search: pg.map((id) => ({id}))}})
-		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({"field=search,verdict=degraded": 1})
+		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
+			"field=search,verdict=degraded,class=other": 1,
+		})
 		const good = setup(pg.map(geo))
 		await run(good.shadows, "searchConnection", CONNECTION, {
 			data: {searchConnection: {nodes: pg.map((id) => ({id}))}},
 		})
 		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toMatchObject({
-			"field=searchConnection,verdict=ok": 1,
+			"field=searchConnection,verdict=ok,class=none": 1,
 		})
 		const empty = setup([])
 		await run(empty.shadows, "search", SEARCH, {data: {search: [{id: pg[0]}]}})
