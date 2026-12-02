@@ -116,3 +116,72 @@ describe("translateOps legacyMap flag", () => {
 		expect(t.stats["legacy-map-skipped-malformed"]).toBe(1)
 	})
 })
+
+describe("relation legacy map (statement subject)", () => {
+	const bytesOf = (h: string) => Uint8Array.from(Buffer.from(h, "hex"))
+	const FROM = "ffffffffffffffffffffffffffffffff"
+	const rel = (id: string, extra: Record<string, unknown> = {}): GrcOp => ({
+		type: "createRelation",
+		id: bytesOf(id),
+		from: bytesOf(FROM),
+		to: bytesOf(V4),
+		relationType: bytesOf(V4),
+		...extra,
+	})
+	const relMaps = (t: {intents: string[]}) => t.intents.filter((i) => i.includes(LEGACY_ID_PROPERTY) && i.includes(".statement ="))
+
+	it("legacyMapIntent with a statement subject names .statement, with the same id derivation", () => {
+		const sid = conformingId("statement", NON_V4)
+		const r = legacyMapIntent(sid, NON_V4, "statement")
+		expect(r).toEqual({
+			intent: `.{ .add = .{ .id = "${legacyStatementId(sid, NON_V4)}", .statement = "${sid}", .property = "${LEGACY_ID_PROPERTY}", .value = .{ .bytes = "${NON_V4}" } } }`,
+		})
+		expect(legacyMapIntent(V4, V4, "statement")).toEqual({skip: "v4"})
+	})
+
+	it("off: a non-v4 relation writes no map claim", () => {
+		expect(relMaps(translateOps([rel(NON_V4)], ctxOf()))).toEqual([])
+		expect(relMaps(translateOps([rel(NON_V4)], ctxOf(), {legacyMap: false}))).toEqual([])
+	})
+
+	it("on: a non-v4 relation gets one map claim right after its add; a v4 relation none", () => {
+		const t = translateOps([rel(NON_V4), rel(V4)], ctxOf(), {legacyMap: true})
+		const sid = conformingId("statement", NON_V4)
+		expect(relMaps(t)).toEqual([
+			`.{ .add = .{ .id = "${legacyStatementId(sid, NON_V4)}", .statement = "${sid}", .property = "${LEGACY_ID_PROPERTY}", .value = .{ .bytes = "${NON_V4}" } } }`,
+		])
+		const at = t.intents.indexOf(relMaps(t)[0] as string)
+		expect(t.intents[at - 1]).toContain(`.add = .{ .id = "${sid}", .entity =`)
+		expect(t.stats["legacy-relation-map-written"]).toBe(1)
+	})
+
+	it("is replay-deterministic and written once: a known relation writes nothing more", () => {
+		const a = translateOps([rel(NON_V4)], ctxOf(), {legacyMap: true})
+		const b = translateOps([rel(NON_V4)], ctxOf(), {legacyMap: true})
+		expect(b.intents).toEqual(a.intents)
+		const ctx = ctxOf()
+		translateOps([rel(NON_V4)], ctx, {legacyMap: true})
+		expect(relMaps(translateOps([rel(NON_V4)], ctx, {legacyMap: true}))).toEqual([])
+	})
+
+	it("a dashed non-v4 id maps to its compact bytes", () => {
+		const dashed = "01234567-89ab-cdef-0123-456789abcdef"
+		const t = translateOps([{...rel(NON_V4), id: dashed}], ctxOf(), {legacyMap: true})
+		expect(relMaps(t)[0]).toContain(`.bytes = "${NON_V4}"`)
+	})
+
+	it("a position move carries the map claim to the replacement statement", () => {
+		const recs = new Map<string, {from: string; prop: string; current: string}>()
+		const ctx = ctxOf()
+		ctx.relation = (s) => recs.get(s)
+		ctx.markRelation = (s, r) => void recs.set(s, r)
+		const opts = {legacyMap: true, positions: true}
+		translateOps([rel(NON_V4, {position: "a0"})], ctx, opts)
+		const move = translateOps([{type: "updateRelation", id: bytesOf(NON_V4), unset: [], position: "b1"}], ctx, opts)
+		const replacement = /\.replacement = "([0-9a-f]{32})"/.exec(move.intents[0] ?? "")?.[1] as string
+		expect(replacement).toBeTruthy()
+		expect(relMaps(move)).toEqual([
+			`.{ .add = .{ .id = "${legacyStatementId(replacement, NON_V4)}", .statement = "${replacement}", .property = "${LEGACY_ID_PROPERTY}", .value = .{ .bytes = "${NON_V4}" } } }`,
+		])
+	})
+})
