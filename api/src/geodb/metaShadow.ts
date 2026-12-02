@@ -9,7 +9,10 @@
  * (`runMetas`), counting into the same counter the scorecard reads: `gaia_api_gateway_shadow_total{field="metas"}` and its
  * unsupported and uncompared companions. Postgres stays the answer; nothing is served from geo-db.
  *
- * Load: one SELECT over a two-row table and at most MAX_SAMPLED_ROWS derived `get`s per pass, every
+ * Two paths are compared each pass: the per-id `get`, and one `scan(10, "0", 64)`, which is what the `metas` serve resolver
+ * reads (gateway/metasServe.ts). Latency goes into the shared gaia_api_gateway_shadow_{postgres,geodb}_seconds histograms.
+ *
+ * Load: one SELECT over a two-row table, at most MAX_SAMPLED_ROWS derived `get`s and one derived scan per pass, every
  * GEODB_META_SHADOW_INTERVAL_MS (default 5 minutes). That is the whole cost. GEODB_META_SHADOW defaults to on (shadow);
  * only an explicit 0 / off / false turns it off.
  *
@@ -19,14 +22,16 @@
 
 import {sql} from "drizzle-orm"
 import type {Database} from "../forYou/queries"
-import {MAX_SAMPLED_ROWS, METAS_FIELD, type MetasPlan, runMetas} from "../gateway/metasShadow"
+import {MAX_SAMPLED_ROWS, METAS_FIELD, type MetasPlan, runMetas, runMetasScan} from "../gateway/metasShadow"
 import {
 	activateGatewayMetrics,
+	observeGatewayGeoDb,
+	observeGatewayPostgres,
 	recordGatewayShadow,
 	recordGatewayUncompared,
 	recordGatewayUnsupported,
 } from "../gateway/metrics"
-import type {DerivedReader} from "./derived"
+import type {DerivedReader, DerivedScanReader} from "./derived"
 import {withFailureScope} from "./failReason"
 import {createIntervalSampler, DEFAULT_SAMPLER_INTERVAL_MS, type IntervalSampler} from "./intervalSampler"
 
@@ -71,7 +76,7 @@ export type MetaShadow = IntervalSampler
 export function createMetaShadow(deps: {
 	config: MetaShadowConfig
 	db: Database
-	reader: Pick<DerivedReader, "get">
+	reader: Pick<DerivedReader, "get"> & Partial<Pick<DerivedScanReader, "scan">>
 	log: {warn: (message: string, data?: Record<string, unknown>) => void}
 	readBody?: (db: Database) => Promise<unknown>
 }): MetaShadow {
@@ -81,17 +86,30 @@ export function createMetaShadow(deps: {
 
 	async function pass(): Promise<void> {
 		let body: unknown
+		const pgStarted = performance.now()
 		try {
 			body = await readBody(db)
 		} catch (error) {
 			log.warn("meta shadow: the Postgres read failed", {error: String(error)})
 			return
 		}
-		// A timer pass has no gateway failure scope, so open one: it carries the reader's error to the `failed` count.
-		await withFailureScope(async () => {
-			const outcome = await runMetas(reader as DerivedReader, PLAN, body)
-			record(outcome)
-		})
+		observeGatewayPostgres(METAS_FIELD, (performance.now() - pgStarted) / 1000)
+		// A timer pass has no gateway failure scope, so open one per path: it carries the reader's error to the `failed` count.
+		// Two paths are compared and counted: the per-id `get` the shadow always ran, and the one `scan(10, "0", 64)` the serve
+		// resolver reads. geo-db's time is both together, as the other fields' geodb_seconds is read plus compare.
+		const started = performance.now()
+		try {
+			await withFailureScope(async () => {
+				record(await runMetas(reader as DerivedReader, PLAN, body))
+			})
+			const {scan} = reader
+			if (scan)
+				await withFailureScope(async () => {
+					record(await runMetasScan({scan: scan.bind(reader)}, PLAN, body))
+				})
+		} finally {
+			observeGatewayGeoDb(METAS_FIELD, (performance.now() - started) / 1000)
+		}
 	}
 
 	function record(outcome: Awaited<ReturnType<typeof runMetas>>): void {
