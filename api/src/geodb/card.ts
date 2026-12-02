@@ -658,7 +658,7 @@ export function typeScanIdsFromGeoDbOutput(output: string): string[] {
 
 /**
  * `geodb-client pipe` output of a type's count form (`.args.count = true`): one row of three integers a page the tool
- * fetched, `members`, `scanned` and `complete` (`1` once the walk reached the end), then `partial: <n>` where a page was
+ * fetched (then the tool's own trailing `1`, optional), `members`, `scanned` and `complete` (`1` once the walk reached the end), then `partial: <n>` where a page was
  * cut. The pages are summed (a page's members are distinct from the others', the sums are exact); `complete` is the last
  * page's. No row, or a row that is not three integers, is an error.
  */
@@ -670,6 +670,9 @@ export function typeCountFromGeoDbOutput(output: string): {members: number; scan
 	for (const line of output.split("\n")) {
 		if (line === "" || line.startsWith("# plan") || line.startsWith("partial:")) continue
 		const cells = line.split("\t")
+		// geodb-client closes every row with its own `1` (the other parsers here expect it), so a count row is the three
+		// cells alone or the three and that `1`.
+		if (cells.length === 4 && cells[3] === "1") cells.pop()
 		if (cells.length !== 3 || !cells.every((cell) => /^\d+$/.test(cell)) || (cells[2] !== "0" && cells[2] !== "1"))
 			throw new Error(`a count row is not three integers: ${line.slice(0, 60)}`)
 		members += Number(cells[0])
