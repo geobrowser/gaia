@@ -306,6 +306,11 @@ spec:
             # GATEWAY_SHADOW_READS_PER_SECOND below and GRAPHQL_GATEWAY_SHADOW_MAX_IN_FLIGHT (default 32 per pod).
             - name: GRAPHQL_GATEWAY_SHADOW_SAMPLE
               value: "0.05"
+            # 12-02: thin fields cannot reach a meaningful compared count at 5% by Friday, so they get their own
+            # fraction (field=fraction). Eligible rates are small (see PR), so the added geo-db reads stay far below
+            # the per-pod GATEWAY_SHADOW_READS_PER_SECOND bucket. Unlisted fields keep the 5% above.
+            - name: GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD
+              value: "entitiesOrderedByPropertyConnection=0.5,relations=0.25,relationsConnection=0.25"
             # space = spaces' comparison on one Space; metas (indexer cursors) has no geo-db home and is only counted unsupported.
             - name: GRAPHQL_GATEWAY_FIELDS
               value: "entity=shadow,entities=shadow,relation=shadow,relations=shadow,relationsConnection=shadow,search=shadow,searchConnection=shadow,entitiesConnection=shadow,entitiesOrderedByProperty=shadow,entitiesOrderedByPropertyConnection=shadow,spaces=shadow,space=shadow,metas=shadow"

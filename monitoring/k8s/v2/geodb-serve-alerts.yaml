@@ -644,16 +644,24 @@ spec:
           # scan_limit_exceeded is wire error 113 (client scan bound), not ResourceExhausted. Every row
           # prints from 0 on first scrape, so increase() has an earlier sample and stays silent on pins
           # without this series.
+          # owner_room and claim_queue_expiry should be zero, so any refusal in 15m fires. frame_or_outbox_bound
+          # and no_figures have a non-zero baseline (worst observed hour: 7), so they fire on more than 10 in 1h.
+          # The 5m "for" lets the 1h window confirm a sustained rate before paging.
           expr: |
-            sum by (reason) (increase(geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason=~"owner_room|frame_or_outbox_bound|claim_queue_expiry|no_figures"}[15m])) > 0
+            sum by (reason, op) (increase(geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason=~"owner_room|claim_queue_expiry"}[15m])) > 0
+              or
+            sum by (reason, op) (increase(geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason=~"frame_or_outbox_bound|no_figures"}[1h])) > 10
+          for: 5m
           labels:
             severity: warning
             service: geodb
             namespace: gaia
           annotations:
-            summary: geo-db refused a request with ResourceExhausted ({{ $labels.reason }}) in the last 15m
+            summary: geo-db refused a request with ResourceExhausted ({{ $labels.reason }}, op {{ $labels.op }})
             description: >-
-              geodb_requests_refused_by_reason_total{reason="{{ $labels.reason }}"} rose in the last 15m.
+              geodb_requests_refused_by_reason_total{reason="{{ $labels.reason }}", op="{{ $labels.op }}"} rose
+              (any increase in 15m for owner_room and claim_queue_expiry; more than 10 in 1h for
+              frame_or_outbox_bound and no_figures).
               owner_room is a commit refused for its owner's room; frame_or_outbox_bound is a frame,
               outbox, or authors-list bound; claim_queue_expiry is a read whose turn in the query
               region's FIFO timed out at claim_timeout_ns; no_figures is any other ResourceExhausted

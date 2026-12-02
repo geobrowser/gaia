@@ -6,6 +6,9 @@
  * - `known-entities.log`, `known-statements.log`: append-only journals of what geo-db holds. They change only
  *   when a whole message has applied, so replaying a half-applied message translates to the same intents and
  *   resumes at `intentsDone`.
+ * - `known-space-statements.log`: `<space>|<statement>` for every statement committed with a Space. geo-db keeps a
+ *   statement per (Space, id) and the same relation id can be published to two Spaces, so "already created" is asked
+ *   here (`hasStatementIn`); `known-statements.log` stays the id-only view that update and delete lookups use.
  * - `known-relations.log`: append-only journal of each relation's cell and current statement id (`RelationRecord`),
  *   one JSON line per change, the last line for a relation winning. It exists only where GEODB_RELATION_POSITIONS is
  *   on; a position move needs it, and it is written under the same rule as the other journals.
@@ -14,7 +17,11 @@
 import {appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, writeSync} from "node:fs"
 import type {RelationRecord, TranslateContext} from "./translate.js"
 
-export type SpaceRecord = {geo: string | null; nonce: string; keyed: boolean}
+/**
+ * `fresh`: a live edit founded this Space and no record of it existed before, so geo-db is taken to hold its whole
+ * history (see liveLoad.ts). Absent for every Space the backfill, the spaces list or a membership path founded.
+ */
+export type SpaceRecord = {geo: string | null; nonce: string; keyed: boolean; fresh?: true}
 export type Inflight = {offset: number; intentsDone: number}
 type OffsetsFile = {done: Record<string, number>; inflight: Record<string, Inflight>}
 
@@ -78,6 +85,7 @@ export class Store {
 	private offsets: OffsetsFile
 	private readonly entities: Set<string>
 	private readonly statements: Set<string>
+	private readonly spaceStatements: Set<string>
 	private readonly relations = new Map<string, RelationRecord>()
 
 	constructor(dir: string) {
@@ -92,6 +100,7 @@ export class Store {
 			: {done: {}, inflight: {}}
 		this.entities = loadSet(`${dir}/known-entities.log`)
 		this.statements = loadSet(`${dir}/known-statements.log`)
+		this.spaceStatements = loadSet(`${dir}/known-space-statements.log`)
 		eachLine(`${dir}/known-relations.log`, (l) => {
 			const {s, r} = JSON.parse(l) as {s: string; r: RelationRecord}
 			this.relations.set(s, r)
@@ -104,7 +113,16 @@ export class Store {
 
 	hasEntity = (space: string, entity: string) => this.entities.has(`${space}|${entity}`)
 	hasStatement = (statement: string) => this.statements.has(statement)
+	/** True when `statement` was journaled as created in `space`. Entries from before the per-Space journal are not in it. */
+	hasStatementIn = (space: string, statement: string) => this.spaceStatements.has(`${space}|${statement}`)
 	relationOf = (statement: string): RelationRecord | undefined => this.relations.get(statement)
+	/** Every entity the journal holds for `space`, in journal order. */
+	entitiesOf(space: string): string[] {
+		const prefix = `${space}|`
+		const out: string[] = []
+		for (const e of this.entities) if (e.startsWith(prefix)) out.push(e.slice(prefix.length))
+		return out
+	}
 	get entityCount(): number {
 		return this.entities.size
 	}
@@ -113,7 +131,12 @@ export class Store {
 	}
 
 	/** Journal what a fully applied message added. */
-	commitMarks(entities: string[], statements: string[], relations: ReadonlyMap<string, RelationRecord> = new Map()): void {
+	commitMarks(entities: string[], statements: string[], relations: ReadonlyMap<string, RelationRecord> = new Map(), space?: string): void {
+		if (space !== undefined) {
+			const scoped = statements.map((s) => `${space}|${s}`).filter((s) => !this.spaceStatements.has(s))
+			appendDurable(`${this.dir}/known-space-statements.log`, scoped.map((s) => `${s}\n`).join(""))
+			for (const s of scoped) this.spaceStatements.add(s)
+		}
 		appendDurable(`${this.dir}/known-entities.log`, entities.map((e) => `${e}\n`).join(""))
 		appendDurable(`${this.dir}/known-statements.log`, statements.map((s) => `${s}\n`).join(""))
 		appendDurable(`${this.dir}/known-relations.log`, [...relations].map(([s, r]) => `${JSON.stringify({s, r})}\n`).join(""))
@@ -179,12 +202,19 @@ export class Overlay implements TranslateContext {
 	knownEntity = (e: string) => this.entities.has(e) || this.store.hasEntity(this.space, e)
 	markEntity = (e: string) => void this.entities.add(e)
 	knownStmt = (s: string) => this.statements.has(s) || this.store.hasStatement(s)
+	/** Created in this Space (this edit or the journal): the question a create asks, since a statement is (Space, id). */
+	knownStmtHere = (s: string) => this.statements.has(s) || this.store.hasStatementIn(this.space, s)
 	markStmt = (s: string) => void this.statements.add(s)
 	relation = (s: string) => this.relations.get(s) ?? this.store.relationOf(s)
 	markRelation = (s: string, r: RelationRecord) => void this.relations.set(s, r)
 
+	/** The entities this message has marked so far. */
+	added(): string[] {
+		return [...this.entities]
+	}
+
 	commit(): void {
-		this.store.commitMarks([...this.entities].map((e) => `${this.space}|${e}`), [...this.statements], this.relations)
+		this.store.commitMarks([...this.entities].map((e) => `${this.space}|${e}`), [...this.statements], this.relations, this.space)
 	}
 }
 
