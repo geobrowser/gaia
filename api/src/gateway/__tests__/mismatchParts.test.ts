@@ -197,18 +197,25 @@ describe("gaia_api_gateway_shadow_postgres_seconds and gaia_api_gateway_shadow_g
 			body: JSON.stringify({query}),
 		})
 	const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-	const count = (name: string, field: string) => {
-		const line = renderGatewayMetrics()
-			.split("\n")
-			.find((l) => l.startsWith(`${name}_count{field="${field}"}`))
-		return line === undefined ? undefined : Number(line.split(" ").pop())
-	}
-	const bucket = (name: string, field: string, le: string) => {
-		const line = renderGatewayMetrics()
-			.split("\n")
-			.find((l) => l.startsWith(`${name}_bucket{field="${field}",le="${le}"}`))
-		return line === undefined ? undefined : Number(line.split(" ").pop())
-	}
+	// The geo-db series carries a `scope` label; the PostgreSQL one has none. Both helpers sum across scopes, as a dashboard's `sum by (le)` does.
+	const sumOf = (lines: string[]) =>
+		lines.length === 0 ? undefined : lines.reduce((n, l) => n + Number(l.split(" ").pop()), 0)
+	const count = (name: string, field: string) =>
+		sumOf(
+			renderGatewayMetrics()
+				.split("\n")
+				.filter((l) => l.startsWith(`${name}_count{field="${field}"`)),
+		)
+	const bucket = (name: string, field: string, le: string) =>
+		sumOf(
+			renderGatewayMetrics()
+				.split("\n")
+				.filter((l) =>
+					new RegExp(
+						`^${name}_bucket\\{field="${field}"(,scope="[a-z]+")?,le="${le.replace("+", "\\+")}"\\}`,
+					).test(l),
+				),
+		)
 
 	it("registers both families at zero for an active field", () => {
 		activateGatewayMetrics("entity")

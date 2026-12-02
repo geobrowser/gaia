@@ -23,6 +23,7 @@ import {valueFromASTUntyped} from "graphql"
 
 import {conformingId, DERIVED_PROPERTIES} from "../geodb/card"
 import {GeoDbError, MAX_CARD_IDS, RELATION_GROUPS_FIRST, type RelationGroup} from "../geodb/client"
+import {noteEverySpaceRead} from "../geodb/failReason"
 import {observeGeoDbRead} from "../geodb/metrics"
 import {geoScopeOf, isCountRefusal} from "./countOnlyShadow"
 import {type EntityShadowDeps, fieldsOf, parseOperation, Unsupported} from "./entityShadow"
@@ -221,6 +222,7 @@ export async function checkRelationFacets(
 		}
 		const started = performance.now()
 		let groups: RelationGroup[]
+		if (scope.geoSpaceIds === "every") noteEverySpaceRead()
 		const timeoutMs = scope.geoSpaceIds === "every" ? deps.everySpaceTimeoutMs : deps.shadowPointReadTimeoutMs
 		try {
 			groups = await read({

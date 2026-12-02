@@ -34,14 +34,35 @@ export function failReason(error: unknown): FailReason {
 	return "other"
 }
 
-const scope = new AsyncLocalStorage<{reason?: FailReason; error?: unknown}>()
+/** How wide a shadow's geo-db reads were: `one` (Spaces the request or answer named) or `every` (no Space named, so every loaded Space). */
+export const READ_SCOPES = ["one", "every"] as const
+export type ReadScope = (typeof READ_SCOPES)[number]
+
+export type ShadowStore = {reason?: FailReason; error?: unknown; readScope?: ReadScope}
+
+const scope = new AsyncLocalStorage<ShadowStore>()
 
 /**
  * Runs one shadow so the pool's read failures inside it can be noted without every call site carrying the error
- * to its `failed` count. The first failure noted wins.
+ * to its `failed` count. The first failure noted wins. A caller that must read the store after the run (the gateway,
+ * for the latency series' `scope`) passes its own.
  */
-export function withFailureScope<T>(run: () => T): T {
-	return scope.run({}, run)
+export function withFailureScope<T>(run: () => T, store: ShadowStore = {}): T {
+	return scope.run(store, run)
+}
+
+/**
+ * Called by a shadow's read site that reads every Space (no Space named by the request or the answer). One such read
+ * makes the whole shadow `every`; a no-op outside a `withFailureScope`.
+ */
+export function noteEverySpaceRead(): void {
+	const store = scope.getStore()
+	if (store) store.readScope = "every"
+}
+
+/** The scope of the running shadow: `every` once any read noted it, else `one`. */
+export function notedReadScope(): ReadScope {
+	return scope.getStore()?.readScope ?? "one"
 }
 
 /** Called by the pool when a read rejects; a no-op outside a `withFailureScope`. */

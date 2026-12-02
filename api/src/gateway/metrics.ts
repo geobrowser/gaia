@@ -6,7 +6,7 @@
  */
 
 import {geodbBuildLabel} from "../geodb/build"
-import {FAIL_REASONS, notedFailReason} from "../geodb/failReason"
+import {FAIL_REASONS, notedFailReason, notedReadScope, READ_SCOPES, type ReadScope} from "../geodb/failReason"
 import {__resetSearchCacheMetricsForTests, renderSearchCacheMetrics} from "../geodb/searchCache"
 import {__resetSearchMetricsForTests, renderSearchMetrics} from "./searchMetrics"
 
@@ -279,7 +279,7 @@ export function recordGatewayShadow(field: string, result: ShadowResult): void {
 			bump(unsupported, `${field}\tcooling_down`)
 			return
 		}
-		bump(failed, `${field}\t${why}`)
+		bump(failed, `${field}\t${why}\t${notedReadScope()}`)
 	}
 	bump(results, `${field}\t${result}`)
 }
@@ -324,8 +324,8 @@ export function observeGatewayPostgres(field: string, seconds: number): void {
 }
 
 /** Time one sampled shadow run took: the geo-db read plus the comparison. Observed even when the shadow throws. */
-export function observeGatewayGeoDb(field: string, seconds: number): void {
-	observe(geodbLatency, field, seconds)
+export function observeGatewayGeoDb(field: string, seconds: number, scope: ReadScope = "one"): void {
+	observe(geodbLatency, `${field}\t${scope}`, seconds)
 }
 
 /** Registers the per-stage shadow time series for a field, so it renders at zero before the first observation. */
@@ -420,26 +420,29 @@ export function renderGatewayMetrics(): string {
 		],
 		[
 			"gaia_api_gateway_shadow_geodb_seconds",
-			"Time a sampled shadow run took (the geo-db read plus the comparison, a failed or timed-out read included), by root field. Compare with the PostgreSQL series of the same field for the p99 within 2x test.",
+			"Time a sampled shadow run took (the geo-db read plus the comparison, a failed or timed-out read included), by root field and scope (one: the request or answer named the Spaces read; every: some read of the shadow covered every loaded Space; sum without (scope) for the field's whole series). Compare with the PostgreSQL series of the same field for the p99 within 2x test.",
 			geodbLatency,
 		],
 	] as const) {
 		lines.push(`# HELP ${name} ${help}`, `# TYPE ${name} histogram`)
-		for (const field of fields) {
-			const histogram = map.get(field) ?? {
-				counts: new Array<number>(SHADOW_LATENCY_BUCKETS_SECONDS.length + 1).fill(0),
-				sum: 0,
+		// The geo-db series carries `scope`; the PostgreSQL one has none, so its keys are the bare field.
+		for (const field of fields)
+			for (const scope of map === geodbLatency ? READ_SCOPES : [null]) {
+				const histogram = map.get(scope === null ? field : `${field}\t${scope}`) ?? {
+					counts: new Array<number>(SHADOW_LATENCY_BUCKETS_SECONDS.length + 1).fill(0),
+					sum: 0,
+				}
+				const labels = scope === null ? `field="${field}"` : `field="${field}",scope="${scope}"`
+				let cumulative = 0
+				SHADOW_LATENCY_BUCKETS_SECONDS.forEach((edge, i) => {
+					cumulative += histogram.counts[i] ?? 0
+					lines.push(`${name}_bucket{${labels},le="${edge}"} ${cumulative}`)
+				})
+				cumulative += histogram.counts[SHADOW_LATENCY_BUCKETS_SECONDS.length] ?? 0
+				lines.push(`${name}_bucket{${labels},le="+Inf"} ${cumulative}`)
+				lines.push(`${name}_sum{${labels}} ${histogram.sum}`)
+				lines.push(`${name}_count{${labels}} ${cumulative}`)
 			}
-			let cumulative = 0
-			SHADOW_LATENCY_BUCKETS_SECONDS.forEach((edge, i) => {
-				cumulative += histogram.counts[i] ?? 0
-				lines.push(`${name}_bucket{field="${field}",le="${edge}"} ${cumulative}`)
-			})
-			cumulative += histogram.counts[SHADOW_LATENCY_BUCKETS_SECONDS.length] ?? 0
-			lines.push(`${name}_bucket{field="${field}",le="+Inf"} ${cumulative}`)
-			lines.push(`${name}_sum{field="${field}"} ${histogram.sum}`)
-			lines.push(`${name}_count{field="${field}"} ${cumulative}`)
-		}
 	}
 	{
 		const name = "gaia_api_gateway_shadow_stage_seconds"
@@ -466,14 +469,15 @@ export function renderGatewayMetrics(): string {
 			}
 	}
 	lines.push(
-		"# HELP gaia_api_gateway_shadow_failed_total Gateway shadow comparisons whose geo-db read failed (the failed result above), by root field and reason: timeout, client_failed, cooling_down or other.",
+		"# HELP gaia_api_gateway_shadow_failed_total Gateway shadow comparisons whose geo-db read failed (the failed result above), by root field, reason (timeout, client_failed, cooling_down or other) and scope (one: the request or answer named the Spaces read; every: some read of the shadow covered every loaded Space). sum without (scope) is the total.",
 		"# TYPE gaia_api_gateway_shadow_failed_total counter",
 	)
 	for (const field of fields)
 		for (const reason of FAIL_REASONS)
-			lines.push(
-				`gaia_api_gateway_shadow_failed_total{field="${field}",reason="${reason}"} ${failed.get(`${field}\t${reason}`) ?? 0}`,
-			)
+			for (const scope of READ_SCOPES)
+				lines.push(
+					`gaia_api_gateway_shadow_failed_total{field="${field}",reason="${reason}",scope="${scope}"} ${failed.get(`${field}\t${reason}\t${scope}`) ?? 0}`,
+				)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_unsupported_total Shadowed operations whose selection geo-db cannot answer, by root field and reason.",
 		"# TYPE gaia_api_gateway_shadow_unsupported_total counter",
