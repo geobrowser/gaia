@@ -14,8 +14,9 @@
  * `by_legacy` reads the statement and never recomputes the keyed id, so it answers for `conformingId`-keyed
  * entities as for `legacyEntityId`-keyed ones.
  */
-import {bytesPart, idPart, recordStatementId} from "./recordKey.js"
+
 import {isUuidV4} from "./ids.js"
+import {bytesPart, idPart, recordStatementId} from "./recordKey.js"
 
 /** `sys.legacy.Entity`, the record kind of the map statement's key (BLAKE3("geodb.v1.sys", "sys.legacy.Entity")). */
 export const LEGACY_ENTITY_KIND = "76f0f36ed115499b820496a7b807b867"

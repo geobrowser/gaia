@@ -18,21 +18,21 @@ import {existsSync, readFileSync} from "node:fs"
 import {type ApplyDeps, applyIntents} from "./apply.js"
 import {parseFields} from "./hermes.js"
 import {cid} from "./ids.js"
+import {armLiveLoad} from "./liveLoad.js"
 import {log} from "./log.js"
 import {compactId, entityOps, type PgRelationRow, type PgValueRow} from "./pgAdapter.js"
 import {
 	CREATED_AT_BLOCK_PROPERTY_ID,
 	DESCRIPTION_PROPERTY_ID,
+	hex,
+	hyphenated,
 	NAME_PROPERTY_ID,
 	SYSTEM_TYPE_ID,
 	SYSTEM_TYPES_RELATION_TYPE_ID,
-	hex,
-	hyphenated,
 	systemRelationId,
 } from "./proposals.js"
-import {armLiveLoad} from "./liveLoad.js"
-import {type SpaceDeps} from "./spaces.js"
-import {Overlay, backfilledSpaces, renderSpaceMap, writeFileDurable} from "./state.js"
+import type {SpaceDeps} from "./spaces.js"
+import {backfilledSpaces, Overlay, renderSpaceMap, writeFileDurable} from "./state.js"
 import {translateOps} from "./translate.js"
 
 export type SpaceEntityOutcome = "applied" | "noop" | "ignored" | "pending" | "dead_letter"
@@ -77,8 +77,23 @@ export function parseSpaceRegistered(eventType: string | undefined, payload: Uin
 
 /** The Postgres rows `map_space_registered` writes for this event. */
 export function spaceRows(ev: SpaceRegistered): {values: PgValueRow[]; relations: PgRelationRow[]} {
-	const blank = {language: null, text: null, integer: null, float: null, decimal: null, boolean: null, datetime: null, date: null, point: null}
-	const value = (property_id: string, v: Partial<PgValueRow>): PgValueRow => ({entity_id: ev.space, property_id, ...blank, ...v})
+	const blank = {
+		language: null,
+		text: null,
+		integer: null,
+		float: null,
+		decimal: null,
+		boolean: null,
+		datetime: null,
+		date: null,
+		point: null,
+	}
+	const value = (property_id: string, v: Partial<PgValueRow>): PgValueRow => ({
+		entity_id: ev.space,
+		property_id,
+		...blank,
+		...v,
+	})
 	const id = hyphenated(ev.space)
 	const relation = (name: string, to: string): PgRelationRow => ({
 		id: systemRelationId(name, ev.space),
@@ -112,7 +127,12 @@ export class PendingSpaces {
 	constructor(readonly dir: string) {
 		this.path = `${dir}/pending.json`
 		if (existsSync(this.path)) {
-			for (const e of JSON.parse(readFileSync(this.path, "utf8")) as {space: string; kind: SpaceKind; address: string; block: string}[]) {
+			for (const e of JSON.parse(readFileSync(this.path, "utf8")) as {
+				space: string
+				kind: SpaceKind
+				address: string
+				block: string
+			}[]) {
 				this.byId.set(e.space, {...e, block: BigInt(e.block)})
 			}
 		}
@@ -164,7 +184,15 @@ export async function applySpaceEntity(
 		const {ops} = entityOps(ev.space, values, relations, null, new Set())
 		const overlay = new Overlay(deps.store, ev.space)
 		const {intents} = translateOps(ops, overlay)
-		const r = await applyIntents(deps, space as typeof space & {geo: string}, {...meta, space: ev.space}, intents, chunk, 0, () => {})
+		const r = await applyIntents(
+			deps,
+			space as typeof space & {geo: string},
+			{...meta, space: ev.space},
+			intents,
+			chunk,
+			0,
+			() => {},
+		)
 		// A refused intent was dead-lettered by applyIntents; leave the journal alone so a rerun plans it again.
 		if (r.deadLettered > 0) return "dead_letter"
 		overlay.commit()
@@ -203,7 +231,12 @@ export async function handleSpaceCreationMessage(
 	try {
 		ev = parseSpaceRegistered(eventType, message.value)
 	} catch (e) {
-		deps.store.deadLetter({partition, offset: message.offset, topic: "space.creations", decode: String(e instanceof Error ? e.message : e)})
+		deps.store.deadLetter({
+			partition,
+			offset: message.offset,
+			topic: "space.creations",
+			decode: String(e instanceof Error ? e.message : e),
+		})
 		deps.metrics.deadLetters.inc({kind: "message"})
 		return "dead_letter"
 	}

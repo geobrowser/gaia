@@ -1,6 +1,17 @@
 import {describe, expect, it} from "vitest"
 import {Series} from "../metrics.js"
-import {type Pools, checkTarget, loadPools, loadPoolsFromApi, mappedSpaces, parsePairSource, parseRate, pick, replayOne, zipfBySpace} from "../replay.js"
+import {
+	checkTarget,
+	loadPools,
+	loadPoolsFromApi,
+	mappedSpaces,
+	type Pools,
+	parsePairSource,
+	parseRate,
+	pick,
+	replayOne,
+	zipfBySpace,
+} from "../replay.js"
 
 const S1 = "41e851610e13a19441c4d980f2f2ce6b"
 const S2 = "a19c345ab9866679b001d7d2138d88a1"
@@ -125,7 +136,9 @@ describe("replayOne", () => {
 
 	it("counts http errors and failures, and never throws", async () => {
 		const pair = {entity: E1, space: S1, weight: 1}
-		expect(await replayOne(target, pair, new Set([S1]), counters(), async () => ({status: 500, text: async () => ""}))).toBe("http_error")
+		expect(
+			await replayOne(target, pair, new Set([S1]), counters(), async () => ({status: 500, text: async () => ""})),
+		).toBe("http_error")
 		expect(
 			await replayOne(target, pair, new Set([S1]), counters(), async () => {
 				throw new Error("ECONNREFUSED")
@@ -137,7 +150,9 @@ describe("replayOne", () => {
 describe("api pair source", () => {
 	const target = checkTarget("http://api:3000")
 	const E2 = "b".repeat(32)
-	const reply = (body: unknown, status = 200) => async () => ({status, text: async () => JSON.stringify(body)})
+	const reply =
+		(body: unknown, status = 200) =>
+		async () => ({status, text: async () => JSON.stringify(body)})
 
 	it("defaults to postgres and refuses an unknown source", () => {
 		expect(parsePairSource(undefined)).toBe("postgres")
@@ -168,7 +183,13 @@ describe("api pair source", () => {
 			target,
 			[S1],
 		)
-		expect(calls).toEqual([{url: "http://api:3000/geodb/replay-pairs", method: "POST", body: JSON.stringify({spaces: [S1], perSpace: 50, limit: 1500})}])
+		expect(calls).toEqual([
+			{
+				url: "http://api:3000/geodb/replay-pairs",
+				method: "POST",
+				body: JSON.stringify({spaces: [S1], perSpace: 50, limit: 1500}),
+			},
+		])
 		// S2 is not a requested Space, so its row is dropped; within S1 the higher score ranks first.
 		expect(pools.top).toEqual([
 			{entity: E2, space: S1, weight: 1},
@@ -191,7 +212,14 @@ describe("api pair source", () => {
 	})
 
 	it("drops malformed rows, and throws on a non-2xx or a malformed answer", async () => {
-		const bad = {top: [{entity: "x", space: S1, score: "1"}, {entity: E1, space: S1, score: "nope"}], recent: [{entity: E1}], random: []}
+		const bad = {
+			top: [
+				{entity: "x", space: S1, score: "1"},
+				{entity: E1, space: S1, score: "nope"},
+			],
+			recent: [{entity: E1}],
+			random: [],
+		}
 		expect(await loadPoolsFromApi(reply(bad), target, [S1])).toEqual({top: [], recent: [], random: []})
 		await expect(loadPoolsFromApi(reply({}, 503), target, [S1])).rejects.toThrow("503")
 		await expect(loadPoolsFromApi(reply({top: []}), target, [S1])).rejects.toThrow("recent")
@@ -199,10 +227,14 @@ describe("api pair source", () => {
 
 	it("asks nothing when no Space is mapped", async () => {
 		let called = false
-		const pools = await loadPoolsFromApi(async () => {
-			called = true
-			return {status: 200, text: async () => "{}"}
-		}, target, [])
+		const pools = await loadPoolsFromApi(
+			async () => {
+				called = true
+				return {status: 200, text: async () => "{}"}
+			},
+			target,
+			[],
+		)
 		expect(pools).toEqual({top: [], recent: [], random: []})
 		expect(called).toBe(false)
 	})

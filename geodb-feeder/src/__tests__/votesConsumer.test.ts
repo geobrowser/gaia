@@ -1,6 +1,6 @@
 import {describe, expect, it} from "vitest"
 import {createMetrics} from "../metrics.js"
-import {votesBatchHandler, type VotesBatch} from "../votesConsumer.js"
+import {type VotesBatch, votesBatchHandler} from "../votesConsumer.js"
 import type {KeyedVotesDeps} from "../votesKeyed.js"
 
 /** In-memory KeyedOffsets that records every markDone. */

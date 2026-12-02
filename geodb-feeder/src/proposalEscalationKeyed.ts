@@ -98,11 +98,28 @@ export function proposalEscalationIntents(e: ProposalEscalation): string[] {
 	const proposal = cid("entity", e.proposal)
 	const out = [
 		`.{ .create_entity = "${record}" }`,
-		...keyColumn(recordStatementId(KIND, [idPart(record), idPart(COL.proposal), idPart(proposal)]), record, COL.proposal, `.{ .reference = "${proposal}" }`),
-		...keyColumn(recordStatementId(KIND, [idPart(record), idPart(COL.block), bits(e.block)]), record, COL.block, `.{ .number = ${BigInt.asIntN(64, e.block)} }`),
+		...keyColumn(
+			recordStatementId(KIND, [idPart(record), idPart(COL.proposal), idPart(proposal)]),
+			record,
+			COL.proposal,
+			`.{ .reference = "${proposal}" }`,
+		),
+		...keyColumn(
+			recordStatementId(KIND, [idPart(record), idPart(COL.block), bits(e.block)]),
+			record,
+			COL.block,
+			`.{ .number = ${BigInt.asIntN(64, e.block)} }`,
+		),
 	]
 	const put = (property: string, key: ReturnType<typeof intPart>, value: string) =>
-		out.push(putIntent({id: recordStatementId(KIND, [idPart(record), idPart(property), key]), entity: record, property, value}))
+		out.push(
+			putIntent({
+				id: recordStatementId(KIND, [idPart(record), idPart(property), key]),
+				entity: record,
+				property,
+				value,
+			}),
+		)
 	put(COL.votingMode, bytesPart(new TextEncoder().encode(e.votingMode)), `.{ .text = ${zigString(e.votingMode)} }`)
 	const n = (property: string, x: bigint | undefined) => {
 		if (x !== undefined) put(property, bits(x), `.{ .number = ${x} }`)
@@ -117,8 +134,11 @@ export function proposalEscalationIntents(e: ProposalEscalation): string[] {
 	return out
 }
 
-export const applyProposalEscalation = (deps: KeyedRecordDeps, e: ProposalEscalation, meta: {partition: number; offset: string}): Promise<KeyedOutcome> =>
-	applyKeyedRecord(deps, FAMILY, proposalEscalationIntents(e), {...meta, space: e.proposal})
+export const applyProposalEscalation = (
+	deps: KeyedRecordDeps,
+	e: ProposalEscalation,
+	meta: {partition: number; offset: string},
+): Promise<KeyedOutcome> => applyKeyedRecord(deps, FAMILY, proposalEscalationIntents(e), {...meta, space: e.proposal})
 
 /**
  * Which escalation (if any) supplies each version's settings, and which escalations hit no version. Pure. Versions and
@@ -131,7 +151,9 @@ export function resolveEscalations<V extends {block: bigint}, E extends {block: 
 	const applied = new Map<V, E>()
 	const orphans: E[] = []
 	const sorted = [...versions].sort((a, b) => (a.block < b.block ? -1 : a.block > b.block ? 1 : 0))
-	const order = [...escalations].sort((a, b) => (a.block < b.block ? -1 : a.block > b.block ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+	const order = [...escalations].sort((a, b) =>
+		a.block < b.block ? -1 : a.block > b.block ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
+	)
 	for (const e of order) {
 		let target: V | undefined
 		for (const v of sorted) if (v.block <= e.block) target = v

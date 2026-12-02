@@ -8,8 +8,8 @@
  */
 import {type EntityReader, readWithRetry} from "./geodbPipe.js"
 import {log} from "./log.js"
-import type {Metrics} from "./metrics.js"
 import {ROLE_PROPERTY, type Role, statementId, subjectEntity} from "./membership.js"
+import type {Metrics} from "./metrics.js"
 import type {SpaceRecord} from "./state.js"
 
 export type CompareDeps = {

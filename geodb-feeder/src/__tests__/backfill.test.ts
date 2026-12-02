@@ -6,10 +6,19 @@ import {type BackfillDeps, type BackfillOptions, excludeFrom, parseScope, runBac
 import {type EntityReader, type GeoDbRow, parseRows} from "../geodbPipe.js"
 import {cid} from "../ids.js"
 import {createMetrics} from "../metrics.js"
-import {type OffsetsAdmin, checkOrdering} from "../ordering.js"
-import {DERIVED_PROPERTIES, decimalValue, entityOps, grcValue, heldOf, type PgRelationRow, type PgValueRow, pointValue} from "../pgAdapter.js"
+import {checkOrdering, type OffsetsAdmin} from "../ordering.js"
+import {
+	DERIVED_PROPERTIES,
+	decimalValue,
+	entityOps,
+	grcValue,
+	heldOf,
+	type PgRelationRow,
+	type PgValueRow,
+	pointValue,
+} from "../pgAdapter.js"
 import type {BackfillSource} from "../pgSource.js"
-import {Store, backfilledSpaces, eachLine} from "../state.js"
+import {backfilledSpaces, eachLine, Store} from "../state.js"
 
 const tmp = () => mkdtempSync(join(tmpdir(), "backfill-"))
 const SPACE = "a19c345ab9866679b001d7d2138d88a1"
@@ -41,36 +50,76 @@ const value = (entity: string, property: string, cols: Partial<PgValueRow>): PgV
 
 describe("pgAdapter", () => {
 	it("maps each value column back to its GRC value", () => {
-		expect(grcValue(value(ent(1), PROP, {text: "hi", language: "x"}))).toEqual({type: "text", value: "hi", language: "x"})
-		expect(grcValue(value(ent(1), PROP, {integer: "-9007199254740993"}))).toEqual({type: "integer", value: -9007199254740993n})
+		expect(grcValue(value(ent(1), PROP, {text: "hi", language: "x"}))).toEqual({
+			type: "text",
+			value: "hi",
+			language: "x",
+		})
+		expect(grcValue(value(ent(1), PROP, {integer: "-9007199254740993"}))).toEqual({
+			type: "integer",
+			value: -9007199254740993n,
+		})
 		expect(grcValue(value(ent(1), PROP, {float: "1e+20"}))).toEqual({type: "float", value: 1e20})
 		expect(grcValue(value(ent(1), PROP, {boolean: false}))).toEqual({type: "boolean", value: false})
-		expect(grcValue(value(ent(1), PROP, {datetime: "2024-01-02T03:04:05Z"}))).toEqual({type: "datetime", value: "2024-01-02T03:04:05Z"})
+		expect(grcValue(value(ent(1), PROP, {datetime: "2024-01-02T03:04:05Z"}))).toEqual({
+			type: "datetime",
+			value: "2024-01-02T03:04:05Z",
+		})
 		expect(grcValue(value(ent(1), PROP, {date: "2024-01"}))).toEqual({type: "date", value: "2024-01"})
 		expect(grcValue(value(ent(1), PROP, {}))).toBeNull()
 	})
 
 	it("decimals keep scale, and oversized mantissas are marked big", () => {
-		expect(decimalValue("-12.3400")).toEqual({type: "decimal", mantissa: {type: "i64", value: -123400n}, exponent: -4})
+		expect(decimalValue("-12.3400")).toEqual({
+			type: "decimal",
+			mantissa: {type: "i64", value: -123400n},
+			exponent: -4,
+		})
 		expect(decimalValue("5")).toEqual({type: "decimal", mantissa: {type: "i64", value: 5n}, exponent: 0})
-		expect(decimalValue("123456789012345678901234567890")?.mantissa).toEqual({type: "big", value: "123456789012345678901234567890"})
+		expect(decimalValue("123456789012345678901234567890")?.mantissa).toEqual({
+			type: "big",
+			value: "123456789012345678901234567890",
+		})
 		expect(decimalValue("NaN")).toBeNull()
 	})
 
 	it("points are lat,lon[,alt] in Postgres", () => {
-		expect(pointValue("51.5, -0.12")).toEqual({type: "point", lat: 51.5, lon: -0.12, alt: null, text: "-0.12, 51.5"})
+		expect(pointValue("51.5, -0.12")).toEqual({
+			type: "point",
+			lat: 51.5,
+			lon: -0.12,
+			alt: null,
+			text: "-0.12, 51.5",
+		})
 		expect(pointValue("1,2,3")).toEqual({type: "point", lat: 1, lon: 2, alt: 3, text: "2, 1, 3"})
 		expect(pointValue("1")).toBeNull()
 		expect(pointValue("a,b")).toBeNull()
 	})
 
 	it("a point keeps its Postgres digits as text, lon first, and time, schedule and unit come back", () => {
-		expect(pointValue("51.50, -0.120")).toEqual({type: "point", lat: 51.5, lon: -0.12, alt: null, text: "-0.120, 51.50"})
+		expect(pointValue("51.50, -0.120")).toEqual({
+			type: "point",
+			lat: 51.5,
+			lon: -0.12,
+			alt: null,
+			text: "-0.120, 51.50",
+		})
 		expect(pointValue("1,2,3.50")).toEqual({type: "point", lat: 1, lon: 2, alt: 3.5, text: "2, 1, 3.50"})
 		expect(grcValue(value(ent(1), PROP, {time: "10:00:00Z"}))).toEqual({type: "time", value: "10:00:00Z"})
-		expect(grcValue(value(ent(1), PROP, {schedule: "RRULE:FREQ=DAILY"}))).toEqual({type: "schedule", value: "RRULE:FREQ=DAILY"})
-		expect(grcValue(value(ent(1), PROP, {integer: "3", unit: ent(5)}))).toEqual({type: "integer", value: 3n, unit: hex(5)})
-		expect(grcValue(value(ent(1), PROP, {float: "1.5", unit: ent(5)}))).toEqual({type: "float", value: 1.5, unit: hex(5)})
+		expect(grcValue(value(ent(1), PROP, {schedule: "RRULE:FREQ=DAILY"}))).toEqual({
+			type: "schedule",
+			value: "RRULE:FREQ=DAILY",
+		})
+		expect(grcValue(value(ent(1), PROP, {integer: "3", unit: ent(5)}))).toEqual({
+			type: "integer",
+			value: 3n,
+			unit: hex(5),
+		})
+		expect(grcValue(value(ent(1), PROP, {float: "1.5", unit: ent(5)}))).toEqual({
+			type: "float",
+			value: 1.5,
+			unit: hex(5),
+		})
 		expect(grcValue(value(ent(1), PROP, {decimal: "1.50", unit: ent(5)}))).toEqual({
 			type: "decimal",
 			mantissa: {type: "i64", value: 150n},
@@ -90,29 +139,53 @@ describe("pgAdapter", () => {
 	})
 
 	it("a relation's position rides along when Postgres has one", () => {
-		const row = (n: number, position: string | null): PgRelationRow => ({id: rel(n), from_entity_id: ent(1), to_entity_id: ent(2), type_id: RTYPE, position})
+		const row = (n: number, position: string | null): PgRelationRow => ({
+			id: rel(n),
+			from_entity_id: ent(1),
+			to_entity_id: ent(2),
+			type_id: RTYPE,
+			position,
+		})
 		const positioned = [row(1, "a0"), row(2, null)]
 		const r = entityOps(ent(1), rows, positioned, null, new Set())
 		expect(r.ops.filter((o) => o.type === "createRelation").map((o) => o.position)).toEqual(["a0", undefined])
 	})
 
 	it("a known entity gets only what geo-db lacks", () => {
-		const held = {props: new Set([cid("entity", PROP.replaceAll("-", ""))]), statements: new Set([cid("statement", rel(1).replaceAll("-", ""))])}
+		const held = {
+			props: new Set([cid("entity", PROP.replaceAll("-", ""))]),
+			statements: new Set([cid("statement", rel(1).replaceAll("-", ""))]),
+		}
 		const r = entityOps(ent(1), rows, rels, held, new Set())
-		expect(r.ops).toEqual([{type: "updateEntity", id: hex(1), set: [{property: PROP2.replaceAll("-", ""), value: {type: "integer", value: 3n}}]}])
-		const full = {props: new Set([cid("entity", PROP.replaceAll("-", "")), cid("entity", PROP2.replaceAll("-", ""))]), statements: held.statements}
+		expect(r.ops).toEqual([
+			{
+				type: "updateEntity",
+				id: hex(1),
+				set: [{property: PROP2.replaceAll("-", ""), value: {type: "integer", value: 3n}}],
+			},
+		])
+		const full = {
+			props: new Set([cid("entity", PROP.replaceAll("-", "")), cid("entity", PROP2.replaceAll("-", ""))]),
+			statements: held.statements,
+		}
 		expect(entityOps(ent(1), rows, rels, full, new Set()).ops).toEqual([])
 	})
 
 	it("a relation's type does not mark a value on the same property as held", () => {
 		const prop = PROP.replaceAll("-", "")
 		const both = [value(ent(1), RTYPE, {text: ""})]
-		const geoRel = [{prop: cid("entity", RTYPE.replaceAll("-", "")), statement: cid("statement", rel(1).replaceAll("-", ""))}]
+		const geoRel = [
+			{prop: cid("entity", RTYPE.replaceAll("-", "")), statement: cid("statement", rel(1).replaceAll("-", ""))},
+		]
 		const held = heldOf(geoRel, rels)
 		expect(held.props.size).toBe(0)
 		expect(held.statements.size).toBe(1)
 		expect(entityOps(ent(1), both, rels, held, new Set()).ops).toEqual([
-			{type: "updateEntity", id: hex(1), set: [{property: RTYPE.replaceAll("-", ""), value: {type: "text", value: "", language: null}}]},
+			{
+				type: "updateEntity",
+				id: hex(1),
+				set: [{property: RTYPE.replaceAll("-", ""), value: {type: "text", value: "", language: null}}],
+			},
 		])
 		// a row whose statement is no Postgres relation of the entity still marks its property held
 		const value1 = [{prop: cid("entity", prop), statement: cid("statement", "ab".repeat(16))}]
@@ -138,7 +211,10 @@ describe("parseScope", () => {
 	it("accepts mapped, all, and space lists; refuses the placeholder", () => {
 		expect(parseScope("mapped")).toEqual({kind: "mapped"})
 		expect(parseScope("all")).toEqual({kind: "all"})
-		expect(parseScope(`41e85161-0e13-a194-41c4-d980f2f2ce6b, ${SPACE}`)).toEqual({kind: "list", spaces: ["41e851610e13a19441c4d980f2f2ce6b", SPACE]})
+		expect(parseScope(`41e85161-0e13-a194-41c4-d980f2f2ce6b, ${SPACE}`)).toEqual({
+			kind: "list",
+			spaces: ["41e851610e13a19441c4d980f2f2ce6b", SPACE],
+		})
 		expect(() => parseScope("__SPACES__")).toThrow()
 		expect(() => parseScope("")).toThrow()
 	})
@@ -166,11 +242,24 @@ describe("parseRows", () => {
 
 describe("checkOrdering", () => {
 	const admin = (opts: {state?: string; members?: number; committed?: number[]; high?: number[]}): OffsetsAdmin => ({
-		fetchTopicOffsets: async () => (opts.high ?? [100, 100]).map((h, partition) => ({partition, low: "0", high: String(h)})),
-		fetchOffsets: async () => [{topic: "t", partitions: (opts.committed ?? [100, 100]).map((o, partition) => ({partition, offset: String(o)}))}],
-		describeGroups: async (ids) => ({groups: [{groupId: ids[0] as string, state: opts.state ?? "Empty", members: Array(opts.members ?? 0).fill({})}]}),
+		fetchTopicOffsets: async () =>
+			(opts.high ?? [100, 100]).map((h, partition) => ({partition, low: "0", high: String(h)})),
+		fetchOffsets: async () => [
+			{
+				topic: "t",
+				partitions: (opts.committed ?? [100, 100]).map((o, partition) => ({partition, offset: String(o)})),
+			},
+		],
+		describeGroups: async (ids) => ({
+			groups: [
+				{groupId: ids[0] as string, state: opts.state ?? "Empty", members: Array(opts.members ?? 0).fill({})},
+			],
+		}),
 	})
-	const store = (done: Record<number, number>, inflight: Record<string, {offset: number; intentsDone: number}> = {}) => ({
+	const store = (
+		done: Record<number, number>,
+		inflight: Record<string, {offset: number; intentsDone: number}> = {},
+	) => ({
 		lastDone: (p: number) => done[p] ?? null,
 		inflight,
 	})
@@ -202,16 +291,22 @@ type World = {values: PgValueRow[]; relations: PgRelationRow[]}
 function fakeSource(world: Record<string, World>): BackfillSource & {batches: number} {
 	const src = {
 		batches: 0,
-		spaceSizes: async () => new Map(Object.entries(world).map(([s, w]) => [s, w.values.length + w.relations.length])),
+		spaceSizes: async () =>
+			new Map(Object.entries(world).map(([s, w]) => [s, w.values.length + w.relations.length])),
 		listEntities: async (space: string) => {
 			const w = world[space] ?? {values: [], relations: []}
-			return [...new Set([...w.values.map((v) => v.entity_id), ...w.relations.map((r) => r.from_entity_id)])].sort()
+			return [
+				...new Set([...w.values.map((v) => v.entity_id), ...w.relations.map((r) => r.from_entity_id)]),
+			].sort()
 		},
 		readBatch: async (space: string, entities: string[]) => {
 			src.batches++
 			const w = world[space] ?? {values: [], relations: []}
 			const want = new Set(entities)
-			return {values: w.values.filter((v) => want.has(v.entity_id)), relations: w.relations.filter((r) => want.has(r.from_entity_id))}
+			return {
+				values: w.values.filter((v) => want.has(v.entity_id)),
+				relations: w.relations.filter((r) => want.has(r.from_entity_id)),
+			}
 		},
 	}
 	return src
@@ -226,18 +321,29 @@ function fakeGeo(opts: {failAfter?: number; refuse?: RegExp} = {}) {
 	const db = {
 		apply: async (zon: string) => {
 			if (opts.failAfter !== undefined && calls >= opts.failAfter) throw new Error("killed")
-			if (opts.refuse?.test(zon)) return {rc: 1, out: "", err: "refused: DefiniteRefusal MalformedRequest span 0..1"}
+			if (opts.refuse?.test(zon))
+				return {rc: 1, out: "", err: "refused: DefiniteRefusal MalformedRequest span 0..1"}
 			calls++
 			applied.push(zon)
 			const geo = /\.space = "([0-9a-f]{32})"/.exec(zon)?.[1] ?? GEO
 			for (const m of zon.matchAll(/\.create_entity = "([0-9a-f]+)"/g)) created.add(m[1] as string)
-			for (const m of zon.matchAll(/\.set = \.{ \.entity = "([0-9a-f]+)", \.property = "([0-9a-f]+)", \.value = (.*?) } }/g)) {
+			for (const m of zon.matchAll(
+				/\.set = \.{ \.entity = "([0-9a-f]+)", \.property = "([0-9a-f]+)", \.value = (.*?) } }/g,
+			)) {
 				const k = `${geo}|${m[1]}`
-				rows.set(k, [...(rows.get(k) ?? []), {prop: m[2] as string, value: m[3] as string, statement: `v${m[1]}${m[2]}`, entity: m[1] as string}])
+				rows.set(k, [
+					...(rows.get(k) ?? []),
+					{prop: m[2] as string, value: m[3] as string, statement: `v${m[1]}${m[2]}`, entity: m[1] as string},
+				])
 			}
-			for (const m of zon.matchAll(/\.add = \.{ \.id = "([0-9a-f]+)", \.entity = "([0-9a-f]+)", \.property = "([0-9a-f]+)"/g)) {
+			for (const m of zon.matchAll(
+				/\.add = \.{ \.id = "([0-9a-f]+)", \.entity = "([0-9a-f]+)", \.property = "([0-9a-f]+)"/g,
+			)) {
 				const k = `${geo}|${m[2]}`
-				rows.set(k, [...(rows.get(k) ?? []), {prop: m[3] as string, value: "ref", statement: m[1] as string, entity: m[2] as string}])
+				rows.set(k, [
+					...(rows.get(k) ?? []),
+					{prop: m[3] as string, value: "ref", statement: m[1] as string, entity: m[2] as string},
+				])
 			}
 			return {rc: 0, out: "", err: ""}
 		},
@@ -258,9 +364,22 @@ function fakeGeo(opts: {failAfter?: number; refuse?: RegExp} = {}) {
 	return {db, reader, rows, created, applied}
 }
 
-const OPTS: BackfillOptions = {scope: {kind: "mapped"}, spaceCap: 10, batch: 2, chunk: 200, pauseMs: 0, exclude: new Set(), maxEntities: 0}
+const OPTS: BackfillOptions = {
+	scope: {kind: "mapped"},
+	spaceCap: 10,
+	batch: 2,
+	chunk: 200,
+	pauseMs: 0,
+	exclude: new Set(),
+	maxEntities: 0,
+}
 
-function deps(store: Store, source: BackfillSource, geo: ReturnType<typeof fakeGeo>, published: string[] = []): BackfillDeps {
+function deps(
+	store: Store,
+	source: BackfillSource,
+	geo: ReturnType<typeof fakeGeo>,
+	published: string[] = [],
+): BackfillDeps {
 	return {
 		source,
 		reader: geo.reader,
@@ -312,7 +431,12 @@ describe("runBackfill", () => {
 		store.commitMarks([`${SPACE}|${hex(1)}`], [cid("statement", rel(1).replaceAll("-", ""))])
 		geo.rows.set(`${GEO}|${hex(1)}`, [
 			{prop: cid("entity", PROP.replaceAll("-", "")), value: "newer", statement: "s", entity: hex(1)},
-			{prop: cid("entity", RTYPE.replaceAll("-", "")), value: "ref", statement: cid("statement", rel(1).replaceAll("-", "")), entity: hex(1)},
+			{
+				prop: cid("entity", RTYPE.replaceAll("-", "")),
+				value: "ref",
+				statement: cid("statement", rel(1).replaceAll("-", "")),
+				entity: hex(1),
+			},
 		])
 		const stats = await runBackfill(deps(store, fakeSource({[SPACE]: world(2)}), geo), OPTS)
 		expect(stats.knownEntities).toBe(1)
@@ -394,7 +518,12 @@ describe("runBackfill", () => {
 		await runBackfill(deps(store, src, geo), OPTS)
 		expect(backfilledSpaces(store.dir)?.has(SPACE)).toBe(true)
 		w.values.push(value(ent(9), PROP, {text: "late"}))
-		await expect(runBackfill({...deps(new Store(store.dir), src, geo), guard: async () => Promise.reject(new Error("stop"))}, {...OPTS, relist: true})).rejects.toThrow("stop")
+		await expect(
+			runBackfill(
+				{...deps(new Store(store.dir), src, geo), guard: async () => Promise.reject(new Error("stop"))},
+				{...OPTS, relist: true},
+			),
+		).rejects.toThrow("stop")
 		// the list now holds the late entity, the cursor does not: the map must say not loaded
 		expect(backfilledSpaces(store.dir)?.has(SPACE)).toBe(false)
 		await runBackfill(deps(new Store(store.dir), src, geo), {...OPTS, relist: true})
@@ -452,7 +581,10 @@ describe("runBackfill", () => {
 			if (++n > 1) throw new Error("feeder back")
 		}
 		await expect(runBackfill(d, OPTS)).rejects.toThrow("feeder back")
-		const limited = await runBackfill(deps(new Store(store.dir), fakeSource({[SPACE]: world(5)}), geo), {...OPTS, maxEntities: 2})
+		const limited = await runBackfill(deps(new Store(store.dir), fakeSource({[SPACE]: world(5)}), geo), {
+			...OPTS,
+			maxEntities: 2,
+		})
 		expect(limited.stoppedAtLimit).toBe(true)
 		expect(limited.entities).toBe(2)
 	})

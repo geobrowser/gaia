@@ -158,7 +158,8 @@ export function entityRankingConfigFromRow(r: EntityRankingConfigRow): EntityRan
 			out[key] = BigInt(v)
 		} else {
 			const n = Number(v)
-			if (v.trim() === "" || !Number.isFinite(n)) throw new Error(`entity_ranking_config: ${pg} ${JSON.stringify(v)}`)
+			if (v.trim() === "" || !Number.isFinite(n))
+				throw new Error(`entity_ranking_config: ${pg} ${JSON.stringify(v)}`)
 			out[key] = n
 		}
 	}

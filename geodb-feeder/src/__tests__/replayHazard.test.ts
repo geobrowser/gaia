@@ -2,9 +2,9 @@ import {readFileSync} from "node:fs"
 import {join} from "node:path"
 import {describe, expect, it} from "vitest"
 import {
-	HAZARD_PAIRS,
 	deadLetteredIntents,
 	findHazardPairs,
+	HAZARD_PAIRS,
 	intentsOfZonDoc,
 	pairName,
 	parseIntent,
@@ -23,7 +23,7 @@ const S2 = h(22)
 const S3 = h(23)
 
 // Intent texts in the forms the translator (translate.ts) and putIntent write.
-const put = (e: string, p: string) => putIntent({id: h(99), entity: e, property: p, value: ".{ .text = \"x\" }"})
+const put = (e: string, p: string) => putIntent({id: h(99), entity: e, property: p, value: '.{ .text = "x" }'})
 const unset = (e: string, p: string) => `.{ .unset = .{ .entity = "${e}", .property = "${p}" } }`
 const del = (e: string) => `.{ .delete_entity = "${e}" }`
 const move = (e: string, id: string, replacement: string) =>
@@ -35,9 +35,18 @@ describe("parseIntent", () => {
 	it("reads the kinds the pairs name, and their targets", () => {
 		expect(parseIntent(put(E1, P1))).toEqual({kind: "put", entity: E1, property: P1})
 		expect(parseIntent(unset(E1, P1))).toEqual({kind: "unset", entity: E1, property: P1})
-		expect(parseIntent(`.{ .unset = .{ .statement = "${S1}", .property = "${P1}" } }`)).toEqual({kind: "unset", entity: S1, property: P1})
+		expect(parseIntent(`.{ .unset = .{ .statement = "${S1}", .property = "${P1}" } }`)).toEqual({
+			kind: "unset",
+			entity: S1,
+			property: P1,
+		})
 		expect(parseIntent(del(E1))).toEqual({kind: "delete_entity", entity: E1})
-		expect(parseIntent(move(E1, S1, S2))).toEqual({kind: "relation_move", entity: E1, statement: S1, replacement: S2})
+		expect(parseIntent(move(E1, S1, S2))).toEqual({
+			kind: "relation_move",
+			entity: E1,
+			statement: S1,
+			replacement: S2,
+		})
 		expect(parseIntent(retract(S1))).toEqual({kind: "relation_retract", statement: S1})
 	})
 	it("calls every other intent other, a set_active true included", () => {
@@ -62,12 +71,38 @@ describe("the six ISS-679-318 pairs", () => {
 	// One case per pair: the pair on the same target is found; the same kinds on another target, or the other order
 	// where that order is not itself a pair, are not.
 	const cases: {pair: string; hit: string[]; miss: string[][]}[] = [
-		{pair: "put;unset", hit: [put(E1, P1), unset(E1, P1)], miss: [[put(E1, P1), unset(E1, P2)], [put(E1, P1), unset(E2, P1)], [unset(E1, P1), put(E1, P1)]]},
-		{pair: "put;delete_entity", hit: [put(E1, P1), del(E1)], miss: [[put(E1, P1), del(E2)], [del(E1), put(E1, P1)]]},
+		{
+			pair: "put;unset",
+			hit: [put(E1, P1), unset(E1, P1)],
+			miss: [
+				[put(E1, P1), unset(E1, P2)],
+				[put(E1, P1), unset(E2, P1)],
+				[unset(E1, P1), put(E1, P1)],
+			],
+		},
+		{
+			pair: "put;delete_entity",
+			hit: [put(E1, P1), del(E1)],
+			miss: [
+				[put(E1, P1), del(E2)],
+				[del(E1), put(E1, P1)],
+			],
+		},
 		{pair: "relation_move;delete_entity", hit: [move(E1, S1, S2), del(E1)], miss: [[move(E1, S1, S2), del(E2)]]},
 		{pair: "delete_entity;relation_move", hit: [del(E1), move(E1, S1, S2)], miss: [[del(E2), move(E1, S1, S2)]]},
-		{pair: "relation_retract;relation_move", hit: [retract(S1), move(E1, S1, S2)], miss: [[retract(S3), move(E1, S1, S2)], [move(E1, S1, S2), retract(S2)]]},
-		{pair: "relation_move;relation_move", hit: [move(E1, S1, S2), move(E1, S2, S3)], miss: [[move(E1, S1, S2), move(E1, S3, h(24))]]},
+		{
+			pair: "relation_retract;relation_move",
+			hit: [retract(S1), move(E1, S1, S2)],
+			miss: [
+				[retract(S3), move(E1, S1, S2)],
+				[move(E1, S1, S2), retract(S2)],
+			],
+		},
+		{
+			pair: "relation_move;relation_move",
+			hit: [move(E1, S1, S2), move(E1, S2, S3)],
+			miss: [[move(E1, S1, S2), move(E1, S3, h(24))]],
+		},
 	]
 	for (const c of cases) {
 		it(`finds ${c.pair} on one target, and not across targets`, () => {
@@ -158,7 +193,9 @@ describe("refusingHazardPairs", () => {
 			return {rc: 0}
 		})
 		await apply(zonDoc(h(5), h(6), [put(E1, P1), put(E1, P2)]))
-		await expect(apply(zonDoc(h(5), h(6), [put(E1, P1), unset(E1, P1)]))).rejects.toThrow(/put;unset \(ISS-679-318\)/)
+		await expect(apply(zonDoc(h(5), h(6), [put(E1, P1), unset(E1, P1)]))).rejects.toThrow(
+			/put;unset \(ISS-679-318\)/,
+		)
 		expect(sent).toHaveLength(1)
 	})
 
@@ -166,7 +203,13 @@ describe("refusingHazardPairs", () => {
 		// Every pair's later kind is unset, delete_entity or a move; a retract is the only other earlier kind. These
 		// families build add, set_active true and put only (keyedRecord.ts, putIntent). A new form here must come with
 		// a look at ISS-679-318 before replay-keyed's "no pair possible" line stays true.
-		const files = ["editMetaKeyed.ts", "proposalStatusKeyed.ts", "proposalVersionsKeyed.ts", "proposalVotesKeyed.ts", "keyedRecord.ts"]
+		const files = [
+			"editMetaKeyed.ts",
+			"proposalStatusKeyed.ts",
+			"proposalVersionsKeyed.ts",
+			"proposalVotesKeyed.ts",
+			"keyedRecord.ts",
+		]
 		for (const f of files) {
 			const src = readFileSync(join(import.meta.dirname, "..", f), "utf8")
 			expect(src, f).not.toMatch(/\.(unset|delete_entity|set_position)\s*=|\.active\s*=\s*false/)

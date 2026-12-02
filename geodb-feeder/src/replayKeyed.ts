@@ -15,7 +15,8 @@ export type ReplayMessage = {offset: string; value: Uint8Array | null; headers?:
 export type ReplayHandler<D extends KeyedRecordDeps> = {name: string; handle: KeyedHandle<D>; deps: D}
 export type ReplayLine = {offset: string; handler: string; outcome: string}
 
-const headerText = (h: unknown): string => (Buffer.isBuffer(h) || h instanceof Uint8Array ? Buffer.from(h).toString("utf8") : String(h ?? ""))
+const headerText = (h: unknown): string =>
+	Buffer.isBuffer(h) || h instanceof Uint8Array ? Buffer.from(h).toString("utf8") : String(h ?? "")
 
 /** What a dry run prints for a message: its offset, event type and size. Writes nothing. */
 export const describeMessage = (m: ReplayMessage) => ({
@@ -31,7 +32,8 @@ export function parseRange(text: string, max = 100): {from: number; to: number} 
 	const from = Number(m[1])
 	const to = m[2] === undefined ? from : Number(m[2])
 	if (to < from) throw new Error(`--offsets ${text}: the end is before the start`)
-	if (to - from + 1 > max) throw new Error(`--offsets ${text}: ${to - from + 1} offsets; this mode is for a handful (at most ${max})`)
+	if (to - from + 1 > max)
+		throw new Error(`--offsets ${text}: ${to - from + 1} offsets; this mode is for a handful (at most ${max})`)
 	return {from, to}
 }
 

@@ -5,7 +5,7 @@
  */
 import {readFileSync} from "node:fs"
 import {request} from "node:https"
-import {log, errorFields} from "./log.js"
+import {errorFields, log} from "./log.js"
 import type {Metrics} from "./metrics.js"
 import {writeFileDurable} from "./state.js"
 

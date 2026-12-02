@@ -10,12 +10,18 @@
  */
 import {mainKeyedBackfill} from "./keyedBackfillJob.js"
 import {readSpaceVotingSettingsRows} from "./pgSource.js"
-import {backfillSpaceVotingSettings, spaceVotingSettingsKeyedEnabled, spaceVotingSettingsOffsetsDir} from "./spaceVotingSettingsKeyed.js"
+import {
+	backfillSpaceVotingSettings,
+	spaceVotingSettingsKeyedEnabled,
+	spaceVotingSettingsOffsetsDir,
+} from "./spaceVotingSettingsKeyed.js"
 
 mainKeyedBackfill({
 	name: "space_voting_settings",
 	refuse: (config) =>
-		spaceVotingSettingsKeyedEnabled(config) ? null : "GEODB_RECORD_KEYS=1 and GEODB_SPACE_VOTING_SETTINGS=1 are both required",
+		spaceVotingSettingsKeyedEnabled(config)
+			? null
+			: "GEODB_RECORD_KEYS=1 and GEODB_SPACE_VOTING_SETTINGS=1 are both required",
 	offsetsDir: spaceVotingSettingsOffsetsDir,
 	run: (deps, pg, progress) => backfillSpaceVotingSettings(deps, readSpaceVotingSettingsRows(pg), progress),
 })

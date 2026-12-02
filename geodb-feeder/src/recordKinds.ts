@@ -33,7 +33,11 @@ export const RECORD_KINDS = {
 	/** `proposal_versions`: a record keyed (proposal, version-stamp block). The ordinal is not a key part. */
 	proposalVersion: {id: "6863abef6664450eb135a182c6ff1715", family: "governance", table: "proposal_versions"},
 	/** A settings escalation of a proposal version (`PROPOSAL_SETTINGS_UPDATED`): a record keyed (proposal, event block). */
-	proposalEscalation: {id: "69352153d76946afa5d926c13c3613e9", family: "governance", table: "proposal_versions (settings escalation)"},
+	proposalEscalation: {
+		id: "69352153d76946afa5d926c13c3613e9",
+		family: "governance",
+		table: "proposal_versions (settings escalation)",
+	},
 	/** `space_voting_settings`: a record keyed (space), mutable columns written by `put`. */
 	spaceVotingSettings: {id: "7767f888a9a240b18275a7832363f4d9", family: "governance", table: "space_voting_settings"},
 	/** `spaces.topic_id`: a record keyed (space); its one mutable column is the Space's current topic, written by `put`. */
@@ -45,9 +49,17 @@ export const RECORD_KINDS = {
 	 * its one mutable column a reference to the Space last written with that address, by `put`. Never read alone: an address that
 	 * changed leaves the old address's record behind, so the reader checks the Space's own spaceAddress record.
 	 */
-	spaceByAddress: {id: "87af51da7d7149f4abac0f58bcca4338", family: "governance", table: "spaces (address), reverse index"},
+	spaceByAddress: {
+		id: "87af51da7d7149f4abac0f58bcca4338",
+		family: "governance",
+		table: "spaces (address), reverse index",
+	},
 	/** `proposals.executed_at` / `unexecutable_at`: a record keyed (proposal). The status itself is computed, not stored. */
-	proposalStatus: {id: "cf398f45b2c74002bb13e5416fbc7027", family: "governance", table: "proposals (executed_at, unexecutable_at)"},
+	proposalStatus: {
+		id: "cf398f45b2c74002bb13e5416fbc7027",
+		family: "governance",
+		table: "proposals (executed_at, unexecutable_at)",
+	},
 	/** `ranking_blocks`: a record keyed (block, space), its primary key. Mutable columns written by `put`. */
 	rankingBlock: {id: "ce9b2464e65c450a975d3a427baaf4a2", family: "votes", table: "ranks.ranking_blocks"},
 	/** `rankings`: a record keyed (ranking, space), its primary key. */
@@ -63,13 +75,29 @@ export const RECORD_KINDS = {
 	/** `entity_ranking_config`: one record (the table holds one row, `id` = true), mutable columns written by `put`. */
 	entityRankingConfig: {id: "ee4e36fde6334be9b6d45085b5f6fb34", family: "config", table: "entity_ranking_config"},
 	/** `personalization.interest_config`: one record (the table holds one row, `id` = true), mutable columns written by `put`. */
-	interestConfig: {id: "e7ca641275a840bebb7ac20424a5deae", family: "config", table: "personalization.interest_config"},
+	interestConfig: {
+		id: "e7ca641275a840bebb7ac20424a5deae",
+		family: "config",
+		table: "personalization.interest_config",
+	},
 	/** `personalization.interest_signal_weights`: one record per signal `kind` (text key), mutable columns written by `put`. */
-	interestSignalWeight: {id: "1c35f5a4877f474a8d13835f8e05205d", family: "config", table: "personalization.interest_signal_weights"},
+	interestSignalWeight: {
+		id: "1c35f5a4877f474a8d13835f8e05205d",
+		family: "config",
+		table: "personalization.interest_signal_weights",
+	},
 	/** `personalization.feed_experiments`: one record per experiment `id` (text key), mutable columns written by `put`. */
-	feedExperiment: {id: "285dde3545964ab28ee580344b816704", family: "config", table: "personalization.feed_experiments"},
+	feedExperiment: {
+		id: "285dde3545964ab28ee580344b816704",
+		family: "config",
+		table: "personalization.feed_experiments",
+	},
 	/** `personalization.feed_experiment_members`: a record keyed (experiment id, user), one mutable column written by `put`. */
-	feedExperimentMember: {id: "38b80c6e92bb4209838afdff3d7a0f01", family: "config", table: "personalization.feed_experiment_members"},
+	feedExperimentMember: {
+		id: "38b80c6e92bb4209838afdff3d7a0f01",
+		family: "config",
+		table: "personalization.feed_experiment_members",
+	},
 	/** `entity_type_weights`: one record per `type_id` (uuid key), mutable `weight` and `note` written by `put`. */
 	entityTypeWeight: {id: "96a0897a18d240db9ce98df56649e1a6", family: "config", table: "entity_type_weights"},
 	/** `entity_type_exclusions`: one record per excluded `type_id` (uuid key); a presence record with an optional `note`. */
@@ -77,7 +105,11 @@ export const RECORD_KINDS = {
 	/** `entity_feed_blocklist`: one record per blocked `entity_id` (uuid key); a presence record with an optional `reason`. */
 	entityFeedBlock: {id: "1f351a8ff80c4a8c9c6c01b830d60a6f", family: "config", table: "entity_feed_blocklist"},
 	/** `edit_versions` (block_number, sequence, name): a record keyed by the sealing edit id; mutable columns written by `put`. */
-	editMeta: {id: "cc660587787041049babf9da7f029485", family: "governance", table: "edit_versions (block_number, sequence, name)"},
+	editMeta: {
+		id: "cc660587787041049babf9da7f029485",
+		family: "governance",
+		table: "edit_versions (block_number, sequence, name)",
+	},
 } as const satisfies Record<string, RecordKind>
 
 /**

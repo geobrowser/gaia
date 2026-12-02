@@ -6,21 +6,21 @@
  * impossible even if a query were wrong.
  */
 import pg from "pg"
-import type {PgRelationRow, PgValueRow} from "./pgAdapter.js"
-import type {ProposalActionRow} from "./proposalActionsKeyed.js"
-import type {EntityRankingConfigRow} from "./entityRankingConfigKeyed.js"
-import type {InterestConfigRow, InterestSignalWeightRow} from "./interestConfigKeyed.js"
 import type {EntityFeedBlockRow, EntityTypeExclusionRow, EntityTypeWeightRow} from "./entityFeedConfigKeyed.js"
+import type {EntityRankingConfigRow} from "./entityRankingConfigKeyed.js"
 import type {FeedExperimentMemberRow} from "./feedExperimentMembersKeyed.js"
 import type {FeedExperimentRow} from "./feedExperimentsKeyed.js"
 import type {ForYouConfigRow} from "./forYouConfigKeyed.js"
+import type {InterestConfigRow, InterestSignalWeightRow} from "./interestConfigKeyed.js"
+import type {PgRelationRow, PgValueRow} from "./pgAdapter.js"
+import type {ProposalActionRow} from "./proposalActionsKeyed.js"
+import type {ProposalStatusRow} from "./proposalStatusKeyed.js"
+import type {ProposalVersionRow} from "./proposalVersionsKeyed.js"
+import type {ProposalVoteRow} from "./proposalVotesKeyed.js"
+import type {RankingBlockRow, RankingItemRow, RankingRow} from "./ranksKeyed.js"
 import type {SpaceAddressRow} from "./spaceAddressesKeyed.js"
 import type {SpaceTopicRow} from "./spaceTopicsKeyed.js"
 import type {SpaceVotingSettingsRow} from "./spaceVotingSettingsKeyed.js"
-import type {ProposalVersionRow} from "./proposalVersionsKeyed.js"
-import type {ProposalStatusRow} from "./proposalStatusKeyed.js"
-import type {RankingBlockRow, RankingItemRow, RankingRow} from "./ranksKeyed.js"
-import type {ProposalVoteRow} from "./proposalVotesKeyed.js"
 import type {SubspaceRow} from "./subspacesKeyed.js"
 import type {UserVoteRow} from "./votesKeyed.js"
 
@@ -199,7 +199,9 @@ const currentRelations = (fromFilter = "") => `(
 ) cur`
 
 const dashed = (id: string) =>
-	id.includes("-") ? id : `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12, 16)}-${id.slice(16, 20)}-${id.slice(20)}`
+	id.includes("-")
+		? id
+		: `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12, 16)}-${id.slice(16, 20)}-${id.slice(20)}`
 
 export function pgBackfillSource(db: ReadOnlyPg): BackfillSource {
 	return {
@@ -314,7 +316,9 @@ export async function* readProposalVoteRows(db: ReadOnlyPg, pageSize = 5000): As
 			 -- Qualified, as in readUserVoteRows: a bare name would bind to the ::text output alias.
 			 ORDER BY proposal_votes.proposal_id, proposal_votes.proposal_version, proposal_votes.voter_id
 			 LIMIT $5`,
-			after === null ? [true, null, null, null, pageSize] : [false, after.proposal_id, after.proposal_version, after.voter_id, pageSize],
+			after === null
+				? [true, null, null, null, pageSize]
+				: [false, after.proposal_id, after.proposal_version, after.voter_id, pageSize],
 			300_000,
 		)
 		yield* page
@@ -328,10 +332,15 @@ export async function* readProposalVoteRows(db: ReadOnlyPg, pageSize = 5000): As
  * on the primary key (proposal_id, proposal_version, index). The version ordinal is not returned: the record is keyed by
  * the block (proposalActionsKeyed.ts).
  */
-export async function* readProposalActionRows(db: ReadOnlyPg, pageSize = 5000): AsyncGenerator<ProposalActionRow & {proposal_version: number}> {
+export async function* readProposalActionRows(
+	db: ReadOnlyPg,
+	pageSize = 5000,
+): AsyncGenerator<ProposalActionRow & {proposal_version: number}> {
 	let after: (ProposalActionRow & {proposal_version: number}) | null = null
 	for (;;) {
-		const page: (ProposalActionRow & {proposal_version: number})[] = await db.read<ProposalActionRow & {proposal_version: number}>(
+		const page: (ProposalActionRow & {proposal_version: number})[] = await db.read<
+			ProposalActionRow & {proposal_version: number}
+		>(
 			`SELECT a.proposal_id::text AS proposal_id, a.proposal_version::int AS proposal_version, a."index"::int AS "index",
 			        v.version_created_at_block::text AS block, a.action_type::text AS action_type, a.target_id::text AS target_id,
 			        a.content_uri AS content_uri, encode(a.metadata, 'hex') AS metadata, encode(a.content_id, 'hex') AS content_id,
@@ -346,7 +355,9 @@ export async function* readProposalActionRows(db: ReadOnlyPg, pageSize = 5000): 
 			 WHERE $1::boolean OR (a.proposal_id, a.proposal_version, a."index") > ($2::uuid, $3::int, $4::int)
 			 ORDER BY a.proposal_id, a.proposal_version, a."index"
 			 LIMIT $5`,
-			after === null ? [true, null, null, null, pageSize] : [false, after.proposal_id, after.proposal_version, after.index, pageSize],
+			after === null
+				? [true, null, null, null, pageSize]
+				: [false, after.proposal_id, after.proposal_version, after.index, pageSize],
 			300_000,
 		)
 		yield* page
@@ -534,10 +545,15 @@ export async function* readSpaceVotingSettingsRows(db: ReadOnlyPg): AsyncGenerat
  * tally counts are not selected. The proposal's proposer and owning Space come from `proposals` (LEFT JOIN: null when
  * the row is missing); the backfill writes them only with GEODB_PROPOSAL_VERSION_PROPOSER_SPACE.
  */
-export async function* readProposalVersionRows(db: ReadOnlyPg, pageSize = 5000): AsyncGenerator<ProposalVersionRow & {proposal_version: number}> {
+export async function* readProposalVersionRows(
+	db: ReadOnlyPg,
+	pageSize = 5000,
+): AsyncGenerator<ProposalVersionRow & {proposal_version: number}> {
 	let after: (ProposalVersionRow & {proposal_version: number}) | null = null
 	for (;;) {
-		const page: (ProposalVersionRow & {proposal_version: number})[] = await db.read<ProposalVersionRow & {proposal_version: number}>(
+		const page: (ProposalVersionRow & {proposal_version: number})[] = await db.read<
+			ProposalVersionRow & {proposal_version: number}
+		>(
 			`SELECT v.proposal_id::text AS proposal_id, v.proposal_version::int AS proposal_version,
 			        v.version_created_at_block AS block, v.voting_mode::text AS voting_mode,
 			        v.start_time::text AS start_time, v.end_time::text AS end_time, v.quorum::text AS quorum,
@@ -551,7 +567,9 @@ export async function* readProposalVersionRows(db: ReadOnlyPg, pageSize = 5000):
 			 WHERE $1::boolean OR (v.proposal_id, v.proposal_version) > ($2::uuid, $3::int)
 			 ORDER BY v.proposal_id, v.proposal_version
 			 LIMIT $4`,
-			after === null ? [true, null, null, pageSize] : [false, after.proposal_id, after.proposal_version, pageSize],
+			after === null
+				? [true, null, null, pageSize]
+				: [false, after.proposal_id, after.proposal_version, pageSize],
 			300_000,
 		)
 		yield* page
@@ -571,7 +589,11 @@ export async function* readSpaceTopicRows(db: ReadOnlyPg): AsyncGenerator<SpaceT
 
 /** Every `spaces` row's address, read in one query. */
 export async function* readSpaceAddressRows(db: ReadOnlyPg): AsyncGenerator<SpaceAddressRow> {
-	yield* await db.read<SpaceAddressRow>(`SELECT id::text AS space_id, address FROM spaces WHERE address IS NOT NULL ORDER BY id`, [], 300_000)
+	yield* await db.read<SpaceAddressRow>(
+		`SELECT id::text AS space_id, address FROM spaces WHERE address IS NOT NULL ORDER BY id`,
+		[],
+		300_000,
+	)
 }
 
 export type EntityTimesRow = {id: string; created_at: string | null; updated_at: string | null}

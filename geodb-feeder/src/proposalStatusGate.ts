@@ -56,6 +56,23 @@ if (import.meta.main) {
 	}
 	const r = gateProposalStatus(pgTsv, dir)
 	const head = (a: unknown[]) => a.slice(0, 20)
-	console.log(JSON.stringify({...r, geoOnly: head(r.geoOnly), pgOnly: head(r.pgOnly), valueDiffs: head(r.valueDiffs), counts: {geoOnly: r.geoOnly.length, pgOnly: r.pgOnly.length, valueDiffs: r.valueDiffs.length, refCountViolations: r.refCountViolations.length}}, null, 2))
+	console.log(
+		JSON.stringify(
+			{
+				...r,
+				geoOnly: head(r.geoOnly),
+				pgOnly: head(r.pgOnly),
+				valueDiffs: head(r.valueDiffs),
+				counts: {
+					geoOnly: r.geoOnly.length,
+					pgOnly: r.pgOnly.length,
+					valueDiffs: r.valueDiffs.length,
+					refCountViolations: r.refCountViolations.length,
+				},
+			},
+			null,
+			2,
+		),
+	)
 	process.exit(r.pgOnly.length === 0 && r.valueDiffs.length === 0 && r.refCountViolations.length === 0 ? 0 : 1)
 }

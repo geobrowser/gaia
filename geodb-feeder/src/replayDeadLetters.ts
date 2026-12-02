@@ -28,12 +28,12 @@
  */
 import {createHash} from "node:crypto"
 import {blockInstant} from "./entityTimes.js"
-import {type GeoDb, classify} from "./geodb.js"
+import {classify, type GeoDb} from "./geodb.js"
 import type {EntityReader, GeoDbRow} from "./geodbPipe.js"
 import {readWithRetry} from "./geodbPipe.js"
 import {RECORD_COLUMNS, RECORD_KINDS, type SystemFamily} from "./recordKinds.js"
 import {type Conflict, findConflicts} from "./replayEdit.js"
-import {type PairHit, findHazardPairs} from "./replayHazard.js"
+import {findHazardPairs, type PairHit} from "./replayHazard.js"
 import {parseRange} from "./replayKeyed.js"
 import {zonDoc} from "./translate.js"
 
@@ -127,7 +127,11 @@ export function selectEntries(entries: readonly DeadLetterEntry[], f: Filter): S
 		else if (f.edit !== undefined && e.edit !== f.edit) skip("edit")
 		else if (f.space !== undefined && e.space !== f.space) skip("space")
 		else if (f.partition !== undefined && e.partition !== f.partition) skip("partition")
-		else if (f.offsets !== undefined && !(/^\d+$/.test(e.offset) && Number(e.offset) >= f.offsets.from && Number(e.offset) <= f.offsets.to)) skip("offset")
+		else if (
+			f.offsets !== undefined &&
+			!(/^\d+$/.test(e.offset) && Number(e.offset) >= f.offsets.from && Number(e.offset) <= f.offsets.to)
+		)
+			skip("offset")
 		else if (f.source !== undefined && sourceOf(e) !== f.source) skip("source")
 		else selected.push(e)
 	}
@@ -152,7 +156,15 @@ export function groupDocuments(entries: readonly DeadLetterEntry[]): DeadLetterD
 		const id = `${e.partition}:${e.offset}:${e.space}:${e.edit ?? "-"}`
 		let d = docs.get(id)
 		if (!d) {
-			d = {id, source: sourceOf(e), partition: e.partition, offset: e.offset, space: e.space, edit: e.edit, entries: []}
+			d = {
+				id,
+				source: sourceOf(e),
+				partition: e.partition,
+				offset: e.offset,
+				space: e.space,
+				edit: e.edit,
+				entries: [],
+			}
 			docs.set(id, d)
 		}
 		d.entries.push(e)
@@ -163,7 +175,8 @@ export function groupDocuments(entries: readonly DeadLetterEntry[]): DeadLetterD
 /** Record column property id -> its kind's name, built from recordKinds.ts. */
 const COLUMN_KIND = (() => {
 	const m = new Map<string, string>()
-	for (const [kind, cols] of Object.entries(RECORD_COLUMNS)) for (const id of Object.values(cols as Record<string, string>)) m.set(id, kind)
+	for (const [kind, cols] of Object.entries(RECORD_COLUMNS))
+		for (const id of Object.values(cols as Record<string, string>)) m.set(id, kind)
 	return m
 })()
 
@@ -184,7 +197,8 @@ export function keyedFamily(intents: readonly string[]): {family: SystemFamily; 
 	}
 	if (kinds.size === 0) return {error: "no intent names a record column, so the family is unknown"}
 	const families = new Set([...kinds].map((k) => (RECORD_KINDS as Record<string, {family: SystemFamily}>)[k]?.family))
-	if (families.size !== 1 || families.has(undefined as never)) return {error: `record columns of more than one family: ${[...kinds].join(", ")}`}
+	if (families.size !== 1 || families.has(undefined as never))
+		return {error: `record columns of more than one family: ${[...kinds].join(", ")}`}
 	return {family: [...families][0] as SystemFamily, kinds: [...kinds].sort()}
 }
 
@@ -207,7 +221,11 @@ export function countTags(intents: readonly string[]): Record<string, number> {
  * apply's receipt.
  */
 export function replayKey(docId: string, entryIds: readonly string[]): string {
-	const h = createHash("sha256").update(`geodb-feeder:deadletter-replay:v1\0${docId}\0`).update(entryIds.join("\0")).digest().subarray(0, 16)
+	const h = createHash("sha256")
+		.update(`geodb-feeder:deadletter-replay:v1\0${docId}\0`)
+		.update(entryIds.join("\0"))
+		.digest()
+		.subarray(0, 16)
 	h[6] = ((h[6] ?? 0) & 0x0f) | 0x40
 	h[8] = ((h[8] ?? 0) & 0x3f) | 0x80
 	return h.toString("hex")
@@ -238,7 +256,8 @@ export function parseStarted(text: string): Set<string> {
 		if (!line.trim()) continue
 		try {
 			const r = JSON.parse(line) as {inflight?: unknown; entries?: unknown}
-			if (r.inflight === true && Array.isArray(r.entries)) for (const id of r.entries) if (typeof id === "string") out.add(id)
+			if (r.inflight === true && Array.isArray(r.entries))
+				for (const id of r.entries) if (typeof id === "string") out.add(id)
 		} catch {}
 	}
 	return out
@@ -270,7 +289,10 @@ export type Target = {geo: string; keyed: boolean; family: SystemFamily | null; 
 /** The geo-db Space a document is written to, or why it cannot be named. */
 export function resolveTarget(
 	doc: DeadLetterDoc,
-	maps: {spaces: (space: string) => SpaceTarget | undefined; system: (family: SystemFamily) => SpaceTarget | undefined},
+	maps: {
+		spaces: (space: string) => SpaceTarget | undefined
+		system: (family: SystemFamily) => SpaceTarget | undefined
+	},
 ): Target | {error: string} {
 	if (doc.source === "edit") {
 		const rec = maps.spaces(doc.space)
@@ -280,7 +302,8 @@ export function resolveTarget(
 	const fam = keyedFamily(doc.entries.map((e) => e.intent))
 	if ("error" in fam) return fam
 	const rec = maps.system(fam.family)
-	if (!rec?.geo) return {error: `system space ${fam.family} is not founded (system-spaces.json); this mode founds no Space`}
+	if (!rec?.geo)
+		return {error: `system space ${fam.family} is not founded (system-spaces.json); this mode founds no Space`}
 	return {geo: rec.geo, keyed: rec.keyed, family: fam.family, kinds: fam.kinds}
 }
 
@@ -299,7 +322,12 @@ const putCellOf = (intent: string): PutCell | null => {
  * holds another statement holds another value (`held-other`): a later message may have written it, and resending an
  * older value would revert it, so that refuses.
  */
-export async function putCellStates(reader: EntityReader, geo: string, intents: readonly string[], sleep: (ms: number) => Promise<void>): Promise<CellState[]> {
+export async function putCellStates(
+	reader: EntityReader,
+	geo: string,
+	intents: readonly string[],
+	sleep: (ms: number) => Promise<void>,
+): Promise<CellState[]> {
 	const rowsOf = new Map<string, GeoDbRow[]>()
 	const out: CellState[] = []
 	for (const i of intents) {
@@ -310,7 +338,9 @@ export async function putCellStates(reader: EntityReader, geo: string, intents: 
 			rows = await readWithRetry(reader, geo, c.entity, sleep)
 			rowsOf.set(c.entity, rows)
 		}
-		const inCell = rows.filter((r) => r.prop === c.property && (r.entity === "" || r.entity === c.entity)).map((r) => /([0-9a-f]{32})$/.exec(r.statement)?.[1] ?? r.statement)
+		const inCell = rows
+			.filter((r) => r.prop === c.property && (r.entity === "" || r.entity === c.entity))
+			.map((r) => /([0-9a-f]{32})$/.exec(r.statement)?.[1] ?? r.statement)
 		if (inCell.length === 0) out.push({...c, state: "absent"})
 		else if (inCell.includes(c.statement)) out.push({...c, state: "held-same"})
 		else out.push({...c, state: "held-other", held: inCell})
@@ -320,7 +350,13 @@ export async function putCellStates(reader: EntityReader, geo: string, intents: 
 
 /** The entities an edit document names (adds and unsets); a retract names only its statement. */
 export const editEntities = (intents: readonly string[]): string[] => [
-	...new Set(intents.map((i) => (/^\.\{\s*\.(add|unset)\s*=/.test(i) ? (/\.entity\s*=\s*"([0-9a-f]{32})"/.exec(i)?.[1] ?? null) : null)).filter((x): x is string => x !== null)),
+	...new Set(
+		intents
+			.map((i) =>
+				/^\.\{\s*\.(add|unset)\s*=/.test(i) ? (/\.entity\s*=\s*"([0-9a-f]{32})"/.exec(i)?.[1] ?? null) : null,
+			)
+			.filter((x): x is string => x !== null),
+	),
 ]
 
 export type DocPlan = {
@@ -341,7 +377,10 @@ export type DocPlan = {
 	pairs: PairHit[]
 	/** `pending`, `done`, or `refused`. */
 	state: "pending" | "done" | "refused"
-	check: {kind: "updated-at"; checked: number; absent: number; conflicts: Conflict[]} | {kind: "put-cells"; cells: Record<string, number>; other: CellState[]} | {kind: "unchecked"; why: string}
+	check:
+		| {kind: "updated-at"; checked: number; absent: number; conflicts: Conflict[]}
+		| {kind: "put-cells"; cells: Record<string, number>; other: CellState[]}
+		| {kind: "unchecked"; why: string}
 	refuse: string | null
 }
 
@@ -403,9 +442,16 @@ async function stateCheck(
 ): Promise<DocPlan["check"]> {
 	if (!deps.reader) return {kind: "unchecked", why: "no reader"}
 	if (doc.source === "edit") {
-		if (args.createdAt === undefined || args.edit === undefined) return {kind: "unchecked", why: "an edit document needs --edit and --created-at for the newer-state rule"}
+		if (args.createdAt === undefined || args.edit === undefined)
+			return {kind: "unchecked", why: "an edit document needs --edit and --created-at for the newer-state rule"}
 		const micros = BigInt(blockInstant(args.createdAt) ?? "0")
-		const r = await findConflicts(deps.reader, target.geo, editEntities(intents).filter((e) => !ours.has(e)), micros, sleep)
+		const r = await findConflicts(
+			deps.reader,
+			target.geo,
+			editEntities(intents).filter((e) => !ours.has(e)),
+			micros,
+			sleep,
+		)
 		return {kind: "updated-at", ...r}
 	}
 	const cells = await putCellStates(deps.reader, target.geo, intents, sleep)
@@ -414,9 +460,14 @@ async function stateCheck(
 	return {kind: "put-cells", cells: counts, other: cells.filter((c) => c.state === "held-other")}
 }
 
-function refusalOf(p: Omit<DocPlan, "refuse" | "state">, target: Target | {error: string}, apply: boolean): string | null {
+function refusalOf(
+	p: Omit<DocPlan, "refuse" | "state">,
+	target: Target | {error: string},
+	apply: boolean,
+): string | null {
 	if ("error" in target) return target.error
-	if (!target.keyed) return `geo-db Space ${target.geo} has never been applied to (not keyed); this mode sends only under a key`
+	if (!target.keyed)
+		return `geo-db Space ${target.geo} has never been applied to (not keyed); this mode sends only under a key`
 	if (p.pairs.length > 0 && !p.neverSent)
 		return `holds ${[...new Set(p.pairs.map((h) => h.pair))].join(", ")} (ISS-679-318) and its errors do not prove it was never sent`
 	if (p.check.kind === "updated-at" && p.check.conflicts.length > 0)
@@ -428,11 +479,15 @@ function refusalOf(p: Omit<DocPlan, "refuse" | "state">, target: Target | {error
 }
 
 /** Plan every selected document, and with `args.apply` send the pending ones. */
-export async function runReplayDeadLetters(deps: ReplayDeadLettersDeps, args: ReplayDeadLettersArgs): Promise<ReplayDeadLettersResult> {
+export async function runReplayDeadLetters(
+	deps: ReplayDeadLettersDeps,
+	args: ReplayDeadLettersArgs,
+): Promise<ReplayDeadLettersResult> {
 	const log = deps.log ?? (() => {})
 	const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
 	if (!(deps.chunk > 0)) throw new Error("chunk must be positive")
-	if (args.createdAt !== undefined && args.edit === undefined) throw new Error("--created-at is the block time of one edit: give --edit with it")
+	if (args.createdAt !== undefined && args.edit === undefined)
+		throw new Error("--created-at is the block time of one edit: give --edit with it")
 	const errors = args.errors ?? DEFAULT_ERRORS
 	const parsed = parseDeadLetters(deps.record)
 	const {selected, skipped} = selectEntries(parsed.entries, {...args, errors})
@@ -467,17 +522,36 @@ export async function runReplayDeadLetters(deps: ReplayDeadLettersDeps, args: Re
 		}
 		// Entities an earlier run of this tool wrote (or was writing when it died) now carry a newer updatedAt: its own work,
 		// not later state to stomp. An entity only a later writer touched is still checked.
-		const ours = new Set(touchedEntities(doc.entries.filter((e) => done.has(e.id) || started.has(e.id)).map((e) => e.intent)))
+		const ours = new Set(
+			touchedEntities(doc.entries.filter((e) => done.has(e.id) || started.has(e.id)).map((e) => e.intent)),
+		)
 		const check: DocPlan["check"] =
 			"error" in target || pendingEntries.length === 0
 				? {kind: "unchecked", why: "error" in target ? "no target" : "nothing pending"}
-				: await stateCheck(deps, args, doc, target, pendingEntries.map((e) => e.intent), sleep, ours)
+				: await stateCheck(
+						deps,
+						args,
+						doc,
+						target,
+						pendingEntries.map((e) => e.intent),
+						sleep,
+						ours,
+					)
 		const refuse = pendingEntries.length === 0 ? null : refusalOf({...base, check}, target, args.apply)
-		const plan: DocPlan = {...base, check, refuse, state: pendingEntries.length === 0 ? "done" : refuse ? "refused" : "pending"}
+		const plan: DocPlan = {
+			...base,
+			check,
+			refuse,
+			state: pendingEntries.length === 0 ? "done" : refuse ? "refused" : "pending",
+		}
 		plans.push({doc, target, plan})
 		log(refuse ? "error" : "info", "replay-deadletters document", {...plan, pairs: plan.pairs.slice(0, 20)})
 	}
-	const result = (outcome: ReplayDeadLettersResult["outcome"], sent: number, reason?: string): ReplayDeadLettersResult => ({
+	const result = (
+		outcome: ReplayDeadLettersResult["outcome"],
+		sent: number,
+		reason?: string,
+	): ReplayDeadLettersResult => ({
 		outcome,
 		selected: selected.length,
 		skipped,
@@ -499,7 +573,14 @@ export async function runReplayDeadLetters(deps: ReplayDeadLettersDeps, args: Re
 	if (selected.length === 0) return result("nothing", 0, "no dead letter matches the filter")
 	const refused = plans.filter((p) => p.plan.state === "refused")
 	if (refused.length > 0)
-		return result("refused", 0, `${refused.length} document${refused.length === 1 ? "" : "s"} refused: ${refused.slice(0, 5).map((p) => `${p.plan.doc}: ${p.plan.refuse}`).join("; ")}`)
+		return result(
+			"refused",
+			0,
+			`${refused.length} document${refused.length === 1 ? "" : "s"} refused: ${refused
+				.slice(0, 5)
+				.map((p) => `${p.plan.doc}: ${p.plan.refuse}`)
+				.join("; ")}`,
+		)
 	if (!args.apply) return result("dry-run", 0)
 	if (!deps.db || !deps.appendDone) throw new Error("--apply needs a geo-db writer and the done-file")
 
@@ -511,8 +592,15 @@ export async function runReplayDeadLetters(deps: ReplayDeadLettersDeps, args: Re
 		const pending = doc.entries.filter((e) => !done.has(e.id))
 		for (let lo = 0; lo < pending.length; lo += deps.chunk) {
 			const slice = pending.slice(lo, lo + deps.chunk)
-			const key = replayKey(doc.id, slice.map((e) => e.id))
-			const text = zonDoc(target.geo, key, slice.map((e) => e.intent))
+			const key = replayKey(
+				doc.id,
+				slice.map((e) => e.id),
+			)
+			const text = zonDoc(
+				target.geo,
+				key,
+				slice.map((e) => e.intent),
+			)
 			const resend = startedKeys.has(key)
 			deps.appendDone(startedLine(doc, slice, key, now()))
 			let delay = 1000
@@ -524,14 +612,32 @@ export async function runReplayDeadLetters(deps: ReplayDeadLettersDeps, args: Re
 				// is answered IdempotencyConflict rather than the first receipt. The key is deterministic in the chunk's
 				// content and an earlier run started it, so the EditId exists because that run's write committed.
 				if (resend && message.includes("IdempotencyConflict")) {
-					log("warn", "replay-deadletters resent chunk already committed", {doc: doc.id, lo, size: slice.length, key})
+					log("warn", "replay-deadletters resent chunk already committed", {
+						doc: doc.id,
+						lo,
+						size: slice.length,
+						key,
+					})
 					break
 				}
 				// A failed connect sent nothing: retry it here even where this base's classify calls `connect: Refused` permanent.
-				const kind = NEVER_SENT_ERRORS.some((x) => message.includes(x)) ? "transient" : classify(r.rc === null ? `${message} killed` : message)
+				const kind = NEVER_SENT_ERRORS.some((x) => message.includes(x))
+					? "transient"
+					: classify(r.rc === null ? `${message} killed` : message)
 				if (kind !== "transient" || attempt >= attempts) {
-					log("error", "replay-deadletters apply refused", {doc: doc.id, lo, size: slice.length, kind, attempt, error: message.slice(0, 300)})
-					return result("failed", sent, `${doc.id} [${lo},${lo + slice.length}): geo-db answered ${kind}: ${message.slice(0, 200)}`)
+					log("error", "replay-deadletters apply refused", {
+						doc: doc.id,
+						lo,
+						size: slice.length,
+						kind,
+						attempt,
+						error: message.slice(0, 300),
+					})
+					return result(
+						"failed",
+						sent,
+						`${doc.id} [${lo},${lo + slice.length}): geo-db answered ${kind}: ${message.slice(0, 200)}`,
+					)
 				}
 				log("warn", "replay-deadletters apply failed, retrying", {doc: doc.id, kind, attempt, delayMs: delay})
 				await sleep(delay)
@@ -553,7 +659,8 @@ const hexId = (raw: string, flag: string): string => {
 	return id
 }
 const uint = (raw: string, flag: string): number => {
-	if (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) throw new Error(`${flag} must be a non-negative integer`)
+	if (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)))
+		throw new Error(`${flag} must be a non-negative integer`)
 	return Number(raw)
 }
 
@@ -587,6 +694,7 @@ export function parseArgs(argv: string[]): ReplayDeadLettersArgs {
 		else if (raw !== "all") throw new Error("--source must be edit, keyed or all")
 	}
 	out.errors = [...new Set(errors)]
-	if (out.createdAt !== undefined && out.edit === undefined) throw new Error("--created-at is the block time of one edit: give --edit with it")
+	if (out.createdAt !== undefined && out.edit === undefined)
+		throw new Error("--created-at is the block time of one edit: give --edit with it")
 	return out
 }

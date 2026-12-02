@@ -21,7 +21,7 @@ import {GeoDb, spawnRunner} from "./geodb.js"
 import {PipeReader} from "./geodbPipe.js"
 import {errorFields, log} from "./log.js"
 import {createMetrics} from "./metrics.js"
-import {ReadOnlyPg, pgConfig, pgTimesSource} from "./pgSource.js"
+import {pgConfig, pgTimesSource, ReadOnlyPg} from "./pgSource.js"
 import {startServer} from "./server.js"
 import {Store} from "./state.js"
 import {runTimesBackfill} from "./timesBackfill.js"
@@ -41,7 +41,8 @@ async function main(): Promise<void> {
 	if (!databaseUrl) throw new Error("DATABASE_URL is required")
 	const spacesText = (env.TIMES_SPACES ?? "mapped").trim()
 	const spaces = spacesText === "mapped" || spacesText === "" ? [] : spacesText.split(",").map((s) => s.trim())
-	if (spaces.some((s) => !/^[0-9a-fA-F-]{32,36}$/.test(s))) throw new Error('TIMES_SPACES must be "mapped" or a comma list of space ids')
+	if (spaces.some((s) => !/^[0-9a-fA-F-]{32,36}$/.test(s)))
+		throw new Error('TIMES_SPACES must be "mapped" or a comma list of space ids')
 	const opts = {
 		spaces,
 		batch: intEnv(env, "TIMES_BATCH", 100, 1),
@@ -69,7 +70,8 @@ async function main(): Promise<void> {
 	const skipCheck = env.BACKFILL_SKIP_GROUP_CHECK === "1"
 	const checkGroup = async () => {
 		const g = (await admin.describeGroups([config.kafka.groupId])).groups[0]
-		if (g && g.members.length > 0) throw new Error(`group ${g.groupId} has ${g.members.length} members: scale the feeder to 0 first`)
+		if (g && g.members.length > 0)
+			throw new Error(`group ${g.groupId} has ${g.members.length} members: scale the feeder to 0 first`)
 	}
 	if (!skipCheck) await checkGroup()
 	let lastGuard = Date.now()
@@ -82,9 +84,18 @@ async function main(): Promise<void> {
 	const pg = new ReadOnlyPg(pgConfig(databaseUrl, env.DATABASE_SSL_CA))
 	const db = new GeoDb(
 		{runDir: config.runDir},
-		spawnRunner({clientBin: config.clientBin, keyPath: config.keyPath, bindingPath: config.bindingPath, cwd: config.runDir}),
+		spawnRunner({
+			clientBin: config.clientBin,
+			keyPath: config.keyPath,
+			bindingPath: config.bindingPath,
+			cwd: config.runDir,
+		}),
 	)
-	const reader = new PipeReader({clientBin: config.clientBin, keyPath: env.GEODB_READER_KEY_PATH ?? config.keyPath, bindingPath: config.bindingPath})
+	const reader = new PipeReader({
+		clientBin: config.clientBin,
+		keyPath: env.GEODB_READER_KEY_PATH ?? config.keyPath,
+		bindingPath: config.bindingPath,
+	})
 	process.on("SIGTERM", () => abort.abort())
 	process.on("SIGINT", () => abort.abort())
 
@@ -93,9 +104,16 @@ async function main(): Promise<void> {
 	const t0 = Date.now()
 	let failure: unknown = null
 	try {
-		const stats = await runTimesBackfill({source: pgTimesSource(pg), reader, db, store, metrics, guard, signal: abort.signal}, opts)
-		log(stats.deadLettered ? "error" : "info", "times backfill done", {...stats, seconds: Math.round((Date.now() - t0) / 1000)})
-		if (stats.deadLettered > 0) throw new Error(`${stats.deadLettered} intents were refused (see errors.jsonl); fix and rerun`)
+		const stats = await runTimesBackfill(
+			{source: pgTimesSource(pg), reader, db, store, metrics, guard, signal: abort.signal},
+			opts,
+		)
+		log(stats.deadLettered ? "error" : "info", "times backfill done", {
+			...stats,
+			seconds: Math.round((Date.now() - t0) / 1000),
+		})
+		if (stats.deadLettered > 0)
+			throw new Error(`${stats.deadLettered} intents were refused (see errors.jsonl); fix and rerun`)
 	} catch (e) {
 		failure = e
 	}

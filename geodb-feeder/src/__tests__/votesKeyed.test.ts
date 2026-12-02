@@ -6,7 +6,6 @@ import {ProposalOffsets} from "../proposals.js"
 import {idPart, intPart, recordEntityId, recordStatementId} from "../recordKey.js"
 import {RECORD_COLUMNS, RECORD_KINDS} from "../recordKinds.js"
 import {SystemSpaceCapError, systemSpaceNonce} from "../systemSpaces.js"
-import {deadLetters, fixture, ModelStore, tmp, VOTES_SPACE} from "./keyedHarness.js"
 import {
 	backfillUserVotes,
 	handleVoteMessage,
@@ -21,6 +20,7 @@ import {
 	votesKeyedEnabled,
 	votesOffsetsDir,
 } from "../votesKeyed.js"
+import {deadLetters, fixture, ModelStore, tmp, VOTES_SPACE} from "./keyedHarness.js"
 
 const vfixture = (o: Parameters<typeof fixture>[0] = {}) => fixture({...o, offsetsDir: votesOffsetsDir})
 
@@ -43,15 +43,17 @@ const vote = (o: Partial<UserVote> = {}): UserVote => ({
 })
 
 /** HermesVoteCast bytes (hermes-schema/proto/voting.proto). Omits fields the caller sets to null. */
-function voteCast(o: {
-	voter?: string | null
-	objectType?: string | null
-	object?: string | null
-	direction?: number
-	space?: string | null
-	createdAt?: number | null
-	kind?: number
-} = {}): Uint8Array {
+function voteCast(
+	o: {
+		voter?: string | null
+		objectType?: string | null
+		object?: string | null
+		direction?: number
+		space?: string | null
+		createdAt?: number | null
+		kind?: number
+	} = {},
+): Uint8Array {
 	const varint = (n: bigint) => {
 		const out: number[] = []
 		let v = BigInt.asUintN(64, n)
@@ -158,7 +160,9 @@ describe("userVoteIntents", () => {
 	it("references a relation's geo-db statement id, an entity's entity id", () => {
 		expect(voteObjectRef(OBJECT, 0)).toBe(cid("entity", OBJECT))
 		expect(voteObjectRef(OBJECT, 1)).toBe(cid("statement", OBJECT))
-		expect(userVoteIntents(vote({objectType: 1})).join("\n")).toContain(`.{ .reference = "${cid("statement", OBJECT)}" }`)
+		expect(userVoteIntents(vote({objectType: 1})).join("\n")).toContain(
+			`.{ .reference = "${cid("statement", OBJECT)}" }`,
+		)
 	})
 
 	it("depends on the vote alone", () => {
@@ -182,7 +186,10 @@ describe("replace on change (put)", () => {
 	})
 
 	it("a changed vote leaves exactly one active value per mutable column: the last", async () => {
-		const {model} = await run([vote({direction: 0, votedAtSeconds: 10n}), vote({direction: 1, votedAtSeconds: 20n})])
+		const {model} = await run([
+			vote({direction: 0, votedAtSeconds: 10n}),
+			vote({direction: 1, votedAtSeconds: 20n}),
+		])
 		const record = userVoteRecordId(vote())
 		expect(model.cell(record, COL.direction)).toEqual([".{ .number = 1 }"])
 		expect(model.cell(record, COL.votedAt)).toEqual(['.{ .instant = "20000000" }'])
@@ -202,14 +209,23 @@ describe("replace on change (put)", () => {
 	})
 
 	it("keys stay apart: two kinds and two voters on one object are four records", async () => {
-		const {model} = await run([vote(), vote({kind: 1, direction: 1}), vote({user: USER2}), vote({user: USER2, kind: 3})])
+		const {model} = await run([
+			vote(),
+			vote({kind: 1, direction: 1}),
+			vote({user: USER2}),
+			vote({user: USER2, kind: 3}),
+		])
 		expect(model.entities.size).toBe(4)
 		expect(model.cell(userVoteRecordId(vote({kind: 1})), COL.direction)).toEqual([".{ .number = 1 }"])
 		expect(model.cell(userVoteRecordId(vote()), COL.direction)).toEqual([".{ .number = 0 }"])
 	})
 
 	it("a replay from zero, or a redelivered last message, over a store that holds the stream converges on the same state", async () => {
-		const stream = [vote({direction: 0}), vote({direction: 1, votedAtSeconds: 5n}), vote({user: USER2, direction: 2})]
+		const stream = [
+			vote({direction: 0}),
+			vote({direction: 1, votedAtSeconds: 5n}),
+			vote({user: USER2, direction: 2}),
+		]
 		const once = await run(stream)
 		const model = new ModelStore()
 		const f = vfixture({model})
@@ -318,7 +334,9 @@ describe("stall, never skip", () => {
 
 	it("refuses to send put while not allowed", async () => {
 		const f = vfixture()
-		await expect(handleVoteMessage({...f.deps, allowPut: false}, 0, msg(voteCast(), 0))).rejects.toThrow(/GEODB_RECORD_KEYS is off/)
+		await expect(handleVoteMessage({...f.deps, allowPut: false}, 0, msg(voteCast(), 0))).rejects.toThrow(
+			/GEODB_RECORD_KEYS is off/,
+		)
 	})
 })
 
@@ -347,22 +365,39 @@ describe("backfillUserVotes", () => {
 	it("dead-letters a row no event could have written, and counts it", async () => {
 		const f = vfixture()
 		const bad = {...userVoteRowOf(vote()), vote_type: 5}
-		expect(await backfillUserVotes(f.deps, [bad, userVoteRowOf(vote())])).toEqual({rows: 2, applied: 1, deadLetter: 1})
+		expect(await backfillUserVotes(f.deps, [bad, userVoteRowOf(vote())])).toEqual({
+			rows: 2,
+			applied: 1,
+			deadLetter: 1,
+		})
 	})
 
 	it("stops when aborted", async () => {
 		const f = vfixture()
 		const abort = new AbortController()
 		abort.abort()
-		await expect(backfillUserVotes({...f.deps, signal: abort.signal}, [userVoteRowOf(vote())])).rejects.toThrow(/aborted|shutting down/)
+		await expect(backfillUserVotes({...f.deps, signal: abort.signal}, [userVoteRowOf(vote())])).rejects.toThrow(
+			/aborted|shutting down/,
+		)
 	})
 })
 
 describe("flag and gate", () => {
-	const base = {KAFKA_BROKER: "b", KAFKA_USERNAME: "u", KAFKA_PASSWORD: "p", KAFKA_SSL_CA_PEM: "c", GEODB_KEY_PATH: "k", GEODB_BINDING_PATH: "b"}
+	const base = {
+		KAFKA_BROKER: "b",
+		KAFKA_USERNAME: "u",
+		KAFKA_PASSWORD: "p",
+		KAFKA_SSL_CA_PEM: "c",
+		GEODB_KEY_PATH: "k",
+		GEODB_BINDING_PATH: "b",
+	}
 	it("is off by default, and GEODB_VOTES alone does nothing without GEODB_RECORD_KEYS", () => {
 		const off = loadConfig(base)
-		expect(off.votes).toEqual({enabled: false, topic: "testnet.curation.votes", groupId: "geodb-feeder-votes-keyed-v1-testnet"})
+		expect(off.votes).toEqual({
+			enabled: false,
+			topic: "testnet.curation.votes",
+			groupId: "geodb-feeder-votes-keyed-v1-testnet",
+		})
 		expect(votesKeyedEnabled(off)).toBe(false)
 		expect(votesKeyedEnabled(loadConfig({...base, GEODB_VOTES: "1"}))).toBe(false)
 		expect(votesKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1"}))).toBe(false)
