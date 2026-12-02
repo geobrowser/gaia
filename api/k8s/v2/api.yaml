@@ -336,6 +336,14 @@ spec:
               value: "0.1"
             - name: GEODB_READ_SOURCE_MAX_LATENCY_MS
               value: "250"
+            # Circuit breaker on geo-db health for served fields and the card route (api/src/gateway/serveBreaker.ts):
+            # after THRESHOLD consecutive failures requests go straight to Postgres; one probe per cooldown.
+            - name: GEODB_SERVE_BREAKER_THRESHOLD
+              value: "5"
+            - name: GEODB_SERVE_BREAKER_OPEN_MS
+              value: "2000"
+            - name: GEODB_SERVE_BREAKER_MAX_OPEN_MS
+              value: "30000"
             - name: GEODB_CLIENT_BIN
               value: /geodb/geodb-client
             - name: GEODB_KEY_PATH
