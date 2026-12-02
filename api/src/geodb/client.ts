@@ -833,6 +833,8 @@ type Request = {
 	/** When it was submitted, and when its line was written to a worker (null until then). */
 	submittedAt: number
 	sentAt: number | null
+	/** When the first byte of the reply arrived. */
+	firstByteAt: number | null
 	/** This request's own timeout in ms, when it is not the pool's. */
 	timeoutMs?: number
 	/** The part of the api that submitted it, captured at submit (the async context is gone when the reply lands). */
@@ -1025,6 +1027,8 @@ export function createPipeGeoDbClient(
 	}
 
 	function onData(slot: Slot, chunk: Buffer) {
+		if (slot.ready && slot.request && slot.request.firstByteAt === null)
+			slot.request.firstByteAt = performance.now()
 		slot.buffer = slot.buffer.length === 0 ? chunk : Buffer.concat([slot.buffer, chunk])
 		if (!slot.ready) {
 			const end = slot.buffer.indexOf(10)
@@ -1136,6 +1140,7 @@ export function createPipeGeoDbClient(
 			if (!request.keepWarm && !request.versions && request.sentAt !== null) {
 				const shape = shapeOf(request)
 				observeReadStage("wait", shape, (request.sentAt - request.submittedAt) / 1000)
+				observeReadStage("first_byte", shape, ((request.firstByteAt ?? answered) - request.sentAt) / 1000)
 				observeReadStage("answer", shape, (answered - request.sentAt) / 1000)
 				const parsed = performance.now()
 				observeReadStage("parse", shape, (parsed - answered) / 1000)
@@ -1263,6 +1268,7 @@ export function createPipeGeoDbClient(
 				slot: null,
 				submittedAt: performance.now(),
 				sentAt: null,
+				firstByteAt: null,
 				caller: currentReadCaller(),
 			}
 			const idle = idleSlot()
@@ -1366,6 +1372,7 @@ export function createPipeGeoDbClient(
 			slot: null,
 			submittedAt: performance.now(),
 			sentAt: null,
+			firstByteAt: null,
 		}
 		assign(slot, request)
 	}

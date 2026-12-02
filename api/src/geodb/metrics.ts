@@ -81,11 +81,13 @@ export function activateGeoDbMetrics(): void {
  * The stages of one pipe read, by shape (`one` or `several` Spaces on the line, with or without `names`, or a
  * `backlinks` read of an entity's inward references, a `relation_claims` read of an entity's relations with their facet
  * claims, or a batched `spaces_of` read of the Spaces holding entities):
- * `wait` from submit until the line is written (queue and worker start), `answer` from the write until the
- * whole frame is in (the connection, the serve, and any delay in the event loop delivering the reply), and
- * `parse` turning the frame into rows.
+ * `wait` from submit until the line is written (the client's own pool queue and worker start), `first_byte`
+ * from the write until the first byte of the reply (the serve's park, queue and service; the wire carries no
+ * server-reported service time, so these cannot be told apart here), `answer` from the write until the whole
+ * frame is in (first_byte plus transfer and any delay in the event loop delivering the reply, so
+ * answer - first_byte is the transfer share), and `parse` turning the frame into rows.
  */
-export const READ_STAGES = ["wait", "answer", "parse"] as const
+export const READ_STAGES = ["wait", "first_byte", "answer", "parse"] as const
 export const READ_SHAPES = [
 	"one",
 	"one_names",
@@ -297,7 +299,7 @@ export function renderGeoDbCardMetrics(): string {
 		),
 		...keyedHistogram(
 			"gaia_api_geodb_read_stage_seconds",
-			"One geo-db pipe read by stage (wait: queue and worker start; answer: write to whole reply; parse) and shape.",
+			"One geo-db pipe read by stage (wait: client pool queue and worker start; first_byte: write to first reply byte; answer: write to whole reply; parse) and shape.",
 			READ_STAGES.flatMap((stage) => READ_SHAPES.map((shape) => `stage="${stage}",shape="${shape}"`)),
 			stageBuckets,
 			stageSums,
