@@ -24,6 +24,7 @@ import type {Database} from "../forYou/queries"
 import {entityRef, idPart, intPart, recordEntityId} from "../proposals/governance/recordKey"
 import {AmbiguousRecordError, instantSeconds, wholeNumber} from "../proposals/governance/records"
 import type {SystemSpaceLookup} from "../proposals/governance/shadow"
+import {withReadCaller} from "./caller"
 import type {GeoCardRow} from "./card"
 import {type GeoDbCardClient, GeoDbError} from "./client"
 
@@ -350,7 +351,9 @@ export function createKeyedRecordsShadow(deps: {
 		if (running) return
 		running = true
 		try {
-			for (const t of TABLES) await pass(t)
+			await withReadCaller("keyed_records_shadow", async () => {
+				for (const t of TABLES) await pass(t)
+			})
 		} finally {
 			running = false
 		}

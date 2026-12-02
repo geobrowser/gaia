@@ -32,6 +32,8 @@ export type RelationServeDeps = {
 	geoDb: Pick<GeoDbCardClient, "readRelationEntity">
 	/** The reverse id map (geo-db id -> gaia id). Absent: never serve. */
 	gaiaIdsOf?: GaiaIdsOf
+	/** The geo-db read's own timeout: the serve budget (GRAPHQL_GATEWAY_SERVE_TIMEOUT_MS). Absent: the pool default. */
+	timeoutMs?: number
 }
 
 const COLUMNS = ["id", "fromEntityId"] as const
@@ -92,7 +94,10 @@ export function createRelationResolver(deps: RelationServeDeps): FieldResolver {
 		if (!gaiaIdsOf) return decline("legacy_id")
 
 		// `relation(id)` carries no Space (its only argument is the id), so this reads every Space; the scope counter says so.
-		const rows = await readRelationEntityScoped(deps.geoDb, {relationId: conformingId("entity", plan.id)})
+		const rows = await readRelationEntityScoped(deps.geoDb, {
+			relationId: conformingId("entity", plan.id),
+			...(deps.timeoutMs ? {timeoutMs: deps.timeoutMs} : {}),
+		})
 		if (signal.aborted) return decline("timeout")
 		if (rows.length === 0) return decline("empty")
 

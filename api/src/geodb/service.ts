@@ -8,7 +8,9 @@
 
 import {recordGatewayFieldRequest} from "../gateway/metrics"
 import {ENTITY_CARDS_FIELD, isGeoDbErrorReason, type ReadSourceSwitch} from "../gateway/readSourceSwitch"
+import type {ServeBreaker} from "../gateway/serveBreaker"
 import {activateServeMetrics, observeServe, recordServeFallback, recordServeSource} from "../gateway/serveMetrics"
+import {withReadCaller} from "./caller"
 import type {CardStatement, GeoCardRow, RelationRow, ValueRow} from "./card"
 import {conformingId, diffCards, ENTITY_TIME_PROPERTIES, isEmptyDiff, statementsFromPostgres} from "./card"
 import type {GeoDbCardClient} from "./client"
@@ -54,6 +56,8 @@ export type CardDeps = {
 	log: CardLogger
 	/** Optional runtime read-source switch (overrides static `mode` for ENTITY_CARDS_FIELD when set). */
 	readSourceSwitch?: ReadSourceSwitch
+	/** The process's geo-db circuit breaker (gateway/serveBreaker.ts), shared with the GraphQL gateway. Absent: never skip geo-db. */
+	breaker?: ServeBreaker
 	/** Timeout in ms for shadow card reads, in place of the pool's default (`GEODB_SHADOW_POINT_READ_TIMEOUT_MS`). */
 	shadowPointReadTimeoutMs?: number
 }
@@ -175,7 +179,7 @@ export async function askGeoDbCards(
 	deps: Pick<CardDeps, "geoDb" | "geoSpaceOf">,
 	entityIds: string[],
 	spaceIds: string[],
-	options: {names?: boolean; datatypes?: boolean; timeoutMs?: number} = {},
+	options: {names?: boolean; datatypes?: boolean; property?: string; timeoutMs?: number} = {},
 ): Promise<Map<string, GeoCardRow[]>> {
 	const readCards = deps.geoDb.readCards?.bind(deps.geoDb)
 	if (!readCards) throw new GeoDbError("bad_request", "the geo-db client cannot read several cards at once")
@@ -193,6 +197,7 @@ export async function askGeoDbCards(
 			entityIds,
 			names: options.names,
 			...(options.datatypes ? {datatypes: true} : {}),
+			...(options.property ? {property: options.property} : {}),
 			...(options.timeoutMs ? {timeoutMs: options.timeoutMs} : {}),
 		})
 		observeGeoDbRead((performance.now() - started) / 1000, "ok")
@@ -217,45 +222,47 @@ export async function shadowCompare(
 	postgres: ReturnType<typeof statementsFromPostgres>,
 	conformedEntityId: string,
 ): Promise<void> {
-	const started = performance.now()
-	try {
-		const rows = await askGeoDb(deps, conformedEntityId, spaceId, {
-			card: true,
-			...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
-		})
-		const diff = diffCards(postgres, rows)
-		const result: ShadowResult = isEmptyDiff(diff)
-			? "match"
-			: diff.onlyPostgres.length > 0 && diff.onlyGeoDb.length > 0
-				? "both"
-				: diff.onlyPostgres.length > 0
-					? "only_postgres"
-					: "only_geodb"
-		recordShadow(result)
-		if (!isEmptyDiff(diff)) {
-			deps.log.warn("geodb card diff", {
+	return withReadCaller("card_route", async () => {
+		const started = performance.now()
+		try {
+			const rows = await askGeoDb(deps, conformedEntityId, spaceId, {
+				card: true,
+				...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
+			})
+			const diff = diffCards(postgres, rows)
+			const result: ShadowResult = isEmptyDiff(diff)
+				? "match"
+				: diff.onlyPostgres.length > 0 && diff.onlyGeoDb.length > 0
+					? "both"
+					: diff.onlyPostgres.length > 0
+						? "only_postgres"
+						: "only_geodb"
+			recordShadow(result)
+			if (!isEmptyDiff(diff)) {
+				deps.log.warn("geodb card diff", {
+					entityId,
+					spaceId,
+					onlyPostgres: diff.onlyPostgres.length,
+					onlyGeoDb: diff.onlyGeoDb.length,
+					skipped: diff.skipped,
+					samplePostgres: diff.onlyPostgres.slice(0, SAMPLE),
+					sampleGeoDb: diff.onlyGeoDb.slice(0, SAMPLE),
+					geoDbMs: Math.round(performance.now() - started),
+				})
+			}
+		} catch (error) {
+			// A Space geo-db has not loaded is not a question it failed: there is nothing to compare, so nothing to count.
+			if (error instanceof GeoDbError && error.reason === "unmapped_space") return
+			recordShadow("failed")
+			recordShadowFailed(failReason(error))
+			deps.log.warn("geodb card shadow read failed", {
 				entityId,
 				spaceId,
-				onlyPostgres: diff.onlyPostgres.length,
-				onlyGeoDb: diff.onlyGeoDb.length,
-				skipped: diff.skipped,
-				samplePostgres: diff.onlyPostgres.slice(0, SAMPLE),
-				sampleGeoDb: diff.onlyGeoDb.slice(0, SAMPLE),
-				geoDbMs: Math.round(performance.now() - started),
+				reason: error instanceof GeoDbError ? error.reason : "error",
+				error: String(error),
 			})
 		}
-	} catch (error) {
-		// A Space geo-db has not loaded is not a question it failed: there is nothing to compare, so nothing to count.
-		if (error instanceof GeoDbError && error.reason === "unmapped_space") return
-		recordShadow("failed")
-		recordShadowFailed(failReason(error))
-		deps.log.warn("geodb card shadow read failed", {
-			entityId,
-			spaceId,
-			reason: error instanceof GeoDbError ? error.reason : "error",
-			error: String(error),
-		})
-	}
+	})
 }
 
 async function postgresStatements(deps: CardDeps, entityId: string, spaceId: string, timed = false) {
@@ -289,7 +296,9 @@ export async function resolveCard(
 		activateServeMetrics(ENTITY_CARDS_FIELD)
 		const started = performance.now()
 		try {
-			const rows = await askGeoDb(deps, geoEntityId, spaceId, {card: true})
+			if (deps.breaker?.admit() === "open") throw new GeoDbError("client_failed", "circuit_open")
+			const rows = await withReadCaller("card_route", () => askGeoDb(deps, geoEntityId, spaceId, {card: true}))
+			deps.breaker?.success()
 			// The reserved createdAt/updatedAt cells are not statements of the card: Postgres serves no such rows.
 			const statements = rows
 				.filter((r) => !ENTITY_TIME_PROPERTIES.has(r.prop))
@@ -304,23 +313,31 @@ export async function resolveCard(
 			})
 			return {card: {entityId, spaceId, source: "geodb", statements}}
 		} catch (error) {
-			const reason = error instanceof GeoDbError ? error.reason : "error"
+			const skipped = error instanceof GeoDbError && error.message === "circuit_open"
+			const reason = skipped ? "circuit_open" : error instanceof GeoDbError ? error.reason : "error"
+			if (!skipped) {
+				deps.breaker?.failure(reason)
+				deps.breaker?.release()
+			}
 			const latencyMs = performance.now() - started
 			recordFallback(reason)
 			recordServed("postgres")
 			observeServe(ENTITY_CARDS_FIELD, latencyMs / 1000, "fallback")
 			recordServeFallback(ENTITY_CARDS_FIELD, reason)
 			recordServeSource(ENTITY_CARDS_FIELD, "postgres")
-			deps.readSourceSwitch?.recordOutcome(ENTITY_CARDS_FIELD, {
-				kind: isGeoDbErrorReason(reason) ? "failure" : "declined",
-				latencyMs,
-			})
-			deps.log.warn("geodb card read failed, falling back to postgres", {
-				entityId,
-				spaceId,
-				reason,
-				error: String(error),
-			})
+			// The breaker's own skip is not a geo-db failure (it would latch the field off), and not worth a log line per request.
+			if (!skipped) {
+				deps.readSourceSwitch?.recordOutcome(ENTITY_CARDS_FIELD, {
+					kind: isGeoDbErrorReason(reason) ? "failure" : "declined",
+					latencyMs,
+				})
+				deps.log.warn("geodb card read failed, falling back to postgres", {
+					entityId,
+					spaceId,
+					reason,
+					error: String(error),
+				})
+			}
 			const postgres = await postgresStatements(deps, entityId, spaceId)
 			return {
 				card: {

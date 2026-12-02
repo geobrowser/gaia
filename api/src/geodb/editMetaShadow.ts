@@ -20,6 +20,7 @@
 
 import {idPart, recordEntityId} from "../proposals/governance/recordKey"
 import type {AnySystemSpaceLookup} from "../proposals/governance/systemSpaces"
+import {withReadCaller} from "./caller"
 import type {GeoCardRow} from "./card"
 import {type GeoDbCardClient, GeoDbError} from "./client"
 
@@ -256,7 +257,7 @@ export function createEditMetaShadow(deps: {
 				windowCount++
 				inFlight++
 				// compare() catches everything it can throw; the .catch is the last line of defence for the response.
-				void compare(served)
+				void withReadCaller("versioned_shadow", () => compare(served))
 					.catch(() => {})
 					.finally(() => {
 						inFlight--

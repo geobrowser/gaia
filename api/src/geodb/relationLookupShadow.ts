@@ -18,6 +18,7 @@
  * `..._failed_total{reason}` (timeout, client_failed, cooling_down, other; sums to `result="failed"`), `..._mismatch_total{field}`, `..._unsupported_total{reason}` (client, busy; too_many is no longer produced: a proposal of more than 64 ids compares its first 64), `..._skipped_total{reason}` (sample, rate).
  */
 
+import {withReadCaller} from "./caller"
 import {conformingId} from "./card"
 import {type GeoDbCardClient, GeoDbError} from "./client"
 import {FAIL_REASONS, type FailReason, failReason} from "./failReason"
@@ -342,7 +343,7 @@ export function createRelationLookupShadow(deps: {
 				}
 				await Promise.all(Array.from({length: Math.min(config.concurrency, relationIds.length)}, worker))
 			}
-			await withServeTimeout(lookup(), serveConfig.timeoutMs)
+			await withReadCaller("serve", () => withServeTimeout(lookup(), serveConfig.timeoutMs))
 			// Postgres's map holds the from-entity id as Postgres stores it. geo-db's id is that same id unless the loader remapped a
 			// legacy one; the comparison that matched says which, and a remapped id cannot be turned back.
 			for (const id of answers.keys()) if (exact.get(id) !== true) return fall("differs")
@@ -370,11 +371,13 @@ export function createRelationLookupShadow(deps: {
 				if (inFlight >= config.maxInFlight) return recordUnsupported("busy")
 				windowCount++
 				inFlight++
-				void compare(
-					relationIds.slice(0, MAX_RELATION_IDS),
-					new Map(served),
-					relationIds.length,
-					new Map(spaces),
+				void withReadCaller("versioned_shadow", () =>
+					compare(
+						relationIds.slice(0, MAX_RELATION_IDS),
+						new Map(served),
+						relationIds.length,
+						new Map(spaces),
+					),
 				)
 					.catch((error) => {
 						bump(results, "failed")

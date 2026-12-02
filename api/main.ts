@@ -60,6 +60,7 @@ import {
 import {createSearchResolver} from "./src/gateway/searchServe"
 import {createSearchShadows, SEARCH_FIELDS} from "./src/gateway/searchShadow"
 import {createTieKeys} from "./src/gateway/searchTieKeys"
+import {createServeBreakers, readServeBreakerConfig} from "./src/gateway/serveBreaker"
 import {createSpaceResolver, SPACE_ROOT, SPACES_ROOT} from "./src/gateway/spaceServe"
 import {createSpaceShadow, createSpacesShadow, SPACE_FIELD, SPACES_FIELD} from "./src/gateway/spacesShadow"
 import {createPipeGeoDbClient, createSpaceMap, type PoolLoad, poolSaturated} from "./src/geodb/client"
@@ -421,6 +422,11 @@ const readSourceSwitch = createReadSourceSwitch({
 	autoRevert: readAutoRevertConfig(process.env),
 	persistRevert: kubeConfigMapPatchRevert(process.env.GEODB_READ_SOURCE_CONFIGMAP ?? "") ?? undefined,
 })
+// One set of geo-db circuit breakers (one per field) per process, shared by the card route and the GraphQL gateway: they hit the same serve.
+const serveBreakers = createServeBreakers({
+	...readServeBreakerConfig(process.env),
+	onChange: (state, detail) => log.warn(`geo-db serve circuit ${state}`, detail),
+})
 // One geodb-client pipe pool and space map serve the card route and the gateway's entity shadow, so the
 // pool's worker count, queue bound and timeout cap the two together.
 const sharedGeoDb =
@@ -442,7 +448,14 @@ const sharedGeoDb =
 		? {geoDb: createPipeGeoDbClient(geoDbCardConfig), geoSpaceOf: createSpaceMap(geoDbCardConfig.spaceMapPath)}
 		: null
 if (geoDbCardConfig.mode !== "off") {
-	app.route("/geodb", createGeoDbRouter(db, geoDbCardConfig, {...(sharedGeoDb ?? {}), readSourceSwitch}))
+	app.route(
+		"/geodb",
+		createGeoDbRouter(db, geoDbCardConfig, {
+			...(sharedGeoDb ?? {}),
+			readSourceSwitch,
+			breaker: serveBreakers.get("entityCards"),
+		}),
+	)
 	log.info("GeoDB entity card route enabled", {mode: geoDbCardConfig.mode, timeoutMs: geoDbCardConfig.timeoutMs})
 	// geodb-card-replay's pair list (GEODB_REPLAY_PAIRS=on; off by default), so the replay pod needs no DATABASE_URL.
 	// Gated by GAIA_INTERNAL_TOKEN (x-internal-token, 401 otherwise); not mounted without a long enough token.
@@ -980,6 +993,7 @@ if (sharedGeoDb) {
 	if (gatewayServeRelation || wireForRuntime) {
 		const relationResolver = createRelationResolver({
 			geoDb: sharedGeoDb.geoDb,
+			timeoutMs: gatewayConfig.serveTimeoutMs,
 			gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
 		})
 		if (gatewayServeRelation) gatewayResolvers.set(RELATION_FIELD, relationResolver)
@@ -1086,6 +1100,7 @@ if (sharedGeoDb) {
 const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 	config: gatewayConfig,
 	readSourceSwitch,
+	breakers: serveBreakers,
 	observers: rankTypedObserver ? [rankTypedObserver] : undefined,
 	resolvers: gatewayResolvers.size > 0 ? gatewayResolvers : undefined,
 	runtimeResolvers: runtimeGatewayResolvers.size > 0 ? runtimeGatewayResolvers : undefined,

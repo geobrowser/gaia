@@ -256,6 +256,12 @@ export function rowsFromGeoDbOutput(
 		})
 }
 
+/** Strips `geodb-client` `printPage`'s trailing `1` weight cell when present, returning whether `expected` cells remain. */
+function hasPrintPageCells(cells: string[], expected: number): boolean {
+	if (cells.length === expected + 1 && cells[expected] === "1") cells.pop()
+	return cells.length === expected
+}
+
 /**
  * geodb-client output for a card read with `.args.holders = true`: one row a Space holding the entity, in the card's
  * columns (the property and statement `none`, the value a reference to the Space, the entity the one asked). Returns the
@@ -268,7 +274,7 @@ export function holderSpacesFromGeoDbOutput(output: string, entityId: string): s
 		.filter((line) => line !== "")
 		.map((line) => {
 			const cells = line.split("\t")
-			if (cells[3] !== entityId || !/^[0-9a-f]{32}$/.test(cells[1] ?? ""))
+			if (!hasPrintPageCells(cells, 4) || cells[3] !== entityId || !/^[0-9a-f]{32}$/.test(cells[1] ?? ""))
 				throw new Error(`a holders row is not a Space of the entity: ${line.slice(0, 60)}`)
 			return cells[1] as string
 		})
@@ -291,7 +297,7 @@ export function entitySpacesFromGeoDbOutput(output: string, entityIds: ReadonlyS
 			const cells = line.split("\t")
 			const entity = cells[3] ?? ""
 			const space = cells[1] ?? ""
-			if (!entityIds.has(entity) || !/^[0-9a-f]{32}$/.test(space))
+			if (!hasPrintPageCells(cells, 4) || !entityIds.has(entity) || !/^[0-9a-f]{32}$/.test(space))
 				throw new Error(`a Spaces row is not a Space of an asked entity: ${line.slice(0, 60)}`)
 			return {entity, space}
 		})
@@ -629,7 +635,11 @@ export function pageRowsFromGeoDbOutput(output: string): GeoPageRow[] {
 			const cells = line.split("\t")
 			// A page of one selected instant property (the createdAt range read) prints the entity and the value alone:
 			// `<entity>\t<instant>\t1`, where a property page prints a card's four cells.
-			if (/^[0-9a-f]{32}$/.test(cells[0] ?? "") && /^instant:/.test(cells[1] ?? "") && cells[3] === undefined)
+			if (
+				/^[0-9a-f]{32}$/.test(cells[0] ?? "") &&
+				/^instant:/.test(cells[1] ?? "") &&
+				(cells.length === 2 || (cells.length === 3 && cells[2] === "1"))
+			)
 				return {entity: cells[0] as string, prop: CREATED_AT_PROPERTY, raw: cells[1] as string}
 			const entity = cells[3] ?? ""
 			// A claim matching the page's filter prints `statement:<hex>`: legal, and no object of the page.
@@ -649,8 +659,9 @@ export function typeScanIdsFromGeoDbOutput(output: string): string[] {
 		.split("\n")
 		.filter((line) => line !== "" && !line.startsWith("# plan"))
 		.map((line) => {
-			const entity = line.split("\t")[0] ?? ""
-			if (!/^[0-9a-f]{32}$/.test(entity))
+			const cells = line.split("\t")
+			const entity = cells[0] ?? ""
+			if (!hasPrintPageCells(cells, 1) || !/^[0-9a-f]{32}$/.test(entity))
 				throw new Error(`a type scan row has no entity cell: ${line.slice(0, 60)}`)
 			return entity
 		})
@@ -672,8 +683,11 @@ export function typeCountFromGeoDbOutput(output: string): {members: number; scan
 		const cells = line.split("\t")
 		// geodb-client closes every row with its own `1` (the other parsers here expect it), so a count row is the three
 		// cells alone or the three and that `1`.
-		if (cells.length === 4 && cells[3] === "1") cells.pop()
-		if (cells.length !== 3 || !cells.every((cell) => /^\d+$/.test(cell)) || (cells[2] !== "0" && cells[2] !== "1"))
+		if (
+			!hasPrintPageCells(cells, 3) ||
+			!cells.every((cell) => /^\d+$/.test(cell)) ||
+			(cells[2] !== "0" && cells[2] !== "1")
+		)
 			throw new Error(`a count row is not three integers: ${line.slice(0, 60)}`)
 		members += Number(cells[0])
 		scanned += Number(cells[1])
@@ -696,7 +710,7 @@ export function relationGroupsFromGeoDbOutput(output: string): {target: string; 
 		.map((line) => {
 			const cells = line.split("\t")
 			const [target, count] = cells
-			if (cells.length !== 3 || !/^[0-9a-f]{32}$/.test(target ?? "") || !/^\d+$/.test(count ?? ""))
+			if (!hasPrintPageCells(cells, 2) || !/^[0-9a-f]{32}$/.test(target ?? "") || !/^\d+$/.test(count ?? ""))
 				throw new Error(`a grouped relations row is not a target and a count: ${line.slice(0, 60)}`)
 			return {target: target as string, count: Number(count)}
 		})
@@ -715,7 +729,12 @@ export function relationRowsFromGeoDbOutput(output: string): {statement: string;
 		.map((line) => {
 			const cells = line.split("\t")
 			const statement = /([0-9a-f]{32})$/.exec(cells[2] ?? "")?.[1]
-			if (!statement || !/^[0-9a-f]{32}$/.test(cells[1] ?? "") || !/^[0-9a-f]{32}$/.test(cells[3] ?? ""))
+			if (
+				!hasPrintPageCells(cells, 4) ||
+				!statement ||
+				!/^[0-9a-f]{32}$/.test(cells[1] ?? "") ||
+				!/^[0-9a-f]{32}$/.test(cells[3] ?? "")
+			)
 				throw new Error(`a relation page row is not a statement, target and from-entity: ${line.slice(0, 60)}`)
 			return {statement, from: cells[3] as string, to: cells[1] as string}
 		})
@@ -733,6 +752,8 @@ export function relationIdsFromGeoDbOutput(output: string): Map<string, string> 
 	for (const line of output.split("\n")) {
 		if (line === "" || line.startsWith("# plan") || line.startsWith("partial:")) continue
 		const cells = line.split("\t")
+		if (!hasPrintPageCells(cells, 4))
+			throw new Error(`a legacy relation row is not a statement: ${line.slice(0, 60)}`)
 		const entity = cells[3] ?? ""
 		const mapped = /^statement:([0-9a-f]{32})$/.exec(entity)?.[1]
 		let statement: string

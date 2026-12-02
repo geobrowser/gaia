@@ -37,6 +37,7 @@
  * `..._unsupported_total{route,reason}` and `..._skipped_total{reason}` (sample, rate) as in the proposal-diff shadow.
  */
 
+import {withReadCaller} from "./caller"
 import {conformingId, type GeoCardRow, type GeoVersionRow} from "./card"
 import {entityVersionsTooMany, type GeoDbCardClient, GeoDbError, MAX_CARD_IDS} from "./client"
 import {SHADOW_VERSIONS_TIMEOUT_MS} from "./entityVersionsShadow"
@@ -361,7 +362,7 @@ export function createEntityDiffShadow(deps: {
 
 	const start = (compare: () => Promise<void>) => {
 		// compare catches everything it can throw; the .catch is the last line of defence for the response.
-		void compare()
+		void withReadCaller("versioned_shadow", compare)
 			.catch(() => {})
 			.finally(() => {
 				inFlight--
