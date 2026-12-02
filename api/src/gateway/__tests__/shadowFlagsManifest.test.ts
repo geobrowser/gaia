@@ -145,6 +145,29 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 		validate: isIntIn(0, 10_000),
 	},
 
+	// api/src/gateway/serveBreaker.ts (readServeBreakerConfig)
+	{
+		name: "GEODB_SERVE_BREAKER_THRESHOLD",
+		reader: "gateway/serveBreaker.ts",
+		kind: "config",
+		recognised: "integer in [0, 10000]; 0 turns the breaker off (default 5)",
+		validate: isIntIn(0, 10_000),
+	},
+	{
+		name: "GEODB_SERVE_BREAKER_OPEN_MS",
+		reader: "gateway/serveBreaker.ts",
+		kind: "config",
+		recognised: "integer in [1, 600000] (default 2000)",
+		validate: isIntIn(1, 600_000),
+	},
+	{
+		name: "GEODB_SERVE_BREAKER_MAX_OPEN_MS",
+		reader: "gateway/serveBreaker.ts",
+		kind: "config",
+		recognised: "integer in [1, 3600000] (default 30000)",
+		validate: isIntIn(1, 3_600_000),
+	},
+
 	// api/src/gateway/readSourceSwitch.ts (readAutoRevertConfig)
 	{
 		name: "GEODB_READ_SOURCE_WINDOW_MS",

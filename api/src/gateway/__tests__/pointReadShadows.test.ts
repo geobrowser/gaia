@@ -363,6 +363,71 @@ describe("relation shadow", () => {
 		expect(edgeRead).not.toHaveProperty("timeoutMs")
 	})
 
+	describe("edge read scoped to the one property", () => {
+		const OTHER = "0f0f0f0f0f0f4f0f8f0f0f0f0f0f0f0f"
+		/** A client with `readCards` that honours `property`, as geo-db's `.args.property` does. */
+		function propertySetup(edge = true, extra: {shadowPointReadTimeoutMs?: number} = {}) {
+			const wide = [`${OTHER}\tdetached value\ts8\t${hex(B)}\t1`, ...(edge ? edgeRows() : [])]
+			const log = {info: vi.fn(), warn: vi.fn()}
+			const readCard = vi.fn(async ({entityId}: {entityId: string}) =>
+				rowsFromGeoDbOutput((entityId === hex(B) ? wide : []).join("\n"), entityId),
+			)
+			const readCards = vi.fn(async ({entityIds, property}: {entityIds: string[]; property?: string}) => {
+				const lines = entityIds.includes(hex(B))
+					? wide.filter((l) => !property || l.startsWith(`${property}\t`))
+					: []
+				return rowsFromGeoDbOutput(lines.join("\n"), null)
+			})
+			const shadows = createPointReadShadows({
+				geoDb: {readCard, readCards},
+				geoSpaceOf: async (space) => (space === hex(SPACE) ? GEO_SPACE : null),
+				log,
+				...extra,
+			})
+			return {readCard, readCards, shadows}
+		}
+		const edgeOnly = `query One($id: UUID!) { relation(id: $id) { id spaceId fromEntityId typeId toEntityId } }`
+		const edgeBody = {
+			data: {relation: {id: A, spaceId: SPACE, fromEntityId: B, typeId: REL_TYPE, toEntityId: PERSON}},
+		}
+
+		it("asks geo-db for the relation's type property alone, with the configured timeout", async () => {
+			const {shadows, readCard, readCards} = propertySetup(true, {shadowPointReadTimeoutMs: 1500})
+			await run(shadows, "relation", edgeOnly, edgeBody, vars)
+			expect(totals("relation")).toEqual({match: 1})
+			expect(readCard).not.toHaveBeenCalled()
+			expect(readCards).toHaveBeenCalledTimes(1)
+			expect(readCards).toHaveBeenCalledWith(
+				expect.objectContaining({
+					geoSpaceIds: [GEO_SPACE],
+					entityIds: [hex(B)],
+					property: REL_TYPE,
+					timeoutMs: 1500,
+				}),
+			)
+		})
+
+		it("still reports a mismatch when the edge is absent", async () => {
+			const {shadows} = propertySetup(false)
+			await run(shadows, "relation", edgeOnly, edgeBody, vars)
+			expect(totals("relation")).toEqual({mismatch: 1})
+		})
+
+		it("counts failed when the scoped read fails", async () => {
+			const {shadows, readCards} = propertySetup()
+			readCards.mockRejectedValueOnce(new GeoDbError("timeout", "slow"))
+			await run(shadows, "relation", edgeOnly, edgeBody, vars)
+			expect(totals("relation")).toEqual({failed: 1})
+		})
+
+		it("reads the whole card on a client without readCards", async () => {
+			const {shadows, readCard} = setup(outputs())
+			await run(shadows, "relation", edgeOnly, edgeBody, vars)
+			expect(totals("relation")).toEqual({match: 1})
+			expect(readCard).toHaveBeenCalledWith(expect.objectContaining({entityId: hex(B)}))
+		})
+	})
+
 	it("gives the relation's entity-card read the shadow point-read timeout too, and none otherwise", async () => {
 		const set = setup(outputs(), {shadowPointReadTimeoutMs: 1500})
 		await run(set.shadows, "relation", RELATION, {data: {relation: node(cardOf(A, "Ada"))}}, vars)

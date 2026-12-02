@@ -32,6 +32,7 @@ import {conformingId, type GeoCardRow} from "../geodb/card"
 import {GeoDbError} from "../geodb/client"
 import type {GaiaIdsOf} from "../geodb/idMap"
 import {askGeoDb, type CardDeps, type CardLogger} from "../geodb/service"
+import {defaultLimitForDepth} from "../kg/paginationCapPlugin"
 import {entityRef, idPart, recordEntityId} from "../proposals/governance/recordKey"
 import type {AnySystemSpaceLookup} from "../proposals/governance/systemSpaces"
 import {argsOf, fieldsOf, parseOperation, responseKeyOf, Unsupported} from "./entityShadow"
@@ -402,7 +403,14 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 								const have = new Set(held)
 								const got = new Set(ids as string[])
 								const missing = [...got].filter((id) => !have.has(id)).length
-								const extra = [...have].filter((id) => !got.has(id)).length
+								// The client asked for no `first`, so PostGraphile answered one default page (100 for `space(id)`, 25 inside
+								// `spaces`: paginationCapPlugin). A list that fills the page may be the head of a longer set: the tail
+								// geo-db holds is not an extra, and the totalCount field compares the whole set.
+								const pageCap = defaultLimitForDepth(plan.single ? 0 : 1)
+								const extra =
+									ids.length >= pageCap && held.length > ids.length
+										? 0
+										: [...have].filter((id) => !got.has(id)).length
 								listDiff[sel.role].missing += missing
 								listDiff[sel.role].extra += extra
 								differs = missing + extra > 0
