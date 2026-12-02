@@ -1014,6 +1014,37 @@ tests:
                 does not reach 3.
       - {eval_time: 50m, alertname: GeoDbServeRestarting, exp_alerts: []}
 
+  - name: two serve restarts in 10m page as a crash loop, the 12-02 19:11Z shape fires within 2 minutes, a single roll restart does not
+    interval: 30s
+    input_series:
+      # 12-02 19:11Z crash loop as kube-state-metrics saw it: restarts 0 -> 1 -> 2 -> 3 -> 4 within 2 minutes, then slower.
+      - series: 'kube_pod_container_status_restarts_total{namespace="gaia", pod="geodb-0", container="serve"}'
+        values: '0x20 1 2 3 3 4x40 5x40 6x60'
+      # One restart for a pin roll must stay silent.
+      - series: 'kube_pod_container_status_restarts_total{namespace="gaia", pod="geodb-1", container="serve"}'
+        values: '0x20 1x200'
+      # Another container's restarts must not match.
+      - series: 'kube_pod_container_status_restarts_total{namespace="gaia", pod="geodb-0", container="other"}'
+        values: '0x20 5x200'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: GeoDbServeCrashLoop, exp_alerts: []}
+      - eval_time: 11m
+        alertname: GeoDbServeCrashLoop
+        exp_alerts:
+          - exp_labels: {severity: critical, service: geodb, namespace: gaia, pod: geodb-0}
+            exp_annotations:
+              summary: geo-db serve restarted 2 or more times in 10m
+              description: >-
+                The serve container is crash-looping (the 12-02 19:10Z loop was a segfault, rc=139, seven times in
+                seven minutes). Every geo-db read fails or falls back while it loops. Read `kubectl -n gaia logs
+                geodb-0 -c serve --previous` and `kubectl -n gaia get pod geodb-0 -o jsonpath='{.status.containerStatuses[?(@.name=="serve")].lastState}'`
+                for the exit code (139 is a segfault, 137 an OOMKill). The supervisor keeps the last five runs as
+                serve.log.1 to serve.log.5 and prints the dying run's tail and signal (#1911): read them with
+                `kubectl -n gaia exec geodb-0 -c serve -- sh -c 'ls /data/run; tail -n 100 /data/run/serve.log.1'`
+                (read-only). Do not restart geodb-0 to clear it. A planned pin roll is one restart and does not reach 2.
+      # 10m after the last restart (6 at ~99m is the last step) the window empties and the alert resolves.
+      - {eval_time: 125m, alertname: GeoDbServeCrashLoop, exp_alerts: []}
+
   - name: a failed geodb-migrate Job fires after 5m and clears when the Job is deleted
     interval: 1m
     input_series:
