@@ -1280,7 +1280,7 @@ describe("every_space typeahead concurrency cap", () => {
 	})
 })
 
-describe("a Type filter on search and searchConnection (live shape: unscoped, first 20, filter on typeIds)", () => {
+describe("a Type filter on search and searchConnection", () => {
 	const TYPE_A = "44444444-4444-4444-8444-444444444444"
 	const TYPE_B = "55555555-5555-4555-8555-555555555555"
 	const CLAIM = "96f859ef-a1ca-4b22-9372-c86ad58b694b"
