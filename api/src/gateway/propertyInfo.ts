@@ -163,7 +163,12 @@ export async function checkPropertyInfo(
 		const started = performance.now()
 		let rows: GeoCardRow[]
 		try {
-			rows = await readCards({geoSpaceIds: scopeOfSpaces(spaces), entityIds: ids, names: true})
+			rows = await readCards({
+				geoSpaceIds: scopeOfSpaces(spaces),
+				entityIds: ids,
+				names: true,
+				...(deps.everySpaceTimeoutMs ? {timeoutMs: deps.everySpaceTimeoutMs} : {}),
+			})
 			observeGeoDbRead((performance.now() - started) / 1000, "ok")
 		} catch (error) {
 			observeGeoDbRead((performance.now() - started) / 1000, "error")
@@ -312,11 +317,12 @@ export async function checkRelationsMembership(
 	const started = performance.now()
 	let rows: GeoCardRow[]
 	try {
+		const timeoutMs = every ? deps.everySpaceTimeoutMs : deps.shadowPointReadTimeoutMs
 		rows = await readCardSpaces({
 			geoSpaceIds: populated,
 			entityId: conformingId("entity", entityId),
 			relations: true,
-			...(every && deps.everySpaceTimeoutMs ? {timeoutMs: deps.everySpaceTimeoutMs} : {}),
+			...(timeoutMs ? {timeoutMs} : {}),
 		})
 		observeGeoDbRead((performance.now() - started) / 1000, "ok")
 	} catch (error) {

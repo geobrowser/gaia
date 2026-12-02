@@ -36,6 +36,7 @@ export function createGeoDbRouter(
 		readPostgres: (entityId, spaceId) => getCardRows(db, entityId, spaceId),
 		log: overrides.log ?? log,
 		readSourceSwitch: overrides.readSourceSwitch,
+		...(config.shadowPointReadTimeoutMs ? {shadowPointReadTimeoutMs: config.shadowPointReadTimeoutMs} : {}),
 	}
 	const router = new Hono()
 	activateGeoDbMetrics()

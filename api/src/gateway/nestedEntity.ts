@@ -317,15 +317,15 @@ async function nestedScope(deps: EntityShadowDeps, nested: NestedEntities, loade
 	const known = new Set(loaded)
 	const wanted = new Set<string>()
 	for (const item of nested.items) {
-		if (!item.spaceIds || item.spaceIds.length === 0) return every
+		if (!item.spaceIds || item.spaceIds.length === 0) return {geoSpaceIds: every, every: true}
 		const listed = [...item.spaceIds, ...item.lists.flatMap(({list}) => (list.space === null ? [] : [list.space]))]
 		for (const space of listed) {
 			const geo = await deps.geoSpaceOf(space)
-			if (!geo || !known.has(geo)) return every
+			if (!geo || !known.has(geo)) return {geoSpaceIds: every, every: true}
 			wanted.add(geo)
 		}
 	}
-	return wanted.size === 0 ? every : [...wanted].sort()
+	return wanted.size === 0 ? {geoSpaceIds: every, every: true} : {geoSpaceIds: [...wanted].sort(), every: false}
 }
 
 /**
@@ -349,7 +349,13 @@ export async function checkNestedEntities(
 		const started = performance.now()
 		let rows: GeoCardRow[]
 		try {
-			rows = await readCards({geoSpaceIds: await nestedScope(deps, nested, spaces), entityIds: ids})
+			const scope = await nestedScope(deps, nested, spaces)
+			const timeoutMs = scope.every ? deps.everySpaceTimeoutMs : deps.shadowPointReadTimeoutMs
+			rows = await readCards({
+				geoSpaceIds: scope.geoSpaceIds,
+				entityIds: ids,
+				...(timeoutMs ? {timeoutMs} : {}),
+			})
 			observeGeoDbRead((performance.now() - started) / 1000, "ok")
 		} catch (error) {
 			observeGeoDbRead((performance.now() - started) / 1000, "error")

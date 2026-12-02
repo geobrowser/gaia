@@ -315,6 +315,7 @@ export type TypeScanRequest = {
 	typeIds: string[]
 	/** Entities asked for, 1 to `MAX_TYPE_SCAN`. */
 	first: number
+	timeoutMs?: number
 }
 
 export type TypeCountRequest = {
@@ -377,6 +378,7 @@ export type EntitiesPageRequest = {
 	pick: "least" | "greatest"
 	/** Objects on the page, 1 to `MAX_PAGE`. */
 	first: number
+	timeoutMs?: number
 }
 
 /** Most objects one page read asks for. */
@@ -392,6 +394,7 @@ export type CreatedAtPageRequest = {
 	ltMicros?: string
 	/** Objects on the page, 1 to `MAX_PAGE`. */
 	first: number
+	timeoutMs?: number
 }
 
 /** Most backlinks one read asks for: geo-db's `MAX_TOPK_LIMIT`. */
@@ -1608,7 +1611,7 @@ export function createPipeGeoDbClient(
 				GeoBacklinkRow[]
 			>
 		},
-		readEntitiesPage({geoSpaceIds, ...request}) {
+		readEntitiesPage({geoSpaceIds, timeoutMs, ...request}) {
 			const scope = scopeCell(geoSpaceIds)
 			if (scope instanceof GeoDbError) return Promise.reject(scope)
 			if (!HEX32.test(request.typeId) || !HEX32.test(request.field))
@@ -1616,9 +1619,11 @@ export function createPipeGeoDbClient(
 			if (!Number.isInteger(request.first) || request.first < 1 || request.first > MAX_PAGE)
 				return Promise.reject(new GeoDbError("bad_request", `a page asks for 1 to ${MAX_PAGE} entities`))
 			const line = `${scope.cell}\t${entitiesPageDocument(request)}\n`
-			return submit(line, NO_ENTITY, false, scope.multi, false, true) as unknown as Promise<GeoPageRow[]>
+			return submit(line, NO_ENTITY, false, scope.multi, false, true, false, timeoutMs) as unknown as Promise<
+				GeoPageRow[]
+			>
 		},
-		readTypeCreatedAt({geoSpaceIds, ...request}) {
+		readTypeCreatedAt({geoSpaceIds, timeoutMs, ...request}) {
 			const scope = scopeCell(geoSpaceIds)
 			if (scope instanceof GeoDbError) return Promise.reject(scope)
 			if (!HEX32.test(request.typeId))
@@ -1629,9 +1634,11 @@ export function createPipeGeoDbClient(
 			if (!Number.isInteger(request.first) || request.first < 1 || request.first > MAX_PAGE)
 				return Promise.reject(new GeoDbError("bad_request", `a page asks for 1 to ${MAX_PAGE} entities`))
 			const line = `${scope.cell}\t${createdAtPageDocument(request)}\n`
-			return submit(line, NO_ENTITY, false, scope.multi, false, true) as unknown as Promise<GeoPageRow[]>
+			return submit(line, NO_ENTITY, false, scope.multi, false, true, false, timeoutMs) as unknown as Promise<
+				GeoPageRow[]
+			>
 		},
-		readTypeScan({geoSpaceIds, ...request}) {
+		readTypeScan({geoSpaceIds, timeoutMs, ...request}) {
 			if (geoSpaceIds.length === 0 || geoSpaceIds.length > MAX_LINE_SPACES)
 				return Promise.reject(new GeoDbError("bad_request", "1 to 1024 space ids"))
 			if (!geoSpaceIds.every((id) => HEX32.test(id)) || new Set(geoSpaceIds).size !== geoSpaceIds.length)
@@ -1658,7 +1665,7 @@ export function createPipeGeoDbClient(
 				false,
 				false,
 				false,
-				undefined,
+				timeoutMs,
 				true,
 			) as unknown as Promise<string[]>
 		},

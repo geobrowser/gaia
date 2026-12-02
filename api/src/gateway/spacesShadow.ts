@@ -259,6 +259,8 @@ export type SpacesShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	systemSpaceOf?: AnySystemSpaceLookup
 	/** geo-db id -> gaia id, for `topicId`; without it `topicId` stays uncompared (`space_settings`). */
 	gaiaIdsOf?: GaiaIdsOf
+	/** Timeout in ms for space shadow point reads (`GEODB_SHADOW_POINT_READ_TIMEOUT_MS`). */
+	shadowPointReadTimeoutMs?: number
 }
 
 /**
@@ -347,7 +349,12 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 			if (plan.settings.typeKey || plan.roles.length > 0 || plan.voting) {
 				let rows: GeoCardRow[]
 				try {
-					rows = await askGeoDb(deps, conformingId("entity", spaceId), spaceId)
+					rows = await askGeoDb(
+						deps,
+						conformingId("entity", spaceId),
+						spaceId,
+						deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {},
+					)
 				} catch (error) {
 					if (error instanceof GeoDbError && error.reason === "unmapped_space") {
 						notHeld++
@@ -412,7 +419,7 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 					const geo =
 						!governance || geoType === null || served === undefined
 							? undefined
-							: await votingOf(deps, governance, spaceId, geoType)
+							: await votingOf(deps, governance, spaceId, geoType, deps.shadowPointReadTimeoutMs)
 					if (geo === undefined) uncompared.add("space_settings")
 					else if (served === null) {
 						// PostgreSQL holds no settings row: geo-db holding one is a difference, holding none agrees.
@@ -445,6 +452,7 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 					const rows = await deps.geoDb.readCard({
 						geoSpaceId: governance,
 						entityId: recordEntityId(SPACE_ADDRESS_KIND, [idPart(spaceId)]),
+						...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
 					})
 					const geoAddress = recordColumn(
 						rows,
@@ -466,6 +474,7 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 					const rows = await deps.geoDb.readCard({
 						geoSpaceId: governance,
 						entityId: recordEntityId(SPACE_TOPIC_KIND, [idPart(spaceId)]),
+						...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
 					})
 					const geoTopicRaw = recordColumn(
 						rows,
@@ -502,7 +511,12 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 				}
 				let rows: GeoCardRow[]
 				try {
-					rows = await askGeoDb(deps, conformingId("entity", entityId), spaceId)
+					rows = await askGeoDb(
+						deps,
+						conformingId("entity", entityId),
+						spaceId,
+						deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {},
+					)
 				} catch (error) {
 					if (error instanceof GeoDbError && error.reason === "unmapped_space") {
 						notHeld++

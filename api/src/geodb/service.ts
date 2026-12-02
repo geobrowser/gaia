@@ -54,6 +54,8 @@ export type CardDeps = {
 	log: CardLogger
 	/** Optional runtime read-source switch (overrides static `mode` for ENTITY_CARDS_FIELD when set). */
 	readSourceSwitch?: ReadSourceSwitch
+	/** Timeout in ms for shadow card reads, in place of the pool's default (`GEODB_SHADOW_POINT_READ_TIMEOUT_MS`). */
+	shadowPointReadTimeoutMs?: number
 }
 
 const SAMPLE = 5
@@ -101,6 +103,7 @@ export async function askGeoDbRelationClaims(
 	deps: Pick<CardDeps, "geoDb" | "geoSpaceOf">,
 	entityId: string,
 	spaceId: string,
+	options: {timeoutMs?: number} = {},
 ) {
 	const read = deps.geoDb.readRelationClaims?.bind(deps.geoDb)
 	if (!read) throw new GeoDbError("bad_request", "the geo-db client cannot read relation claims")
@@ -108,7 +111,7 @@ export async function askGeoDbRelationClaims(
 	if (!geoSpaceId) throw new GeoDbError("unmapped_space", `space ${spaceId} is not loaded in geo-db`)
 	const started = performance.now()
 	try {
-		const rows = await read({geoSpaceId, entityId})
+		const rows = await read({geoSpaceId, entityId, ...(options.timeoutMs ? {timeoutMs: options.timeoutMs} : {})})
 		observeGeoDbRead((performance.now() - started) / 1000, "ok")
 		return rows
 	} catch (error) {
@@ -128,7 +131,7 @@ export async function askGeoDbSpaces(
 	deps: Pick<CardDeps, "geoDb" | "geoSpaceOf">,
 	entityId: string,
 	spaceIds: string[],
-	options: {names?: boolean} = {},
+	options: {names?: boolean; timeoutMs?: number} = {},
 ): Promise<Map<string, GeoCardRow[]>> {
 	const readCardSpaces = deps.geoDb.readCardSpaces?.bind(deps.geoDb)
 	if (!readCardSpaces) throw new GeoDbError("bad_request", "the geo-db client cannot read several spaces at once")
@@ -141,7 +144,12 @@ export async function askGeoDbSpaces(
 	const started = performance.now()
 	let rows: GeoCardRow[]
 	try {
-		rows = await readCardSpaces({geoSpaceIds: [...geoOf.values()], entityId, names: options.names})
+		rows = await readCardSpaces({
+			geoSpaceIds: [...geoOf.values()],
+			entityId,
+			names: options.names,
+			...(options.timeoutMs ? {timeoutMs: options.timeoutMs} : {}),
+		})
 		observeGeoDbRead((performance.now() - started) / 1000, "ok")
 	} catch (error) {
 		observeGeoDbRead((performance.now() - started) / 1000, "error")
@@ -211,7 +219,10 @@ export async function shadowCompare(
 ): Promise<void> {
 	const started = performance.now()
 	try {
-		const rows = await askGeoDb(deps, conformedEntityId, spaceId, {card: true})
+		const rows = await askGeoDb(deps, conformedEntityId, spaceId, {
+			card: true,
+			...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
+		})
 		const diff = diffCards(postgres, rows)
 		const result: ShadowResult = isEmptyDiff(diff)
 			? "match"

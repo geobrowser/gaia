@@ -123,6 +123,7 @@ async function readRoot(
 	const geoSpaceIds = scope.geoSpaceIds
 	if (deps.budget && !deps.budget.tryAcquire(1))
 		return {ok: false, outcome: {result: "unsupported", reason: "throttled"}}
+	const timeoutMs = geoSpaceIds === "every" ? deps.everySpaceTimeoutMs : deps.shadowPointReadTimeoutMs
 	const request = {
 		geoSpaceIds,
 		typeId: conformingId("entity", root.typeId),
@@ -134,6 +135,7 @@ async function readRoot(
 					},
 				}
 			: {}),
+		...(timeoutMs ? {timeoutMs} : {}),
 	}
 	const started = performance.now()
 	try {

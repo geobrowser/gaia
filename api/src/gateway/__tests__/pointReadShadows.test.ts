@@ -363,6 +363,18 @@ describe("relation shadow", () => {
 		expect(edgeRead).not.toHaveProperty("timeoutMs")
 	})
 
+	it("gives the relation's entity-card read the shadow point-read timeout too, and none otherwise", async () => {
+		const set = setup(outputs(), {shadowPointReadTimeoutMs: 1500})
+		await run(set.shadows, "relation", RELATION, {data: {relation: node(cardOf(A, "Ada"))}}, vars)
+		const cardRead = set.readCard.mock.calls.find(([args]) => args.entityId === hex(A))?.[0]
+		expect(cardRead).toEqual(expect.objectContaining({timeoutMs: 1500}))
+		const unset = setup(outputs())
+		await run(unset.shadows, "relation", RELATION, {data: {relation: node(cardOf(A, "Ada"))}}, vars)
+		expect(unset.readCard.mock.calls.find(([args]) => args.entityId === hex(A))?.[0]).not.toHaveProperty(
+			"timeoutMs",
+		)
+	})
+
 	it("is a mismatch when the edge is missing from geo-db", async () => {
 		const {shadows, log} = setup(outputs(false))
 		await run(shadows, "relation", RELATION, {data: {relation: node(cardOf(A, "Ada"))}}, vars)
@@ -724,7 +736,7 @@ describe("relation facets shadow", () => {
 		[RELATION_FACET_PROPERTIES.verified, "true"],
 	]
 
-	function facetSetup(claims: [string, string][], on = true) {
+	function facetSetup(claims: [string, string][], on = true, extra: {shadowPointReadTimeoutMs?: number} = {}) {
 		const log = {info: vi.fn(), warn: vi.fn()}
 		const readCard = vi.fn(async ({entityId}: {geoSpaceId: string; entityId: string}) =>
 			rowsFromGeoDbOutput(entityId === hex(B) ? edgeRows.join("\n") : "", entityId),
@@ -737,6 +749,7 @@ describe("relation facets shadow", () => {
 			geoSpaceOf: async (space) => (space === hex(SPACE) ? GEO_SPACE : null),
 			log,
 			...(on ? {relationFacets: true} : {}),
+			...extra,
 		})
 		return {shadows, log, readRelationClaims}
 	}
@@ -746,6 +759,12 @@ describe("relation facets shadow", () => {
 		await run(shadows, "relation", FACETS, {data: {relation: node()}}, vars)
 		expect(totals("relation")).toEqual({match: 1})
 		expect(readRelationClaims).toHaveBeenCalledWith(expect.objectContaining({entityId: hex(B)}))
+	})
+
+	it("gives the facet-claims read the shadow point-read timeout when one is set", async () => {
+		const {shadows, readRelationClaims} = facetSetup(both, true, {shadowPointReadTimeoutMs: 1500})
+		await run(shadows, "relation", FACETS, {data: {relation: node()}}, vars)
+		expect(readRelationClaims).toHaveBeenCalledWith(expect.objectContaining({entityId: hex(B), timeoutMs: 1500}))
 	})
 
 	it("reads a Postgres Space id with dashes against geo-db's compact one", async () => {
