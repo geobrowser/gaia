@@ -173,6 +173,7 @@ const series = (prefix: string) =>
 const results = () => series("gaia_api_gateway_shadow_total")
 const unsupported = () => series("gaia_api_gateway_shadow_unsupported_total")
 const uncompared = () => series("gaia_api_gateway_shadow_uncompared_total")
+const skipped = () => series("gaia_api_gateway_shadow_skipped_total")
 
 beforeEach(() => __resetGatewayMetricsForTests())
 
@@ -3435,11 +3436,48 @@ describe("entitiesOrderedByPropertyConnection shadow", () => {
 		expect(unsupported()).toEqual({count_only: 1})
 	})
 
-	it("counts a null connection nothing and never throws on a bad body", async () => {
+	it("counts a null connection skipped, never silently", async () => {
 		const s = setup(outputsFor(list(1)))
 		const shadow = createEntitiesOrderedConnectionShadow(s.deps)
 		await call(shadow as never, connection(args), {}, {data: {[ROOT]: null}})
 		expect(results()).toEqual({})
+		expect(skipped()).toEqual({unreadable_row: 1})
+	})
+
+	describe("a sampled answer with nothing to compare is counted skipped, never dropped", () => {
+		it("an empty page", async () => {
+			const shadow = createEntitiesOrderedConnectionShadow(setup({}).deps)
+			await call(shadow as never, connection(args), {}, {data: {[ROOT]: {nodes: []}}})
+			expect(results()).toEqual({})
+			expect(skipped()).toEqual({empty_answer: 1})
+		})
+
+		it("GraphQL errors, or no data for the root", async () => {
+			const shadow = createEntitiesOrderedConnectionShadow(setup({}).deps)
+			await call(shadow as never, connection(args), {}, {errors: [{message: "boom"}], data: null})
+			await call(shadow as never, connection(args), {}, {data: {}})
+			expect(results()).toEqual({})
+			expect(skipped()).toEqual({answer_errors: 2})
+		})
+
+		it("a node whose id is missing or malformed", async () => {
+			const shadow = createEntitiesOrderedConnectionShadow(setup({}).deps)
+			await call(shadow as never, connection(args), {}, {data: {[ROOT]: {nodes: [{id: "not-a-uuid"}]}}})
+			expect(results()).toEqual({})
+			expect(skipped()).toEqual({unreadable_row: 1})
+		})
+
+		it("a body that is not JSON", async () => {
+			const shadow = createEntitiesOrderedConnectionShadow(setup({}).deps)
+			await shadow({
+				classification: {operationName: null, operationType: "query", rootFields: []},
+				params: {query: connection(args), operationName: null, variables: {}},
+				document: parse(connection(args)),
+				response: new Response("<html>", {headers: {"content-type": "application/json"}}),
+			} as never)
+			expect(results()).toEqual({})
+			expect(skipped()).toEqual({response_unreadable: 1})
+		})
 	})
 })
 

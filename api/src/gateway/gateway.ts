@@ -259,8 +259,15 @@ function scheduleShadow<Ctx>(
 			)
 		)
 			return
-		if (!response.ok || !(response.headers.get("content-type") ?? "").includes("json")) return
-		if (Number(response.headers.get("content-length") ?? 0) > MAX_SHADOW_RESPONSE_BYTES) return
+		// A sampled answer with nothing to compare is counted, never dropped silently (a probe's is not a client's).
+		if (!response.ok || !(response.headers.get("content-type") ?? "").includes("json")) {
+			if (!probe) recordGatewayShadowSkipped(field, "response_unreadable")
+			return
+		}
+		if (Number(response.headers.get("content-length") ?? 0) > MAX_SHADOW_RESPONSE_BYTES) {
+			if (!probe) recordGatewayShadowSkipped(field, "response_too_large")
+			return
+		}
 		// A slow geo-db must not pile up comparisons, each holding a copy of its response: past the cap, skip and count.
 		if (inFlight.count >= (deps.config.shadowMaxInFlight ?? DEFAULT_SHADOW_MAX_IN_FLIGHT)) {
 			recordGatewayShadowSkipped(field)

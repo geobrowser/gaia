@@ -446,6 +446,57 @@ describe("shadow in-flight cap", () => {
 		)
 	})
 
+	describe("a sampled answer the shadow cannot read is counted skipped, never dropped", () => {
+		const query = "{ metas { nodes { id } } }"
+		const run = async (response: () => Response, headers: Record<string, string> = {}) => {
+			const shadow = vi.fn(async () => {})
+			const gateway = createGateway({
+				config: readGatewayConfig({
+					GRAPHQL_GATEWAY: "on",
+					GRAPHQL_GATEWAY_FIELDS: "metas=shadow",
+					GRAPHQL_GATEWAY_SHADOW_SAMPLE: "1",
+				}),
+				delegate: async () => response(),
+				shadows: new Map([["metas", shadow]]),
+				random: () => 0,
+			})
+			const request = post(query)
+			for (const [k, v] of Object.entries(headers)) request.headers.set(k, v)
+			await gateway(request, {})
+			await wait()
+			return {shadow, metrics: renderGatewayMetrics()}
+		}
+
+		it("a non-ok or non-JSON response", async () => {
+			const a = await run(() => new Response("{}", {status: 500, headers: {"content-type": "application/json"}}))
+			expect(a.shadow).not.toHaveBeenCalled()
+			expect(a.metrics).toContain(
+				'gaia_api_gateway_shadow_skipped_total{field="metas",reason="response_unreadable"} 1',
+			)
+			const b = await run(() => new Response("<html>", {headers: {"content-type": "text/html"}}))
+			expect(b.metrics).toContain(
+				'gaia_api_gateway_shadow_skipped_total{field="metas",reason="response_unreadable"} 2',
+			)
+		})
+
+		it("a response past the size cap", async () => {
+			const big = await run(
+				() => new Response("{}", {headers: {"content-type": "application/json", "content-length": "99999999"}}),
+			)
+			expect(big.shadow).not.toHaveBeenCalled()
+			expect(big.metrics).toContain(
+				'gaia_api_gateway_shadow_skipped_total{field="metas",reason="response_too_large"} 1',
+			)
+		})
+
+		it("never counts a probe's response", async () => {
+			const probe = await run(() => new Response("oops", {status: 500}), {"x-gateway-probe": "1"})
+			expect(probe.metrics).toContain(
+				'gaia_api_gateway_shadow_skipped_total{field="metas",reason="response_unreadable"} 0',
+			)
+		})
+	})
+
 	it("sheds a sampled operation without running its shadow while the geo-db pool is overloaded, counted skipped not failed", async () => {
 		let overloaded = true
 		const shadow = vi.fn(async () => {})

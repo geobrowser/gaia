@@ -87,6 +87,7 @@ import {
 	activateGatewayMetrics,
 	recordGatewayMismatchParts,
 	recordGatewayShadow,
+	recordGatewayShadowSkipped,
 	recordGatewayUncompared,
 	recordGatewayUnsupported,
 	type UncomparedReason,
@@ -2208,7 +2209,10 @@ export function countLight(
 	outcome: LightOutcome,
 	context: Record<string, unknown>,
 ): void {
-	if (outcome.result === "skip") return
+	if (outcome.result === "skip") {
+		if (outcome.reason) recordGatewayShadowSkipped(field, outcome.reason)
+		return
+	}
 	if (outcome.result === "failed") {
 		recordGatewayShadow(field, "failed")
 		deps.log.warn(`gateway ${field} shadow failed (light)`, {
