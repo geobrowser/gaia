@@ -25,6 +25,7 @@ import {
 } from "./entityShadow"
 import type {FieldResolver, ResolveResult} from "./gateway"
 import {MAX_PROPERTY_INFO_IDS, PROPERTY_INFO_FIELDS, type PropertyInfoField} from "./propertyInfo"
+import {RECORD_REFERENCE_COLUMN_SET} from "./recordColumns"
 
 /**
  * The geo-db resolver for the `entity` root field (GRAPHQL_GATEWAY_FIELDS `entity=on`).
@@ -513,7 +514,12 @@ export function createEntityResolver(deps: EntityServeDeps): FieldResolver {
 		}
 		const references: GeoCardRow[] = []
 		for (const row of relations ? rows : []) {
-			if (MEMBERSHIP_PROPERTIES.has(row.prop) || ENTITY_TIME_PROPERTIES.has(row.prop)) continue
+			if (
+				MEMBERSHIP_PROPERTIES.has(row.prop) ||
+				ENTITY_TIME_PROPERTIES.has(row.prop) ||
+				RECORD_REFERENCE_COLUMN_SET.has(row.prop)
+			)
+				continue
 			if (DERIVED_PROPERTIES.has(row.prop)) return decline("selection")
 			// A row that names its datatype is a relation by that; one that does not, by its value looking like an id.
 			if (row.datatype !== undefined ? row.datatype === "reference" : REFERENCE.test(row.raw))
@@ -600,7 +606,12 @@ async function serveLists(
 	const relationRows: GeoCardRow[] = []
 	const valueRows: GeoCardRow[] = []
 	for (const row of wideRows) {
-		if (MEMBERSHIP_PROPERTIES.has(row.prop) || ENTITY_TIME_PROPERTIES.has(row.prop)) continue
+		if (
+			MEMBERSHIP_PROPERTIES.has(row.prop) ||
+			ENTITY_TIME_PROPERTIES.has(row.prop) ||
+			RECORD_REFERENCE_COLUMN_SET.has(row.prop)
+		)
+			continue
 		if (DERIVED_PROPERTIES.has(row.prop)) return {reason: "selection"}
 		if (row.datatype === "reference") relationRows.push(row)
 		else if (row.datatype !== undefined && VALUE_DATATYPES.has(row.datatype)) valueRows.push(row)

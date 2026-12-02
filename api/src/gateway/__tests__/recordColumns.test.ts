@@ -13,7 +13,9 @@ describe("RECORD_REFERENCE_COLUMNS", () => {
 		const text = readFileSync(file, "utf8")
 		const columns = text.slice(text.indexOf("RECORD_COLUMNS = {"))
 		const found = [...columns.matchAll(/\/\*\*((?:(?!\*\/)[\s\S])*)\*\/\s*(\w+): "([0-9a-f]{32})"/g)]
-			.filter(([, doc, name]) => /\breference\b/i.test(doc ?? "") && !/Reference/.test(name ?? ""))
+			.filter(
+				([, doc, name]) => /\b(?:reference|edge property)\b/i.test(doc ?? "") && !/Reference/.test(name ?? ""),
+			)
 			.map(([, , , id]) => id as string)
 		expect(found.length).toBeGreaterThan(20)
 		expect(found.filter((id) => !RECORD_REFERENCE_COLUMNS.includes(id))).toEqual([])

@@ -10,6 +10,7 @@ import type {HasLegacyRelations} from "../geodb/legacyRelations"
 import {askGeoDb, type CardDeps} from "../geodb/service"
 import {argsOf, fieldsOf, isPlainField, parseOperation, responseKeyOf, Unsupported, uuidArg} from "./entityShadow"
 import type {FieldResolver, ResolveResult} from "./gateway"
+import {RECORD_REFERENCE_COLUMN_SET} from "./recordColumns"
 
 /**
  * The geo-db resolver for the `relations` root field (GRAPHQL_GATEWAY_FIELDS `relations=on`).
@@ -229,7 +230,12 @@ async function serveIdKeyset(deps: RelationsServeDeps, plan: KeysetPlan, signal:
 	if (!gaiaIdsOf) return decline("legacy_id")
 	if (!readRelationsOfType || !readRelationIds) return decline("not_enabled")
 	const type = conformingId("entity", plan.typeId)
-	if (DERIVED_PROPERTIES.has(type) || MEMBERSHIP_PROPERTIES.has(type) || ENTITY_TIME_PROPERTIES.has(type))
+	if (
+		DERIVED_PROPERTIES.has(type) ||
+		MEMBERSHIP_PROPERTIES.has(type) ||
+		ENTITY_TIME_PROPERTIES.has(type) ||
+		RECORD_REFERENCE_COLUMN_SET.has(type)
+	)
 		return decline("selection")
 	const geoSpaceId = await deps.geoSpaceOf(plan.spaceId)
 	if (!geoSpaceId) return decline("unmapped_space")
@@ -524,7 +530,8 @@ async function serveBacklinkPage(
 		if (
 			DERIVED_PROPERTIES.has(row.prop) ||
 			MEMBERSHIP_PROPERTIES.has(row.prop) ||
-			ENTITY_TIME_PROPERTIES.has(row.prop)
+			ENTITY_TIME_PROPERTIES.has(row.prop) ||
+			RECORD_REFERENCE_COLUMN_SET.has(row.prop)
 		)
 			return decline("selection")
 		if (!row.statement || !row.entity || !REFERENCE.test(row.raw)) return decline("selection")
@@ -618,7 +625,12 @@ export function createRelationsResolver(
 		const types = new Set(plan.typeIds.map((id) => conformingId("entity", id)))
 		// Rows of these Types are written straight to Postgres (or are not edges), so a card cannot list them.
 		for (const type of types)
-			if (DERIVED_PROPERTIES.has(type) || MEMBERSHIP_PROPERTIES.has(type) || ENTITY_TIME_PROPERTIES.has(type))
+			if (
+				DERIVED_PROPERTIES.has(type) ||
+				MEMBERSHIP_PROPERTIES.has(type) ||
+				ENTITY_TIME_PROPERTIES.has(type) ||
+				RECORD_REFERENCE_COLUMN_SET.has(type)
+			)
 				return decline("selection")
 		if (plan.connection?.edges && !deps.edgesServe) return decline("selection")
 		if (plan.backlink) return serveBacklinkPage(deps, gaiaIdsOf, plan, plan.backlink, types, signal)
