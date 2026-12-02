@@ -97,6 +97,23 @@ describe("createMetaShadow pass", () => {
 		await make(reader, body).runOnce()
 		expect(series("metas", "failed")).toBe(1)
 	})
+	it("logs each failed path once with its error class and message, and still counts the reason", async () => {
+		const reader = {
+			get: vi.fn(async () => Promise.reject(new GeoDbError("client_failed", "pipe closed"))),
+			scan: vi.fn(async () => Promise.reject(new GeoDbError("timeout", "x".repeat(500)))),
+		}
+		await make(reader as never, body).runOnce()
+		const failed = log.warn.mock.calls.filter(([m]) => m === "meta shadow: the geo-db read failed")
+		expect(failed).toHaveLength(2)
+		expect(failed[0]?.[1]).toEqual({path: "get", errorClass: "client_failed", errorMessage: "pipe closed"})
+		expect(failed[1]?.[1]).toEqual({path: "scan", errorClass: "timeout", errorMessage: "x".repeat(200)})
+		const failedBy = (reason: string) =>
+			new RegExp(
+				`gaia_api_gateway_shadow_failed_total\\{field="metas",reason="${reason}",scope="one"\\} (\\d+)`,
+			).exec(renderGatewayMetrics())?.[1]
+		expect(failedBy("client_failed")).toBe("1")
+		expect(failedBy("timeout")).toBe("1")
+	})
 	it("names why a geo-db read failed instead of counting every failure as other", async () => {
 		const failedBy = (reason: string): number => {
 			const m = new RegExp(

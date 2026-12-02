@@ -100,21 +100,29 @@ export function createMetaShadow(deps: {
 		const started = performance.now()
 		try {
 			await withFailureScope(async () => {
-				record(await runMetas(reader as DerivedReader, PLAN, body))
+				record(await runMetas(reader as DerivedReader, PLAN, body), "get")
 			})
 			const {scan} = reader
 			if (scan)
 				await withFailureScope(async () => {
-					record(await runMetasScan({scan: scan.bind(reader)}, PLAN, body))
+					record(await runMetasScan({scan: scan.bind(reader)}, PLAN, body), "scan")
 				})
 		} finally {
 			observeGatewayGeoDb(METAS_FIELD, (performance.now() - started) / 1000)
 		}
 	}
 
-	function record(outcome: Awaited<ReturnType<typeof runMetas>>): void {
+	function record(outcome: Awaited<ReturnType<typeof runMetas>>, path: "get" | "scan"): void {
 		if (outcome.result === "skip") return
-		if (outcome.result === "failed") return void recordGatewayShadow(METAS_FIELD, "failed")
+		if (outcome.result === "failed") {
+			recordGatewayShadow(METAS_FIELD, "failed")
+			log.warn("meta shadow: the geo-db read failed", {
+				path,
+				errorClass: outcome.errorClass,
+				errorMessage: outcome.errorMessage,
+			})
+			return
+		}
 		if (outcome.result === "unsupported") {
 			recordGatewayShadow(METAS_FIELD, "unsupported_selection")
 			recordGatewayUnsupported(METAS_FIELD, outcome.reason)

@@ -74,7 +74,7 @@ export async function askGeoDb(
 	deps: Pick<CardDeps, "geoDb" | "geoSpaceOf">,
 	entityId: string,
 	spaceId: string,
-	options: {names?: boolean; datatypes?: boolean; card?: boolean; timeoutMs?: number} = {},
+	options: {names?: boolean; datatypes?: boolean; relations?: boolean; card?: boolean; timeoutMs?: number} = {},
 ) {
 	const geoSpaceId = await deps.geoSpaceOf(spaceId)
 	if (!geoSpaceId) throw new GeoDbError("unmapped_space", `space ${spaceId} is not loaded in geo-db`)
@@ -85,6 +85,7 @@ export async function askGeoDb(
 			entityId,
 			...(options.names ? {names: true} : {}),
 			...(options.datatypes ? {datatypes: true} : {}),
+			...(options.relations ? {relations: true} : {}),
 			...(options.timeoutMs ? {timeoutMs: options.timeoutMs} : {}),
 		})
 		const seconds = (performance.now() - started) / 1000
@@ -212,6 +213,41 @@ export async function askGeoDbCards(
 		held.push(rest)
 	}
 	return byEntity
+}
+
+/** Most relation Types a slice read asks one property at a time; more is one `relations` read. */
+export const MAX_SLICE_PROPERTY_READS = 4
+
+/**
+ * The rows of one from entity's relations of `typeIds` in one Space, read without its whole card (a hub entity's card is
+ * thousands of statements, almost all of other Types or literals). Up to `MAX_SLICE_PROPERTY_READS` Types: one
+ * `.args.property` read each, in parallel; more, or a client without `readCards`: one `.args.relations = true` read of
+ * the reference statements alone. `fromName` (the Name property's id) also reads the entity's Name statement (a literal, so neither narrowed read
+ * carries it); with no `readCards` to read it, the whole card is read. `names` asks for each row's target name.
+ * The rows are those of the Types (plus the Name row when asked), in no promised order.
+ */
+export async function askGeoDbSlice(
+	deps: Pick<CardDeps, "geoDb" | "geoSpaceOf">,
+	entityId: string,
+	spaceId: string,
+	typeIds: string[],
+	options: {names?: boolean; fromName?: string; timeoutMs?: number} = {},
+): Promise<GeoCardRow[]> {
+	const timeout = options.timeoutMs ? {timeoutMs: options.timeoutMs} : {}
+	const canProperty = !!deps.geoDb.readCards
+	if (options.fromName !== undefined && !canProperty)
+		return askGeoDb(deps, entityId, spaceId, {names: options.names, ...timeout})
+	const types = [...new Set(typeIds)]
+	const propertyRead = (property: string, names: boolean) =>
+		askGeoDbCards(deps, [entityId], [spaceId], {names, property, ...timeout}).then(
+			(byEntity) => byEntity.get(entityId) ?? [],
+		)
+	const reads: Promise<GeoCardRow[]>[] =
+		canProperty && types.length <= MAX_SLICE_PROPERTY_READS
+			? types.map((type) => propertyRead(type, !!options.names))
+			: [askGeoDb(deps, entityId, spaceId, {names: options.names, relations: true, ...timeout})]
+	if (options.fromName !== undefined) reads.push(propertyRead(options.fromName, false))
+	return (await Promise.all(reads)).flat()
 }
 
 /** Compare the Postgres answer with geo-db's and log what differs. Never throws. */

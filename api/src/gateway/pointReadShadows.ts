@@ -51,7 +51,7 @@ import {
 } from "../geodb/card"
 import {GeoDbError} from "../geodb/client"
 import {readRelationEntityScoped} from "../geodb/relationScope"
-import {askGeoDb, askGeoDbCards, askGeoDbRelationClaims} from "../geodb/service"
+import {askGeoDb, askGeoDbCards, askGeoDbRelationClaims, askGeoDbSlice} from "../geodb/service"
 import {defaultLimitForDepth} from "../kg/paginationCapPlugin"
 import {isValidUuid, normalizeUuid} from "../utils/uuid"
 import {
@@ -715,6 +715,8 @@ function prefetchSpaceCards(deps: EntityShadowDeps, items: Item[]): {reads: Card
 	const reads: CardReads = new Map()
 	const cardReads: CardReads = new Map()
 	const bySpace = new Map<string, {entityIds: Set<string>; edgeEntities: Set<string>; cardEntities: Set<string>}>()
+	// The Types of every slice item of one entity and Space: one narrowed read serves them all.
+	const sliceTypes = new Map<string, Set<string>>()
 	const groupOf = (spaceId: string) => {
 		let group = bySpace.get(spaceId)
 		if (!group) {
@@ -731,9 +733,13 @@ function prefetchSpaceCards(deps: EntityShadowDeps, items: Item[]): {reads: Card
 			group.edgeEntities.add(item.fromEntityId)
 		} else if (item.kind === "slice") {
 			if (item.typeIds.every((id) => DERIVED_PROPERTIES.has(conformingId("entity", id)))) continue
-			const group = groupOf(item.spaceId)
-			group.entityIds.add(item.fromEntityId)
-			group.edgeEntities.add(item.fromEntityId)
+			// Not prefetched as a whole card: `readSliceOnce` reads the slice's Types alone, as serving does, and reuses a
+			// whole-card read only where another item of the same entity and Space already made one.
+			groupOf(item.spaceId).edgeEntities.add(item.fromEntityId)
+			const key = `${item.fromEntityId}\t${item.spaceId}`
+			const held = sliceTypes.get(key) ?? new Set<string>()
+			for (const id of item.typeIds) held.add(conformingId("entity", id))
+			sliceTypes.set(key, held)
 		} else if (item.kind === "card" && item.plan.spaceId !== null) {
 			const group = groupOf(item.plan.spaceId)
 			group.entityIds.add(item.entityId)
@@ -766,7 +772,23 @@ function prefetchSpaceCards(deps: EntityShadowDeps, items: Item[]): {reads: Card
 			cardReads.set(key, rowPromise)
 		}
 	}
+	for (const [key, types] of sliceTypes) {
+		if (reads.has(key)) continue
+		const [entityId, spaceId] = key.split("\t") as [string, string]
+		reads.set(`${key}\tslice`, sliceRead(deps, entityId, spaceId, [...types]))
+	}
 	return {reads, cardReads}
+}
+
+/** One narrowed slice read (`askGeoDbSlice`), the read serving makes. */
+function sliceRead(deps: EntityShadowDeps, entityId: string, spaceId: string, conformedTypes: string[]) {
+	return askGeoDbSlice(
+		deps,
+		conformingId("entity", entityId),
+		spaceId,
+		conformedTypes,
+		deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {},
+	)
 }
 
 function readOnce(deps: EntityShadowDeps, reads: CardReads, entityId: string, spaceId: string) {
@@ -805,6 +827,22 @@ function readEdgeOnce(deps: EntityShadowDeps, reads: CardReads, entityId: string
 	return read
 }
 
+/**
+ * The slice of one from entity's relations of `typeIds`, read the way serving reads it (`askGeoDbSlice`: the Types' statements
+ * alone, never the hub's whole card), so the shadow times what serving does. Reuses a whole-card read already made for the
+ * same entity and Space (a card or edge item needs it).
+ */
+function readSliceOnce(deps: EntityShadowDeps, reads: CardReads, entityId: string, spaceId: string, typeIds: string[]) {
+	if (reads.has(`${entityId}\t${spaceId}`)) return readOnce(deps, reads, entityId, spaceId)
+	const key = `${entityId}\t${spaceId}\tslice`
+	let read = reads.get(key)
+	if (!read) {
+		read = sliceRead(deps, entityId, spaceId, [...new Set(typeIds.map((id) => conformingId("entity", id)))])
+		reads.set(key, read)
+	}
+	return read
+}
+
 /** One operation's relation-claims reads, by entity and space, beside the card reads. */
 function readClaimsOnce(deps: EntityShadowDeps, reads: CardReads, entityId: string, spaceId: string) {
 	const key = `claims\t${entityId}\t${spaceId}`
@@ -830,7 +868,7 @@ async function judgeSlice(
 	// A derived relation type (ranking position) is written straight to Postgres and never held by geo-db.
 	if ([...types].every((type) => DERIVED_PROPERTIES.has(type)))
 		return {result: "match", uncompared: ["relation_edge"]}
-	const rows = await readOnce(deps, reads, item.fromEntityId, item.spaceId)
+	const rows = await readSliceOnce(deps, reads, item.fromEntityId, item.spaceId, item.typeIds)
 	const diff = diffCards(
 		statementsFromPostgres(
 			[],

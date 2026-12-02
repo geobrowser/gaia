@@ -1232,6 +1232,30 @@ describe("relationsConnection shadow", () => {
 		expect(totals("relationsConnection")).toEqual({mismatch: 1})
 	})
 
+	it("reads a slice's Types alone, as serving does, never the from entity's whole card", async () => {
+		const query = `query S($f: UUID!, $t: UUID!, $s: UUID!) {
+  relationsConnection(filter: {fromEntityId: {is: $f}, typeId: {is: $t}, spaceId: {is: $s}}) { nodes { toEntityId } }
+}`
+		const v = {f: FROM, t: REL_TYPE, s: SPACE}
+		const lines = geo(TARGET)[hex(FROM)] as string[]
+		const readCard = vi.fn(async ({entityId}: {entityId: string}) =>
+			rowsFromGeoDbOutput(lines.join("\n"), entityId),
+		)
+		const readCards = vi.fn(async ({property}: {property?: string}) =>
+			rowsFromGeoDbOutput(lines.filter((l) => !property || l.startsWith(`${property}\t`)).join("\n"), null),
+		)
+		const shadows = createPointReadShadows({
+			geoDb: {readCard, readCards},
+			geoSpaceOf: async (space) => (space === hex(SPACE) ? GEO_SPACE : null),
+			log: {info: vi.fn(), warn: vi.fn()},
+		})
+		await go(shadows, query, conn([{toEntityId: TARGET}]), v)
+		expect(totals("relationsConnection")).toEqual({match: 1})
+		expect(readCard).not.toHaveBeenCalled()
+		expect(readCards).toHaveBeenCalledTimes(1)
+		expect(readCards).toHaveBeenCalledWith(expect.objectContaining({property: REL_TYPE, entityIds: [hex(FROM)]}))
+	})
+
 	it("does not treat a cursor page as the whole slice", () => {
 		const query = `query S($f: UUID!, $t: UUID!, $s: UUID!) {
   relationsConnection(first: 10, after: "abc", filter: {fromEntityId: {is: $f}, typeId: {is: $t}, spaceId: {is: $s}}) { nodes { toEntityId } }
