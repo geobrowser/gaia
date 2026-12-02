@@ -82,6 +82,7 @@ import {
 import {
 	type MismatchPart,
 	recordGatewayUnsupportedShape,
+	type SkippedReason,
 	type UncomparedReason,
 	type UnsupportedReason,
 } from "./metrics"
@@ -2230,7 +2231,7 @@ export function sampleNodes(nodes: unknown[], most: number = MAX_SAMPLED_ENTITIE
 
 /** What one light operation came to; the caller counts it under its own root field. */
 export type LightOutcome =
-	| {result: "skip"}
+	| {result: "skip"; reason?: SkippedReason}
 	| {result: "failed"}
 	| {result: "unsupported"; reason: UnsupportedReason}
 	| {result: "match" | "mismatch"; uncompared: UncomparedReason[]; detail: Record<string, unknown>}
@@ -2300,7 +2301,7 @@ export async function runLight(
 ): Promise<LightOutcome> {
 	const root = asRecord(body)
 	const data = root && root.errors === undefined ? asRecord(root.data) : null
-	if (!data || !(plan.key in data)) return {result: "skip"}
+	if (!data || !(plan.key in data)) return {result: "skip", reason: "answer_errors"}
 	let answer: unknown =
 		plan.kind === "entities" && plan.nodesKey ? asRecord(data[plan.key])?.[plan.nodesKey] : data[plan.key]
 	if (plan.kind === "entities" && plan.edges) {
@@ -2314,15 +2315,17 @@ export async function runLight(
 	/** PostGraphile's page in the order it came, for the ordered-page read. */
 	const pageIds: string[] = []
 	if (plan.kind === "entity") {
-		if (answer === null) return plan.everySpace ? checkAbsent(deps, plan, label) : {result: "skip"}
+		if (answer === null)
+			return plan.everySpace ? checkAbsent(deps, plan, label) : {result: "skip", reason: "empty_answer"}
 		entities.push({id: plan.entityId, node: answer})
 	} else {
-		if (!Array.isArray(answer) || answer.length === 0) return {result: "skip"}
+		if (!Array.isArray(answer)) return {result: "skip", reason: "unreadable_row"}
+		if (answer.length === 0) return {result: "skip", reason: "empty_answer"}
 		const idKey = plan.card.idKey ?? ""
 		const ids: string[] = []
 		for (const node of answer) {
 			const id = asRecord(node)?.[idKey]
-			if (typeof id !== "string" || !isValidUuid(id)) return {result: "skip"}
+			if (typeof id !== "string" || !isValidUuid(id)) return {result: "skip", reason: "unreadable_row"}
 			ids.push(normalizeUuid(id))
 		}
 		pageIds.push(...ids)
@@ -2349,7 +2352,7 @@ export async function runLight(
 	const backlinkUncompared = new Set<UncomparedReason>()
 	for (const {id, node} of entities) {
 		const light = lightCardFromEntity(node, plan)
-		if (!light) return {result: "skip"}
+		if (!light) return {result: "skip", reason: "unreadable_row"}
 		const options =
 			plan.kind === "entities"
 				? {claims: plan.claims, spaceIds: plan.spaceIds, everySpace: plan.everySpace}
@@ -2509,7 +2512,10 @@ export async function runLightEntitiesMulti(
 	}
 	if (unsupported) return unsupported
 	if (failed) return {result: "failed"}
-	if (matched.length === 0) return {result: "skip"}
+	if (matched.length === 0) {
+		const skipped = outcomes.find((o) => o.outcome.result === "skip")?.outcome
+		return {result: "skip", ...(skipped?.result === "skip" && skipped.reason ? {reason: skipped.reason} : {})}
+	}
 	const uncompared = new Set<UncomparedReason>(multiPlan.uncompared)
 	let entities = 0
 	for (const m of matched) {

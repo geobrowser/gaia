@@ -30,7 +30,12 @@ import {
 	runLight,
 	runLightEntitiesMulti,
 } from "./lightShadow"
-import {activateGatewayMetrics, recordGatewayShadow, recordGatewayUnsupported} from "./metrics"
+import {
+	activateGatewayMetrics,
+	recordGatewayShadow,
+	recordGatewayShadowSkipped,
+	recordGatewayUnsupported,
+} from "./metrics"
 
 export const ENTITIES_CONNECTION_FIELD = "entitiesConnection"
 
@@ -85,6 +90,7 @@ function createLightListShadow(
 				try {
 					pageBody = await response.json()
 				} catch {
+					recordGatewayShadowSkipped(field, "response_unreadable")
 					return
 				}
 				countLight(deps, field, await checkCreatedAtPage(deps, createdAt, pageBody, label), {
@@ -103,6 +109,7 @@ function createLightListShadow(
 					try {
 						countBody = await response.json()
 					} catch {
+						recordGatewayShadowSkipped(field, "response_unreadable")
 						return
 					}
 					countLight(deps, field, await checkCountOnly(deps, counted.plan, countBody, label), {
@@ -131,6 +138,7 @@ function createLightListShadow(
 			try {
 				body = await response.json()
 			} catch {
+				recordGatewayShadowSkipped(field, "response_unreadable")
 				return
 			}
 			const outcome =

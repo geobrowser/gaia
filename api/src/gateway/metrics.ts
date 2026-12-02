@@ -72,7 +72,21 @@ export const UNSUPPORTED_REASONS = [
 ] as const
 
 /** Why a sampled shadow was not run at all: the gateway's own cap on shadows at once, the geo-db pool already saturated, or the per-pod every-Space typeahead concurrency cap reached. */
-export const SKIPPED_REASONS = ["in_flight", "pool_busy", "every_space_typeahead_cap"] as const
+export const SKIPPED_REASONS = [
+	"in_flight",
+	"pool_busy",
+	"every_space_typeahead_cap",
+	/** The sampled answer PostGraphile gave was not a readable 200 JSON body (an error status, another content type, or a body that did not parse): there was nothing to compare. */
+	"response_unreadable",
+	/** The sampled answer was past MAX_SHADOW_RESPONSE_BYTES, so it was not cloned or compared. */
+	"response_too_large",
+	/** The sampled answer carried GraphQL `errors` or no `data` for the root, so there was no page to compare. */
+	"answer_errors",
+	/** The sampled answer was an empty page (or no entity), which the light shadow does not read geo-db for. */
+	"empty_answer",
+	/** The sampled answer held a row the light shadow could not read (a missing or malformed id, or a card it cannot lower). */
+	"unreadable_row",
+] as const
 export type SkippedReason = (typeof SKIPPED_REASONS)[number]
 
 /**
@@ -395,7 +409,7 @@ export function renderGatewayMetrics(): string {
 	for (const field of fields)
 		lines.push(`gaia_api_gateway_shadow_requests_total{field="${field}"} ${requests.get(field) ?? 0}`)
 	lines.push(
-		"# HELP gaia_api_gateway_shadow_skipped_total Sampled operations not compared by root field and reason: in_flight (the gateway already ran GRAPHQL_GATEWAY_SHADOW_MAX_IN_FLIGHT shadows at once), pool_busy (the geo-db pool's queue was at GRAPHQL_GATEWAY_SHADOW_SHED_QUEUE, so the read was not sent) or every_space_typeahead_cap (the per-pod cap on concurrent every-Space typeahead shadow searches was reached).",
+		"# HELP gaia_api_gateway_shadow_skipped_total Sampled operations not compared by root field and reason: in_flight (the gateway already ran GRAPHQL_GATEWAY_SHADOW_MAX_IN_FLIGHT shadows at once), pool_busy (the geo-db pool's queue was at GRAPHQL_GATEWAY_SHADOW_SHED_QUEUE, so the read was not sent), every_space_typeahead_cap (the per-pod cap on concurrent every-Space typeahead shadow searches was reached), or an answer with nothing to compare: response_unreadable, response_too_large, answer_errors, empty_answer, unreadable_row.",
 		"# TYPE gaia_api_gateway_shadow_skipped_total counter",
 	)
 	for (const field of fields)
