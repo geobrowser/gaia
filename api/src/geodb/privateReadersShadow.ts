@@ -45,6 +45,7 @@ import {sql} from "drizzle-orm"
 import {decodeForYouConfig, forYouConfigRecordId} from "../forYou/configShadow"
 import type {Database} from "../forYou/queries"
 import type {AnySystemSpaceLookup} from "../proposals/governance/systemSpaces"
+import {withReadCaller} from "./caller"
 import type {GeoDbCardClient} from "./client"
 import {INTEREST_SIGNAL_KINDS, interestConfigRecordId, interestSignalWeightRecordId} from "./configRevisionShadow"
 import {type DerivedScan, type DerivedScanReader, MAX_SCAN_ROWS, refusalToken} from "./derived"
@@ -343,7 +344,8 @@ export async function readTwinConfig(
 ): Promise<TwinConfig> {
 	const geoSpaceId = await systemSpaceOf("config")
 	if (!geoSpaceId) throw new Unsupported("config_missing")
-	const card = (entityId: string) => geoDb.readCard({geoSpaceId, entityId})
+	const card = (entityId: string) =>
+		withReadCaller("private_readers_shadow", () => geoDb.readCard({geoSpaceId, entityId}))
 	const [interestRows, forYouRows, ...weightRows] = await Promise.all([
 		card(interestConfigRecordId()),
 		card(forYouConfigRecordId()),

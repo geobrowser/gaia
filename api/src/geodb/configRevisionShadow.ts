@@ -57,6 +57,7 @@ import {entityRankingConfigRecordId} from "../forYou/entityRankingConfigShadow"
 import type {Database} from "../forYou/queries"
 import {intPart, recordEntityId, textPart} from "../proposals/governance/recordKey"
 import type {AnySystemSpaceLookup} from "../proposals/governance/systemSpaces"
+import {withReadCaller} from "./caller"
 import type {GeoCardRow} from "./card"
 import {type GeoDbCardClient, GeoDbError} from "./client"
 import {ConfigSpaceMissing} from "./entityFeedConfigShadow"
@@ -104,15 +105,18 @@ export function createConfigRevisionReader(deps: {
 }): ConfigRevisionReader {
 	return {
 		async read() {
-			const geoSpaceId = await deps.systemSpaceOf("config")
-			if (!geoSpaceId) throw new ConfigSpaceMissing()
-			const singletons = [forYouConfigRecordId(), entityRankingConfigRecordId(), interestConfigRecordId()]
-			const ids = [...singletons, ...INTEREST_SIGNAL_KINDS.map(interestSignalWeightRecordId)]
-			const records = await Promise.all(
-				ids.map(async (id) => ({id, rows: await deps.geoDb.readCard({geoSpaceId, entityId: id})})),
-			)
-			if (records.slice(0, singletons.length).some((r) => r.rows.length === 0)) throw new ConfigRecordMissing()
-			return digestConfigRecords(records)
+			return withReadCaller("config_shadow", async () => {
+				const geoSpaceId = await deps.systemSpaceOf("config")
+				if (!geoSpaceId) throw new ConfigSpaceMissing()
+				const singletons = [forYouConfigRecordId(), entityRankingConfigRecordId(), interestConfigRecordId()]
+				const ids = [...singletons, ...INTEREST_SIGNAL_KINDS.map(interestSignalWeightRecordId)]
+				const records = await Promise.all(
+					ids.map(async (id) => ({id, rows: await deps.geoDb.readCard({geoSpaceId, entityId: id})})),
+				)
+				if (records.slice(0, singletons.length).some((r) => r.rows.length === 0))
+					throw new ConfigRecordMissing()
+				return digestConfigRecords(records)
+			})
 		},
 	}
 }

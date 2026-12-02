@@ -10,6 +10,7 @@ import {recordGatewayFieldRequest} from "../gateway/metrics"
 import {ENTITY_CARDS_FIELD, isGeoDbErrorReason, type ReadSourceSwitch} from "../gateway/readSourceSwitch"
 import type {ServeBreaker} from "../gateway/serveBreaker"
 import {activateServeMetrics, observeServe, recordServeFallback, recordServeSource} from "../gateway/serveMetrics"
+import {withReadCaller} from "./caller"
 import type {CardStatement, GeoCardRow, RelationRow, ValueRow} from "./card"
 import {conformingId, diffCards, ENTITY_TIME_PROPERTIES, isEmptyDiff, statementsFromPostgres} from "./card"
 import type {GeoDbCardClient} from "./client"
@@ -221,45 +222,47 @@ export async function shadowCompare(
 	postgres: ReturnType<typeof statementsFromPostgres>,
 	conformedEntityId: string,
 ): Promise<void> {
-	const started = performance.now()
-	try {
-		const rows = await askGeoDb(deps, conformedEntityId, spaceId, {
-			card: true,
-			...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
-		})
-		const diff = diffCards(postgres, rows)
-		const result: ShadowResult = isEmptyDiff(diff)
-			? "match"
-			: diff.onlyPostgres.length > 0 && diff.onlyGeoDb.length > 0
-				? "both"
-				: diff.onlyPostgres.length > 0
-					? "only_postgres"
-					: "only_geodb"
-		recordShadow(result)
-		if (!isEmptyDiff(diff)) {
-			deps.log.warn("geodb card diff", {
+	return withReadCaller("card_route", async () => {
+		const started = performance.now()
+		try {
+			const rows = await askGeoDb(deps, conformedEntityId, spaceId, {
+				card: true,
+				...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
+			})
+			const diff = diffCards(postgres, rows)
+			const result: ShadowResult = isEmptyDiff(diff)
+				? "match"
+				: diff.onlyPostgres.length > 0 && diff.onlyGeoDb.length > 0
+					? "both"
+					: diff.onlyPostgres.length > 0
+						? "only_postgres"
+						: "only_geodb"
+			recordShadow(result)
+			if (!isEmptyDiff(diff)) {
+				deps.log.warn("geodb card diff", {
+					entityId,
+					spaceId,
+					onlyPostgres: diff.onlyPostgres.length,
+					onlyGeoDb: diff.onlyGeoDb.length,
+					skipped: diff.skipped,
+					samplePostgres: diff.onlyPostgres.slice(0, SAMPLE),
+					sampleGeoDb: diff.onlyGeoDb.slice(0, SAMPLE),
+					geoDbMs: Math.round(performance.now() - started),
+				})
+			}
+		} catch (error) {
+			// A Space geo-db has not loaded is not a question it failed: there is nothing to compare, so nothing to count.
+			if (error instanceof GeoDbError && error.reason === "unmapped_space") return
+			recordShadow("failed")
+			recordShadowFailed(failReason(error))
+			deps.log.warn("geodb card shadow read failed", {
 				entityId,
 				spaceId,
-				onlyPostgres: diff.onlyPostgres.length,
-				onlyGeoDb: diff.onlyGeoDb.length,
-				skipped: diff.skipped,
-				samplePostgres: diff.onlyPostgres.slice(0, SAMPLE),
-				sampleGeoDb: diff.onlyGeoDb.slice(0, SAMPLE),
-				geoDbMs: Math.round(performance.now() - started),
+				reason: error instanceof GeoDbError ? error.reason : "error",
+				error: String(error),
 			})
 		}
-	} catch (error) {
-		// A Space geo-db has not loaded is not a question it failed: there is nothing to compare, so nothing to count.
-		if (error instanceof GeoDbError && error.reason === "unmapped_space") return
-		recordShadow("failed")
-		recordShadowFailed(failReason(error))
-		deps.log.warn("geodb card shadow read failed", {
-			entityId,
-			spaceId,
-			reason: error instanceof GeoDbError ? error.reason : "error",
-			error: String(error),
-		})
-	}
+	})
 }
 
 async function postgresStatements(deps: CardDeps, entityId: string, spaceId: string, timed = false) {
@@ -294,7 +297,7 @@ export async function resolveCard(
 		const started = performance.now()
 		try {
 			if (deps.breaker?.admit() === "open") throw new GeoDbError("client_failed", "circuit_open")
-			const rows = await askGeoDb(deps, geoEntityId, spaceId, {card: true})
+			const rows = await withReadCaller("card_route", () => askGeoDb(deps, geoEntityId, spaceId, {card: true}))
 			deps.breaker?.success()
 			// The reserved createdAt/updatedAt cells are not statements of the card: Postgres serves no such rows.
 			const statements = rows

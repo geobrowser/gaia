@@ -22,6 +22,7 @@
  * `gaia_api_geodb_id_map_twin_skipped_total{reason}` counts the calls left alone.
  */
 
+import {withReadCaller} from "./caller"
 import type {GeoDbCardClient} from "./client"
 import {MAX_CARD_IDS} from "./client"
 import type {GaiaIdsOf} from "./idMap"
@@ -182,7 +183,9 @@ export function withIdMapTwin(inner: GaiaIdsOf, deps: IdMapTwinDeps): GaiaIdsOf 
 	async function check(pairs: IdPair[]): Promise<void> {
 		const start = performance.now()
 		try {
-			const rows = await read({originalIds: pairs.map((p) => p.gaia), timeoutMs: config.timeoutMs})
+			const rows = await withReadCaller("id_map_twin", () =>
+				read({originalIds: pairs.map((p) => p.gaia), timeoutMs: config.timeoutMs}),
+			)
 			readsOk++
 			readSeconds += (performance.now() - start) / 1000
 			const verdict = compareLegacyRows(
