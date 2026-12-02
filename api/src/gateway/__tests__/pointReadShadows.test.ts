@@ -464,6 +464,58 @@ describe("relation shadow", () => {
 		expect(totals("relation")).toEqual({match: 2, mismatch: 2})
 	})
 
+	describe("times the served read (readRelationEntity) for bar L", () => {
+		const timedRun = async (query: string, relation: unknown, readRelationEntity: ReturnType<typeof vi.fn>) => {
+			const shadows = createPointReadShadows({
+				geoDb: {
+					readCard: vi.fn(async () => []),
+					readCards: vi.fn(async () => []),
+					readRelationEntity,
+				} as never,
+				geoSpaceOf: async () => GEO_SPACE,
+				log: {info: vi.fn(), warn: vi.fn()},
+				shadowPointReadTimeoutMs: 1200,
+			})
+			const timing: {servedReadSeconds?: number} = {}
+			await shadows.get("relation")?.({
+				classification: {operationName: null, operationType: "query", rootFields: ["relation"]},
+				params: {query, operationName: null, variables: vars},
+				document: parse(query),
+				response: Response.json({data: {relation}}),
+				timing,
+			} as never)
+			return timing
+		}
+
+		it("on an edge-checkable selection, makes the same call with the shadow timeout and reports its time", async () => {
+			const read = vi.fn(async () => [{prop: REL_TYPE, raw: "", entity: hex(B)}])
+			const timing = await timedRun(RELATION, node(null), read)
+			expect(read).toHaveBeenCalledTimes(1)
+			expect(read).toHaveBeenCalledWith({relationId: hex(A), timeoutMs: 1200})
+			expect(typeof timing.servedReadSeconds).toBe("number")
+		})
+
+		it("on the served shape, reads once and reports its time", async () => {
+			const q = `query Q($id: UUID!) { relation(id: $id) { id fromEntityId __typename } }`
+			const read = vi.fn(async () => [{prop: REL_TYPE, raw: "", entity: hex(B)}])
+			const timing = await timedRun(q, {id: A, fromEntityId: B, __typename: "Relation"}, read)
+			expect(read).toHaveBeenCalledTimes(1)
+			expect(typeof timing.servedReadSeconds).toBe("number")
+		})
+
+		it("a failed served read is still timed and does not change the shadow result", async () => {
+			const read = vi.fn(async () => {
+				throw new Error("boom")
+			})
+			await timedRun(RELATION, node(null), vi.fn(async () => []))
+			const withOk = totals("relation")
+			__resetGatewayMetricsForTests()
+			const timing = await timedRun(RELATION, node(null), read)
+			expect(typeof timing.servedReadSeconds).toBe("number")
+			expect(totals("relation")).toEqual(withOk)
+		})
+	})
+
 	it("marks relation(id) { id fromEntityId } unsupported when readRelationEntity is absent on the client", async () => {
 		const q = `query Q($id: UUID!) { relation(id: $id) { id fromEntityId } }`
 		const {shadows} = setup(outputs())

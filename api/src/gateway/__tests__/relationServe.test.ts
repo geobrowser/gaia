@@ -22,7 +22,7 @@ const context = (query: string, variables: Record<string, unknown> = {}): Resolv
 const identity = async (ids: readonly string[]) => new Map(ids.map((id) => [id, id]))
 
 const make = (rows: GeoCardRow[], overrides: Partial<RelationServeDeps> = {}) => {
-	const readRelationEntity = vi.fn(async (_args: {relationId: string}) => rows)
+	const readRelationEntity = vi.fn(async (_args: {relationId: string; timeoutMs?: number}) => rows)
 	const deps: RelationServeDeps = {
 		geoDb: {readRelationEntity} as unknown as RelationServeDeps["geoDb"],
 		gaiaIdsOf: identity,
@@ -70,6 +70,12 @@ describe("planRelationServe", () => {
 })
 
 describe("createRelationResolver", () => {
+	it("reads with the serve budget as its explicit timeout, not the pool default", async () => {
+		const {deps, readRelationEntity} = make([{prop: PROP, raw: "", entity: FROM}], {timeoutMs: 250})
+		await createRelationResolver(deps)(context(Q))
+		expect(readRelationEntity).toHaveBeenCalledWith({relationId: conformingId("entity", REL), timeoutMs: 250})
+	})
+
 	it("serves relation(id) from geo-db's readRelationEntity in PostGraphile's shape", async () => {
 		const {deps, readRelationEntity} = make([{prop: PROP, raw: "", entity: FROM}])
 		expect(await createRelationResolver(deps)(context(Q))).toEqual({

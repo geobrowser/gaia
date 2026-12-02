@@ -32,6 +32,11 @@ export type ShadowContext = {
 	response: Response
 	/** True when the request carried `x-gateway-probe` (a synthetic probe, not a client's request). */
 	probe?: boolean
+	/**
+	 * Set by the gateway; a shadow may fill `servedReadSeconds` with the time of the one geo-db read serving would make.
+	 * `gaia_api_gateway_shadow_geodb_seconds` (the series bar L reads) then records that, not the whole run.
+	 */
+	timing?: {servedReadSeconds?: number}
 }
 
 /** Compares geo-db's answer with PostGraphile's for one field. Must settle without throwing; the gateway ignores it. */
@@ -261,15 +266,16 @@ function scheduleShadow<Ctx>(
 		const done = new Promise<void>((resolve) => {
 			setTimeout(() => {
 				const started = performance.now()
+				const timing: {servedReadSeconds?: number} = {}
 				withFailureScope(() =>
 					withReadCaller(readCallerOf(field), () =>
-						shadow({classification, params, document, response: clone, probe}),
+						shadow({classification, params, document, response: clone, probe, timing}),
 					),
 				)
 					.catch(() => {})
 					.finally(() => {
 						inFlight.count -= 1
-						observeGatewayGeoDb(field, (performance.now() - started) / 1000)
+						observeGatewayGeoDb(field, timing.servedReadSeconds ?? (performance.now() - started) / 1000)
 						resolve()
 					})
 			}, 0)

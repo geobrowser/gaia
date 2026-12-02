@@ -979,6 +979,7 @@ if (sharedGeoDb) {
 	if (gatewayServeRelation || wireForRuntime) {
 		const relationResolver = createRelationResolver({
 			geoDb: sharedGeoDb.geoDb,
+			timeoutMs: gatewayConfig.serveTimeoutMs,
 			gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
 		})
 		if (gatewayServeRelation) gatewayResolvers.set(RELATION_FIELD, relationResolver)
