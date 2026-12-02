@@ -173,7 +173,12 @@ export type RequestShape = {
 	ids: number
 }
 
-const countOf = (value: unknown): number => (Array.isArray(value) ? value.length : value == null ? 0 : 1)
+// A Space list reaches the connection as `{in: [...]}` (entitySpaceFilterPlugin); a bare list counts the same way.
+const countOf = (value: unknown): number => {
+	const list =
+		value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>).in : value
+	return Array.isArray(list) ? list.length : list == null ? 0 : 1
+}
 
 /** The shape of the first `field` root in `document`; never throws (a failure log must not fail). */
 export function requestShape(document: DocumentNode, field: string, variables: unknown): {request: RequestShape} | {} {

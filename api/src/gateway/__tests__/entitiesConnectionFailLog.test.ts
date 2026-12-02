@@ -7,11 +7,11 @@ import {__resetGatewayMetricsForTests} from "../metrics"
 
 const SPACE = "11111111-1111-4111-8111-111111111111"
 const QUERY = `query Conn($first: Int, $after: Cursor, $spaces: [UUID!], $ids: [UUID!]) {
-  entitiesConnection(first: $first, after: $after, spaceIds: $spaces, filter: {id: {in: $ids}, name: {isNull: false}}) {
+  entitiesConnection(first: $first, after: $after, spaceIds: {in: $spaces}, filter: {id: {in: $ids}, name: {isNull: false}}) {
     nodes { id name }
   }
 }`
-const SIMPLE = `query Conn($first: Int, $spaces: [UUID!]) { entitiesConnection(first: $first, spaceIds: $spaces) { nodes { id name } } }`
+const SIMPLE = `query Conn($first: Int) { entitiesConnection(first: $first) { nodes { id } } }`
 const variables = {first: 5, after: "SECRET-CURSOR", spaces: [SPACE, SPACE], ids: ["a", "b", "c"]}
 
 describe("entitiesConnection failure log", () => {
@@ -38,16 +38,17 @@ describe("entitiesConnection failure log", () => {
 		const err = new GeoDbError("client_failed", "poison-request guard: TransportClosed")
 		const shadow = createEntitiesConnectionShadow({
 			geoDb: {
-				readCard: vi.fn(async () => {
+				readCardSpaces: vi.fn(async () => {
 					noteReadFailure(err)
 					throw err
 				}),
 			},
+			multiSpace: true,
 			geoSpaceOf: async () => SPACE,
 			allGeoSpaces: async () => [SPACE],
 			log,
 		} as never)
-		const body = {data: {entitiesConnection: {nodes: [{id: "a", name: "Ada"}]}}}
+		const body = {data: {entitiesConnection: {nodes: [{id: "22222222-2222-4222-8222-222222222222"}]}}}
 		await withFailureScope(() =>
 			shadow({
 				classification: {operationName: "Conn", operationType: "query", rootFields: ["entitiesConnection"]},
@@ -63,7 +64,7 @@ describe("entitiesConnection failure log", () => {
 			reason: "client_failed",
 			errorMessage: "poison-request guard: TransportClosed",
 			errorClass: "GeoDbError",
-			request: {op: "query", filterKeys: [], hasFirst: true, hasAfter: false, spaces: 2, ids: 0},
+			request: {op: "query", filterKeys: [], hasFirst: true, hasAfter: false, spaces: 0, ids: 0},
 		})
 	})
 })
