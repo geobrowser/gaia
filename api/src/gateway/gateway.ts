@@ -1,4 +1,5 @@
 import type {DocumentNode} from "graphql"
+import {readCallerOf, withReadCaller} from "../geodb/caller"
 import {withFailureScope} from "../geodb/failReason"
 import {type Classification, classifyRequestWithDocument, type GraphqlRequestParams} from "./classify"
 import {DEFAULT_SHADOW_MAX_IN_FLIGHT, type FieldMode, type GatewayConfig} from "./config"
@@ -251,7 +252,11 @@ function scheduleShadow<Ctx>(
 		const done = new Promise<void>((resolve) => {
 			setTimeout(() => {
 				const started = performance.now()
-				withFailureScope(() => shadow({classification, params, document, response: clone}))
+				withFailureScope(() =>
+					withReadCaller(readCallerOf(field), () =>
+						shadow({classification, params, document, response: clone}),
+					),
+				)
 					.catch(() => {})
 					.finally(() => {
 						inFlight.count -= 1
@@ -338,10 +343,9 @@ export function createGateway<Ctx>(deps: GatewayDeps<Ctx>): Delegate<Ctx> {
 			activateGatewayRequests(route.field)
 			recordGatewayFieldRequest(route.field)
 			const started = performance.now()
-			const result = await runResolver(
-				resolver,
-				{classification: classified.classification, params: classified.params, document: classified.document},
-				deps.config.serveTimeoutMs,
+			const {classification, params, document} = classified
+			const result = await withReadCaller("serve", () =>
+				runResolver(resolver, {classification, params, document}, deps.config.serveTimeoutMs),
 			)
 			const seconds = (performance.now() - started) / 1000
 			if (result.ok) {

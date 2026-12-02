@@ -3,6 +3,7 @@ import {mkdtempSync, readFileSync, writeFileSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 import {describe, expect, it} from "vitest"
+import {withReadCaller} from "../caller"
 import {
 	cardDocument,
 	cardsDocument,
@@ -297,6 +298,68 @@ lines(() => setTimeout(() => frame("+", ""), 30))
 		expect(count("answer", "several") - severalBefore).toBe(1)
 		expect(sum("answer", "one_names") - answeredBefore).toBeGreaterThanOrEqual(0.025)
 		expect(renderGeoDbCardMetrics()).toContain("gaia_api_event_loop_lag_seconds_count ")
+		client.close()
+	})
+
+	it("times the relation-claims and Spaces-of reads under their own shapes, not folded into one and several", async () => {
+		const {client} = fakePipe(
+			`
+process.stdout.write("ready\\n")
+lines(() => frame("+", ""))
+`,
+			{poolSize: 1, keepWarmMs: 60_000},
+		)
+		activateGeoDbMetrics()
+		const count = (shape: string) =>
+			Number(
+				new RegExp(`gaia_api_geodb_read_stage_seconds_count\\{stage="answer",shape="${shape}"\\} (\\d+)`).exec(
+					renderGeoDbCardMetrics(),
+				)?.[1],
+			)
+		const oneBefore = count("one")
+		const severalBefore = count("several")
+		await client.readRelationClaims?.({geoSpaceId: SPACE, entityId: ENTITY})
+		await client.readHoldersOf?.({geoSpaceIds: [SPACE, OTHER_SPACE], entityIds: [ENTITY]})
+		await client.readRelationSpaces?.({geoSpaceIds: [SPACE], entityIds: [ENTITY], typeId: PROP, toEntityId: SPACE})
+		expect(count("relation_claims")).toBe(1)
+		expect(count("spaces_of")).toBe(2)
+		expect(count("one")).toBe(oneBefore)
+		expect(count("several")).toBe(severalBefore)
+		client.close()
+	})
+
+	it("counts each read by the caller it runs under, and by `other` outside any", async () => {
+		const {client} = fakePipe(
+			`
+process.stdout.write("ready\\n")
+lines(() => frame("+", ""))
+`,
+			{poolSize: 1, keepWarmMs: 60_000},
+		)
+		activateGeoDbMetrics()
+		const reads = (caller: string, shape: string) =>
+			Number(
+				new RegExp(`gaia_api_geodb_reads_by_caller_total\\{caller="${caller}",shape="${shape}"\\} (\\d+)`).exec(
+					renderGeoDbCardMetrics(),
+				)?.[1],
+			)
+		const base = {
+			entity: reads("entity", "one"),
+			claims: reads("relation", "relation_claims"),
+			other: reads("other", "one"),
+		}
+		await withReadCaller("entity", () => client.readCard({geoSpaceId: SPACE, entityId: ENTITY}))
+		await withReadCaller("entity", () => client.readCard({geoSpaceId: SPACE, entityId: ENTITY}))
+		await withReadCaller("relation", () => client.readRelationClaims?.({geoSpaceId: SPACE, entityId: ENTITY}))
+		await client.readCard({geoSpaceId: SPACE, entityId: ENTITY})
+		await withReadCaller("not-a-known-field" as never, () => client.readCard({geoSpaceId: SPACE, entityId: ENTITY}))
+		expect(reads("entity", "one") - base.entity).toBe(2)
+		expect(reads("relation", "relation_claims") - base.claims).toBe(1)
+		expect(reads("other", "one") - base.other).toBe(2)
+		const text = renderGeoDbCardMetrics()
+		expect(text).toMatch(/gaia_api_geodb_reads_by_caller_seconds_total\{caller="entity",shape="one"\} [0-9.e-]+/)
+		// No ids, only the fixed enum.
+		expect(text).not.toContain("not-a-known-field")
 		client.close()
 	})
 
