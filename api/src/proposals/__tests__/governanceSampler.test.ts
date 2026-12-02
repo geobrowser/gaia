@@ -50,6 +50,22 @@ describe("sampler", () => {
 		expect(shadow.detail).toHaveBeenCalledTimes(2)
 		expect(shadow.detail.mock.calls[0]?.[0]).toEqual({id: "a"})
 	})
+	it("also hands each sampled proposal to the queries shadow's detail comparison", async () => {
+		queries.getProposalWithVotes.mockImplementation((id: string) => ({id}))
+		const shadow = {detail: vi.fn(), list: vi.fn()}
+		const queriesShadow = {detail: vi.fn()}
+		const s = createGovernanceSampler({
+			config: {enabled: true, intervalMs: 1, sample: 2},
+			db: idRows(["a", "b"]),
+			shadow,
+			queriesShadow,
+			log,
+			random: () => "p",
+		})
+		await s.runOnce()
+		expect(queriesShadow.detail).toHaveBeenCalledTimes(2)
+		expect(queriesShadow.detail.mock.calls[0]?.[0]).toEqual({id: "a"})
+	})
 	it("skips a proposal that is gone and never throws", async () => {
 		queries.getProposalWithVotes.mockImplementation(() => null)
 		const shadow = {detail: vi.fn(), list: vi.fn()}
