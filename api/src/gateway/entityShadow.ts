@@ -2086,6 +2086,7 @@ export async function checkCard(
 	postgres: NonNullable<PostgresCard>,
 	entityId: string,
 	label: string,
+	prefetched?: Promise<GeoCardRow[]>,
 ): Promise<CardCheck> {
 	const spaces = spacesToRead(plan, postgres)
 	if (!spaces) return {result: "unsupported", reason: "no_space"}
@@ -2094,7 +2095,9 @@ export async function checkCard(
 		// One space, as before: not metered, and a space geo-db lacks is a failed read.
 		const started = performance.now()
 		try {
-			const rows = await askGeoDb(deps, conformingId("entity", entityId), plan.spaceId, {names: true})
+			const rows = prefetched
+				? await prefetched
+				: await askGeoDb(deps, conformingId("entity", entityId), plan.spaceId, {names: true})
 			read = {
 				ok: true,
 				rows,
