@@ -52,3 +52,17 @@ export function withReadCaller<T>(name: ReadCaller, run: () => T): T {
 export function currentReadCaller(): ReadCaller {
 	return scope.getStore() ?? "other"
 }
+
+/**
+ * Callers that are served reads: a response waits on them. An explicit allowlist, so a new or unlabelled caller (`other`)
+ * is a shadow by default and cannot jump the served lane. Every `READ_CALLERS` member is classed on purpose: the gateway
+ * field names run only shadow comparisons, `serve` is the serve resolvers, `card_route` the card route.
+ */
+const SERVED_CALLERS: ReadonlySet<ReadCaller> = new Set<ReadCaller>(["serve", "card_route"])
+
+export type ReadClass = "served" | "shadow"
+export const READ_CLASSES: readonly ReadClass[] = ["served", "shadow"]
+
+export function readClassOf(caller: ReadCaller): ReadClass {
+	return SERVED_CALLERS.has(caller) ? "served" : "shadow"
+}
