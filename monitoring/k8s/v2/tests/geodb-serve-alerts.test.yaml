@@ -1172,63 +1172,80 @@ tests:
       - {eval_time: 30m, alertname: GeoDbLexicalTypeaheadShareRefusalsHigh, exp_alerts: []}
       - {eval_time: 45m, alertname: GeoDbLexicalTypeaheadShareRefusalsHigh, exp_alerts: []}
 
-  - name: ResourceExhausted by-reason refusals fire per uncovered reason and clear after 15m
+  - name: ResourceExhausted by-reason refusals fire at once for zero-baseline reasons and on a sustained 1h rate for the others
     interval: 1m
     input_series:
-      - series: 'geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason="owner_room"}'
+      - series: 'geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason="owner_room", op="commit"}'
         values: '0x10 1x35'
-      - series: 'geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason="frame_or_outbox_bound"}'
-        values: '0x12 2x33'
-      - series: 'geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason="claim_queue_expiry"}'
+      - series: 'geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason="claim_queue_expiry", op="execute_query"}'
         values: '0x14 3x31'
-      - series: 'geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason="no_figures"}'
+      - series: 'geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason="frame_or_outbox_bound", op="execute_query"}'
+        values: '0x10 0+1x35'
+      - series: 'geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason="no_figures", op="execute_query"}'
         values: '0x16 1x29'
     alert_rule_test:
       - {eval_time: 10m, alertname: GeoDbResourceExhaustedByReason, exp_alerts: []}
+      # owner_room stepped at 11m; "for: 5m" is met at 16m. frame_or_outbox_bound has reached only 5 by 15m,
+      # and no_figures (a single refusal) never exceeds 10 in 1h.
       - eval_time: 18m
         alertname: GeoDbResourceExhaustedByReason
         exp_alerts:
-          - exp_labels: {severity: warning, service: geodb, namespace: gaia, reason: owner_room}
+          - exp_labels: {severity: warning, service: geodb, namespace: gaia, reason: owner_room, op: commit}
             exp_annotations:
-              summary: geo-db refused a request with ResourceExhausted (owner_room) in the last 15m
+              summary: geo-db refused a request with ResourceExhausted (owner_room, op commit)
               description: >-
-                geodb_requests_refused_by_reason_total{reason="owner_room"} rose in the last 15m.
+                geodb_requests_refused_by_reason_total{reason="owner_room", op="commit"} rose
+                (any increase in 15m for owner_room and claim_queue_expiry; more than 10 in 1h for
+                frame_or_outbox_bound and no_figures).
                 owner_room is a commit refused for its owner's room; frame_or_outbox_bound is a frame,
                 outbox, or authors-list bound; claim_queue_expiry is a read whose turn in the query
                 region's FIFO timed out at claim_timeout_ns; no_figures is any other ResourceExhausted
                 without figures (e.g. no thread for the deadline). Inspect serve logs and capacity metrics
                 for the named reason.
-          - exp_labels: {severity: warning, service: geodb, namespace: gaia, reason: frame_or_outbox_bound}
+      - eval_time: 20m
+        alertname: GeoDbResourceExhaustedByReason
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb, namespace: gaia, reason: owner_room, op: commit}
             exp_annotations:
-              summary: geo-db refused a request with ResourceExhausted (frame_or_outbox_bound) in the last 15m
+              summary: geo-db refused a request with ResourceExhausted (owner_room, op commit)
               description: >-
-                geodb_requests_refused_by_reason_total{reason="frame_or_outbox_bound"} rose in the last 15m.
+                geodb_requests_refused_by_reason_total{reason="owner_room", op="commit"} rose
+                (any increase in 15m for owner_room and claim_queue_expiry; more than 10 in 1h for
+                frame_or_outbox_bound and no_figures).
                 owner_room is a commit refused for its owner's room; frame_or_outbox_bound is a frame,
                 outbox, or authors-list bound; claim_queue_expiry is a read whose turn in the query
                 region's FIFO timed out at claim_timeout_ns; no_figures is any other ResourceExhausted
                 without figures (e.g. no thread for the deadline). Inspect serve logs and capacity metrics
                 for the named reason.
-          - exp_labels: {severity: warning, service: geodb, namespace: gaia, reason: claim_queue_expiry}
+          - exp_labels: {severity: warning, service: geodb, namespace: gaia, reason: claim_queue_expiry, op: execute_query}
             exp_annotations:
-              summary: geo-db refused a request with ResourceExhausted (claim_queue_expiry) in the last 15m
+              summary: geo-db refused a request with ResourceExhausted (claim_queue_expiry, op execute_query)
               description: >-
-                geodb_requests_refused_by_reason_total{reason="claim_queue_expiry"} rose in the last 15m.
+                geodb_requests_refused_by_reason_total{reason="claim_queue_expiry", op="execute_query"} rose
+                (any increase in 15m for owner_room and claim_queue_expiry; more than 10 in 1h for
+                frame_or_outbox_bound and no_figures).
                 owner_room is a commit refused for its owner's room; frame_or_outbox_bound is a frame,
                 outbox, or authors-list bound; claim_queue_expiry is a read whose turn in the query
                 region's FIFO timed out at claim_timeout_ns; no_figures is any other ResourceExhausted
                 without figures (e.g. no thread for the deadline). Inspect serve logs and capacity metrics
                 for the named reason.
-          - exp_labels: {severity: warning, service: geodb, namespace: gaia, reason: no_figures}
+      # frame_or_outbox_bound passes 10 in 1h at 21m and has been over for 5m by 26m.
+      - eval_time: 30m
+        alertname: GeoDbResourceExhaustedByReason
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb, namespace: gaia, reason: frame_or_outbox_bound, op: execute_query}
             exp_annotations:
-              summary: geo-db refused a request with ResourceExhausted (no_figures) in the last 15m
+              summary: geo-db refused a request with ResourceExhausted (frame_or_outbox_bound, op execute_query)
               description: >-
-                geodb_requests_refused_by_reason_total{reason="no_figures"} rose in the last 15m.
+                geodb_requests_refused_by_reason_total{reason="frame_or_outbox_bound", op="execute_query"} rose
+                (any increase in 15m for owner_room and claim_queue_expiry; more than 10 in 1h for
+                frame_or_outbox_bound and no_figures).
                 owner_room is a commit refused for its owner's room; frame_or_outbox_bound is a frame,
                 outbox, or authors-list bound; claim_queue_expiry is a read whose turn in the query
                 region's FIFO timed out at claim_timeout_ns; no_figures is any other ResourceExhausted
                 without figures (e.g. no thread for the deadline). Inspect serve logs and capacity metrics
                 for the named reason.
-      - {eval_time: 35m, alertname: GeoDbResourceExhaustedByReason, exp_alerts: []}
+      - {eval_time: 90m, alertname: GeoDbResourceExhaustedByReason, exp_alerts: []}
 
   - name: already-alerted or baseline by-reason labels, flat counters, and other namespaces stay silent
     interval: 1m
