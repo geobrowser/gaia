@@ -141,4 +141,19 @@ describe("rankAsServed exact-name leg", () => {
 		const out = await rankAsServed(search, args)
 		expect(out?.[0]).toBe(crowd[0]?.entity)
 	})
+
+	it("asks bm25 first and marks only the exact-name leg optional, so it never queues for a slot", async () => {
+		const asked: {mode: string; optional?: boolean}[] = []
+		const search: GeoDbSearchClient = {
+			searchLexical: async () => [],
+			searchLexicalScored: async (a) => {
+				asked.push({mode: a.mode, optional: a.optional})
+				return a.mode === "bm25" ? crowd : []
+			},
+		}
+		await rankAsServed(search, args)
+		expect(asked.map((a) => a.mode)).toEqual(["bm25", "typeahead"])
+		expect(asked[0]?.optional).toBeUndefined()
+		expect(asked[1]?.optional).toBe(true)
+	})
 })

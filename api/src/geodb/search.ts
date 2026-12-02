@@ -86,6 +86,11 @@ export type GeoDbSearchClient = {
 		everySpace?: boolean
 		/** Search only the statements of this property (32 hex digits), `--prop`. */
 		prop?: string
+		/**
+		 * Run only if a concurrency slot is free right now; otherwise answer no hits without queueing. For a
+		 * second search that rides along with a request's main one, so a request never takes two queue places.
+		 */
+		optional?: boolean
 	}): Promise<string[]>
 	/**
 	 * Same search as `searchLexical`, but each hit keeps the score geo-db printed (best first). Lets a caller order
@@ -98,6 +103,11 @@ export type GeoDbSearchClient = {
 		limit: number
 		everySpace?: boolean
 		prop?: string
+		/**
+		 * Run only if a concurrency slot is free right now; otherwise answer no hits without queueing. For a
+		 * second search that rides along with a request's main one, so a request never takes two queue places.
+		 */
+		optional?: boolean
 	}): Promise<SearchHit[]>
 }
 
@@ -283,6 +293,7 @@ export function createCliGeoDbSearchClient(
 		limit,
 		everySpace,
 		prop,
+		optional,
 	}) => {
 		if (prop !== undefined && !HEX32.test(prop))
 			throw new GeoDbError("bad_request", "property id must be 32 hex digits")
@@ -294,6 +305,7 @@ export function createCliGeoDbSearchClient(
 		// The tool reads any later argument that looks like a flag as a flag, so text cannot start with `-`.
 		if (text.length === 0 || text.startsWith("-")) throw new GeoDbError("bad_request", "unusable query text")
 		if (inFlight < maxConcurrent) inFlight++
+		else if (optional === true) return []
 		else await waitForSlot()
 		try {
 			const n = String(Math.max(1, Math.min(Math.floor(limit), 100)))
