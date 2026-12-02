@@ -70,10 +70,28 @@ async function main(): Promise<void> {
 	})
 	const db = new GeoDb(
 		{runDir: config.runDir},
-		spawnRunner({clientBin: config.clientBin, keyPath: config.keyPath, bindingPath: config.bindingPath, cwd: config.runDir}),
+		spawnRunner({
+			clientBin: config.clientBin,
+			keyPath: config.keyPath,
+			bindingPath: config.bindingPath,
+			cwd: config.runDir,
+		}),
 	)
-	const reader = new PipeReader({clientBin: config.clientBin, keyPath: env.GEODB_READER_KEY_PATH ?? config.keyPath, bindingPath: config.bindingPath})
-	log("info", "replay-edit starting", {uri: args.uri, space: args.space, block: args.block, edit: args.edit ?? null, apply: args.apply, bytes: payload.length, deadLetterRecord: errorsPath, deadLetterBytes: deadLetters.length})
+	const reader = new PipeReader({
+		clientBin: config.clientBin,
+		keyPath: env.GEODB_READER_KEY_PATH ?? config.keyPath,
+		bindingPath: config.bindingPath,
+	})
+	log("info", "replay-edit starting", {
+		uri: args.uri,
+		space: args.space,
+		block: args.block,
+		edit: args.edit ?? null,
+		apply: args.apply,
+		bytes: payload.length,
+		deadLetterRecord: errorsPath,
+		deadLetterBytes: deadLetters.length,
+	})
 	await db.waitReady()
 	try {
 		const result = await runReplayEdit(
@@ -92,14 +110,17 @@ async function main(): Promise<void> {
 				facets: config.relationFacets,
 				entityTimes: config.entityTimes,
 				legacyMap: config.legacyIdMap,
-		valueClaims: config.valueClaims,
+				valueClaims: config.valueClaims,
 				allowPut: config.recordKeys,
 				deadLetters,
 			},
 			args,
 			store,
 		)
-		log(result.outcome === "refused" ? "error" : "info", `replay-edit ${result.outcome}`, {...result, conflicts: "conflicts" in result ? result.conflicts.slice(0, 20) : undefined})
+		log(result.outcome === "refused" ? "error" : "info", `replay-edit ${result.outcome}`, {
+			...result,
+			conflicts: "conflicts" in result ? result.conflicts.slice(0, 20) : undefined,
+		})
 		process.exitCode = result.outcome === "refused" ? 2 : 0
 	} finally {
 		reader.reset()

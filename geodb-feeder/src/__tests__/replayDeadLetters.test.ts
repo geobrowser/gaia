@@ -2,13 +2,13 @@ import {describe, expect, it} from "vitest"
 import type {GeoDbRow} from "../geodbPipe.js"
 import {RECORD_COLUMNS} from "../recordKinds.js"
 import {
-	type ReplayDeadLettersDeps,
 	countTags,
 	groupDocuments,
 	keyedFamily,
 	parseArgs,
 	parseDeadLetters,
 	parseDone,
+	type ReplayDeadLettersDeps,
 	replayKey,
 	runReplayDeadLetters,
 	selectEntries,
@@ -35,7 +35,8 @@ const add = (e: string, p: string, v: string, id: string) =>
 const retract = (s: string) => `.{ .set_active = .{ .statement = "${s}", .active = false } }`
 const activate = (s: string) => `.{ .set_active = .{ .statement = "${s}", .active = true } }`
 const unset = (e: string, p: string) => `.{ .unset = .{ .entity = "${e}", .property = "${p}" } }`
-const put = (id: string, e: string, p: string, v = "1") => `.{ .put = .{ .id = "${id}", .entity = "${e}", .property = "${p}", .value = .{ .instant = "${v}" } } }`
+const put = (id: string, e: string, p: string, v = "1") =>
+	`.{ .put = .{ .id = "${id}", .entity = "${e}", .property = "${p}", .value = .{ .instant = "${v}" } } }`
 const create = (e: string) => `.{ .create_entity = "${e}" }`
 
 type Line = Record<string, unknown>
@@ -49,7 +50,14 @@ const editLine = (offset: number, intent: string, err = REFUSED, t = 1_762_988_4
 	intent,
 	err,
 })
-const keyedLine = (offset: number, label: string, intent: string, err = REFUSED): Line => ({t: 1_762_988_500_000, space: label, partition: 0, offset: String(offset), intent, err})
+const keyedLine = (offset: number, label: string, intent: string, err = REFUSED): Line => ({
+	t: 1_762_988_500_000,
+	space: label,
+	partition: 0,
+	offset: String(offset),
+	intent,
+	err,
+})
 
 /** A keyed record of `n` intents in the order keyedRecord.ts writes them: create, key column (add + activate), puts. */
 function keyedRecord(kind: keyof typeof RECORD_COLUMNS, seed: number, n: number): string[] {
@@ -62,7 +70,8 @@ function keyedRecord(kind: keyof typeof RECORD_COLUMNS, seed: number, n: number)
 /** The 192 never-sent dead letters, plus the record's other lines: 28 IoError, two decode dead letters, a torn line. */
 function realShapedRecord(): {text: string; editIntents: string[]} {
 	const editIntents: string[] = []
-	for (let i = 0; i < 84; i++) editIntents.push(add(h(0x1000 + (i % 20)), h(0x2000 + i), h(0x3000 + i), h(0x4000 + i)))
+	for (let i = 0; i < 84; i++)
+		editIntents.push(add(h(0x1000 + (i % 20)), h(0x2000 + i), h(0x3000 + i), h(0x4000 + i)))
 	for (let i = 0; i < 48; i++) editIntents.push(retract(h(0x5000 + i)))
 	for (let i = 0; i < 8; i++) editIntents.push(unset(h(0x1000 + i), h(0x6000 + i)))
 	const lines: Line[] = [
@@ -83,7 +92,12 @@ function realShapedRecord(): {text: string; editIntents: string[]} {
 }
 
 type Sent = {text: string}
-function harness(over: Partial<ReplayDeadLettersDeps> & {rows?: Record<string, GeoDbRow[]>; answers?: {rc: number; err: string}[]} = {}) {
+function harness(
+	over: Partial<ReplayDeadLettersDeps> & {
+		rows?: Record<string, GeoDbRow[]>
+		answers?: {rc: number; err: string}[]
+	} = {},
+) {
 	const sent: Sent[] = []
 	const done: string[] = []
 	const sleeps: number[] = []
@@ -93,7 +107,12 @@ function harness(over: Partial<ReplayDeadLettersDeps> & {rows?: Record<string, G
 		record: realShapedRecord().text,
 		done: "",
 		spaces: (s) => (s === GAIA_SPACE ? {geo: GEO_GAIA, nonce: h(1), keyed: true} : undefined),
-		system: (f) => (f === "governance" ? {geo: GEO_GOV, nonce: h(2), keyed: true} : f === "votes" ? {geo: GEO_VOTES, nonce: h(3), keyed: true} : undefined),
+		system: (f) =>
+			f === "governance"
+				? {geo: GEO_GOV, nonce: h(2), keyed: true}
+				: f === "votes"
+					? {geo: GEO_VOTES, nonce: h(3), keyed: true}
+					: undefined,
 		reader: {
 			entityRows: async (_g, e) => {
 				reads.push(e)
@@ -166,7 +185,9 @@ describe("groupDocuments", () => {
 			["172832", "keyed", 4],
 			["172833", "keyed", 13],
 		])
-		expect(docs[0]?.entries.map((e) => e.line)).toEqual([...docs[0]!.entries.map((e) => e.line)].sort((a, b) => a - b))
+		expect(docs[0]?.entries.map((e) => e.line)).toEqual(
+			[...docs[0]!.entries.map((e) => e.line)].sort((a, b) => a - b),
+		)
 	})
 })
 
@@ -177,7 +198,9 @@ describe("keyedFamily", () => {
 	})
 	it("refuses a property that is no record column, a mix of families, and no column at all", () => {
 		expect(keyedFamily([put(h(1), h(2), h(0xdead))])).toHaveProperty("error")
-		expect(keyedFamily([...keyedRecord("proposalStatus", 1, 4), ...keyedRecord("proposalVote", 9, 4)])).toHaveProperty("error")
+		expect(
+			keyedFamily([...keyedRecord("proposalStatus", 1, 4), ...keyedRecord("proposalVote", 9, 4)]),
+		).toHaveProperty("error")
 		expect(keyedFamily([create(h(1))])).toHaveProperty("error")
 	})
 })
@@ -204,7 +227,15 @@ describe("runReplayDeadLetters dry run", () => {
 			["172832", 4],
 			["172833", 13],
 		])
-		expect(r.docs.map((d) => d.family)).toEqual([null, "governance", "governance", "governance", "votes", "governance", "governance"])
+		expect(r.docs.map((d) => d.family)).toEqual([
+			null,
+			"governance",
+			"governance",
+			"governance",
+			"votes",
+			"governance",
+			"governance",
+		])
 		expect(r.docs[0]?.tags).toEqual({add: 84, set_active_false: 48, unset: 8})
 		expect(r.docs.every((d) => d.neverSent && d.pairs.length === 0)).toBe(true)
 		// Without --edit/--created-at the edit document's state is unchecked; a dry run says so, --apply refuses it.
@@ -244,7 +275,9 @@ describe("runReplayDeadLetters dry run", () => {
 
 describe("ISS-679-318 pairs", () => {
 	const pairDoc = (err: string) =>
-		[put(h(0x51), h(0x1001), h(0x6001)), unset(h(0x1001), h(0x6001))].map((i) => JSON.stringify(editLine(98656, i, err))).join("\n")
+		[put(h(0x51), h(0x1001), h(0x6001)), unset(h(0x1001), h(0x6001))]
+			.map((i) => JSON.stringify(editLine(98656, i, err)))
+			.join("\n")
 	it("a pair whose errors prove it was never sent is a first apply: reported, not refused", async () => {
 		const t = harness({record: pairDoc(REFUSED)})
 		const r = await runReplayDeadLetters(t.deps, {apply: false})
@@ -270,7 +303,9 @@ describe("runReplayDeadLetters --apply", () => {
 
 	it("refuses the edit document when an entity it names holds a newer updatedAt", async () => {
 		const {UPDATED_AT_PROPERTY} = await import("../entityTimes.js")
-		const rows = {[h(0x1003)]: [{prop: UPDATED_AT_PROPERTY, value: "1762988500000000", statement: h(1), entity: h(0x1003)}]}
+		const rows = {
+			[h(0x1003)]: [{prop: UPDATED_AT_PROPERTY, value: "1762988500000000", statement: h(1), entity: h(0x1003)}],
+		}
 		const t = harness({rows})
 		const r = await runReplayDeadLetters(t.deps, {apply: true, edit: EDIT, createdAt: 1_762_988_400})
 		expect(r.outcome).toBe("refused")
@@ -287,8 +322,22 @@ describe("runReplayDeadLetters --apply", () => {
 		const entries = parseDeadLetters(t.deps.record).entries.filter((e) => e.edit === EDIT)
 		const doc = `0:98656:${GAIA_SPACE}:${EDIT}`
 		expect(t.sent.map((s) => s.text)).toEqual([
-			zonDoc(GEO_GAIA, replayKey(doc, entries.slice(0, 100).map((e) => e.id)), editIntents.slice(0, 100)),
-			zonDoc(GEO_GAIA, replayKey(doc, entries.slice(100).map((e) => e.id)), editIntents.slice(100)),
+			zonDoc(
+				GEO_GAIA,
+				replayKey(
+					doc,
+					entries.slice(0, 100).map((e) => e.id),
+				),
+				editIntents.slice(0, 100),
+			),
+			zonDoc(
+				GEO_GAIA,
+				replayKey(
+					doc,
+					entries.slice(100).map((e) => e.id),
+				),
+				editIntents.slice(100),
+			),
 		])
 		expect(parseDone(t.done.join("")).size).toBe(140)
 	})
@@ -308,13 +357,24 @@ describe("runReplayDeadLetters --apply", () => {
 	describe("a rerun after a kill (found on a real geo-db store: the store stamps every entity the run wrote with a newer updatedAt)", () => {
 		const newer = async (entities: string[]) => {
 			const {UPDATED_AT_PROPERTY} = await import("../entityTimes.js")
-			return Object.fromEntries(entities.map((e) => [e, [{prop: UPDATED_AT_PROPERTY, value: "1763000000000000", statement: h(1), entity: e}]]))
+			return Object.fromEntries(
+				entities.map((e) => [
+					e,
+					[{prop: UPDATED_AT_PROPERTY, value: "1763000000000000", statement: h(1), entity: e}],
+				]),
+			)
 		}
 		const firstChunkEntities = Array.from({length: 20}, (_, i) => h(0x1000 + i))
 		const args = {apply: true, edit: EDIT, createdAt: 1_762_988_400}
 
 		it("resumes after the entries the done-file records, though the entities they wrote are now newer than --created-at", async () => {
-			const first = harness({chunk: 100, answers: [{rc: 0, err: ""}, {rc: 1, err: "refused: DefiniteRefusal Other\n"}]})
+			const first = harness({
+				chunk: 100,
+				answers: [
+					{rc: 0, err: ""},
+					{rc: 1, err: "refused: DefiniteRefusal Other\n"},
+				],
+			})
 			const r1 = await runReplayDeadLetters(first.deps, args)
 			expect(r1.outcome).toBe("failed")
 			const again = harness({chunk: 100, done: first.done.join(""), rows: await newer(firstChunkEntities)})
@@ -325,9 +385,23 @@ describe("runReplayDeadLetters --apply", () => {
 
 		it("exempts every entity the run created or set, not only those its adds and unsets name (a created, named entity is newer too)", async () => {
 			const ents = Array.from({length: 4}, (_, i) => h(0x1100 + i))
-			const intents = [...ents.flatMap((e) => [create(e), `.{ .set = .{ .entity = "${e}", .property = "${h(0x6001)}", .value = .{ .text = "n" } } }`]), ...ents.map((_, i) => retract(h(0x5100 + i))), ...ents.map((e, i) => add(e, h(0x6002), ents[(i + 1) % 4] as string, h(0x4100 + i)))]
+			const intents = [
+				...ents.flatMap((e) => [
+					create(e),
+					`.{ .set = .{ .entity = "${e}", .property = "${h(0x6001)}", .value = .{ .text = "n" } } }`,
+				]),
+				...ents.map((_, i) => retract(h(0x5100 + i))),
+				...ents.map((e, i) => add(e, h(0x6002), ents[(i + 1) % 4] as string, h(0x4100 + i))),
+			]
 			const record = `${intents.map((i) => JSON.stringify(editLine(98656, i))).join("\n")}\n`
-			const first = harness({record, chunk: 4, answers: [{rc: 0, err: ""}, {rc: 1, err: "refused: DefiniteRefusal Other\n"}]})
+			const first = harness({
+				record,
+				chunk: 4,
+				answers: [
+					{rc: 0, err: ""},
+					{rc: 1, err: "refused: DefiniteRefusal Other\n"},
+				],
+			})
 			expect((await runReplayDeadLetters(first.deps, args)).outcome).toBe("failed")
 			const again = harness({record, chunk: 4, done: first.done.join(""), rows: await newer(ents)})
 			const r2 = await runReplayDeadLetters(again.deps, args)
@@ -336,17 +410,32 @@ describe("runReplayDeadLetters --apply", () => {
 		})
 
 		it("resends the chunk that was in flight when the process died, under the same key", async () => {
-			const first = harness({chunk: 100, answers: [{rc: 0, err: ""}, {rc: 1, err: "refused: DefiniteRefusal Other\n"}]})
+			const first = harness({
+				chunk: 100,
+				answers: [
+					{rc: 0, err: ""},
+					{rc: 1, err: "refused: DefiniteRefusal Other\n"},
+				],
+			})
 			await runReplayDeadLetters(first.deps, args)
 			// the kill landed after geo-db committed chunk 2 and before its done lines: only the started marker survived
 			const lines = first.done.join("").split("\n").filter(Boolean)
 			const inFlight = Array.from({length: 40}, (_, i) => h(0x1000 + (i % 20)))
-			const again = harness({chunk: 100, done: `${lines.join("\n")}\n`, rows: await newer([...firstChunkEntities, ...inFlight])})
+			const again = harness({
+				chunk: 100,
+				done: `${lines.join("\n")}\n`,
+				rows: await newer([...firstChunkEntities, ...inFlight]),
+			})
 			const r2 = await runReplayDeadLetters(again.deps, args)
 			expect(r2.outcome).toBe("applied")
 			expect(r2.sent).toBe(40)
 			const entries = parseDeadLetters(again.deps.record).entries.filter((e) => e.edit === EDIT)
-			expect(again.sent[0]?.text).toContain(replayKey(`0:98656:${GAIA_SPACE}:${EDIT}`, entries.slice(100).map((e) => e.id)))
+			expect(again.sent[0]?.text).toContain(
+				replayKey(
+					`0:98656:${GAIA_SPACE}:${EDIT}`,
+					entries.slice(100).map((e) => e.id),
+				),
+			)
 		})
 	})
 
@@ -354,7 +443,13 @@ describe("runReplayDeadLetters --apply", () => {
 		const conflict = {rc: 1, err: "refused: DefiniteRefusal IdempotencyConflict\nerror: Refused\n"}
 		const args = {apply: true, edit: EDIT, createdAt: 1_762_988_400}
 		const inFlightDone = async () => {
-			const first = harness({chunk: 100, answers: [{rc: 0, err: ""}, {rc: 1, err: "refused: DefiniteRefusal Other\n"}]})
+			const first = harness({
+				chunk: 100,
+				answers: [
+					{rc: 0, err: ""},
+					{rc: 1, err: "refused: DefiniteRefusal Other\n"},
+				],
+			})
 			await runReplayDeadLetters(first.deps, args)
 			return first.done.join("")
 		}
@@ -380,14 +475,24 @@ describe("runReplayDeadLetters --apply", () => {
 	it("keyed records go to their family's system Space, verbatim", async () => {
 		const t = harness()
 		await runReplayDeadLetters(t.deps, {apply: true, source: "keyed"})
-		expect(t.sent.map((s) => /\.space = "([0-9a-f]+)"/.exec(s.text)?.[1])).toEqual([GEO_GOV, GEO_GOV, GEO_GOV, GEO_VOTES, GEO_GOV, GEO_GOV])
+		expect(t.sent.map((s) => /\.space = "([0-9a-f]+)"/.exec(s.text)?.[1])).toEqual([
+			GEO_GOV,
+			GEO_GOV,
+			GEO_GOV,
+			GEO_VOTES,
+			GEO_GOV,
+			GEO_GOV,
+		])
 		expect(t.sent[4]?.text).toContain(keyedRecord("proposalStatus", 0x8400, 4).join(",\n "))
 	})
 
 	it("refuses a keyed put whose cell holds another value; a cell holding the same statement is fine", async () => {
 		const e = h(0x8000)
 		const same = {[e]: [{prop: col("editMeta", 1), value: "1", statement: h(0x8000 + 10), entity: e}]}
-		const ok = await runReplayDeadLetters(harness({rows: same}).deps, {apply: false, offsets: {from: 98657, to: 98657}})
+		const ok = await runReplayDeadLetters(harness({rows: same}).deps, {
+			apply: false,
+			offsets: {from: 98657, to: 98657},
+		})
 		expect(ok.docs[0]?.check).toEqual({kind: "put-cells", cells: {"held-same": 1, absent: 2}, other: []})
 		expect(ok.outcome).toBe("dry-run")
 		const other = {[e]: [{prop: col("editMeta", 2), value: "9", statement: `${h(0x77)}`, entity: e}]}
@@ -420,7 +525,12 @@ describe("runReplayDeadLetters --apply", () => {
 	})
 
 	it("stops at a permanent refusal: earlier documents stay done, the rest pending, nothing dead-lettered", async () => {
-		const t = harness({answers: [{rc: 0, err: ""}, {rc: 1, err: "error: InvalidIntent\n"}]})
+		const t = harness({
+			answers: [
+				{rc: 0, err: ""},
+				{rc: 1, err: "error: InvalidIntent\n"},
+			],
+		})
 		const r = await runReplayDeadLetters(t.deps, {apply: true, source: "keyed"})
 		expect(r.outcome).toBe("failed")
 		expect(r.sent).toBe(6)
@@ -451,7 +561,19 @@ describe("parseArgs", () => {
 	})
 	it("reads every filter; `-` means not given", () => {
 		expect(
-			parseArgs(["--edit", "742e60d9-0000-0000-0000-000000000000", "--created-at", "1762988400", "--source", "edit", "--offsets", "98656", "--error", "connect: IoError", "--apply"]),
+			parseArgs([
+				"--edit",
+				"742e60d9-0000-0000-0000-000000000000",
+				"--created-at",
+				"1762988400",
+				"--source",
+				"edit",
+				"--offsets",
+				"98656",
+				"--error",
+				"connect: IoError",
+				"--apply",
+			]),
 		).toEqual({
 			apply: true,
 			edit: "742e60d9000000000000000000000000",
@@ -460,7 +582,11 @@ describe("parseArgs", () => {
 			offsets: {from: 98656, to: 98656},
 			errors: ["connect: Refused", "connect: IoError"],
 		})
-		expect(parseArgs(["--source", "keyed", "--edit", "-", "--created-at", "-", "--dry-run"])).toEqual({apply: false, source: "keyed", errors: ["connect: Refused"]})
+		expect(parseArgs(["--source", "keyed", "--edit", "-", "--created-at", "-", "--dry-run"])).toEqual({
+			apply: false,
+			source: "keyed",
+			errors: ["connect: Refused"],
+		})
 	})
 	it("refuses placeholders, unknown flags, both modes, --created-at without --edit", () => {
 		expect(() => parseArgs(["--edit", "__EDIT__"])).toThrow(/placeholder/)

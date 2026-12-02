@@ -1,9 +1,9 @@
 import {readFileSync} from "node:fs"
-import {log} from "./log.js"
-import {nonceOf} from "./ids.js"
 import {classify, type GeoDb} from "./geodb.js"
+import {nonceOf} from "./ids.js"
+import {log} from "./log.js"
 import type {Metrics} from "./metrics.js"
-import {type Store, type SpaceRecord, backfilledSpaces, renderSpaceMap} from "./state.js"
+import {backfilledSpaces, renderSpaceMap, type SpaceRecord, type Store} from "./state.js"
 
 export type SpaceDeps = {
 	db: Pick<GeoDb, "waitReady" | "found">
@@ -26,7 +26,10 @@ export class SpaceCapError extends Error {
 const capRefused = new WeakMap<Store, Set<string>>()
 const refusedFor = (store: Store): Set<string> => {
 	let set = capRefused.get(store)
-	if (!set) capRefused.set(store, (set = new Set()))
+	if (!set) {
+		set = new Set()
+		capRefused.set(store, set)
+	}
 	return set
 }
 
@@ -53,7 +56,11 @@ export function deadLetterSpaceCap(
  * Throws `SpaceCapError` when geo-db refuses the founding as exhausted (its Space cap); the first refusal per
  * gaia Space is logged, and later calls throw without asking geo-db. Any other failure propagates for a retry.
  */
-export async function ensureSpace(deps: SpaceDeps, gaiaSpace: string, opts: {live?: boolean} = {}): Promise<SpaceRecord & {geo: string}> {
+export async function ensureSpace(
+	deps: SpaceDeps,
+	gaiaSpace: string,
+	opts: {live?: boolean} = {},
+): Promise<SpaceRecord & {geo: string}> {
 	const {store} = deps
 	const existing = store.spaces[gaiaSpace]
 	if (existing?.geo) return existing as SpaceRecord & {geo: string}
@@ -61,7 +68,12 @@ export async function ensureSpace(deps: SpaceDeps, gaiaSpace: string, opts: {liv
 	const refused = refusedFor(store)
 	if (refused.has(gaiaSpace)) throw new SpaceCapError(gaiaSpace)
 
-	const record: SpaceRecord = existing ?? {geo: null, nonce: nonceOf(gaiaSpace), keyed: false, ...(opts.live ? {fresh: true as const} : {})}
+	const record: SpaceRecord = existing ?? {
+		geo: null,
+		nonce: nonceOf(gaiaSpace),
+		keyed: false,
+		...(opts.live ? {fresh: true as const} : {}),
+	}
 	store.spaces[gaiaSpace] = record
 	store.saveSpaces()
 
@@ -82,7 +94,10 @@ export async function ensureSpace(deps: SpaceDeps, gaiaSpace: string, opts: {liv
 }
 
 /** serve's sealer key id (public). The supervisor publishes it to the geodb-space-map ConfigMap, mounted at `path`. */
-export async function readSealer(path: string, sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))): Promise<string> {
+export async function readSealer(
+	path: string,
+	sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms)),
+): Promise<string> {
 	for (;;) {
 		try {
 			const id = readFileSync(path, "utf8").trim()

@@ -49,7 +49,15 @@ const instantSeconds = (v: string) => {
 	return m ? m[1] : v
 }
 
-export function compare(family: string, pg: Side, geo: Side, keyFields: string[], mutable: string[], cols: Cols, refCols: string[]): GateResult {
+export function compare(
+	family: string,
+	pg: Side,
+	geo: Side,
+	keyFields: string[],
+	mutable: string[],
+	cols: Cols,
+	refCols: string[],
+): GateResult {
 	const geoOnly: string[] = []
 	const pgOnly: string[] = []
 	const valueDiffs: GateResult["valueDiffs"] = []
@@ -61,11 +69,13 @@ export function compare(family: string, pg: Side, geo: Side, keyFields: string[]
 			continue
 		}
 		matched++
-		for (const f of [...keyFields, ...mutable]) if (p[f] !== g[f]) valueDiffs.push({record: id, column: f, pg: p[f] as string, geo: g[f] as string})
+		for (const f of [...keyFields, ...mutable])
+			if (p[f] !== g[f]) valueDiffs.push({record: id, column: f, pg: p[f] as string, geo: g[f] as string})
 	}
 	for (const id of pg.keys()) if (!geo.has(id)) pgOnly.push(id)
 	const refCountViolations: string[] = []
-	for (const c of refCols) for (const [id, v] of cols[c] ?? []) if (v.count !== 1) refCountViolations.push(`${id}:${c}:${v.count}`)
+	for (const c of refCols)
+		for (const [id, v] of cols[c] ?? []) if (v.count !== 1) refCountViolations.push(`${id}:${c}:${v.count}`)
 	const line = (s: Record<string, string>) => [...keyFields, ...mutable.slice(0, 1)].map((f) => s[f]).join("|")
 	return {
 		family,
@@ -89,7 +99,11 @@ export function gateProposalVotes(pgTsv: string, dir: string): GateResult {
 	for (const line of readFileSync(pgTsv, "utf8").split("\n")) {
 		if (!line) continue
 		const [proposal, version, voter, space, vote, createdAt, block] = line.split("\t") as string[]
-		const id = proposalVoteRecordId({proposal: proposal as string, version: Number(version), voter: voter as string})
+		const id = proposalVoteRecordId({
+			proposal: proposal as string,
+			version: Number(version),
+			voter: voter as string,
+		})
 		pg.set(id, {
 			proposal: cid("entity", proposal as string),
 			version: version as string,
@@ -111,7 +125,15 @@ export function gateProposalVotes(pgTsv: string, dir: string): GateResult {
 		}
 		geo.set(id, g)
 	}
-	return compare("proposal_votes", pg, geo, ["proposal", "version", "voter", "space"], ["vote", "created_at", "block"], cols, ["proposal", "voter", "space"])
+	return compare(
+		"proposal_votes",
+		pg,
+		geo,
+		["proposal", "version", "voter", "space"],
+		["vote", "created_at", "block"],
+		cols,
+		["proposal", "voter", "space"],
+	)
 }
 
 /** PG_COLUMNS (user_votes): user, object, object_type, space, vote_kind, vote_type, voted_at seconds, ids dashless. */
@@ -121,7 +143,13 @@ export function gateUserVotes(pgTsv: string, dir: string): GateResult {
 		if (!line) continue
 		const [user, object, ot, space, kind, dir_, at] = line.split("\t") as string[]
 		const objectType = Number(ot) as 0 | 1
-		const id = userVoteRecordId({user: user as string, object: object as string, objectType, space: space as string, kind: Number(kind)})
+		const id = userVoteRecordId({
+			user: user as string,
+			object: object as string,
+			objectType,
+			space: space as string,
+			kind: Number(kind),
+		})
 		pg.set(id, {
 			user: cid("entity", user as string),
 			object: voteObjectRef(object as string, objectType),
@@ -143,7 +171,15 @@ export function gateUserVotes(pgTsv: string, dir: string): GateResult {
 		}
 		geo.set(id, g)
 	}
-	return compare("user_votes", pg, geo, ["user", "object", "otype", "space", "kind"], ["direction", "voted_at"], cols, ["user", "object", "space"])
+	return compare(
+		"user_votes",
+		pg,
+		geo,
+		["user", "object", "otype", "space", "kind"],
+		["direction", "voted_at"],
+		cols,
+		["user", "object", "space"],
+	)
 }
 
 if (import.meta.main) {
@@ -154,6 +190,23 @@ if (import.meta.main) {
 	}
 	const r = family === "proposal" ? gateProposalVotes(pgTsv, dir) : gateUserVotes(pgTsv, dir)
 	const head = (a: unknown[]) => a.slice(0, 20)
-	console.log(JSON.stringify({...r, geoOnly: head(r.geoOnly), pgOnly: head(r.pgOnly), valueDiffs: head(r.valueDiffs), counts: {geoOnly: r.geoOnly.length, pgOnly: r.pgOnly.length, valueDiffs: r.valueDiffs.length, refCountViolations: r.refCountViolations.length}}, null, 2))
+	console.log(
+		JSON.stringify(
+			{
+				...r,
+				geoOnly: head(r.geoOnly),
+				pgOnly: head(r.pgOnly),
+				valueDiffs: head(r.valueDiffs),
+				counts: {
+					geoOnly: r.geoOnly.length,
+					pgOnly: r.pgOnly.length,
+					valueDiffs: r.valueDiffs.length,
+					refCountViolations: r.refCountViolations.length,
+				},
+			},
+			null,
+			2,
+		),
+	)
 	process.exit(r.pgOnly.length === 0 && r.valueDiffs.length === 0 && r.refCountViolations.length === 0 ? 0 : 1)
 }

@@ -22,7 +22,15 @@ export function gateFeedExperiments(pgTsv: string, dir: string): GateResult {
 	const pg: Side = new Map()
 	for (const line of readFileSync(pgTsv, "utf8").split("\n")) {
 		if (!line) continue
-		const [id, active, armA, armB, share, salt, note] = line.split("\t") as [string, string, string, string, string, string, string?]
+		const [id, active, armA, armB, share, salt, note] = line.split("\t") as [
+			string,
+			string,
+			string,
+			string,
+			string,
+			string,
+			string?,
+		]
 		pg.set(feedExperimentRecordId(id), {
 			id,
 			active: active === "t" || active === "true" ? "true" : "false",

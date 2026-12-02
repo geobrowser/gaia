@@ -7,6 +7,10 @@
 	"scripts": {
 		"build": "tsc -p tsconfig.build.json",
 		"check": "tsc --noEmit",
+		"lint": "biome check src vitest.config.ts",
+		"lint:fix": "biome check --write src vitest.config.ts",
+		"format": "biome format --write src vitest.config.ts",
+		"format:check": "biome format src vitest.config.ts",
 		"test": "vitest run",
 		"start": "node dist/main.js"
 	},
@@ -21,6 +25,7 @@
 		"pg": "^8.23.1"
 	},
 	"devDependencies": {
+		"@biomejs/biome": "2.0.0",
 		"@types/node": "^22.10.0",
 		"@types/pg": "^8.23.1",
 		"typescript": "^5.7.0",

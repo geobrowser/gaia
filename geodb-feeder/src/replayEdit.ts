@@ -23,14 +23,14 @@
  */
 import type {ApplyDeps} from "./apply.js"
 import {applyIntents} from "./apply.js"
-import {UPDATED_AT_PROPERTY, blockInstant} from "./entityTimes.js"
+import {blockInstant, UPDATED_AT_PROPERTY} from "./entityTimes.js"
 import type {EntityReader} from "./geodbPipe.js"
 import {readWithRetry} from "./geodbPipe.js"
+import type {Decode} from "./handle.js"
+import {cid} from "./ids.js"
 import {log} from "./log.js"
 import {type ChunkPlan, deadLetteredIntents, planChunks} from "./replayHazard.js"
 import {Overlay, type Store} from "./state.js"
-import {cid} from "./ids.js"
-import type {Decode} from "./handle.js"
 import {type GrcOp, translateOps} from "./translate.js"
 
 export type ReplayEditArgs = {
@@ -54,13 +54,24 @@ const flagValue = (argv: string[], flag: string): string | undefined => {
 }
 
 const uintOf = (raw: string | undefined, flag: string): number => {
-	if (raw === undefined || !/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) throw new Error(`${flag} must be a non-negative integer`)
+	if (raw === undefined || !/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)))
+		throw new Error(`${flag} must be a non-negative integer`)
 	return Number(raw)
 }
 
 export function parseArgs(argv: string[]): ReplayEditArgs {
 	if (argv.some((a) => a.includes("__"))) throw new Error("an argument still holds a manifest placeholder (__X__)")
-	const known = new Set(["--uri", "--space", "--block", "--sequence", "--created-at", "--file", "--edit", "--apply", "--dry-run"])
+	const known = new Set([
+		"--uri",
+		"--space",
+		"--block",
+		"--sequence",
+		"--created-at",
+		"--file",
+		"--edit",
+		"--apply",
+		"--dry-run",
+	])
 	if (argv.includes("--apply") && argv.includes("--dry-run")) throw new Error("--apply and --dry-run are exclusive")
 	for (const a of argv) if (a.startsWith("--") && !known.has(a)) throw new Error(`unknown flag ${a}`)
 	const uri = flagValue(argv, "--uri")
@@ -69,7 +80,8 @@ export function parseArgs(argv: string[]): ReplayEditArgs {
 	if (!/^[0-9a-f]{32}$/.test(space)) throw new Error("--space must be a space id (32 hex digits, dashes allowed)")
 	const editRaw = flagValue(argv, "--edit")
 	const edit = editRaw === undefined ? undefined : editRaw.replaceAll("-", "").toLowerCase()
-	if (edit !== undefined && !/^[0-9a-f]{32}$/.test(edit)) throw new Error("--edit must be an edit id (32 hex digits, dashes allowed)")
+	if (edit !== undefined && !/^[0-9a-f]{32}$/.test(edit))
+		throw new Error("--edit must be an edit id (32 hex digits, dashes allowed)")
 	return {
 		uri,
 		space,
@@ -82,14 +94,18 @@ export function parseArgs(argv: string[]): ReplayEditArgs {
 	}
 }
 
-export type FetchLike = (url: string, init: {signal: AbortSignal}) => Promise<{ok: boolean; status: number; arrayBuffer(): Promise<ArrayBuffer>}>
+export type FetchLike = (
+	url: string,
+	init: {signal: AbortSignal},
+) => Promise<{ok: boolean; status: number; arrayBuffer(): Promise<ArrayBuffer>}>
 
 /** `ipfs://<cid>[/path]` as a gateway URL; the gateway must be an https URL. */
 export function gatewayUrl(uri: string, gateway: string): string {
 	const m = /^ipfs:\/\/([A-Za-z0-9]+(?:\/[\w.\-/]*)?)$/.exec(uri)
 	if (!m) throw new Error(`--uri must be ipfs://<cid>, not ${uri.slice(0, 80)}`)
 	const g = new URL(gateway)
-	if (g.protocol !== "https:" || g.username || g.password) throw new Error("the IPFS gateway must be a plain https URL")
+	if (g.protocol !== "https:" || g.username || g.password)
+		throw new Error("the IPFS gateway must be a plain https URL")
 	return `${g.origin}${g.pathname.replace(/\/+$/, "")}/${m[1]}`
 }
 
@@ -216,18 +232,35 @@ export type ReplayEditResult =
 	| {outcome: "dry-run"; intents: number; touched: number; absent: number; chunks: ChunkSummary}
 	| {outcome: "applied"; intents: number; applied: number; deadLettered: number}
 
-export async function runReplayEdit(deps: ReplayEditDeps, args: ReplayEditArgs, overlayStore: ConstructorParameters<typeof Overlay>[0]): Promise<ReplayEditResult> {
+export async function runReplayEdit(
+	deps: ReplayEditDeps,
+	args: ReplayEditArgs,
+	overlayStore: ConstructorParameters<typeof Overlay>[0],
+): Promise<ReplayEditResult> {
 	// The payload is the bare GRC-20 edit an IPFS URI holds (what kg-indexer's `ipfs_cache.data` holds), not a Hermes envelope.
 	const ops: GrcOp[] = (await deps.decode(deps.payload)).ops
 	const editMicros = BigInt(blockInstant(args.createdAt) ?? "0")
 
 	const record = deps.spaceRecord(args.space)
-	if (!record?.geo) return {outcome: "refused", reason: `space ${args.space} is not mapped in geo-db; this mode founds no Space`, conflicts: [], intents: 0}
+	if (!record?.geo)
+		return {
+			outcome: "refused",
+			reason: `space ${args.space} is not mapped in geo-db; this mode founds no Space`,
+			conflicts: [],
+			intents: 0,
+		}
 	const space = record as typeof record & {geo: string}
 
 	const overlay = new Overlay(overlayStore, args.space)
 	const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
-	const seeded = await seedHeldStatements(deps.reader, overlayStore, overlay, {gaia: args.space, geo: space.geo}, ops, sleep)
+	const seeded = await seedHeldStatements(
+		deps.reader,
+		overlayStore,
+		overlay,
+		{gaia: args.space, geo: space.geo},
+		ops,
+		sleep,
+	)
 	const {intents, touched, stats} = translateOps(ops, overlay, {
 		positions: deps.positions,
 		facets: deps.facets,
@@ -236,7 +269,10 @@ export async function runReplayEdit(deps: ReplayEditDeps, args: ReplayEditArgs, 
 		blockSeconds: deps.entityTimes ? args.createdAt : undefined,
 	})
 	const {conflicts, checked, absent} = await findConflicts(deps.reader, space.geo, touched, editMicros, sleep)
-	const dead = args.edit === undefined ? null : deadLetteredIntents(deps.deadLetters ?? "", {space: args.space, edit: args.edit})
+	const dead =
+		args.edit === undefined
+			? null
+			: deadLetteredIntents(deps.deadLetters ?? "", {space: args.space, edit: args.edit})
 	const plans = planChunks(intents, deps.chunk, dead)
 	const chunks: ChunkSummary = {
 		chunks: plans.length,
@@ -244,7 +280,9 @@ export async function runReplayEdit(deps: ReplayEditDeps, args: ReplayEditArgs, 
 		applied: plans.filter((p) => p.status === "applied").length,
 		deadLetteredMatched: dead === null ? null : plans.reduce((n, p) => n + p.deadLettered, 0),
 		deadLettersInRecord: dead === null ? null : [...dead.values()].reduce((a, b) => a + b, 0),
-		withPairs: plans.filter((p) => p.pairs.length > 0).map(({lo, hi, status, pairs, refuse}) => ({lo, hi, status, pairs, refuse})),
+		withPairs: plans
+			.filter((p) => p.pairs.length > 0)
+			.map(({lo, hi, status, pairs, refuse}) => ({lo, hi, status, pairs, refuse})),
 	}
 	log("info", "replay-edit plan", {
 		uri: args.uri,
@@ -259,7 +297,11 @@ export async function runReplayEdit(deps: ReplayEditDeps, args: ReplayEditArgs, 
 		edit: args.edit ?? null,
 		chunks: {...chunks, withPairs: chunks.withPairs.length},
 	})
-	if (chunks.deadLettersInRecord !== null && chunks.deadLetteredMatched !== null && chunks.deadLetteredMatched < chunks.deadLettersInRecord) {
+	if (
+		chunks.deadLettersInRecord !== null &&
+		chunks.deadLetteredMatched !== null &&
+		chunks.deadLetteredMatched < chunks.deadLettersInRecord
+	) {
 		// Not a refusal: those intents are simply not resent. But the replay then does not restore them, which usually
 		// means the journals moved on since (the live consumer commits its overlay after dead-lettering too).
 		log("warn", "replay-edit: dead letters of this edit that the replay does not reproduce", {

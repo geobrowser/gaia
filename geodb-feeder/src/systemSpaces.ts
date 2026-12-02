@@ -81,7 +81,10 @@ export type SystemSpaceDeps = {
  * The geo-db Space for a record family, founding it online the first time. Crash-safe for the same reason
  * `ensureSpace` is: the nonce is fixed and FoundSpace of a live root answers the same id.
  */
-export async function ensureSystemSpace(deps: SystemSpaceDeps, family: SystemFamily): Promise<SpaceRecord & {geo: string}> {
+export async function ensureSystemSpace(
+	deps: SystemSpaceDeps,
+	family: SystemFamily,
+): Promise<SpaceRecord & {geo: string}> {
 	const {systemSpaces} = deps
 	const existing = systemSpaces.records[family]
 	if (existing?.geo) return existing as SpaceRecord & {geo: string}
@@ -95,7 +98,11 @@ export async function ensureSystemSpace(deps: SystemSpaceDeps, family: SystemFam
 		record.geo = await deps.db.found(await deps.sealer(), record.nonce)
 	} catch (e) {
 		if (classify(e instanceof Error ? e.message : String(e)) !== "exhausted") throw e
-		log("warn", "system space not founded: geo-db answered ResourceExhausted (space cap or a serve limit); retrying", {family})
+		log(
+			"warn",
+			"system space not founded: geo-db answered ResourceExhausted (space cap or a serve limit); retrying",
+			{family},
+		)
 		throw new SystemSpaceCapError(family)
 	}
 	systemSpaces.save()

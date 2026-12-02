@@ -21,16 +21,16 @@ import kafkajs from "kafkajs"
 import {feederGroupIds, loadConfig} from "./config.js"
 import {GeoDb, spawnRunner} from "./geodb.js"
 import {errorFields, log} from "./log.js"
-import {MembershipState, backfillMembership} from "./membership.js"
+import {backfillMembership, MembershipState} from "./membership.js"
 import {backfillMembershipKeyed, keyedBackfillGate, keyedOffsetsDir} from "./membershipKeyed.js"
-import {ProposalOffsets} from "./proposals.js"
 import {createMetrics} from "./metrics.js"
-import {ReadOnlyPg, pgConfig, readMembershipRows} from "./pgSource.js"
-import {SpaceMapPublisher, kubeConfigMapPut} from "./publish.js"
+import {pgConfig, ReadOnlyPg, readMembershipRows} from "./pgSource.js"
+import {ProposalOffsets} from "./proposals.js"
+import {kubeConfigMapPut, SpaceMapPublisher} from "./publish.js"
 import {startServer} from "./server.js"
 import {readSealer} from "./spaces.js"
+import {backfilledSpaces, renderSpaceMap, Store} from "./state.js"
 import {SYSTEM_SPACE_MAP_KEY, SystemSpaces} from "./systemSpaces.js"
-import {Store, backfilledSpaces, renderSpaceMap} from "./state.js"
 
 const {Kafka, logLevel} = kafkajs
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
@@ -61,7 +61,8 @@ async function main(): Promise<void> {
 	if (env.BACKFILL_SKIP_GROUP_CHECK !== "1") {
 		const groups = feederGroupIds(config)
 		for (const g of (await admin.describeGroups(groups)).groups) {
-			if (g.members.length > 0) throw new Error(`group ${g.groupId} has ${g.members.length} members: scale the feeder to 0 first`)
+			if (g.members.length > 0)
+				throw new Error(`group ${g.groupId} has ${g.members.length} members: scale the feeder to 0 first`)
 		}
 	}
 
@@ -73,7 +74,12 @@ async function main(): Promise<void> {
 	const pg = new ReadOnlyPg(pgConfig(databaseUrl, env.DATABASE_SSL_CA))
 	const db = new GeoDb(
 		{runDir: config.runDir},
-		spawnRunner({clientBin: config.clientBin, keyPath: config.keyPath, bindingPath: config.bindingPath, cwd: config.runDir}),
+		spawnRunner({
+			clientBin: config.clientBin,
+			keyPath: config.keyPath,
+			bindingPath: config.bindingPath,
+			cwd: config.runDir,
+		}),
 	)
 	const publisher = new SpaceMapPublisher(config.spaceMapPath, kubeConfigMapPut(config.spaceMapConfigMap), metrics)
 	publisher.start()
@@ -100,9 +106,17 @@ async function main(): Promise<void> {
 		const rows = await readMembershipRows(pg)
 		log("info", "membership rows read", {rows: rows.length})
 		const progress = (done: number) => {
-			if (done % 1000 === 0) log("info", "membership backfill progress", {done, of: rows.length, keyed: config.recordKeys})
+			if (done % 1000 === 0)
+				log("info", "membership backfill progress", {done, of: rows.length, keyed: config.recordKeys})
 		}
-		const base = {db, store, metrics, beat: async () => {}, signal: abort.signal, sealer: () => readSealer(config.sealerFile)}
+		const base = {
+			db,
+			store,
+			metrics,
+			beat: async () => {},
+			signal: abort.signal,
+			sealer: () => readSealer(config.sealerFile),
+		}
 		const result = config.recordKeys
 			? await backfillMembershipKeyed(
 					{
@@ -122,7 +136,8 @@ async function main(): Promise<void> {
 			seconds: Math.round((Date.now() - t0) / 1000),
 			...(config.recordKeys ? {} : {statementsKnown: state.statementCount}),
 		})
-		if (result.deadLetter > 0) throw new Error(`${result.deadLetter} rows were refused (see errors.jsonl); fix and rerun`)
+		if (result.deadLetter > 0)
+			throw new Error(`${result.deadLetter} rows were refused (see errors.jsonl); fix and rerun`)
 	} catch (e) {
 		failure = e
 	}
@@ -130,7 +145,8 @@ async function main(): Promise<void> {
 	publisher.publish(renderSpaceMap(store.spaces, backfilledSpaces(store.dir)))
 	if (config.recordKeys) systemPublisher.publish(systemSpaces.render())
 	for (let i = 0; i < 300 && (publisher.pending || systemPublisher.pending); i++) await sleep(1000)
-	if (publisher.pending || systemPublisher.pending) log("error", "space map not yet published; the feeder republishes it on start")
+	if (publisher.pending || systemPublisher.pending)
+		log("error", "space map not yet published; the feeder republishes it on start")
 	publisher.stop()
 	systemPublisher.stop()
 	await pg.close()

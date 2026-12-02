@@ -28,10 +28,14 @@ describe.skipIf(!url)("readProposalActionRows on a real Postgres", () => {
 	beforeAll(async () => {
 		admin = new pg.Client({connectionString: url})
 		await admin.connect()
-		await admin.query(`CREATE DATABASE ${dbName} TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'und-u-kn-true' LOCALE 'C'`)
+		await admin.query(
+			`CREATE DATABASE ${dbName} TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'und-u-kn-true' LOCALE 'C'`,
+		)
 		const c = new pg.Client({connectionString: dbUrl()})
 		await c.connect()
-		await c.query(`CREATE TYPE "proposalActionType" AS ENUM('AddMember', 'Publish', 'Flag', 'UpdateVotingSettings', 'Unknown')`)
+		await c.query(
+			`CREATE TYPE "proposalActionType" AS ENUM('AddMember', 'Publish', 'Flag', 'UpdateVotingSettings', 'Unknown')`,
+		)
 		await c.query(`CREATE TABLE proposal_versions (proposal_id uuid NOT NULL, proposal_version integer NOT NULL,
 			version_created_at_block text NOT NULL, PRIMARY KEY (proposal_id, proposal_version))`)
 		await c.query(`CREATE TABLE proposal_actions (
@@ -44,12 +48,18 @@ describe.skipIf(!url)("readProposalActionRows on a real Postgres", () => {
 			const proposal = randomUUID()
 			for (const version of [1, 2, 3]) {
 				blocks.set(`${proposal}|${version}`, String(1000 * p + version))
-				await c.query("INSERT INTO proposal_versions VALUES ($1, $2, $3)", [proposal, version, blocks.get(`${proposal}|${version}`)])
+				await c.query("INSERT INTO proposal_versions VALUES ($1, $2, $3)", [
+					proposal,
+					version,
+					blocks.get(`${proposal}|${version}`),
+				])
 				for (let i = 0; i < 4; i++) {
 					await c.query(
 						`INSERT INTO proposal_actions (proposal_id, proposal_version, "index", action_type, content_uri, metadata, quorum)
 						 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-						i === 1 ? [proposal, version, i, "Publish", "ipfs://x", Buffer.from([1, 255]), null] : [proposal, version, i, "Unknown", null, null, i === 3 ? 7 : null],
+						i === 1
+							? [proposal, version, i, "Publish", "ipfs://x", Buffer.from([1, 255]), null]
+							: [proposal, version, i, "Unknown", null, null, i === 3 ? 7 : null],
 					)
 					inserted.push(`${proposal}|${version}|${i}`)
 				}
@@ -68,7 +78,8 @@ describe.skipIf(!url)("readProposalActionRows on a real Postgres", () => {
 	it("pages every row exactly once, at small page sizes", async () => {
 		for (const pageSize of [1, 5, 13, 1000]) {
 			const seen: string[] = []
-			for await (const r of readProposalActionRows(ro, pageSize)) seen.push(`${r.proposal_id}|${r.proposal_version}|${r.index}`)
+			for await (const r of readProposalActionRows(ro, pageSize))
+				seen.push(`${r.proposal_id}|${r.proposal_version}|${r.index}`)
 			expect(seen.length).toBe(inserted.length)
 			expect(new Set(seen)).toEqual(new Set(inserted))
 		}

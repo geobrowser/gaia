@@ -14,7 +14,8 @@ import {backfillProposalVotes, proposalVotesKeyedEnabled, proposalVotesOffsetsDi
 
 mainKeyedBackfill({
 	name: "proposal_votes",
-	refuse: (config) => (proposalVotesKeyedEnabled(config) ? null : "GEODB_RECORD_KEYS=1 and GEODB_PROPOSAL_VOTES=1 are both required"),
+	refuse: (config) =>
+		proposalVotesKeyedEnabled(config) ? null : "GEODB_RECORD_KEYS=1 and GEODB_PROPOSAL_VOTES=1 are both required",
 	offsetsDir: proposalVotesOffsetsDir,
 	run: (deps, pg, progress) => backfillProposalVotes(deps, readProposalVoteRows(pg), progress),
 })

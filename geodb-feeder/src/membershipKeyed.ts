@@ -17,7 +17,14 @@
 import {existsSync, rmSync} from "node:fs"
 import {type ApplyDeps, applyIntents} from "./apply.js"
 import {cid} from "./ids.js"
-import {type MembershipOutcome, parseRoleEvent, ROLE_PROPERTY, type Role, type RoleEvent, subjectEntity} from "./membership.js"
+import {
+	type MembershipOutcome,
+	parseRoleEvent,
+	ROLE_PROPERTY,
+	type Role,
+	type RoleEvent,
+	subjectEntity,
+} from "./membership.js"
 import type {CompareTarget} from "./membershipShadow.js"
 import {idPart, recordStatementId} from "./recordKey.js"
 import {RECORD_KINDS} from "./recordKinds.js"
@@ -82,7 +89,12 @@ export async function handleKeyedMembershipMessage(
 	try {
 		ev = parseRoleEvent(eventType, message.value)
 	} catch (e) {
-		deps.store.deadLetter({partition, offset: message.offset, topic: "membership", decode: String(e instanceof Error ? e.message : e)})
+		deps.store.deadLetter({
+			partition,
+			offset: message.offset,
+			topic: "membership",
+			decode: String(e instanceof Error ? e.message : e),
+		})
 		deps.metrics.deadLetters.inc({kind: "message"})
 		return "dead_letter"
 	}

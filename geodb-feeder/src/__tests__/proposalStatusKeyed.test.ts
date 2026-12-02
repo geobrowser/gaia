@@ -6,22 +6,22 @@ import {feederGroupIds, loadConfig} from "../config.js"
 import {cid} from "../ids.js"
 import {keyedBackfillGate} from "../membershipKeyed.js"
 import {createMetrics} from "../metrics.js"
-import {ProposalOffsets} from "../proposals.js"
 import {proposalStatusBatchHandler} from "../proposalStatusConsumer.js"
 import {gateProposalStatus, PG_COLUMNS} from "../proposalStatusGate.js"
 import {
 	backfillProposalStatus,
 	handleProposalStatusMessage,
 	type KeyedProposalStatusDeps,
-	parseProposalExecuted,
 	type ProposalStatusFacts,
 	type ProposalStatusRow,
+	parseProposalExecuted,
 	proposalStatusFromRow,
 	proposalStatusIntents,
 	proposalStatusKeyedEnabled,
 	proposalStatusOffsetsDir,
 	proposalStatusRecordId,
 } from "../proposalStatusKeyed.js"
+import {ProposalOffsets} from "../proposals.js"
 import {idPart, recordEntityId, recordStatementId} from "../recordKey.js"
 import {RECORD_COLUMNS, RECORD_KINDS} from "../recordKinds.js"
 import {SystemSpaceCapError, systemSpaceNonce} from "../systemSpaces.js"
@@ -35,7 +35,12 @@ const SPACE = "c39c345ab9866679b001d7d2138d88a3"
 
 const pfixture = (o: Parameters<typeof fixture>[0] = {}) => fixture({...o, offsetsDir: proposalStatusOffsetsDir})
 
-const facts = (o: Partial<ProposalStatusFacts> = {}): ProposalStatusFacts => ({proposal: P1, executedAt: 1_700_000_000n, unexecutableAt: null, ...o})
+const facts = (o: Partial<ProposalStatusFacts> = {}): ProposalStatusFacts => ({
+	proposal: P1,
+	executedAt: 1_700_000_000n,
+	unexecutableAt: null,
+	...o,
+})
 
 /** HermesProposalExecuted bytes (hermes-schema/proto/governance.proto). */
 function executed(s: ProposalStatusFacts, o: {proposal?: string | null; meta?: boolean} = {}): Uint8Array {
@@ -87,7 +92,9 @@ describe("proposalStatusIntents", () => {
 		const t = cid("entity", P1)
 		const sid = recordStatementId(KIND, [idPart(record), idPart(COL.proposal), idPart(t)])
 		expect(both).toContain(`.create_entity = "${record}"`)
-		expect(both).toContain(`.add = .{ .id = "${sid}", .entity = "${record}", .property = "${COL.proposal}", .value = .{ .reference = "${t}" } }`)
+		expect(both).toContain(
+			`.add = .{ .id = "${sid}", .entity = "${record}", .property = "${COL.proposal}", .value = .{ .reference = "${t}" } }`,
+		)
 		expect(both).toContain(`.property = "${COL.executedAt}", .value = .{ .instant = "1700000000000000" }`)
 		expect(both).toContain(`.property = "${COL.unexecutableAt}", .value = .{ .instant = "1800000000000000" }`)
 		const one = proposalStatusIntents(facts()).filter((i) => i.includes(".put = "))
@@ -115,14 +122,17 @@ describe("replace on change (put)", () => {
 	const run = async (list: ProposalStatusFacts[]) => {
 		const model = new ModelStore()
 		const f = pfixture({model})
-		for (const [i, s] of list.entries()) expect(await handleProposalStatusMessage(f.deps, 0, msg(executed(s), i))).toBe("applied")
+		for (const [i, s] of list.entries())
+			expect(await handleProposalStatusMessage(f.deps, 0, msg(executed(s), i))).toBe("applied")
 		return {model, f}
 	}
 
 	it("a second execution replaces the first: one active value", async () => {
 		const {model} = await run([facts(), facts({executedAt: 1_700_000_500n})])
 		expect(model.cell(proposalStatusRecordId(P1), COL.executedAt)).toEqual(['.{ .instant = "1700000500000000" }'])
-		expect(model.cell(proposalStatusRecordId(P1), COL.proposal)).toEqual([`.{ .reference = "${cid("entity", P1)}" }`])
+		expect(model.cell(proposalStatusRecordId(P1), COL.proposal)).toEqual([
+			`.{ .reference = "${cid("entity", P1)}" }`,
+		])
 	})
 
 	it("A -> B -> A ends on A", async () => {
@@ -150,7 +160,9 @@ describe("replace on change (put)", () => {
 
 	it("a backfill row and the event that wrote it send the same intents", () => {
 		for (const s of [facts(), facts({executedAt: 0n})]) {
-			expect(proposalStatusIntents(proposalStatusFromRow(rowOf(s)))).toEqual(proposalStatusIntents(parseProposalExecuted(executed(s))))
+			expect(proposalStatusIntents(proposalStatusFromRow(rowOf(s)))).toEqual(
+				proposalStatusIntents(parseProposalExecuted(executed(s))),
+			)
 		}
 	})
 })
@@ -168,14 +180,22 @@ describe("handleProposalStatusMessage", () => {
 		for (const t of ["PROPOSAL_CREATED", "VOTING_SETTINGS_UPDATED", null]) {
 			expect(await handleProposalStatusMessage(f.deps, 0, msg(executed(facts()), 0, t))).toBe("ignored")
 		}
-		expect(await handleProposalStatusMessage(f.deps, 0, {offset: "0", value: null, headers: {"event-type": "PROPOSAL_EXECUTED"}})).toBe("ignored")
+		expect(
+			await handleProposalStatusMessage(f.deps, 0, {
+				offset: "0",
+				value: null,
+				headers: {"event-type": "PROPOSAL_EXECUTED"},
+			}),
+		).toBe("ignored")
 		expect(f.applied).toEqual([])
 		expect(deadLetters(f.store)).toEqual([])
 	})
 
 	it("dead-letters what kg-indexer rejects, writing nothing", async () => {
 		const f = pfixture()
-		expect(await handleProposalStatusMessage(f.deps, 0, msg(executed(facts(), {proposal: "ab"}), 7))).toBe("dead_letter")
+		expect(await handleProposalStatusMessage(f.deps, 0, msg(executed(facts(), {proposal: "ab"}), 7))).toBe(
+			"dead_letter",
+		)
 		expect(f.applied).toEqual([])
 		expect(deadLetters(f.store)).toHaveLength(1)
 	})
@@ -184,21 +204,29 @@ describe("handleProposalStatusMessage", () => {
 describe("stall, never skip", () => {
 	it("a ResourceExhausted founding throws and dead-letters nothing", async () => {
 		const f = pfixture({foundFailsOnce: "error: ResourceExhausted (space cap)"})
-		await expect(handleProposalStatusMessage(f.deps, 0, msg(executed(facts()), 0))).rejects.toBeInstanceOf(SystemSpaceCapError)
+		await expect(handleProposalStatusMessage(f.deps, 0, msg(executed(facts()), 0))).rejects.toBeInstanceOf(
+			SystemSpaceCapError,
+		)
 		expect(deadLetters(f.store)).toEqual([])
 		expect(await handleProposalStatusMessage(f.deps, 0, msg(executed(facts()), 0))).toBe("applied")
 	})
 
 	it("refuses to send put while not allowed", async () => {
 		const f = pfixture()
-		await expect(handleProposalStatusMessage({...f.deps, allowPut: false}, 0, msg(executed(facts()), 0))).rejects.toThrow(/GEODB_RECORD_KEYS is off/)
+		await expect(
+			handleProposalStatusMessage({...f.deps, allowPut: false}, 0, msg(executed(facts()), 0)),
+		).rejects.toThrow(/GEODB_RECORD_KEYS is off/)
 	})
 
 	it("the batch loop retries in place and counts outcomes on its own series", async () => {
 		const done = new Map<number, number>()
 		const deps = {
 			metrics: createMetrics(),
-			offsets: {hadOffsets: false, lastDone: (p: number) => done.get(p) ?? null, markDone: (p: number, o: number) => void done.set(p, o)},
+			offsets: {
+				hadOffsets: false,
+				lastDone: (p: number) => done.get(p) ?? null,
+				markDone: (p: number, o: number) => void done.set(p, o),
+			},
 		} as unknown as KeyedProposalStatusDeps
 		const tries: string[] = []
 		let failures = 1
@@ -214,13 +242,21 @@ describe("stall, never skip", () => {
 			},
 		})
 		await run({
-			batch: {partition: 0, messages: ["5", "6"].map((offset) => ({offset, value: Buffer.from([1]), timestamp: "0"}))},
+			batch: {
+				partition: 0,
+				messages: ["5", "6"].map((offset) => ({offset, value: Buffer.from([1]), timestamp: "0"})),
+			},
 			resolveOffset: () => {},
 			heartbeat: async () => {},
 		})
 		expect(tries).toEqual(["5", "5", "6"])
 		expect(done.get(0)).toBe(6)
-		expect(deps.metrics.proposalStatusEvents.values).toEqual(new Map([['outcome="applied"', 1], ['outcome="ignored"', 1]]))
+		expect(deps.metrics.proposalStatusEvents.values).toEqual(
+			new Map([
+				['outcome="applied"', 1],
+				['outcome="ignored"', 1],
+			]),
+		)
 	})
 })
 
@@ -244,19 +280,38 @@ describe("backfillProposalStatus", () => {
 			{...rowOf(facts()), unexecutable_at: "99999999999999999999"},
 			{...rowOf(facts()), executed_at: null, unexecutable_at: null},
 		]
-		expect(await backfillProposalStatus(f.deps, [...bad, rowOf(facts())])).toEqual({rows: 4, applied: 1, deadLetter: 3})
+		expect(await backfillProposalStatus(f.deps, [...bad, rowOf(facts())])).toEqual({
+			rows: 4,
+			applied: 1,
+			deadLetter: 3,
+		})
 	})
 })
 
 describe("flag and gate", () => {
-	const base = {KAFKA_BROKER: "b", KAFKA_USERNAME: "u", KAFKA_PASSWORD: "p", KAFKA_SSL_CA_PEM: "c", GEODB_KEY_PATH: "k", GEODB_BINDING_PATH: "b"}
+	const base = {
+		KAFKA_BROKER: "b",
+		KAFKA_USERNAME: "u",
+		KAFKA_PASSWORD: "p",
+		KAFKA_SSL_CA_PEM: "c",
+		GEODB_KEY_PATH: "k",
+		GEODB_BINDING_PATH: "b",
+	}
 	it("is off by default and needs GEODB_RECORD_KEYS", () => {
 		const off = loadConfig(base)
-		expect(off.proposalStatus).toEqual({enabled: false, topic: "testnet.space.governance", groupId: "geodb-feeder-proposal-status-keyed-v1-testnet"})
+		expect(off.proposalStatus).toEqual({
+			enabled: false,
+			topic: "testnet.space.governance",
+			groupId: "geodb-feeder-proposal-status-keyed-v1-testnet",
+		})
 		expect(proposalStatusKeyedEnabled(off)).toBe(false)
 		expect(proposalStatusKeyedEnabled(loadConfig({...base, GEODB_PROPOSAL_STATUS: "1"}))).toBe(false)
-		expect(proposalStatusKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_PROPOSAL_ACTIONS: "1"}))).toBe(false)
-		expect(proposalStatusKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_PROPOSAL_STATUS: "1"}))).toBe(true)
+		expect(
+			proposalStatusKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_PROPOSAL_ACTIONS: "1"})),
+		).toBe(false)
+		expect(
+			proposalStatusKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_PROPOSAL_STATUS: "1"})),
+		).toBe(true)
 	})
 
 	it("has its own group and is in the backfill group check", () => {

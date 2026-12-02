@@ -53,9 +53,15 @@ export function mappedSpaces(spaceMapText: string): Set<string> {
 	)
 }
 
-const dashed = (id: string) => `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12, 16)}-${id.slice(16, 20)}-${id.slice(20)}`
+const dashed = (id: string) =>
+	`${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12, 16)}-${id.slice(16, 20)}-${id.slice(20)}`
 
-export async function loadPools(pg: Pick<ReadOnlyPg, "read">, spaces: string[], perSpace = 50, limit = 1500): Promise<Pools> {
+export async function loadPools(
+	pg: Pick<ReadOnlyPg, "read">,
+	spaces: string[],
+	perSpace = 50,
+	limit = 1500,
+): Promise<Pools> {
 	const ids = spaces.map(dashed)
 	if (ids.length === 0) return {top: [], recent: [], random: []}
 	const top = await pg.read<{entity_id: string; space_id: string; score: string}>(

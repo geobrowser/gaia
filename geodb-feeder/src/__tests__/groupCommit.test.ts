@@ -11,7 +11,14 @@ const setup = () => {
 		5000,
 		() => t,
 	)
-	return {c, commits, advance: (ms: number) => (t += ms)}
+	return {
+		c,
+		commits,
+		advance: (ms: number) => {
+			t += ms
+			return t
+		},
+	}
 }
 
 describe("group commits", () => {

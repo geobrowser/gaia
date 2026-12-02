@@ -18,7 +18,10 @@ export async function startOptionalConsumer<T>(
 		return c
 	} catch (e) {
 		startFailed.set({consumer: name}, 1)
-		log("error", `${name} consumer failed to start (edits consumer unaffected)`, {consumer: name, ...errorFields(e)})
+		log("error", `${name} consumer failed to start (edits consumer unaffected)`, {
+			consumer: name,
+			...errorFields(e),
+		})
 		return null
 	}
 }

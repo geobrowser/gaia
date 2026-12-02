@@ -52,9 +52,9 @@ import {
 	type KeyedRecordDeps,
 	keyColumn,
 } from "./keyedRecord.js"
-import {putIntent} from "./translate.js"
 import {idPart, intPart, recordEntityId, recordStatementId} from "./recordKey.js"
 import {RECORD_COLUMNS, RECORD_KINDS} from "./recordKinds.js"
+import {putIntent} from "./translate.js"
 
 const KIND = RECORD_KINDS.userVote.id
 const FAMILY = RECORD_KINDS.userVote.family
@@ -115,7 +115,13 @@ export function parseVoteCast(b: Uint8Array): UserVote {
 
 /** The record entity of one `user_votes` key. */
 export function userVoteRecordId(v: Pick<UserVote, "user" | "object" | "objectType" | "space" | "kind">): string {
-	return recordEntityId(KIND, [idPart(v.user), idPart(v.object), intPart(v.objectType), idPart(v.space), intPart(voteKindKey(v.kind))])
+	return recordEntityId(KIND, [
+		idPart(v.user),
+		idPart(v.object),
+		intPart(v.objectType),
+		idPart(v.space),
+		intPart(voteKindKey(v.kind)),
+	])
 }
 
 /** A vote kind (i16) as a key part: its u16 bit pattern, injective on i16 and the kind itself when >= 0. */
@@ -193,7 +199,8 @@ export async function handleVoteMessage(
 }
 
 /** Whether the keyed votes writer runs: GEODB_VOTES only takes effect with GEODB_RECORD_KEYS (serve can take `put`). */
-export const votesKeyedEnabled = (c: {recordKeys: boolean; votes: {enabled: boolean}}): boolean => c.votes.enabled && c.recordKeys
+export const votesKeyedEnabled = (c: {recordKeys: boolean; votes: {enabled: boolean}}): boolean =>
+	c.votes.enabled && c.recordKeys
 
 /**
  * The votes consumer's offsets directory under DATA_DIR; its `offsets.json` exists once the consumer has run. The
@@ -220,8 +227,10 @@ const compact = (id: string) => id.replaceAll("-", "").toLowerCase()
 /** A Postgres row as the event that set it. Throws on a value no event could have written. */
 export function userVoteFromRow(r: UserVoteRow): UserVote {
 	if (r.object_type !== 0 && r.object_type !== 1) throw new Error(`user_votes: object_type ${r.object_type}`)
-	if (r.vote_type !== 0 && r.vote_type !== 1 && r.vote_type !== 2) throw new Error(`user_votes: vote_type ${r.vote_type}`)
-	if (!Number.isInteger(r.vote_kind) || r.vote_kind < -32768 || r.vote_kind > 32767) throw new Error(`user_votes: vote_kind ${r.vote_kind}`)
+	if (r.vote_type !== 0 && r.vote_type !== 1 && r.vote_type !== 2)
+		throw new Error(`user_votes: vote_type ${r.vote_type}`)
+	if (!Number.isInteger(r.vote_kind) || r.vote_kind < -32768 || r.vote_kind > 32767)
+		throw new Error(`user_votes: vote_kind ${r.vote_kind}`)
 	return {
 		user: compact(r.user_id),
 		object: compact(r.object_id),
@@ -244,4 +253,13 @@ export const backfillUserVotes = (
 	rows: AsyncIterable<UserVoteRow> | Iterable<UserVoteRow>,
 	progress?: (done: number) => void,
 ): Promise<VotesBackfillResult> =>
-	backfillKeyedRows(deps, rows, {topic: "votes", fromRow: userVoteFromRow, apply: (d, v) => applyUserVote(d, v, {partition: -1, offset: "backfill"})}, progress)
+	backfillKeyedRows(
+		deps,
+		rows,
+		{
+			topic: "votes",
+			fromRow: userVoteFromRow,
+			apply: (d, v) => applyUserVote(d, v, {partition: -1, offset: "backfill"}),
+		},
+		progress,
+	)

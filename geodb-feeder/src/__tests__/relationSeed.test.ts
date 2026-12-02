@@ -2,13 +2,13 @@ import {existsSync, mkdtempSync, readFileSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 import {describe, expect, it} from "vitest"
-import {parseClaimRows, claimsDocument, type GeoDbClaimRow, type RelationReader} from "../geodbPipe.js"
+import {claimsDocument, type GeoDbClaimRow, parseClaimRows, type RelationReader} from "../geodbPipe.js"
 import {cid} from "../ids.js"
 import type {PgRelationRow} from "../pgAdapter.js"
 import type {RelationSeedSource} from "../pgSource.js"
-import {runRelationSeed, type RelationSeedDeps, type RelationSeedOptions} from "../relationSeed.js"
+import {type RelationSeedDeps, type RelationSeedOptions, runRelationSeed} from "../relationSeed.js"
 import {Overlay, Store} from "../state.js"
-import {RELATION_FACET_PROPERTY, translateOps, type GrcOp} from "../translate.js"
+import {type GrcOp, RELATION_FACET_PROPERTY, translateOps} from "../translate.js"
 
 const SPACE = "a19c345ab9866679b001d7d2138d88a1"
 const GEO = "daf0bc83ca744e1a9ee0377967846846"
@@ -18,7 +18,12 @@ const rel = (n: number) => `${(0x70000000 + n).toString(16)}-0000-4000-8000-0000
 const RTYPE = "33333333-3333-4333-8333-333333333333"
 const typ = cid("entity", RTYPE.replaceAll("-", ""))
 const sidOf = (n: number) => cid("statement", rel(n).replaceAll("-", ""))
-const relRow = (n: number, from = n): PgRelationRow => ({id: rel(n), from_entity_id: ent(from), to_entity_id: ent(99), type_id: RTYPE})
+const relRow = (n: number, from = n): PgRelationRow => ({
+	id: rel(n),
+	from_entity_id: ent(from),
+	to_entity_id: ent(99),
+	type_id: RTYPE,
+})
 const row = (n: number, from: number, claim?: [string, string]): GeoDbClaimRow => ({
 	prop: typ,
 	statement: sidOf(n),
@@ -31,7 +36,14 @@ const row = (n: number, from: number, claim?: [string, string]): GeoDbClaimRow =
 // Entity 3: relation 5 already has a feeder-made record.
 const relations = [relRow(1), relRow(2, 1), relRow(3, 2), relRow(4, 2), relRow(5, 3)]
 const geoRows = new Map<string, GeoDbClaimRow[]>([
-	[cid("entity", hex(1)), [row(1, 1), row(2, 1, [RELATION_FACET_PROPERTY.toSpace, hex(40)]), row(2, 1, [RELATION_FACET_PROPERTY.verified, "true"])]],
+	[
+		cid("entity", hex(1)),
+		[
+			row(1, 1),
+			row(2, 1, [RELATION_FACET_PROPERTY.toSpace, hex(40)]),
+			row(2, 1, [RELATION_FACET_PROPERTY.verified, "true"]),
+		],
+	],
 	[cid("entity", hex(2)), [row(4, 2)]],
 	[cid("entity", hex(3)), [row(5, 3)]],
 ])
@@ -63,7 +75,13 @@ const store = () => {
 }
 
 const OPTS: RelationSeedOptions = {batch: 2, pauseMs: 0, maxEntities: 0, dryRun: false}
-const mk = (s: Store, w: ReturnType<typeof world>): RelationSeedDeps => ({source: w.source, reader: w.reader, store: s, guard: async () => {}, sleep: async () => {}})
+const mk = (s: Store, w: ReturnType<typeof world>): RelationSeedDeps => ({
+	source: w.source,
+	reader: w.reader,
+	store: s,
+	guard: async () => {},
+	sleep: async () => {},
+})
 
 describe("runRelationSeed", () => {
 	it("records each open relation's cell, current statement and facets, and leaves the rest", async () => {
@@ -85,7 +103,12 @@ describe("runRelationSeed", () => {
 		})
 		const from1 = cid("entity", hex(1))
 		expect(s.relationOf(sidOf(1))).toEqual({from: from1, prop: typ, current: sidOf(1)})
-		expect(s.relationOf(sidOf(2))).toEqual({from: from1, prop: typ, current: sidOf(2), facets: {toSpace: hex(40), verified: "true"}})
+		expect(s.relationOf(sidOf(2))).toEqual({
+			from: from1,
+			prop: typ,
+			current: sidOf(2),
+			facets: {toSpace: hex(40), verified: "true"},
+		})
 		expect(s.relationOf(sidOf(3))).toBeUndefined()
 		expect(s.relationOf(sidOf(4))?.from).toBe(cid("entity", hex(2)))
 		// the feeder's own record, moved since, is untouched
@@ -101,7 +124,14 @@ describe("runRelationSeed", () => {
 		const lines: Record<string, unknown>[] = []
 		let clock = 0
 		const w = world()
-		const deps: RelationSeedDeps = {...mk(store(), w), now: () => (clock += 20_000), onProgress: (f) => lines.push(f)}
+		const deps: RelationSeedDeps = {
+			...mk(store(), w),
+			now: () => {
+				clock += 20_000
+				return clock
+			},
+			onProgress: (f) => lines.push(f),
+		}
 		await runRelationSeed(deps, OPTS)
 		// the fake clock moves 20s per read, so a mid-Space line appears, plus one for the finished Space
 		const done = lines.filter((l) => l.spaceDone)
@@ -131,7 +161,10 @@ describe("runRelationSeed", () => {
 		const fresh = new Store(s.dir)
 		const w = world()
 		// the cursor is gone but the records are not
-		const third = await runRelationSeed({...mk(fresh, w), source: {...w.source}}, {...OPTS, maxEntities: 0, batch: 10})
+		const third = await runRelationSeed(
+			{...mk(fresh, w), source: {...w.source}},
+			{...OPTS, maxEntities: 0, batch: 10},
+		)
 		expect(third.entities).toBe(0)
 		expect(readFileSync(`${s.dir}/known-relations.log`, "utf8").split("\n").filter(Boolean).length).toBe(lines)
 	})
@@ -139,11 +172,14 @@ describe("runRelationSeed", () => {
 	it("a seeded relation is movable: the feeder's move now applies instead of relation-move-cell-unknown", async () => {
 		const s = store()
 		await runRelationSeed(mk(s, world()), OPTS)
-		const op = (n: number): GrcOp => ({type: "updateRelation", id: rel(n).replaceAll("-", ""), position: "b1"}) as GrcOp
+		const op = (n: number): GrcOp =>
+			({type: "updateRelation", id: rel(n).replaceAll("-", ""), position: "b1"}) as GrcOp
 		const r = translateOps([op(2)], new Overlay(s, SPACE), {positions: true, facets: true})
 		const replacement = cid("relation-position", `${sidOf(2)}b1`)
 		expect(r.stats["relation-move-cell-unknown"]).toBeUndefined()
-		expect(r.intents[0]).toContain(`.set_position = .{ .entity = "${cid("entity", hex(1))}", .property = "${typ}", .id = "${sidOf(2)}", .replacement = "${replacement}", .position = "b1" }`)
+		expect(r.intents[0]).toContain(
+			`.set_position = .{ .entity = "${cid("entity", hex(1))}", .property = "${typ}", .id = "${sidOf(2)}", .replacement = "${replacement}", .position = "b1" }`,
+		)
 		// the facet claims it held are written again on the copy
 		expect(r.intents.length).toBe(3)
 		expect(r.intents[1]).toContain(`.statement = "${replacement}"`)
@@ -161,7 +197,14 @@ describe("runRelationSeed", () => {
 			const stats = await runRelationSeed(mk(fresh, later), {...OPTS, notOpenOnly: true})
 			// only entity 2 (which held relation 3) is read, and the cursor of the full run is untouched
 			expect(later.reads).toEqual([`${GEO}|${cid("entity", hex(2))}`])
-			expect(stats).toMatchObject({entities: 1, relations: 2, alreadyRecorded: 1, notOpen: 0, toSeed: 1, seeded: 1})
+			expect(stats).toMatchObject({
+				entities: 1,
+				relations: 2,
+				alreadyRecorded: 1,
+				notOpen: 0,
+				toSeed: 1,
+				seeded: 1,
+			})
 			expect(fresh.relationOf(sidOf(3))).toEqual({from: cid("entity", hex(2)), prop: typ, current: sidOf(3)})
 			// the pass keeps no cursor, so it can run again; the second finds nothing new
 			const again = await runRelationSeed(mk(new Store(s.dir), world()), {...OPTS, notOpenOnly: true})
@@ -205,11 +248,16 @@ describe("claims read", () => {
 describe("a redelivered move keeps its (statement id, replacement id) pair", () => {
 	// geo-db's set_position is idempotent only for the same pair. The feeder derives the replacement from its own
 	// journal (the record's `current` and the wanted position), never from a read of what geo-db holds open.
-	const op = (position: string): GrcOp => ({type: "updateRelation", id: rel(1).replaceAll("-", ""), position}) as GrcOp
+	const op = (position: string): GrcOp =>
+		({type: "updateRelation", id: rel(1).replaceAll("-", ""), position}) as GrcOp
 
 	function seeded() {
 		const s = store()
-		s.commitMarks([], [sidOf(1)], new Map([[sidOf(1), {from: cid("entity", hex(1)), prop: typ, current: sidOf(1)}]]))
+		s.commitMarks(
+			[],
+			[sidOf(1)],
+			new Map([[sidOf(1), {from: cid("entity", hex(1)), prop: typ, current: sidOf(1)}]]),
+		)
 		return s
 	}
 

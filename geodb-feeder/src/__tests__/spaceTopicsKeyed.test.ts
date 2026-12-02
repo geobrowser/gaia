@@ -124,8 +124,13 @@ describe("replace and clear (put, set_active)", () => {
 	})
 
 	it("a backfill row and the declare that wrote it send the same intents", () => {
-		const row = {space_id: `${SPACE.slice(0, 8)}-${SPACE.slice(8, 12)}-${SPACE.slice(12, 16)}-${SPACE.slice(16, 20)}-${SPACE.slice(20)}`, topic_id: T1}
-		expect(spaceTopicIntents(spaceTopicFromRow(row))).toEqual(spaceTopicIntents(parseTopicEvent("declared", event(SPACE, T1))))
+		const row = {
+			space_id: `${SPACE.slice(0, 8)}-${SPACE.slice(8, 12)}-${SPACE.slice(12, 16)}-${SPACE.slice(16, 20)}-${SPACE.slice(20)}`,
+			topic_id: T1,
+		}
+		expect(spaceTopicIntents(spaceTopicFromRow(row))).toEqual(
+			spaceTopicIntents(parseTopicEvent("declared", event(SPACE, T1))),
+		)
 	})
 })
 
@@ -170,14 +175,20 @@ describe("stall, never skip", () => {
 
 	it("refuses to send put while not allowed", async () => {
 		const f = sfixture()
-		await expect(handleSpaceTopicMessage({...f.deps, allowPut: false}, 0, declare(SPACE, T1))).rejects.toThrow(/GEODB_RECORD_KEYS is off/)
+		await expect(handleSpaceTopicMessage({...f.deps, allowPut: false}, 0, declare(SPACE, T1))).rejects.toThrow(
+			/GEODB_RECORD_KEYS is off/,
+		)
 	})
 
 	it("the batch loop retries in place and counts outcomes on its own series", async () => {
 		const done = new Map<number, number>()
 		const deps = {
 			metrics: createMetrics(),
-			offsets: {hadOffsets: false, lastDone: (p: number) => done.get(p) ?? null, markDone: (p: number, o: number) => void done.set(p, o)},
+			offsets: {
+				hadOffsets: false,
+				lastDone: (p: number) => done.get(p) ?? null,
+				markDone: (p: number, o: number) => void done.set(p, o),
+			},
 		} as unknown as KeyedSpaceTopicsDeps
 		const tries: string[] = []
 		let failures = 1
@@ -193,13 +204,21 @@ describe("stall, never skip", () => {
 			},
 		})
 		await run({
-			batch: {partition: 0, messages: ["5", "6"].map((offset) => ({offset, value: Buffer.from([1]), timestamp: "0"}))},
+			batch: {
+				partition: 0,
+				messages: ["5", "6"].map((offset) => ({offset, value: Buffer.from([1]), timestamp: "0"})),
+			},
 			resolveOffset: () => {},
 			heartbeat: async () => {},
 		})
 		expect(tries).toEqual(["5", "5", "6"])
 		expect(done.get(0)).toBe(6)
-		expect(deps.metrics.spaceTopicsEvents.values).toEqual(new Map([['outcome="applied"', 1], ['outcome="ignored"', 1]]))
+		expect(deps.metrics.spaceTopicsEvents.values).toEqual(
+			new Map([
+				['outcome="applied"', 1],
+				['outcome="ignored"', 1],
+			]),
+		)
 	})
 })
 
@@ -217,19 +236,39 @@ describe("backfillSpaceTopics", () => {
 
 	it("dead-letters a row no event could have written", async () => {
 		const f = sfixture()
-		const bad = [{space_id: "xyz", topic_id: T1}, {space_id: SPACE, topic_id: ""}] as SpaceTopicRow[]
-		expect(await backfillSpaceTopics(f.deps, [...bad, {space_id: SPACE, topic_id: T1}])).toEqual({rows: 3, applied: 1, deadLetter: 2})
+		const bad = [
+			{space_id: "xyz", topic_id: T1},
+			{space_id: SPACE, topic_id: ""},
+		] as SpaceTopicRow[]
+		expect(await backfillSpaceTopics(f.deps, [...bad, {space_id: SPACE, topic_id: T1}])).toEqual({
+			rows: 3,
+			applied: 1,
+			deadLetter: 2,
+		})
 	})
 })
 
 describe("flag and gate", () => {
-	const base = {KAFKA_BROKER: "b", KAFKA_USERNAME: "u", KAFKA_PASSWORD: "p", KAFKA_SSL_CA_PEM: "c", GEODB_KEY_PATH: "k", GEODB_BINDING_PATH: "b"}
+	const base = {
+		KAFKA_BROKER: "b",
+		KAFKA_USERNAME: "u",
+		KAFKA_PASSWORD: "p",
+		KAFKA_SSL_CA_PEM: "c",
+		GEODB_KEY_PATH: "k",
+		GEODB_BINDING_PATH: "b",
+	}
 	it("is off by default and needs GEODB_RECORD_KEYS", () => {
 		const off = loadConfig(base)
-		expect(off.spaceTopics).toEqual({enabled: false, topic: "testnet.space.topics", groupId: "geodb-feeder-space-topics-keyed-v1-testnet"})
+		expect(off.spaceTopics).toEqual({
+			enabled: false,
+			topic: "testnet.space.topics",
+			groupId: "geodb-feeder-space-topics-keyed-v1-testnet",
+		})
 		expect(spaceTopicsKeyedEnabled(off)).toBe(false)
 		expect(spaceTopicsKeyedEnabled(loadConfig({...base, GEODB_SPACE_TOPICS: "1"}))).toBe(false)
-		expect(spaceTopicsKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_SPACE_TOPICS: "1"}))).toBe(true)
+		expect(spaceTopicsKeyedEnabled(loadConfig({...base, GEODB_RECORD_KEYS: "1", GEODB_SPACE_TOPICS: "1"}))).toBe(
+			true,
+		)
 	})
 
 	it("has its own group and is in the backfill group check", () => {

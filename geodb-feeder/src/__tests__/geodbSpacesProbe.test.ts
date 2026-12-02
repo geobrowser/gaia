@@ -2,7 +2,7 @@ import {mkdtempSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 import {describe, expect, it} from "vitest"
-import {GeoDb, SPACES_PROBE_TIMEOUT_MS, type Runner} from "../geodb.js"
+import {GeoDb, type Runner, SPACES_PROBE_TIMEOUT_MS} from "../geodb.js"
 
 function makeDb(run: Runner) {
 	return new GeoDb({runDir: mkdtempSync(join(tmpdir(), "geodb-probe-"))}, run, async () => {})

@@ -10,8 +10,18 @@
 import {readFileSync} from "node:fs"
 import {errorFields, log} from "./log.js"
 import {Series} from "./metrics.js"
-import {ReadOnlyPg, pgConfig} from "./pgSource.js"
-import {type Pools, checkTarget, loadPools, loadPoolsFromApi, mappedSpaces, parsePairSource, parseRate, pick, replayOne} from "./replay.js"
+import {pgConfig, ReadOnlyPg} from "./pgSource.js"
+import {
+	checkTarget,
+	loadPools,
+	loadPoolsFromApi,
+	mappedSpaces,
+	type Pools,
+	parsePairSource,
+	parseRate,
+	pick,
+	replayOne,
+} from "./replay.js"
 import {startServer} from "./server.js"
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
@@ -28,16 +38,28 @@ async function main(): Promise<void> {
 	if (source === "api" && !apiToken) throw new Error("REPLAY_API_TOKEN is required when REPLAY_PAIR_SOURCE=api")
 	if (source === "postgres" && !databaseUrl) throw new Error("DATABASE_URL is required")
 
-	const requests = new Series("geodb_card_replay_requests_total", "Replayed entity-card requests by result.", "counter")
+	const requests = new Series(
+		"geodb_card_replay_requests_total",
+		"Replayed entity-card requests by result.",
+		"counter",
+	)
 	const pairs = new Series("geodb_card_replay_pairs", "Pairs in each replay pool.", "gauge")
-	const refreshed = new Series("geodb_card_replay_last_refresh_seconds", "Unix time of the last pool refresh.", "gauge")
+	const refreshed = new Series(
+		"geodb_card_replay_last_refresh_seconds",
+		"Unix time of the last pool refresh.",
+		"gauge",
+	)
 	const rateGauge = new Series("geodb_card_replay_rate", "Configured requests per second.", "gauge")
 	rateGauge.set({}, rate)
 	const all = [requests, pairs, refreshed, rateGauge]
 	let pools: Pools = {top: [], recent: [], random: []}
-	const server = startServer(Number(env.METRICS_PORT ?? 9090), {render: () => `${all.map((s) => s.render()).join("\n")}\n`}, {
-		ready: () => true,
-	})
+	const server = startServer(
+		Number(env.METRICS_PORT ?? 9090),
+		{render: () => `${all.map((s) => s.render()).join("\n")}\n`},
+		{
+			ready: () => true,
+		},
+	)
 
 	const pg = source === "postgres" && databaseUrl ? new ReadOnlyPg(pgConfig(databaseUrl, env.DATABASE_SSL_CA)) : null
 	let mapped = new Set<string>()
@@ -51,10 +73,17 @@ async function main(): Promise<void> {
 	const refresh = async () => {
 		readMap()
 		try {
-			pools = pg ? await loadPools(pg, [...mapped]) : await loadPoolsFromApi(fetch, target, [...mapped], 50, 1500, 90_000, apiToken)
+			pools = pg
+				? await loadPools(pg, [...mapped])
+				: await loadPoolsFromApi(fetch, target, [...mapped], 50, 1500, 90_000, apiToken)
 			for (const [k, v] of Object.entries(pools)) pairs.set({pool: k}, v.length)
 			refreshed.set({}, Date.now() / 1000)
-			log("info", "replay pools refreshed", {spaces: mapped.size, top: pools.top.length, recent: pools.recent.length, random: pools.random.length})
+			log("info", "replay pools refreshed", {
+				spaces: mapped.size,
+				top: pools.top.length,
+				recent: pools.recent.length,
+				random: pools.random.length,
+			})
 		} catch (e) {
 			log("warn", "replay pool refresh failed; keeping the last pools", errorFields(e))
 		}
