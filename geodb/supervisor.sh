@@ -90,6 +90,18 @@ publish_ids() {
 	return 1
 }
 
+# Keep the previous runs' logs instead of truncating them: serve.log -> serve.log.1 -> ... -> serve.log.5
+# (the oldest is dropped). A crash-looping serve otherwise overwrites the evidence on every restart.
+rotate_serve_log() {
+	i=5
+	while [ "$i" -gt 1 ]; do
+		[ -e "$RUN/serve.log.$((i - 1))" ] && mv -f "$RUN/serve.log.$((i - 1))" "$RUN/serve.log.$i"
+		i=$((i - 1))
+	done
+	[ -e "$RUN/serve.log" ] && mv -f "$RUN/serve.log" "$RUN/serve.log.1"
+	return 0
+}
+
 SERVE_PID=
 TAIL_PID=
 # shellcheck disable=SC2329 # invoked by trap below
@@ -106,6 +118,7 @@ on_term() {
 trap on_term TERM INT
 
 rm -f "$RUN/geodb.sock" "$CTL/serving"
+rotate_serve_log
 : > "$RUN/serve.log"
 # geo-db 8982c92f86 refuses non-loopback plaintext listens (`tcp:0.0.0.0`, `http:0.0.0.0`) unless
 # `--allow-plaintext` is passed (or the listen is marked `confidential` behind TLS). Older builds
@@ -152,5 +165,14 @@ wait "$SERVE_PID"
 rc=$?
 kill "$TAIL_PID" 2>/dev/null
 # serve exited unasked: exit so the kubelet restarts the container and readiness drops the pod meanwhile.
-echo "geodb-supervisor: geodb-serve exited (rc=$rc)" >&2
+if [ "$rc" -ne 0 ]; then
+	# Put the dying run's last lines in the container log: `kubectl logs --previous` keeps only the last container.
+	echo "geodb-supervisor: last 50 lines of serve.log (rc=$rc)" >&2
+	tail -n 50 "$RUN/serve.log" >&2
+fi
+sig=
+if [ "$rc" -gt 128 ]; then
+	sig=", signal=$(kill -l "$((rc - 128))" 2>/dev/null || echo "$((rc - 128))")"
+fi
+echo "geodb-supervisor: geodb-serve exited (rc=$rc$sig)" >&2
 exit "$rc"

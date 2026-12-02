@@ -191,7 +191,7 @@ for i in 1 2 3 4 5 6 7 8; do
 	RUN="$rot_dir" sh -c '. "$1"; rotate_serve_log' sh "$tmp/rotate.sh"
 done
 check "rotate: keeps at most 5 old logs" "$(find "$rot_dir" -name 'serve.log.*' | wc -l | tr -d ' ')" "5"
-check "rotate: oldest kept is run-3" "$(cat "$rot_dir/serve.log.5" 2>/dev/null || true)" "run-3: last words"
+check "rotate: oldest kept is run-4" "$(cat "$rot_dir/serve.log.5" 2>/dev/null || true)" "run-4: last words"
 check "rotate: newest old is run-8" "$(cat "$rot_dir/serve.log.1" 2>/dev/null || true)" "run-8: last words"
 
 exit "$fail"
