@@ -49,6 +49,7 @@ import {
 	lexicalDefiniteRefusal,
 	MAX_EVERY_SPACE_SEARCH,
 	MAX_LISTED_SPACES,
+	type SearchHit,
 } from "../geodb/search"
 import {DEFAULT_EXCLUDED_TYPE_IDS} from "../search"
 import {isValidUuid, normalizeUuid} from "../utils/uuid"
@@ -114,9 +115,101 @@ export const finalToken = (text: string): string | null => {
 	return last !== undefined && queryTokens(last).length === 1 ? last : null
 }
 
+/** What Postgres's search knows of an entity beyond its text score: the global score and the id it breaks the last tie by. */
+export type TieKey = {score: number; id: string}
+/** Reads TieKeys for geo-db ids; an id left out has none (it counts as unscored and sorts after the keyed ones). */
+export type TieKeys = (geoIds: string[]) => Promise<ReadonlyMap<string, TieKey>>
+
+/** Postgres's default for an entity with no global score, and its clamp (opensearch.ts DEFAULT_AVERAGE_SCORE, MAX_SCORE_THRESHOLD). */
+const UNSCORED = 0.08
+const MAX_GLOBAL_SCORE = 1
+
+const foldName = (text: string): string =>
+	text
+		.normalize("NFKC")
+		.replace(/[\u2018\u2019\u02bc]/g, "'")
+		.trim()
+		.replace(/\s+/g, " ")
+		.toLowerCase()
+
+/**
+ * Orders geo-db's bm25 hits the way Postgres's search orders them (opensearch.ts): an entity whose matched text is the
+ * query itself, case-insensitively (the `name_raw` exact and case-insensitive clauses), first; then bm25 score, as geo-db
+ * ranked; then, among exactly equal scores, the entity's global score (clamped to 1, unscored 0.08), then the entity id
+ * ascending (`buildResultSort`'s last key; its canonical-graph key before it is not known here). Only runs of equal
+ * score that start inside `first` need scores, so only those are read; a failed read keeps geo-db's order.
+ */
+export async function orderLikePostgres(
+	hits: SearchHit[],
+	text: string,
+	first: number,
+	tieKeys?: TieKeys,
+): Promise<string[]> {
+	const want = foldName(text)
+	const rows = hits.map((hit, i) => ({
+		hit,
+		i,
+		exact: want !== "" && hit.texts.some((t) => foldName(t) === want) ? 1 : 0,
+	}))
+	// Array.sort is stable: equal exactness and score keep geo-db's order.
+	rows.sort(
+		(a, b) =>
+			b.exact - a.exact ||
+			(Number.isNaN(a.hit.score) || Number.isNaN(b.hit.score) ? a.i - b.i : b.hit.score - a.hit.score),
+	)
+	if (tieKeys) {
+		const runs: (typeof rows)[] = []
+		let at = 0
+		while (at < rows.length) {
+			let end = at + 1
+			const head = rows[at]
+			while (
+				head &&
+				!Number.isNaN(head.hit.score) &&
+				end < rows.length &&
+				rows[end]?.exact === head.exact &&
+				rows[end]?.hit.score === head.hit.score
+			)
+				end++
+			if (end - at > 1 && at < first) runs.push(rows.slice(at, end))
+			at = end
+		}
+		if (runs.length > 0) {
+			let keys: ReadonlyMap<string, TieKey> | null = null
+			try {
+				keys = await tieKeys(runs.flatMap((run) => run.map((r) => r.hit.entity)))
+			} catch {
+				keys = null
+			}
+			if (keys) {
+				const global = (entity: string) => {
+					const score = keys.get(entity)?.score
+					return score === undefined || !Number.isFinite(score)
+						? UNSCORED
+						: Math.min(MAX_GLOBAL_SCORE, Math.max(0, score))
+				}
+				for (const run of runs) {
+					const sorted = [...run].sort((a, b) => {
+						const ka = keys.get(a.hit.entity)
+						const kb = keys.get(b.hit.entity)
+						if (!ka || !kb) return !ka && !kb ? a.i - b.i : ka ? -1 : 1
+						return (
+							global(b.hit.entity) - global(a.hit.entity) || (ka.id < kb.id ? -1 : ka.id > kb.id ? 1 : 0)
+						)
+					})
+					const start = rows.indexOf(run[0] as (typeof rows)[number])
+					rows.splice(start, run.length, ...sorted)
+				}
+			}
+		}
+	}
+	return rows.map((r) => r.hit.entity)
+}
+
 /**
  * The ranking the geo-db serve answers a search with, shared by the resolver and the shadow so the shadow measures
- * what would be served: bm25 over the Spaces, minus the excluded types; when that leaves fewer than `first`, a
+ * what would be served: bm25 over the Spaces, ordered like Postgres (`orderLikePostgres`: exact name, score, global
+ * score, id; only when the client reports scores), minus the excluded types; when that leaves fewer than `first`, a
  * typeahead search on the query's FINAL token appended below, each entity once (ISS-565-842 point 5, option b).
  * `exclude` drops Postgres's excluded types (identity when absent). `aborted` is checked after each search; a true
  * answer returns null. `typeaheadLeg` wraps the second search (the shadow caps its every-Space concurrency there).
@@ -128,6 +221,7 @@ export async function rankAsServed(
 		exclude?: (hits: string[], limit: number) => Promise<string[]>
 		aborted?: () => boolean
 		typeaheadLeg?: <T>(run: () => Promise<T>) => Promise<T>
+		tieKeys?: TieKeys
 	} = {},
 ): Promise<string[] | null> {
 	const {geoSpaceIds, text, first} = args
@@ -135,7 +229,12 @@ export async function rankAsServed(
 	const ask = args.filtered ? SERVE_MAX_ASK : Math.min(SERVE_MAX_ASK, Math.max(SERVE_MIN_ASK, first * 3))
 	const base = {geoSpaceIds, limit: ask, ...(args.everySpace ? {everySpace: true} : {})}
 	const keep = hooks.exclude ?? (async (hits: string[], limit: number) => hits.slice(0, limit))
-	const bm25 = await search.searchLexical({...base, text, mode: "bm25"})
+	let bm25: string[]
+	if (search.searchLexicalScored) {
+		const scored = await search.searchLexicalScored({...base, text, mode: "bm25"})
+		if (hooks.aborted?.()) return null
+		bm25 = await orderLikePostgres(scored, text, first, hooks.tieKeys)
+	} else bm25 = await search.searchLexical({...base, text, mode: "bm25"})
 	if (hooks.aborted?.()) return null
 	const hits = await keep(bm25, first)
 	const token = finalToken(text)
@@ -183,6 +282,8 @@ export type SearchShadowDeps = Pick<EntityShadowDeps, "geoSpaceOf" | "log"> & {
 	 * geo-db and counted under `gaia_api_gateway_shadow_skipped_total{reason="every_space_typeahead_cap"}`.
 	 */
 	maxEverySpaceTypeaheadInFlight?: number
+	/** Global score and id per entity for the equal-score tie-break (`orderLikePostgres`); absent: ties keep geo-db's order. */
+	tieKeys?: TieKeys
 }
 
 /** Control flow inside the shadow's read: the typeahead leg was shed by the every-Space cap, nothing to record. */
@@ -587,6 +688,7 @@ function createSearchShadow(
 									...(plan.typeFilter ? {filtered: true} : {}),
 								},
 								{
+									...(deps.tieKeys ? {tieKeys: deps.tieKeys} : {}),
 									...(exclude ? {exclude} : {}),
 									typeaheadLeg: async (run) => {
 										if (!everySpace) return run()

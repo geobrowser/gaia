@@ -19,6 +19,7 @@ import {
 	SEARCH_FIELD,
 	type SearchField,
 	type SearchTypeFilter,
+	type TieKeys,
 	withoutExcludedTypes,
 } from "./searchShadow"
 
@@ -76,6 +77,8 @@ export type SearchServeDeps = Pick<CardDeps, "geoSpaceOf"> & {
 	 * the 250 ms serve timeout and auto-revert latency bar, while a one-Space read answers in about 10 ms.
 	 */
 	everySpaceServe?: boolean | (() => boolean)
+	/** Global score and id per entity for the equal-score tie-break (searchShadow.ts `orderLikePostgres`). Absent: ties keep geo-db's order. */
+	tieKeys?: TieKeys
 }
 
 type SearchPlan = {
@@ -209,6 +212,7 @@ export function createSearchResolver(field: SearchField, deps: SearchServeDeps):
 					exclude: (found, limit) =>
 						withoutExcludedTypes(readCards, geoSpaceIds, found, limit, undefined, plan.typeFilter),
 					aborted: () => signal.aborted,
+					...(deps.tieKeys ? {tieKeys: deps.tieKeys} : {}),
 				},
 			)
 		} catch (error) {
