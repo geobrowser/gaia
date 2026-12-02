@@ -847,12 +847,33 @@ async function judgeSlice(
 	}
 }
 
+/** The served relation read, run for its latency only. Never fails and never counts toward the shadow's result. */
+async function timeServedRead(
+	deps: EntityShadowDeps,
+	relationId: string,
+	timing: {servedReadSeconds?: number},
+): Promise<Judged> {
+	const read = deps.geoDb.readRelationEntity?.bind(deps.geoDb)
+	const started = performance.now()
+	if (read) {
+		try {
+			await read({
+				relationId: conformingId("entity", relationId),
+				...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
+			})
+		} catch {}
+		timing.servedReadSeconds = (performance.now() - started) / 1000
+	}
+	return {result: "match", uncompared: []}
+}
+
 async function judge(
 	deps: EntityShadowDeps,
 	item: Item,
 	label: string,
 	reads: CardReads = new Map(),
 	cardReads: CardReads = new Map(),
+	timing?: {servedReadSeconds?: number},
 ): Promise<Judged> {
 	if (item.kind === "card") {
 		const prefetched = item.plan.spaceId ? cardReads.get(`${item.entityId}\t${item.plan.spaceId}`) : undefined
@@ -877,10 +898,13 @@ async function judge(
 	if (item.kind === "relation_from_entity") {
 		const readRelationEntity = deps.geoDb.readRelationEntity?.bind(deps.geoDb)
 		if (!readRelationEntity) return {result: "unsupported", uncompared: [], reason: "selection"}
+		const started = performance.now()
 		try {
 			const rows = await readRelationEntity({
 				relationId: conformingId("entity", item.relationId),
 				...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
+			}).finally(() => {
+				if (timing) timing.servedReadSeconds = (performance.now() - started) / 1000
 			})
 			const entities = [...new Set(rows.map((row) => row.entity).filter((id): id is string => Boolean(id)))]
 			if (item.fromEntityId === null) {
@@ -1158,7 +1182,7 @@ export async function checkRelationsRoots(
 function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ_FIELDS)[number]): FieldShadow {
 	activateGatewayMetrics(field)
 	const label = `gateway ${field} shadow`
-	const shadow: FieldShadow = async ({params, document, classification, response}) => {
+	const shadow: FieldShadow = async ({params, document, classification, response, timing}) => {
 		try {
 			const analysis = analyzePointRead(field, document, classification.operationName, params.variables)
 			if (!analysis.ok && analysis.reason === "count_only" && field === RELATIONS_CONNECTION_FIELD) {
@@ -1251,7 +1275,12 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 			}
 			if (collected.items.length === 0) return
 			const {reads, cardReads} = prefetchSpaceCards(deps, collected.items)
-			const judged = await Promise.all(collected.items.map((item) => judge(deps, item, label, reads, cardReads)))
+			const judging = collected.items.map((item) => judge(deps, item, label, reads, cardReads, timing))
+			// Bar L times the read serving makes: one every-Space `readRelationEntity` by statement id. A selection that
+			// serving would decline (it reads the edge) gets that read too, for timing only; its answer is not compared.
+			if (plan.field === RELATION_FIELD && !plan.fromEntityLookup && timing)
+				judging.push(timeServedRead(deps, plan.id, timing))
+			const judged = await Promise.all(judging)
 			const mismatched = judged.filter((j) => j.result === "mismatch")
 			const planned =
 				plan.field === RELATION_FIELD || plan.field === RELATIONS_FIELD
