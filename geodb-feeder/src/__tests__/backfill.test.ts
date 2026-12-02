@@ -324,6 +324,21 @@ describe("runBackfill", () => {
 		expect(all).not.toContain(`.id = "${cid("statement", rel(1).replaceAll("-", ""))}"`)
 	})
 
+	it("a journaled entity geo-db holds nothing for was deleted, so it is skipped, not written back", async () => {
+		const store = mappedStore()
+		const geo = fakeGeo()
+		// entity 1 was created by the live stream and later deleted (delete_entity closes every cell); Postgres keeps its
+		// values because kg-indexer does not apply DeleteEntity. Writing them would resurrect it as a partial card.
+		store.commitMarks([`${SPACE}|${hex(1)}`], [])
+		const stats = await runBackfill(deps(store, fakeSource({[SPACE]: world(2)}), geo), OPTS)
+		expect(stats.knownEntitiesEmpty).toBe(1)
+		expect(stats.knownEntities).toBe(0)
+		expect(stats.unknownEntities).toBe(1)
+		const all = geo.applied.join("\n")
+		expect(all).not.toContain(`.entity = "${hex(1)}"`)
+		expect(all).toContain(`.create_entity = "${hex(2)}"`)
+	})
+
 	it("does not journal a batch that dead-lettered an intent, so a rerun can write it", async () => {
 		const store = mappedStore()
 		const refused = cid("statement", rel(2).replaceAll("-", ""))
