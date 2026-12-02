@@ -500,6 +500,10 @@ spec:
             # (gaia_api_governance_queries_shadow_total). ON; never changes a response; counts only.
             - name: GEODB_GOVERNANCE_QUERIES_SHADOW
               value: "1"
+            # Drives the queries shadow's active_member / active_editor comparisons from Postgres on a timer (nothing calls the
+            # /active routes, so they otherwise stay at 0 compared). 2 targets per kind per 30 s per pod. Off until flipped.
+            - name: GEODB_GOVERNANCE_ACTIVE_SAMPLER
+              value: "0"
             # Applies the feeder's settings-escalation records (PROPOSAL_SETTINGS_UPDATED) to the proposal version before the
             # governance shadow compares it; without it a Slow proposal whose settings changed after creation counts as a
             # mismatch and a Fast one as unsupported{escalation_pending}. Shadow only; never changes a response. "0" turns it off.
