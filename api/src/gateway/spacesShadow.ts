@@ -312,7 +312,9 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 	let votingMismatch = 0
 	const listDiff = {member: {missing: 0, extra: 0}, editor: {missing: 0, extra: 0}}
 	try {
-		const needGov = Boolean(plan.settings.addressKey || plan.settings.topicIdKey || plan.voting)
+		const needGov = Boolean(
+			plan.settings.addressKey || plan.settings.topicIdKey || plan.voting || plan.roles.length > 0,
+		)
 		const governance = needGov ? ((await deps.systemSpaceOf?.("governance")) ?? null) : null
 		for (const space of spaces) {
 			const record = space as Record<string, unknown> | null
@@ -345,10 +347,7 @@ export async function runSpaces(deps: SpacesShadowDeps, plan: SpacesPlan, body: 
 				}
 				if (plan.roles.length > 0) {
 					// No member and no editor held is a Space the feeder has not reached, not a difference.
-					const geo = await rolesOf(
-						deps,
-						await membershipRowsOf(deps, (await deps.systemSpaceOf?.("governance")) ?? null, spaceId, rows),
-					)
+					const geo = await rolesOf(deps, await membershipRowsOf(deps, governance, spaceId, rows))
 					if (typeof geo === "string") uncompared.add("space_members")
 					else
 						for (const sel of plan.roles) {
