@@ -31,6 +31,8 @@ export type RelationServeDeps = {
 	geoDb: Pick<GeoDbCardClient, "readRelationEntity">
 	/** The reverse id map (geo-db id -> gaia id). Absent: never serve. */
 	gaiaIdsOf?: GaiaIdsOf
+	/** The geo-db read's own timeout: the serve budget (GRAPHQL_GATEWAY_SERVE_TIMEOUT_MS). Absent: the pool default. */
+	timeoutMs?: number
 }
 
 const COLUMNS = ["id", "fromEntityId"] as const
@@ -91,7 +93,10 @@ export function createRelationResolver(deps: RelationServeDeps): FieldResolver {
 		const {gaiaIdsOf} = deps
 		if (!gaiaIdsOf) return decline("legacy_id")
 
-		const rows = await readRelationEntity({relationId: conformingId("entity", plan.id)})
+		const rows = await readRelationEntity({
+			relationId: conformingId("entity", plan.id),
+			...(deps.timeoutMs ? {timeoutMs: deps.timeoutMs} : {}),
+		})
 		if (signal.aborted) return decline("timeout")
 		if (rows.length === 0) return decline("empty")
 

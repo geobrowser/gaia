@@ -13,6 +13,14 @@ export const RESULT_COUNT_BUCKETS = ["0", "1-4", "5-9", "10-19", "20+"] as const
 export const SEARCH_OUTCOMES = ["compared", "both_empty", "postgres_empty", "geodb_empty"] as const
 export const TOP1_RESULTS = ["same", "different"] as const
 /**
+ * Second top1 measure, beside the id bar: the first results carry the same normalized name. `unresolved` is a name
+ * that could not be read for either side (no card reader, a failed read, an entity with no Name).
+ */
+export const TOP1_NAME_RESULTS = ["same", "different", "unresolved"] as const
+export type Top1NameResult = (typeof TOP1_NAME_RESULTS)[number]
+/** Case-folded, whitespace collapsed to single spaces, trimmed. */
+export const normalizeName = (name: string): string => name.toLowerCase().replace(/\s+/gu, " ").trim()
+/**
  * The judged verdict of a compared search. Top1 and overlap buckets alone call a ranking difference a miss, and
  * geo-db's lexical search differs from gaia's on six counted points (geo-db ISS-565-842), most of them ranking:
  * a recorded difference must not read as degraded.
@@ -55,6 +63,9 @@ export type OverlapBucket = (typeof OVERLAP_BUCKETS)[number]
 export type ResultCountBucket = (typeof RESULT_COUNT_BUCKETS)[number]
 export type SearchOutcome = (typeof SEARCH_OUTCOMES)[number]
 export type SearchSource = "postgres" | "geodb"
+/** Who sent the request a shadow compared: the synthetic probe (`x-gateway-probe`) or a client. The verdict is judged on organic. */
+export const SEARCH_ORIGINS = ["probe", "organic"] as const
+export type SearchOrigin = (typeof SEARCH_ORIGINS)[number]
 
 const fields = new Set<string>()
 const counts = new Map<string, number>()
@@ -65,8 +76,8 @@ export function activateSearchMetrics(field: string): void {
 }
 
 /** Why a search shadow's geo-db read failed: the GeoDbError reason (timeout, overloaded, client_failed, ...) or `error`. */
-export function recordSearchFailure(field: string, reason: string): void {
-	bump(`failure\t${field}\t${/^[a-z_]{1,32}$/.test(reason) ? reason : "error"}`)
+export function recordSearchFailure(field: string, reason: string, origin: SearchOrigin = "organic"): void {
+	bump(`failure\t${field}\t${origin}\t${/^[a-z_]{1,32}$/.test(reason) ? reason : "error"}`)
 }
 
 export function recordTypeFilter(field: string, result: TypeFilterResult): void {
@@ -155,6 +166,7 @@ export function recordSearchComparison(
 	postgres: readonly string[],
 	geodb: readonly string[],
 	names?: {query: string; postgresName?: string; geodbName?: string},
+	origin: SearchOrigin = "organic",
 ): ReturnType<typeof compareRanked> & {class?: SearchClass} {
 	const verdict: ReturnType<typeof compareRanked> & {class?: SearchClass} = compareRanked(postgres, geodb)
 	if (verdict.verdict === "degraded") {
@@ -162,69 +174,92 @@ export function recordSearchComparison(
 		verdict.verdict = refined.verdict
 		verdict.class = refined.class
 	} else if (verdict.verdict === "ok") verdict.class = "none"
-	bump(`outcome\t${field}\t${verdict.outcome}`)
-	bump(`results\t${field}\tpostgres\t${resultCountBucket(postgres.length)}`)
-	bump(`results\t${field}\tgeodb\t${resultCountBucket(geodb.length)}`)
+	bump(`outcome\t${field}\t${origin}\t${verdict.outcome}`)
+	bump(`results\t${field}\t${origin}\tpostgres\t${resultCountBucket(postgres.length)}`)
+	bump(`results\t${field}\t${origin}\tgeodb\t${resultCountBucket(geodb.length)}`)
 	if (verdict.outcome === "compared") {
-		bump(`overlap\t${field}\ttop10\t${overlapBucket(verdict.top10Overlap ?? 0)}`)
-		bump(`overlap\t${field}\trecall_top20\t${overlapBucket(verdict.recallInGeoDb ?? 0)}`)
-		bump(`top1\t${field}\t${verdict.top1Same ? "same" : "different"}`)
-		bump(`judged\t${field}\t${verdict.verdict ?? "degraded"}\t${verdict.class ?? "other"}`)
+		bump(`overlap\t${field}\t${origin}\ttop10\t${overlapBucket(verdict.top10Overlap ?? 0)}`)
+		bump(`overlap\t${field}\t${origin}\trecall_top20\t${overlapBucket(verdict.recallInGeoDb ?? 0)}`)
+		bump(`top1\t${field}\t${origin}\t${verdict.top1Same ? "same" : "different"}`)
+		bump(`judged\t${field}\t${origin}\t${verdict.verdict ?? "degraded"}\t${verdict.class ?? "other"}`)
 	}
 	return verdict
+}
+
+/** Records the name-level top1 verdict of a compared search; a missing name on either side is `unresolved`. */
+export function recordTop1Name(field: string, postgresName?: string, geodbName?: string): Top1NameResult {
+	const a = postgresName === undefined ? "" : normalizeName(postgresName)
+	const b = geodbName === undefined ? "" : normalizeName(geodbName)
+	const result: Top1NameResult = a === "" || b === "" ? "unresolved" : a === b ? "same" : "different"
+	bump(`top1name\t${field}\t${result}`)
+	return result
 }
 
 export function renderSearchMetrics(): string {
 	if (fields.size === 0) return ""
 	const get = (key: string) => counts.get(key) ?? 0
 	const lines = [
-		"# HELP gaia_api_gateway_shadow_search_total Completed search shadow comparisons by root field and outcome: compared (both sides had results) or an empty side.",
+		"# HELP gaia_api_gateway_shadow_search_total Completed search shadow comparisons by root field, origin (probe|organic) and outcome: compared (both sides had results) or an empty side.",
 		"# TYPE gaia_api_gateway_shadow_search_total counter",
 	]
 	for (const f of fields)
-		for (const o of SEARCH_OUTCOMES)
-			lines.push(
-				`gaia_api_gateway_shadow_search_total{field="${f}",outcome="${o}"} ${get(`outcome\t${f}\t${o}`)}`,
-			)
+		for (const g of SEARCH_ORIGINS)
+			for (const o of SEARCH_OUTCOMES)
+				lines.push(
+					`gaia_api_gateway_shadow_search_total{field="${f}",origin="${g}",outcome="${o}"} ${get(`outcome\t${f}\t${g}\t${o}`)}`,
+				)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_overlap_total Compared searches by how much of PostGraphile's top ten geo-db ranks: kind top10 (inside geo-db's top ten) or recall_top20 (inside geo-db's top twenty), by share bucket.",
 		"# TYPE gaia_api_gateway_shadow_search_overlap_total counter",
 	)
 	for (const f of fields)
-		for (const kind of ["top10", "recall_top20"])
-			for (const b of OVERLAP_BUCKETS)
-				lines.push(
-					`gaia_api_gateway_shadow_search_overlap_total{field="${f}",kind="${kind}",bucket="${b}"} ${get(`overlap\t${f}\t${kind}\t${b}`)}`,
-				)
+		for (const g of SEARCH_ORIGINS)
+			for (const kind of ["top10", "recall_top20"])
+				for (const b of OVERLAP_BUCKETS)
+					lines.push(
+						`gaia_api_gateway_shadow_search_overlap_total{field="${f}",origin="${g}",kind="${kind}",bucket="${b}"} ${get(`overlap\t${f}\t${g}\t${kind}\t${b}`)}`,
+					)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_top1_total Compared searches whose first result is the same entity on both sides.",
 		"# TYPE gaia_api_gateway_shadow_search_top1_total counter",
 	)
 	for (const f of fields)
-		for (const r of TOP1_RESULTS)
+		for (const g of SEARCH_ORIGINS)
+			for (const r of TOP1_RESULTS)
+				lines.push(
+					`gaia_api_gateway_shadow_search_top1_total{field="${f}",origin="${g}",result="${r}"} ${get(`top1\t${f}\t${g}\t${r}`)}`,
+				)
+	lines.push(
+		"# HELP gaia_api_gateway_shadow_search_top1_name_total Compared searches whose first results carry the same normalized name (case-folded, whitespace collapsed) on both sides, beside top1_total's same-id bar; unresolved when a name could not be read.",
+		"# TYPE gaia_api_gateway_shadow_search_top1_name_total counter",
+	)
+	for (const f of fields)
+		for (const r of TOP1_NAME_RESULTS)
 			lines.push(
-				`gaia_api_gateway_shadow_search_top1_total{field="${f}",result="${r}"} ${get(`top1\t${f}\t${r}`)}`,
+				`gaia_api_gateway_shadow_search_top1_name_total{field="${f}",result="${r}"} ${get(`top1name\t${f}\t${r}`)}`,
 			)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_judged_total Compared searches judged ok, ok_exact or degraded, with the class of a degraded or ok_exact one: ok when PostGraphile's first result is in geo-db's top twenty or at least 3 of its top ten are; ok_exact when PostGraphile's first result is not named like the query but geo-db's is; degraded otherwise (a known ranking difference, geo-db ISS-565-842, is ok). Empty sides are not judged.",
 		"# TYPE gaia_api_gateway_shadow_search_judged_total counter",
 	)
 	for (const f of fields)
-		for (const v of SEARCH_VERDICTS)
-			for (const c of SEARCH_CLASSES)
-				lines.push(
-					`gaia_api_gateway_shadow_search_judged_total{field="${f}",verdict="${v}",class="${c}"} ${get(`judged\t${f}\t${v}\t${c}`)}`,
-				)
+		for (const g of SEARCH_ORIGINS)
+			for (const v of SEARCH_VERDICTS)
+				for (const c of SEARCH_CLASSES)
+					lines.push(
+						`gaia_api_gateway_shadow_search_judged_total{field="${f}",origin="${g}",verdict="${v}",class="${c}"} ${get(`judged\t${f}\t${g}\t${v}\t${c}`)}`,
+					)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_results_total Result counts per completed search comparison, by source (postgres, geodb) and count bucket.",
 		"# TYPE gaia_api_gateway_shadow_search_results_total counter",
 	)
 	for (const f of fields)
-		for (const s of ["postgres", "geodb"])
-			for (const b of RESULT_COUNT_BUCKETS)
-				lines.push(
-					`gaia_api_gateway_shadow_search_results_total{field="${f}",source="${s}",bucket="${b}"} ${get(`results\t${f}\t${s}\t${b}`)}`,
-				)
+		for (const g of SEARCH_ORIGINS)
+			for (const s of ["postgres", "geodb"])
+				for (const b of RESULT_COUNT_BUCKETS)
+					lines.push(
+						`gaia_api_gateway_shadow_search_results_total{field="${f}",origin="${g}",source="${s}",bucket="${b}"} ${get(`results\t${f}\t${g}\t${s}\t${b}`)}`,
+					)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_type_filter_total Search shadows' type exclusion (Postgres's default excluded types and Claim) by result: applied, unavailable (not attempted) or error (a card read failed; the comparison is skipped, not counted failed).",
 		"# TYPE gaia_api_gateway_shadow_search_type_filter_total counter",
@@ -241,7 +276,7 @@ export function renderSearchMetrics(): string {
 	for (const f of fields)
 		for (const key of [...counts.keys()].filter((k) => k.startsWith(`failure\t${f}\t`)).sort())
 			lines.push(
-				`gaia_api_gateway_shadow_search_failed_total{field="${f}",reason="${key.split("\t")[2]}"} ${get(key)}`,
+				`gaia_api_gateway_shadow_search_failed_total{field="${f}",origin="${key.split("\t")[2]}",reason="${key.split("\t")[3]}"} ${get(key)}`,
 			)
 	return `${lines.join("\n")}\n`
 }

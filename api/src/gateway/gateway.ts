@@ -2,7 +2,7 @@ import type {DocumentNode} from "graphql"
 import {readCallerOf, withReadCaller} from "../geodb/caller"
 import {withFailureScope} from "../geodb/failReason"
 import {type Classification, classifyRequestWithDocument, type GraphqlRequestParams} from "./classify"
-import {DEFAULT_SHADOW_MAX_IN_FLIGHT, type FieldMode, type GatewayConfig} from "./config"
+import {DEFAULT_FIELD_MODE, DEFAULT_SHADOW_MAX_IN_FLIGHT, type FieldMode, type GatewayConfig} from "./config"
 import {
 	activateGatewayRequests,
 	observeGatewayGeoDb,
@@ -13,6 +13,7 @@ import {
 	recordGatewayShadowSkipped,
 } from "./metrics"
 import {isGeoDbErrorReason, type ReadSourceSwitch} from "./readSourceSwitch"
+import {createServeBreakers, type ServeBreakers} from "./serveBreaker"
 import {activateServeMetrics, observeServe, recordServeFallback, recordServeSource} from "./serveMetrics"
 
 /**
@@ -30,6 +31,13 @@ export type ShadowContext = {
 	params: GraphqlRequestParams
 	document: DocumentNode
 	response: Response
+	/** True when the request carried `x-gateway-probe` (a synthetic probe, not a client's request). */
+	probe?: boolean
+	/**
+	 * Set by the gateway; a shadow may fill `servedReadSeconds` with the time of the one geo-db read serving would make.
+	 * `gaia_api_gateway_shadow_geodb_seconds` (the series bar L reads) then records that, not the whole run.
+	 */
+	timing?: {servedReadSeconds?: number}
 }
 
 /** Compares geo-db's answer with PostGraphile's for one field. Must settle without throwing; the gateway ignores it. */
@@ -113,10 +121,17 @@ export type GatewayDeps<Ctx> = {
 	 * serving paths share. Never consulted for a served field.
 	 */
 	shadowShed?: () => boolean
+	/**
+	 * Circuit breakers on geo-db health, one per served field (serveBreaker.ts). One set per process, so the card route
+	 * (key `entityCards`) shares it. Absent: the gateway makes its own, with env defaults.
+	 */
+	breakers?: ServeBreakers
 }
 
 export function fieldModeOf(config: GatewayConfig, field: string, readSourceSwitch?: ReadSourceSwitch): FieldMode {
-	return readSourceSwitch ? readSourceSwitch.effectiveMode(field) : (config.fieldModes.get(field) ?? "off")
+	return readSourceSwitch
+		? readSourceSwitch.effectiveMode(field)
+		: (config.fieldModes.get(field) ?? DEFAULT_FIELD_MODE)
 }
 
 /**
@@ -211,6 +226,7 @@ function scheduleShadow<Ctx>(
 	response: Response,
 	postgresSeconds: number,
 	inFlight: {count: number},
+	probe = false,
 ): void {
 	try {
 		const {classification, params, document} = classified
@@ -258,15 +274,16 @@ function scheduleShadow<Ctx>(
 		const done = new Promise<void>((resolve) => {
 			setTimeout(() => {
 				const started = performance.now()
+				const timing: {servedReadSeconds?: number} = {}
 				withFailureScope(() =>
 					withReadCaller(readCallerOf(field), () =>
-						shadow({classification, params, document, response: clone}),
+						shadow({classification, params, document, response: clone, probe, timing}),
 					),
 				)
 					.catch(() => {})
 					.finally(() => {
 						inFlight.count -= 1
-						observeGatewayGeoDb(field, (performance.now() - started) / 1000)
+						observeGatewayGeoDb(field, timing.servedReadSeconds ?? (performance.now() - started) / 1000)
 						resolve()
 					})
 			}, 0)
@@ -316,6 +333,7 @@ function scheduleObservers<Ctx>(
 
 export function createGateway<Ctx>(deps: GatewayDeps<Ctx>): Delegate<Ctx> {
 	const resolvers: ReadonlyMap<string, FieldResolver> = deps.resolvers ?? new Map()
+	const breakers = deps.breakers ?? createServeBreakers()
 	// Sampled shadow comparisons this gateway is running now (see GatewayConfig.shadowMaxInFlight).
 	const shadowsInFlight = {count: 0}
 	// With the gateway on, every field that has a serve resolver (wired at startup or pre-wired for a runtime flip)
@@ -350,28 +368,45 @@ export function createGateway<Ctx>(deps: GatewayDeps<Ctx>): Delegate<Ctx> {
 			recordGatewayFieldRequest(route.field)
 			const started = performance.now()
 			const {classification, params, document} = classified
-			const result = await withReadCaller("serve", () =>
-				runResolver(resolver, {classification, params, document}, deps.config.serveTimeoutMs),
-			)
+			const breaker = breakers.get(route.field)
+			const admission = breaker.admit()
+			const result =
+				admission === "open"
+					? {ok: false as const, reason: "circuit_open"}
+					: await withReadCaller("serve", () =>
+							runResolver(resolver, {classification, params, document}, deps.config.serveTimeoutMs),
+						)
 			const seconds = (performance.now() - started) / 1000
 			if (result.ok) {
+				breaker.success()
 				observeServe(route.field, seconds, "served")
 				recordServeSource(route.field, "geodb")
 				deps.readSourceSwitch?.recordOutcome(route.field, {kind: "served", latencyMs: seconds * 1000})
 				return servedResponse(result.data)
 			}
+			if (isGeoDbErrorReason(result.reason)) breaker.failure(result.reason)
+			else if (result.reason !== "circuit_open") breaker.release()
 			observeServe(route.field, seconds, "fallback")
 			recordServeFallback(route.field, result.reason)
 			recordServeSource(route.field, "postgres")
-			deps.readSourceSwitch?.recordOutcome(route.field, {
-				kind: isGeoDbErrorReason(result.reason) ? "failure" : "declined",
-				latencyMs: seconds * 1000,
-			})
+			// The breaker's own skip is not a geo-db failure: counting it would latch the field off for good.
+			if (result.reason !== "circuit_open")
+				deps.readSourceSwitch?.recordOutcome(route.field, {
+					kind: isGeoDbErrorReason(result.reason) ? "failure" : "declined",
+					latencyMs: seconds * 1000,
+				})
 			return deps.delegate(request, context)
 		}
 		const delegated = performance.now()
 		const response = await deps.delegate(request, context)
-		scheduleShadow(deps, classified, response, (performance.now() - delegated) / 1000, shadowsInFlight)
+		scheduleShadow(
+			deps,
+			classified,
+			response,
+			(performance.now() - delegated) / 1000,
+			shadowsInFlight,
+			request.headers.get("x-gateway-probe") !== null,
+		)
 		scheduleObservers(deps, classified, response)
 		return response
 	}

@@ -129,6 +129,39 @@ export function pgRelationSeedSource(db: ReadOnlyPg): RelationSeedSource {
 	}
 }
 
+/**
+ * The relation legacy-map backfill's view of Postgres: the entities with an outgoing relation whose id is not UUID v4
+ * in a Space, and those relations. Ids go in and come out as Postgres prints uuids.
+ */
+export type RelationLegacyMapSource = {
+	listLegacyRelationEntities(space: string): Promise<string[]>
+	readLegacyRelations(space: string, entities: string[]): Promise<PgRelationRow[]>
+}
+
+/** SQL for "id is not a UUID v4" on the text form (version nibble 4, variant 8..b), the inverse of ids.ts `isUuidV4`. */
+const NOT_V4 = `id::text !~ '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'`
+
+export function pgRelationLegacyMapSource(db: ReadOnlyPg): RelationLegacyMapSource {
+	return {
+		async listLegacyRelationEntities(space) {
+			const rows = await db.read<{id: string}>(
+				`SELECT DISTINCT from_entity_id::text AS id FROM relations WHERE space_id = $1::uuid AND ${NOT_V4}`,
+				[dashed(space)],
+				300_000,
+			)
+			return rows.map((r) => r.id).sort()
+		},
+		readLegacyRelations(space, entities) {
+			return db.read<PgRelationRow>(
+				`SELECT id::text AS id, from_entity_id::text AS from_entity_id, to_entity_id::text AS to_entity_id,
+				        type_id::text AS type_id, position
+				 FROM relations WHERE space_id = $1::uuid AND from_entity_id = ANY($2::uuid[]) AND ${NOT_V4}`,
+				[dashed(space), entities.map(dashed)],
+			)
+		},
+	}
+}
+
 export function pgHeldRepairSource(db: ReadOnlyPg): HeldRepairSource {
 	return {
 		readBatch: pgBackfillSource(db).readBatch,

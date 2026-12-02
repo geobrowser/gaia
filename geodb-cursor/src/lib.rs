@@ -60,6 +60,8 @@ pub enum MirrorError {
     TooLong(usize),
     #[error("cooling down after a failure")]
     CoolingDown,
+    #[error("poison-request guard: in-flight request dropped after retry: {0}")]
+    PoisonRequest(#[source] Box<MirrorError>),
 }
 
 #[derive(Clone, Debug)]
@@ -145,10 +147,59 @@ struct Pipe {
     stdout: BufReader<ChildStdout>,
 }
 
+/// Maximum backoff ceiling for reconnect cooldowns (full jitter draws from `[1ms, ceiling]`).
+const COOLDOWN_CAP: Duration = Duration::from_secs(30);
+
+fn jitter_unit() -> f64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let bits = RandomState::new().build_hasher().finish();
+    (bits as f64) / (u64::MAX as f64)
+}
+
+/// Full-jitter exponential backoff delay in `[1ms, min(cap, base * 2^failures)]` (`ZERO` when `base` is zero).
+fn backoff_delay(base: Duration, cap: Duration, failures: u32, unit_random: f64) -> Duration {
+    if base.is_zero() {
+        return Duration::ZERO;
+    }
+    let effective_cap = cap.max(base);
+    let factor = 1u32.checked_shl(failures.min(30)).unwrap_or(u32::MAX);
+    let ceiling = base.saturating_mul(factor).min(effective_cap);
+    let r = unit_random.clamp(0.0, 1.0);
+    let jittered = Duration::from_secs_f64(ceiling.as_secs_f64() * r);
+    jittered.max(Duration::from_millis(1).min(ceiling))
+}
+
 #[derive(Default)]
 struct State {
     pipe: Option<Pipe>,
-    failed_at: Option<Instant>,
+    backoff_until: Option<Instant>,
+    consecutive_failures: u32,
+}
+
+impl State {
+    fn record_failure(&mut self, base: Duration, cap: Duration, unit_random: f64) -> Duration {
+        let now = Instant::now();
+        if let Some(until) = self.backoff_until
+            && now < until
+        {
+            return until.saturating_duration_since(now);
+        }
+        let delay = backoff_delay(base, cap, self.consecutive_failures, unit_random);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.backoff_until = (!delay.is_zero()).then(|| now + delay);
+        delay
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.backoff_until = None;
+    }
+
+    fn is_cooling_down(&self) -> bool {
+        self.backoff_until
+            .is_some_and(|until| Instant::now() < until)
+    }
 }
 
 /// Holds the `derived pipe` child. Cheap to build; the child starts on first use.
@@ -275,11 +326,7 @@ impl CursorMirror {
             if st.pipe.is_none() {
                 // After a failure the next spawn waits out the cool-down, except the one that
                 // replays a line a lost session refused: that failure was the old session's.
-                if !replayed
-                    && st
-                        .failed_at
-                        .is_some_and(|t| t.elapsed() < self.cfg.cooldown)
-                {
+                if !replayed && st.is_cooling_down() {
                     return Err(MirrorError::CoolingDown);
                 }
                 match tokio::time::timeout(self.cfg.timeout, self.spawn()).await {
@@ -291,11 +338,11 @@ impl CursorMirror {
                         st.pipe = Some(p);
                     }
                     Ok(Err(e)) => {
-                        st.failed_at = Some(Instant::now());
+                        st.record_failure(self.cfg.cooldown, COOLDOWN_CAP, jitter_unit());
                         return Err(e);
                     }
                     Err(_) => {
-                        st.failed_at = Some(Instant::now());
+                        st.record_failure(self.cfg.cooldown, COOLDOWN_CAP, jitter_unit());
                         return Err(MirrorError::Timeout(self.cfg.timeout));
                     }
                 }
@@ -313,6 +360,7 @@ impl CursorMirror {
                     if let Some(p) = st.pipe.as_mut() {
                         p.answered = true;
                     }
+                    st.record_success();
                     bodies.push(body);
                     i += 1;
                     replayed = false;
@@ -322,7 +370,8 @@ impl CursorMirror {
                     // that had answered before and was then ended by the serve (idle bound or
                     // expired grant) costs nothing: the same line goes once more over a new
                     // session, which is safe because puts are last-write-wins and gets, scans
-                    // and deletes repeat harmlessly. Anything else cools down.
+                    // and deletes repeat harmlessly. If the replay also drops, fail typed with
+                    // `PoisonRequest` and back off exponentially.
                     let reused = st.pipe.as_ref().is_some_and(|p| p.answered);
                     st.pipe = None;
                     if reused && !replayed && session_lost(&e) {
@@ -335,12 +384,15 @@ impl CursorMirror {
                         replayed = true;
                         continue;
                     }
-                    st.failed_at = Some(Instant::now());
+                    st.record_failure(self.cfg.cooldown, COOLDOWN_CAP, jitter_unit());
+                    if replayed && session_lost(&e) {
+                        return Err(MirrorError::PoisonRequest(Box::new(e)));
+                    }
                     return Err(e);
                 }
             }
         }
-        st.failed_at = None;
+        st.record_success();
         Ok(bodies)
     }
 
@@ -692,5 +744,59 @@ mod tests {
         let m = fake("exit 1", Duration::ZERO);
         let e = rt.block_on(m.try_mirror("a\tb", "c", 1)).unwrap_err();
         assert!(matches!(e, MirrorError::Refused(_)));
+    }
+
+    #[test]
+    fn backoff_is_exponential_with_full_jitter_and_cap() {
+        let base = Duration::from_millis(100);
+        let cap = Duration::from_millis(500);
+        let delays: Vec<Duration> = [0, 1, 2, 3, 4]
+            .into_iter()
+            .map(|k| backoff_delay(base, cap, k, 0.5))
+            .collect();
+        assert_eq!(
+            delays,
+            vec![
+                Duration::from_millis(50),
+                Duration::from_millis(100),
+                Duration::from_millis(200),
+                Duration::from_millis(250),
+                Duration::from_millis(250),
+            ]
+        );
+        // Full jitter spreads across [1ms, ceiling].
+        assert_eq!(backoff_delay(base, cap, 0, 0.2), Duration::from_millis(20));
+        assert_eq!(backoff_delay(base, cap, 0, 0.8), Duration::from_millis(80));
+        assert_eq!(backoff_delay(Duration::ZERO, cap, 3, 0.5), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn poison_request_guard_retries_at_most_once_on_repeated_session_drop() {
+        let log = tmp("poison");
+        // First child answers one request (marking the pipe reused), then drops with TransportClosed.
+        // Every subsequent child also drops immediately on the first request with TransportClosed.
+        let flag = tmp("poison-flag");
+        let script = format!(
+            "echo spawn >> {log}; echo ready; first=0; [ -e {f} ] || {{ first=1; : > {f}; }}; \
+             n=0; while IFS= read -r l; do \
+             if [ $first = 1 ] && [ $n = 0 ]; then n=1; printf '+10\\napplied: 1'; continue; fi; \
+             printf -- '-22\\nerror: TransportClosed'; exit 1; done",
+            log = log.display(),
+            f = flag.display(),
+        );
+        let m = fake(&script, Duration::from_secs(60));
+        m.try_mirror("a", "c", 1).await.unwrap();
+        let err = m.try_mirror("a", "c", 2).await.unwrap_err();
+        assert!(matches!(err, MirrorError::PoisonRequest(_)), "{err}");
+        // 2 spawns total: initial pipe + 1 replay pipe (never loops).
+        let spawns = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(spawns.matches("spawn").count(), 2, "{spawns}");
+        // Pool is now cooling down.
+        assert!(matches!(
+            m.try_mirror("a", "c", 3).await.unwrap_err(),
+            MirrorError::CoolingDown
+        ));
+        let _ = std::fs::remove_file(&log);
+        let _ = std::fs::remove_file(&flag);
     }
 }

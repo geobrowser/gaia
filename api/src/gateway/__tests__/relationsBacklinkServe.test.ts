@@ -193,6 +193,16 @@ describe("relationsConnection backlink page", () => {
 		const noStatement = [{prop: TYPE, raw: TARGET, entity: F1}]
 		expect(await reason(Q, noStatement)).toBe("selection")
 	})
+	it("declines a backlink page holding a feeder record reference column (userVote object) or filtered by one", async () => {
+		const userVoteObject = "46e83cb03e0c46a4a874d7deeb5889dd"
+		const voteRow = [{prop: userVoteObject, raw: TARGET, statement: R1, entity: F1}]
+		expect(await reason(Q, voteRow)).toBe("selection")
+		const filtered = q(
+			`filter: {toEntityId: {is: "${TARGET}"}, spaceId: {is: "${SPACE}"}, typeId: {is: "${userVoteObject}"}}, first: 2`,
+			"nodes { id }",
+		)
+		expect(await reason(filtered, PAGE)).toBe("selection")
+	})
 	it("serves the from-entity slice without ids unchanged (id still declines there)", async () => {
 		const fromQuery = q(
 			`filter: {fromEntityId: {is: "${F1}"}, spaceId: {is: "${SPACE}"}, typeId: {is: "${TYPE}"}}, first: 50`,

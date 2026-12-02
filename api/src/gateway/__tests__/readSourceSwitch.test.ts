@@ -5,12 +5,13 @@ import {afterEach, beforeEach, describe, expect, it, vi} from "vitest"
 import {GeoDbError} from "../../geodb/client"
 import {__resetGeoDbMetricsForTests} from "../../geodb/metrics"
 import {type CardDeps, resolveCard} from "../../geodb/service"
-import {readGatewayConfig} from "../config"
-import {createGateway, type FieldResolver, routeOperation} from "../gateway"
+import {DEFAULT_FIELD_MODE as CONFIG_DEFAULT_FIELD_MODE, parseFieldMode, readGatewayConfig} from "../config"
+import {createGateway, type FieldResolver, fieldModeOf, routeOperation} from "../gateway"
 import {
 	__resetReadSourceSwitchMetricsForTests,
 	createReadSourceSwitch,
 	DEFAULT_AUTO_REVERT_CONFIG,
+	DEFAULT_FIELD_MODE,
 	ENTITY_CARDS_FIELD,
 	isGeoDbErrorReason,
 	type KubeApiCall,
@@ -696,5 +697,320 @@ describe("readSourceSwitch", () => {
 		for (const [field, mode] of Object.entries(parsed.fields)) {
 			expect(mode, `field ${field} must ship as shadow`).toBe("shadow")
 		}
+	})
+
+	it("resolves keyless fields (absent from ConfigMap) to the safe default and never serves from geo-db", async () => {
+		const now = 1_000
+		const warn = vi.fn()
+		// Live 12-key geodb-read-source ConfigMap shape: omits relationsConnection and entitiesOrderedByPropertyConnection
+		writeConfig({
+			fields: {
+				entity: "shadow",
+				entities: "shadow",
+				relation: "shadow",
+				relations: "shadow",
+				search: "shadow",
+				searchConnection: "shadow",
+				entitiesConnection: "shadow",
+				entitiesOrderedByProperty: "shadow",
+				spaces: "shadow",
+				space: "shadow",
+				metas: "shadow",
+				entityCards: "shadow",
+			},
+		})
+
+		const cfg = readGatewayConfig({
+			GRAPHQL_GATEWAY: "on",
+			GRAPHQL_GATEWAY_FIELDS: "relationsConnection=shadow,entitiesOrderedByPropertyConnection=shadow",
+		})
+		const swWithDefaults = createReadSourceSwitch({
+			path: filePath,
+			defaults: cfg.fieldModes,
+			refreshMs: 1_000,
+			now: () => now,
+			log: {info: vi.fn(), warn},
+		})
+		await swWithDefaults.refreshIfDue()
+
+		expect(swWithDefaults.configuredMode("relationsConnection")).toBe("shadow")
+		expect(swWithDefaults.effectiveMode("relationsConnection")).toBe("shadow")
+		expect(swWithDefaults.configuredMode("entitiesOrderedByPropertyConnection")).toBe("shadow")
+		expect(swWithDefaults.effectiveMode("entitiesOrderedByPropertyConnection")).toBe("shadow")
+		// Unlisted field absent from both ConfigMap and defaults resolves to DEFAULT_FIELD_MODE ("off")
+		expect(swWithDefaults.effectiveMode("unknownField")).toBe("off")
+		expect(warn).not.toHaveBeenCalled()
+
+		// Gateway never serves keyless fields from geo-db even when runtimeResolvers are registered
+		const relResolver = vi.fn<FieldResolver>(async () => ({ok: true, data: {relationsConnection: {totalCount: 1}}}))
+		const ordResolver = vi.fn<FieldResolver>(async () => ({
+			ok: true,
+			data: {entitiesOrderedByPropertyConnection: {totalCount: 1}},
+		}))
+		const delegate = vi.fn(
+			async () =>
+				new Response(JSON.stringify({data: {pg: true}}), {
+					headers: {"content-type": "application/json"},
+				}),
+		)
+		const gateway = createGateway({
+			config: cfg,
+			delegate,
+			runtimeResolvers: new Map([
+				["relationsConnection", relResolver],
+				["entitiesOrderedByPropertyConnection", ordResolver],
+			]),
+			readSourceSwitch: swWithDefaults,
+		})
+
+		await gateway(json({query: "query R { relationsConnection { totalCount } }", operationName: "R"}), {})
+		await gateway(
+			json({query: "query O { entitiesOrderedByPropertyConnection { totalCount } }", operationName: "O"}),
+			{},
+		)
+		expect(relResolver).not.toHaveBeenCalled()
+		expect(ordResolver).not.toHaveBeenCalled()
+		expect(delegate).toHaveBeenCalledTimes(2)
+
+		// Without startup defaults, keyless fields resolve to "off" and never serve from geo-db
+		const swNoDefaults = createReadSourceSwitch({
+			path: filePath,
+			refreshMs: 1_000,
+			now: () => now,
+			log: {info: vi.fn(), warn},
+		})
+		await swNoDefaults.refreshIfDue()
+		expect(swNoDefaults.effectiveMode("relationsConnection")).toBe("off")
+		expect(swNoDefaults.effectiveMode("entitiesOrderedByPropertyConnection")).toBe("off")
+		expect(warn).not.toHaveBeenCalled()
+	})
+
+	it("rejects unknown or misspelled field values (On, true, empty, non-string), keeps safe default, never serves from geo-db, and logs typed parse error once", async () => {
+		let now = 1_000
+		const warn = vi.fn()
+		writeConfig({
+			fields: {
+				relationsConnection: "On",
+				entitiesOrderedByPropertyConnection: "true",
+				entity: "",
+				entities: "ON",
+				relation: "yes",
+				relations: 123,
+				spaces: null,
+				space: " on ",
+			},
+		})
+
+		const cfg = readGatewayConfig({
+			GRAPHQL_GATEWAY: "on",
+			GRAPHQL_GATEWAY_FIELDS:
+				"relationsConnection=shadow,entitiesOrderedByPropertyConnection=shadow,entity=shadow,entities=on",
+		})
+		const sw = createReadSourceSwitch({
+			path: filePath,
+			defaults: cfg.fieldModes,
+			refreshMs: 1_000,
+			now: () => now,
+			log: {info: vi.fn(), warn},
+		})
+		await sw.refreshIfDue()
+
+		// Every invalid value must NOT resolve to "on" (never serves from geo-db)
+		expect(sw.effectiveMode("relationsConnection")).toBe("shadow")
+		expect(sw.effectiveMode("entitiesOrderedByPropertyConnection")).toBe("shadow")
+		expect(sw.effectiveMode("entity")).toBe("shadow")
+		// Even if startup default was "on", an invalid ConfigMap value fails safe to "off"
+		expect(sw.effectiveMode("entities")).toBe("off")
+		// Unlisted fields with invalid values resolve to "off"
+		expect(sw.effectiveMode("relation")).toBe("off")
+		expect(sw.effectiveMode("relations")).toBe("off")
+		expect(sw.effectiveMode("spaces")).toBe("off")
+		expect(sw.effectiveMode("space")).toBe("off")
+
+		// Gateway refuses to serve "On" from geo-db
+		const relResolver = vi.fn<FieldResolver>(async () => ({ok: true, data: {relationsConnection: {totalCount: 1}}}))
+		const gateway = createGateway({
+			config: cfg,
+			delegate: vi.fn(
+				async () =>
+					new Response(JSON.stringify({data: {relationsConnection: {totalCount: 0}}}), {
+						headers: {"content-type": "application/json"},
+					}),
+			),
+			runtimeResolvers: new Map([["relationsConnection", relResolver]]),
+			readSourceSwitch: sw,
+		})
+		await gateway(json({query: "query R { relationsConnection { totalCount } }", operationName: "R"}), {})
+		expect(relResolver).not.toHaveBeenCalled()
+
+		// Typed parse error logged once per invalid field
+		expect(warn).toHaveBeenCalledTimes(8)
+		expect(warn).toHaveBeenCalledWith(expect.any(String), {
+			code: "invalid_field_mode",
+			field: "relationsConnection",
+			rawValue: "On",
+			fallbackMode: "shadow",
+		})
+		expect(warn).toHaveBeenCalledWith(expect.any(String), {
+			code: "invalid_field_mode",
+			field: "entitiesOrderedByPropertyConnection",
+			rawValue: "true",
+			fallbackMode: "shadow",
+		})
+		expect(warn).toHaveBeenCalledWith(expect.any(String), {
+			code: "invalid_field_mode",
+			field: "entity",
+			rawValue: "",
+			fallbackMode: "shadow",
+		})
+		expect(warn).toHaveBeenCalledWith(expect.any(String), {
+			code: "invalid_field_mode",
+			field: "entities",
+			rawValue: "ON",
+			fallbackMode: "off",
+		})
+
+		// Repeated refreshes with no change do NOT re-log
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(warn).toHaveBeenCalledTimes(8)
+
+		// File update touching another key while keeping the same invalid values still dedupes
+		writeConfig(
+			{
+				fields: {
+					relationsConnection: "On",
+					entitiesOrderedByPropertyConnection: "true",
+					entity: "",
+					entities: "ON",
+					relation: "yes",
+					relations: 123,
+					spaces: null,
+					space: " on ",
+					metas: "shadow",
+				},
+				lastFlipAt: "2026-12-02T21:00:00Z",
+			},
+			5_000,
+		)
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(warn).toHaveBeenCalledTimes(8)
+
+		// Fixing a field clears its dedupe entry; breaking it again logs once for the new incident
+		writeConfig({fields: {relationsConnection: "shadow"}}, 10_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(sw.effectiveMode("relationsConnection")).toBe("shadow")
+		expect(warn).toHaveBeenCalledTimes(8)
+
+		writeConfig({fields: {relationsConnection: "On"}}, 15_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(sw.effectiveMode("relationsConnection")).toBe("shadow")
+		expect(warn).toHaveBeenCalledTimes(9)
+	})
+
+	it("uses one single source of truth (DEFAULT_FIELD_MODE) for the fallback default", async () => {
+		expect(DEFAULT_FIELD_MODE).toBe("off")
+		expect(DEFAULT_FIELD_MODE).toBe(CONFIG_DEFAULT_FIELD_MODE)
+		expect(parseFieldMode(undefined)).toBe(DEFAULT_FIELD_MODE)
+		expect(parseFieldMode("bogus")).toBe(DEFAULT_FIELD_MODE)
+		expect(fieldModeOf(readGatewayConfig({}), "relationsConnection")).toBe(DEFAULT_FIELD_MODE)
+
+		const sw = createReadSourceSwitch({path: filePath})
+		await sw.refreshIfDue()
+		expect(sw.configuredMode("relationsConnection")).toBe(DEFAULT_FIELD_MODE)
+		expect(sw.effectiveMode("relationsConnection")).toBe(DEFAULT_FIELD_MODE)
+	})
+
+	it("flips a keyless field live by adding its key to the mounted ConfigMap without an api restart", async () => {
+		let now = 1_000
+		// Start with live 12-key ConfigMap (relationsConnection and entitiesOrderedByPropertyConnection absent)
+		const baseFields: Record<string, string> = {
+			entity: "shadow",
+			entities: "shadow",
+			relation: "shadow",
+			relations: "shadow",
+			search: "shadow",
+			searchConnection: "shadow",
+			entitiesConnection: "shadow",
+			entitiesOrderedByProperty: "shadow",
+			spaces: "shadow",
+			space: "shadow",
+			metas: "shadow",
+			entityCards: "shadow",
+		}
+		writeConfig({fields: baseFields})
+
+		const cfg = readGatewayConfig({
+			GRAPHQL_GATEWAY: "on",
+			GRAPHQL_GATEWAY_FIELDS: "relationsConnection=shadow,entitiesOrderedByPropertyConnection=shadow",
+		})
+		const sw = createReadSourceSwitch({
+			path: filePath,
+			defaults: cfg.fieldModes,
+			refreshMs: 1_000,
+			now: () => now,
+		})
+		const relResolver = vi.fn<FieldResolver>(async () => ({
+			ok: true,
+			data: {relationsConnection: {totalCount: 42}},
+		}))
+		const ordResolver = vi.fn<FieldResolver>(async () => ({
+			ok: true,
+			data: {entitiesOrderedByPropertyConnection: {totalCount: 7}},
+		}))
+		const delegate = vi.fn(
+			async () =>
+				new Response(JSON.stringify({data: {pg: true}}), {
+					headers: {"content-type": "application/json"},
+				}),
+		)
+		const gateway = createGateway({
+			config: cfg,
+			delegate,
+			runtimeResolvers: new Map([
+				["relationsConnection", relResolver],
+				["entitiesOrderedByPropertyConnection", ordResolver],
+			]),
+			readSourceSwitch: sw,
+		})
+
+		const relReq = () => json({query: "query R { relationsConnection { totalCount } }", operationName: "R"})
+		const ordReq = () =>
+			json({query: "query O { entitiesOrderedByPropertyConnection { totalCount } }", operationName: "O"})
+
+		// Before flip: both keyless fields delegate to Postgres
+		expect(await (await gateway(relReq(), {})).json()).toEqual({data: {pg: true}})
+		expect(await (await gateway(ordReq(), {})).json()).toEqual({data: {pg: true}})
+		expect(relResolver).not.toHaveBeenCalled()
+		expect(ordResolver).not.toHaveBeenCalled()
+
+		// Add relationsConnection="on" to ConfigMap (Path A flip shape) -> serves live without restart
+		writeConfig({fields: {...baseFields, relationsConnection: "on"}, lastFlipAt: "2026-12-04T16:00:00Z"}, 2_000)
+		now += 2_000
+		const relRes = await gateway(relReq(), {})
+		expect(relRes.headers.get("x-gaia-source")).toBe("geodb")
+		expect(await relRes.json()).toEqual({data: {relationsConnection: {totalCount: 42}}})
+		expect(relResolver).toHaveBeenCalledTimes(1)
+
+		// entitiesOrderedByPropertyConnection is still keyless -> still delegates to Postgres
+		expect(await (await gateway(ordReq(), {})).json()).toEqual({data: {pg: true}})
+		expect(ordResolver).not.toHaveBeenCalled()
+
+		// Now add entitiesOrderedByPropertyConnection="on" -> serves live without restart
+		writeConfig(
+			{
+				fields: {...baseFields, relationsConnection: "on", entitiesOrderedByPropertyConnection: "on"},
+				lastFlipAt: "2026-12-04T16:05:00Z",
+			},
+			5_000,
+		)
+		now += 2_000
+		const ordRes = await gateway(ordReq(), {})
+		expect(ordRes.headers.get("x-gaia-source")).toBe("geodb")
+		expect(await ordRes.json()).toEqual({data: {entitiesOrderedByPropertyConnection: {totalCount: 7}}})
+		expect(ordResolver).toHaveBeenCalledTimes(1)
 	})
 })

@@ -33,6 +33,7 @@
 import {type ChildProcess, spawn as nodeSpawn} from "node:child_process"
 import {readFile, stat} from "node:fs/promises"
 import type {Readable, Writable} from "node:stream"
+import {type BackoffOptions, createReconnectBackoff} from "./backoff"
 import {currentReadCaller, type ReadCaller} from "./caller"
 import {
 	backlinkRowsFromGeoDbOutput,
@@ -315,6 +316,7 @@ export type TypeScanRequest = {
 	typeIds: string[]
 	/** Entities asked for, 1 to `MAX_TYPE_SCAN`. */
 	first: number
+	timeoutMs?: number
 }
 
 export type TypeCountRequest = {
@@ -377,6 +379,7 @@ export type EntitiesPageRequest = {
 	pick: "least" | "greatest"
 	/** Objects on the page, 1 to `MAX_PAGE`. */
 	first: number
+	timeoutMs?: number
 }
 
 /** Most objects one page read asks for. */
@@ -392,6 +395,7 @@ export type CreatedAtPageRequest = {
 	ltMicros?: string
 	/** Objects on the page, 1 to `MAX_PAGE`. */
 	first: number
+	timeoutMs?: number
 }
 
 /** Most backlinks one read asks for: geo-db's `MAX_TOPK_LIMIT`. */
@@ -420,10 +424,13 @@ function scopeCell(geoSpaceIds: GeoSpaceScope): {cell: string; multi: boolean} |
 /** The most rows one `entity-versions` pipe line may ask for (geo-db `tools/client.zig`). */
 export const MAX_ENTITY_VERSIONS = 4096
 
+export type GeoDbErrorCode = "poison_request"
+
 export class GeoDbError extends Error {
 	constructor(
 		readonly reason: "timeout" | "unmapped_space" | "client_failed" | "bad_request" | "overloaded",
 		message: string,
+		readonly code?: GeoDbErrorCode,
 	) {
 		super(message)
 		this.name = "GeoDbError"
@@ -736,8 +743,6 @@ const defaultSpawn: SpawnPipe = (config) =>
 		stdio: ["pipe", "pipe", "pipe"],
 	}) as ChildProcess as unknown as PipeChild
 
-/** How long the client refuses work after a worker failed to start. */
-const START_BACKOFF_MS = 1000
 const STDERR_TAIL = 300
 /** Retries on a fresh worker allowed per window; past it a dead worker's request just fails. */
 const MAX_RETRIES_PER_WINDOW = 8
@@ -876,7 +881,15 @@ export type PipeGeoDbClient = GeoDbCardClient & {
 
 export function createPipeGeoDbClient(
 	config: GeoDbCardConfig,
-	options: {spawn?: SpawnPipe; now?: () => number; keepWarmMs?: number; grantTtlMs?: number} = {},
+	options: {
+		spawn?: SpawnPipe
+		now?: () => number
+		keepWarmMs?: number
+		grantTtlMs?: number
+		random?: BackoffOptions["random"]
+		backoffBaseMs?: number
+		backoffCapMs?: number
+	} = {},
 ): PipeGeoDbClient {
 	const spawn = options.spawn ?? defaultSpawn
 	const keepWarmMs = options.keepWarmMs ?? KEEP_WARM_MS
@@ -884,6 +897,11 @@ export function createPipeGeoDbClient(
 	// Replace an idle worker this old; a short lifetime (tests) keeps at least half of it.
 	const recycleAtMs = Math.max(grantTtlMs - RECYCLE_MARGIN_MS, grantTtlMs / 2)
 	const now = options.now ?? Date.now
+	const backoff = createReconnectBackoff({
+		baseMs: options.backoffBaseMs,
+		capMs: options.backoffCapMs,
+		random: options.random,
+	})
 	const slots: Slot[] = Array.from({length: Math.max(1, config.poolSize)}, () => ({
 		child: null,
 		ready: false,
@@ -896,10 +914,21 @@ export function createPipeGeoDbClient(
 	}))
 	const queue: Request[] = []
 	const maxQueue = slots.length * 64
-	let backoffUntil = 0
+	let backoffTimer: ReturnType<typeof setTimeout> | null = null
 	let retryTimes: number[] = []
 	/** The Space of the pool's last read, which a worker that has read nothing yet warms with. */
 	let lastSpace: string | null = null
+
+	function schedulePump() {
+		if (backoffTimer !== null) return
+		const waitMs = backoff.remainingMs(now())
+		if (waitMs <= 0) return
+		backoffTimer = setTimeout(() => {
+			backoffTimer = null
+			pump()
+		}, waitMs)
+		backoffTimer.unref?.()
+	}
 
 	/** Whether another retry fits the rate cap; counts it when it does. */
 	function retryBudget(): boolean {
@@ -913,7 +942,8 @@ export function createPipeGeoDbClient(
 	/**
 	 * Drop the slot's worker, rejecting the request it owed a reply, or with `retry` (the worker's
 	 * connection or token died, not the request) putting it back at the head of the queue for a fresh
-	 * worker, once.
+	 * worker, once. If an in-flight request already used its one retry and the connection drops again,
+	 * it fails typed (`code: "poison_request"`) rather than looping against a restarting serve.
 	 */
 	function reset(slot: Slot, failure: GeoDbError | null, retry = false, why: WorkerEndReason | null = null) {
 		const child = slot.child
@@ -927,15 +957,27 @@ export function createPipeGeoDbClient(
 			child.kill("SIGKILL")
 			if (why) recordWorkerEnd(why)
 		}
-		// A worker that exited or answered wrongly before ready says geo-db cannot be reached, so the pool backs off.
-		// A request that merely timed out while its worker was still starting says only that the serve is slow: it
-		// must not turn away every other read on the pod for a second (each counted as a failed shadow).
-		if (neverReady && child && why !== "timeout") backoffUntil = now() + START_BACKOFF_MS
+		// Back off exponentially with full jitter on failed starts or dropped connections (never on a
+		// healthy recycle, normal request refusal, or per-read timeout while still starting).
+		if (child && ((neverReady && why !== "timeout" && why !== null) || why === "dead_session" || why === "exit")) {
+			backoff.fail(now())
+		}
 		if (request && failure) {
-			if (retry && !neverReady && !request.retried && retryBudget()) {
-				request.retried = true
-				request.slot = null
-				queue.unshift(request)
+			if (retry && !neverReady) {
+				if (request.retried) {
+					settle(
+						request,
+						new GeoDbError(
+							"client_failed",
+							`poison-request guard: in-flight request dropped after retry (${failure.message})`,
+							"poison_request",
+						),
+					)
+				} else if (retryBudget()) {
+					request.retried = true
+					request.slot = null
+					queue.unshift(request)
+				} else settle(request, failure)
 			} else settle(request, failure)
 		}
 		pump()
@@ -954,7 +996,7 @@ export function createPipeGeoDbClient(
 		try {
 			child = spawn(config)
 		} catch (error) {
-			backoffUntil = now() + START_BACKOFF_MS
+			backoff.fail(now())
 			const request = slot.request
 			slot.request = null
 			if (request) settle(request, new GeoDbError("client_failed", `cannot start geodb-client: ${String(error)}`))
@@ -1027,6 +1069,7 @@ export function createPipeGeoDbClient(
 			}
 			slot.request = null
 			slot.activeAt = now()
+			backoff.succeed()
 			const answered = performance.now()
 			let outcome: GeoCardRow[] | GeoDbError
 			try {
@@ -1121,11 +1164,15 @@ export function createPipeGeoDbClient(
 		return starting ?? empty
 	}
 
-	/** Hand queued requests to idle slots. */
+	/** Hand queued requests to idle slots, deferring new worker starts while backoff is active. */
 	function pump() {
 		while (queue.length > 0) {
 			const slot = idleSlot()
 			if (!slot) return
+			if (!slot.child && backoff.remainingMs(now()) > 0) {
+				schedulePump()
+				return
+			}
 			const request = queue.shift() as Request
 			assign(slot, request)
 		}
@@ -1182,7 +1229,7 @@ export function createPipeGeoDbClient(
 		relationRows = false,
 		relationIds = false,
 	): Promise<GeoCardRow[]> {
-		if (now() < backoffUntil) {
+		if (backoff.remainingMs(now()) > 0) {
 			return Promise.reject(new GeoDbError("client_failed", BACKING_OFF_MESSAGE)).catch(noted)
 		}
 		return new Promise<GeoCardRow[]>((resolve, reject) => {
@@ -1281,7 +1328,7 @@ export function createPipeGeoDbClient(
 	 * pass, so a pool whose workers keep dying grows back slowly rather than in a burst.
 	 */
 	function maintain() {
-		if (lastSpace === null || now() < backoffUntil) return
+		if (lastSpace === null || backoff.remainingMs(now()) > 0) return
 		let started = false
 		for (const slot of slots) {
 			if (slot.request !== null) continue
@@ -1608,7 +1655,7 @@ export function createPipeGeoDbClient(
 				GeoBacklinkRow[]
 			>
 		},
-		readEntitiesPage({geoSpaceIds, ...request}) {
+		readEntitiesPage({geoSpaceIds, timeoutMs, ...request}) {
 			const scope = scopeCell(geoSpaceIds)
 			if (scope instanceof GeoDbError) return Promise.reject(scope)
 			if (!HEX32.test(request.typeId) || !HEX32.test(request.field))
@@ -1616,9 +1663,11 @@ export function createPipeGeoDbClient(
 			if (!Number.isInteger(request.first) || request.first < 1 || request.first > MAX_PAGE)
 				return Promise.reject(new GeoDbError("bad_request", `a page asks for 1 to ${MAX_PAGE} entities`))
 			const line = `${scope.cell}\t${entitiesPageDocument(request)}\n`
-			return submit(line, NO_ENTITY, false, scope.multi, false, true) as unknown as Promise<GeoPageRow[]>
+			return submit(line, NO_ENTITY, false, scope.multi, false, true, false, timeoutMs) as unknown as Promise<
+				GeoPageRow[]
+			>
 		},
-		readTypeCreatedAt({geoSpaceIds, ...request}) {
+		readTypeCreatedAt({geoSpaceIds, timeoutMs, ...request}) {
 			const scope = scopeCell(geoSpaceIds)
 			if (scope instanceof GeoDbError) return Promise.reject(scope)
 			if (!HEX32.test(request.typeId))
@@ -1629,9 +1678,11 @@ export function createPipeGeoDbClient(
 			if (!Number.isInteger(request.first) || request.first < 1 || request.first > MAX_PAGE)
 				return Promise.reject(new GeoDbError("bad_request", `a page asks for 1 to ${MAX_PAGE} entities`))
 			const line = `${scope.cell}\t${createdAtPageDocument(request)}\n`
-			return submit(line, NO_ENTITY, false, scope.multi, false, true) as unknown as Promise<GeoPageRow[]>
+			return submit(line, NO_ENTITY, false, scope.multi, false, true, false, timeoutMs) as unknown as Promise<
+				GeoPageRow[]
+			>
 		},
-		readTypeScan({geoSpaceIds, ...request}) {
+		readTypeScan({geoSpaceIds, timeoutMs, ...request}) {
 			if (geoSpaceIds.length === 0 || geoSpaceIds.length > MAX_LINE_SPACES)
 				return Promise.reject(new GeoDbError("bad_request", "1 to 1024 space ids"))
 			if (!geoSpaceIds.every((id) => HEX32.test(id)) || new Set(geoSpaceIds).size !== geoSpaceIds.length)
@@ -1658,7 +1709,7 @@ export function createPipeGeoDbClient(
 				false,
 				false,
 				false,
-				undefined,
+				timeoutMs,
 				true,
 			) as unknown as Promise<string[]>
 		},
@@ -1884,6 +1935,10 @@ export function createPipeGeoDbClient(
 		},
 		close() {
 			clearInterval(warmTimer)
+			if (backoffTimer !== null) {
+				clearTimeout(backoffTimer)
+				backoffTimer = null
+			}
 			for (const slot of slots) reset(slot, new GeoDbError("client_failed", "client closed"))
 			for (const request of queue.splice(0)) settle(request, new GeoDbError("client_failed", "client closed"))
 		},

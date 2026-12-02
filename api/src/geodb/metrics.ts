@@ -17,6 +17,7 @@ export const FALLBACK_REASONS = [
 	"client_failed",
 	"bad_request",
 	"overloaded",
+	"circuit_open",
 	"error",
 ] as const
 export const SHADOW_RESULTS = ["match", "only_postgres", "only_geodb", "both", "failed"] as const

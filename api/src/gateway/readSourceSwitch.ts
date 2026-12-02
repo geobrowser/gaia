@@ -27,10 +27,22 @@
 import {readFileSync} from "node:fs"
 import {readFile, stat} from "node:fs/promises"
 import {request} from "node:https"
-import {type FieldMode, parseFieldMode} from "./config"
+import {DEFAULT_FIELD_MODE, type FieldMode} from "./config"
+
+export {DEFAULT_FIELD_MODE}
 
 export const ENTITY_CARDS_FIELD = "entityCards"
 export const READ_SOURCE_CONFIGMAP_KEY = "read-source.json"
+
+export const READ_SOURCE_PARSE_ERROR_CODES = ["invalid_field_mode"] as const
+export type ReadSourceParseErrorCode = (typeof READ_SOURCE_PARSE_ERROR_CODES)[number]
+
+export type ReadSourceParseError = {
+	code: ReadSourceParseErrorCode
+	field: string
+	rawValue: unknown
+	fallbackMode: FieldMode
+}
 
 export const AUTO_REVERT_REASONS = ["error_rate", "latency"] as const
 export type AutoRevertReason = (typeof AUTO_REVERT_REASONS)[number]
@@ -161,8 +173,14 @@ type Sample = {at: number; kind: ReadOutcomeKind; latencyMs: number}
 
 type ParsedFile = {
 	fields: Map<string, FieldMode>
+	invalidFields: Array<{field: string; rawValue: unknown}>
 	reverted: Map<string, string>
 	resets: Map<string, string>
+}
+
+function parseStrictFieldMode(raw: unknown): FieldMode | null {
+	if (raw === "off" || raw === "shadow" || raw === "on") return raw
+	return null
 }
 
 function parseReadSourceFile(raw: string): ParsedFile {
@@ -172,11 +190,17 @@ function parseReadSourceFile(raw: string): ParsedFile {
 	}
 	const obj = parsed as Record<string, unknown>
 	const fields = new Map<string, FieldMode>()
+	const invalidFields: Array<{field: string; rawValue: unknown}> = []
 	if (obj.fields && typeof obj.fields === "object" && !Array.isArray(obj.fields)) {
 		for (const [k, v] of Object.entries(obj.fields as Record<string, unknown>)) {
 			const name = k.trim()
 			if (name && /^[_A-Za-z][_0-9A-Za-z]*$/.test(name)) {
-				fields.set(name, parseFieldMode(typeof v === "string" ? v : undefined))
+				const mode = parseStrictFieldMode(v)
+				if (mode !== null) {
+					fields.set(name, mode)
+				} else {
+					invalidFields.push({field: name, rawValue: v})
+				}
 			}
 		}
 	}
@@ -196,7 +220,7 @@ function parseReadSourceFile(raw: string): ParsedFile {
 			if (name && token) resets.set(name, token)
 		}
 	}
-	return {fields, reverted, resets}
+	return {fields, invalidFields, reverted, resets}
 }
 
 export type KubeApiCall = (
@@ -369,8 +393,14 @@ export function createReadSourceSwitch(options: ReadSourceSwitchOptions = {}): R
 	let inflight: Promise<void> | null = null
 
 	const acknowledgedResets = new Map<string, string>()
+	const loggedInvalidFieldValues = new Map<string, string>()
 	const windows = new Map<string, Sample[]>()
 	const localReverted = new Map<string, RevertedState>()
+
+	// Safe fallback for invalid ConfigMap values: keeps startup "shadow" when configured, otherwise
+	// DEFAULT_FIELD_MODE ("off"). Never resolves to "on".
+	const safeDefaultMode = (field: string): FieldMode =>
+		defaults.get(field) === "shadow" ? "shadow" : DEFAULT_FIELD_MODE
 
 	const resetField = (field: string) => {
 		localReverted.delete(field)
@@ -384,7 +414,28 @@ export function createReadSourceSwitch(options: ReadSourceSwitchOptions = {}): R
 		const nextStamp = `${info.mtimeMs}:${info.size}`
 		if (stamp === nextStamp) return
 		const parsed = parseReadSourceFile(await readFile(filePath, "utf8"))
-		fileFields = parsed.fields
+		const nextFields = new Map<string, FieldMode>(parsed.fields)
+		const nextInvalid = new Set<string>()
+		for (const {field, rawValue} of parsed.invalidFields) {
+			nextInvalid.add(field)
+			const fallbackMode = safeDefaultMode(field)
+			nextFields.set(field, fallbackMode)
+			const err: ReadSourceParseError = {
+				code: "invalid_field_mode",
+				field,
+				rawValue,
+				fallbackMode,
+			}
+			const dedupeKey = `${typeof rawValue}:${JSON.stringify(rawValue) ?? String(rawValue)}`
+			if (loggedInvalidFieldValues.get(field) !== dedupeKey) {
+				loggedInvalidFieldValues.set(field, dedupeKey)
+				options.log?.warn("geodb read source invalid field mode; using safe default", err)
+			}
+		}
+		for (const field of loggedInvalidFieldValues.keys()) {
+			if (!nextInvalid.has(field)) loggedInvalidFieldValues.delete(field)
+		}
+		fileFields = nextFields
 		stamp = nextStamp
 
 		// Reconcile durable shared latches from the ConfigMap's `reverted` object.
@@ -428,11 +479,12 @@ export function createReadSourceSwitch(options: ReadSourceSwitchOptions = {}): R
 		if (inflight) await inflight
 	}
 
-	const configuredMode = (field: string): FieldMode => fileFields.get(field) ?? defaults.get(field) ?? "off"
+	const configuredMode = (field: string): FieldMode =>
+		fileFields.get(field) ?? defaults.get(field) ?? DEFAULT_FIELD_MODE
 
 	const isReverted = (field: string): boolean => localReverted.has(field) || sharedReverted.has(field)
 
-	const effectiveMode = (field: string): FieldMode => (isReverted(field) ? "off" : configuredMode(field))
+	const effectiveMode = (field: string): FieldMode => (isReverted(field) ? DEFAULT_FIELD_MODE : configuredMode(field))
 
 	const recordOutcome = (field: string, outcome: ReadOutcome): void => {
 		if (isReverted(field)) return

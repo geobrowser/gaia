@@ -79,7 +79,9 @@ import {
 	GEODB_OVERFETCH,
 	recordSearchComparison,
 	recordSearchFailure,
+	recordTop1Name,
 	recordTypeFilter,
+	type SearchOrigin,
 	sampleDegraded,
 } from "./searchMetrics"
 
@@ -412,6 +414,27 @@ export async function withoutExcludedTypes(
 	return hits.filter((id) => !excluded.has(id) && matches(id)).slice(0, limit)
 }
 
+/** The first Name of each id (geo-db ids), read in one card read; an id with no Name is absent. */
+async function readTopNames(
+	readCards: NonNullable<GeoDbCardClient["readCards"]>,
+	geoSpaceIds: string[],
+	entityIds: string[],
+	everySpaceTimeoutMs?: number,
+): Promise<Map<string, string>> {
+	const scope = scopeOfSpaces(geoSpaceIds)
+	const rows = await readCards({
+		geoSpaceIds: scope,
+		entityIds,
+		property: NAME_PROPERTY,
+		...(scope === "every" && everySpaceTimeoutMs ? {timeoutMs: everySpaceTimeoutMs} : {}),
+	})
+	const names = new Map<string, string>()
+	for (const row of rows)
+		if (row.prop === NAME_PROPERTY && row.entity !== undefined && !names.has(row.entity))
+			names.set(row.entity, row.raw)
+	return names
+}
+
 export type SearchPlan = {
 	field: SearchField
 	/** Response key of the field in `data`. */
@@ -599,7 +622,8 @@ function createSearchShadow(
 	activateGatewayShadowStages(field)
 	const label = `gateway ${field} shadow`
 	const mode = deps.mode ?? "serve"
-	return async ({params, document, classification, response}) => {
+	return async ({params, document, classification, response, probe}) => {
+		const origin: SearchOrigin = probe === true ? "probe" : "organic"
 		// Split the run's time: `read` is every wait on geo-db, `compare` is the api's own parsing and comparison.
 		let readMs = 0
 		let compareMs = 0
@@ -801,7 +825,7 @@ function createSearchShadow(
 				// The CLI client does not go through the pool, which is what notes a failure's reason for the gateway counter.
 				noteReadFailure(error)
 				recordGatewayShadow(field, "failed")
-				recordSearchFailure(field, error instanceof GeoDbError ? error.reason : "error")
+				recordSearchFailure(field, error instanceof GeoDbError ? error.reason : "error", origin)
 				deps.log.warn(`${label} read failed`, {
 					spaceId: plan.spaceId,
 					reason: error instanceof GeoDbError ? error.reason : "error",
@@ -862,7 +886,7 @@ function createSearchShadow(
 					}
 				}
 			}
-			const verdict = recordSearchComparison(field, postgres, geodb, names)
+			const verdict = recordSearchComparison(field, postgres, geodb, names, origin)
 			if (verdict.verdict === "degraded" && sampleDegraded())
 				deps.log.warn(`${label} degraded (sampled 1 in 50)`, {
 					query: plan.query,
@@ -872,6 +896,25 @@ function createSearchShadow(
 				})
 			compareMs += performance.now() - compareStart
 			compared = true
+			let top1NameSame: boolean | undefined
+			if (verdict.outcome === "compared") {
+				let names = new Map<string, string>()
+				if (readCards)
+					try {
+						names = await timedRead(() =>
+							readTopNames(
+								readCards,
+								searched,
+								[...new Set([postgres[0] as string, geodb[0] as string])],
+								deps.everySpaceTimeoutMs,
+							),
+						)
+					} catch (error) {
+						deps.log.warn(`${label} top1 name read failed`, {error: String(error)})
+					}
+				const byName = recordTop1Name(field, names.get(postgres[0] as string), names.get(geodb[0] as string))
+				if (byName !== "unresolved") top1NameSame = byName === "same"
+			}
 			deps.log.info(`${label} compared`, {
 				operationName: classification.operationName,
 				spaceId: plan.spaceId,
@@ -882,6 +925,8 @@ function createSearchShadow(
 				outcome: verdict.outcome,
 				top10Overlap: verdict.top10Overlap,
 				recallInGeoDb: verdict.recallInGeoDb,
+				top1Same: verdict.top1Same,
+				top1NameSame,
 				postgres: postgres.length,
 				geodb: geodb.length,
 				samplePostgres: postgres.slice(0, SAMPLE),

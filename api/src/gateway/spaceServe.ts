@@ -4,6 +4,7 @@ import {conformingId} from "../geodb/card"
 import {MAX_LINE_SPACES, MAX_TYPE_SCAN} from "../geodb/client"
 import type {GaiaIdsOf} from "../geodb/idMap"
 import {askGeoDb, type CardDeps} from "../geodb/service"
+import {defaultLimitForDepth} from "../kg/paginationCapPlugin"
 import {entityRef, idPart, recordEntityId, textPart} from "../proposals/governance/recordKey"
 import {wholeNumber} from "../proposals/governance/records"
 import type {AnySystemSpaceLookup} from "../proposals/governance/systemSpaces"
@@ -430,10 +431,12 @@ export async function votingOf(
 	governance: string,
 	space: string,
 	type: "PERSONAL" | "DAO",
+	timeoutMs?: number,
 ): Promise<Record<VotingColumn, bigint | boolean> | null | undefined> {
 	const rows = await deps.geoDb.readCard({
 		geoSpaceId: governance,
 		entityId: recordEntityId(SPACE_VOTING_KIND, [idPart(space)]),
+		...(timeoutMs ? {timeoutMs} : {}),
 	})
 	if (rows.length === 0) return type === "PERSONAL" ? null : undefined
 	const out: Partial<Record<VotingColumn, bigint | boolean>> = {}
@@ -459,8 +462,9 @@ export async function votingOf(
  * The card rows that hold a Space's `member` / `editor` references. Under GEODB_RECORD_KEYS (live on testnet) the
  * feeder writes every grant and revoke to the `governance` system Space, on the Space's own entity (membershipKeyed.ts),
  * and no longer writes the Space's own card: the references there are frozen at the switch, so a revoke since is
- * still an active member there and a grant since is absent. Governance rows win when it holds any; the Space's own
- * card is read only for a deployment that never turned the keyed records on (no governance Space, or no rows there).
+ * still an active member there and a grant since is absent. When the governance entity holds any row, governance wins
+ * (even if all role rows were revoked, so it never falls back to the stale own card); the Space's own card is read only
+ * when no governance Space is founded or the governance entity holds no rows at all.
  */
 export async function membershipRowsOf(
 	deps: Pick<SpaceServeDeps, "geoDb">,
@@ -470,11 +474,7 @@ export async function membershipRowsOf(
 ): Promise<readonly GeoCardRow[]> {
 	if (!governance) return own
 	const keyed = await deps.geoDb.readCard({geoSpaceId: governance, entityId: conformingId("entity", space)})
-	return keyed.some((r) =>
-		SPACE_MEMBERSHIP_PROPERTIES.includes(r.prop as (typeof SPACE_MEMBERSHIP_PROPERTIES)[number]),
-	)
-		? keyed
-		: own
+	return keyed.length > 0 ? keyed : own
 }
 
 /**
@@ -650,10 +650,11 @@ export function createSpaceResolver(deps: SpaceServeDeps, root: typeof SPACE_ROO
 				else if (f.name === "count" || f.name === "list") {
 					const held = (roles as Record<Role, string[]>)[f.role]
 					if (f.name === "count") item[f.key] = Object.fromEntries(f.sub.map((s) => [s.key, held.length]))
+					// No `first` was given, so PostGraphile answers one default page: 100 for `space(id)`, 25 inside `spaces`.
 					else
-						item[f.key] = held.map((m) =>
-							Object.fromEntries(f.sub.map((s) => [s.key, s.name === "spaceId" ? id : m])),
-						)
+						item[f.key] = held
+							.slice(0, defaultLimitForDepth(plan.root === SPACE_ROOT ? 0 : 1))
+							.map((m) => Object.fromEntries(f.sub.map((s) => [s.key, s.name === "spaceId" ? id : m])))
 				} else if (f.name === "voting") {
 					item[f.key] =
 						voting === null || voting === undefined

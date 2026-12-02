@@ -1014,6 +1014,37 @@ tests:
                 does not reach 3.
       - {eval_time: 50m, alertname: GeoDbServeRestarting, exp_alerts: []}
 
+  - name: two serve restarts in 10m page as a crash loop, the 12-02 19:11Z shape fires within 2 minutes, a single roll restart does not
+    interval: 30s
+    input_series:
+      # 12-02 19:11Z crash loop as kube-state-metrics saw it: restarts 0 -> 1 -> 2 -> 3 -> 4 within 2 minutes, then slower.
+      - series: 'kube_pod_container_status_restarts_total{namespace="gaia", pod="geodb-0", container="serve"}'
+        values: '0x20 1 2 3 3 4x40 5x40 6x60'
+      # One restart for a pin roll must stay silent.
+      - series: 'kube_pod_container_status_restarts_total{namespace="gaia", pod="geodb-1", container="serve"}'
+        values: '0x20 1x200'
+      # Another container's restarts must not match.
+      - series: 'kube_pod_container_status_restarts_total{namespace="gaia", pod="geodb-0", container="other"}'
+        values: '0x20 5x200'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: GeoDbServeCrashLoop, exp_alerts: []}
+      - eval_time: 11m
+        alertname: GeoDbServeCrashLoop
+        exp_alerts:
+          - exp_labels: {severity: critical, service: geodb, namespace: gaia, pod: geodb-0}
+            exp_annotations:
+              summary: geo-db serve restarted 2 or more times in 10m
+              description: >-
+                The serve container is crash-looping (the 12-02 19:10Z loop was a segfault, rc=139, seven times in
+                seven minutes). Every geo-db read fails or falls back while it loops. Read `kubectl -n gaia logs
+                geodb-0 -c serve --previous` and `kubectl -n gaia get pod geodb-0 -o jsonpath='{.status.containerStatuses[?(@.name=="serve")].lastState}'`
+                for the exit code (139 is a segfault, 137 an OOMKill). The supervisor keeps the last five runs as
+                serve.log.1 to serve.log.5 and prints the dying run's tail and signal (#1911): read them with
+                `kubectl -n gaia exec geodb-0 -c serve -- sh -c 'ls /data/run; tail -n 100 /data/run/serve.log.1'`
+                (read-only). Do not restart geodb-0 to clear it. A planned pin roll is one restart and does not reach 2.
+      # 10m after the last restart (6 at ~99m is the last step) the window empties and the alert resolves.
+      - {eval_time: 125m, alertname: GeoDbServeCrashLoop, exp_alerts: []}
+
   - name: a failed geodb-migrate Job fires after 5m and clears when the Job is deleted
     interval: 1m
     input_series:
@@ -1175,13 +1206,13 @@ tests:
   - name: ResourceExhausted by-reason refusals fire at once for zero-baseline reasons and on a sustained 1h rate for the others
     interval: 1m
     input_series:
-      - series: 'geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason="owner_room", op="commit"}'
+      - series: 'geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason="owner_room"}'
         values: '0x10 1x35'
-      - series: 'geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason="claim_queue_expiry", op="execute_query"}'
+      - series: 'geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason="claim_queue_expiry"}'
         values: '0x14 3x31'
-      - series: 'geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason="frame_or_outbox_bound", op="execute_query"}'
+      - series: 'geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason="frame_or_outbox_bound"}'
         values: '0x10 0+1x35'
-      - series: 'geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason="no_figures", op="execute_query"}'
+      - series: 'geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason="no_figures"}'
         values: '0x16 1x29'
     alert_rule_test:
       - {eval_time: 10m, alertname: GeoDbResourceExhaustedByReason, exp_alerts: []}
@@ -1190,11 +1221,11 @@ tests:
       - eval_time: 18m
         alertname: GeoDbResourceExhaustedByReason
         exp_alerts:
-          - exp_labels: {severity: warning, service: geodb, namespace: gaia, reason: owner_room, op: commit}
+          - exp_labels: {severity: warning, service: geodb, namespace: gaia, reason: owner_room}
             exp_annotations:
-              summary: geo-db refused a request with ResourceExhausted (owner_room, op commit)
+              summary: geo-db refused a request with ResourceExhausted (owner_room)
               description: >-
-                geodb_requests_refused_by_reason_total{reason="owner_room", op="commit"} rose
+                geodb_requests_refused_by_reason_total{reason="owner_room"} rose
                 (any increase in 15m for owner_room and claim_queue_expiry; more than 10 in 1h for
                 frame_or_outbox_bound and no_figures).
                 owner_room is a commit refused for its owner's room; frame_or_outbox_bound is a frame,
@@ -1205,11 +1236,11 @@ tests:
       - eval_time: 20m
         alertname: GeoDbResourceExhaustedByReason
         exp_alerts:
-          - exp_labels: {severity: warning, service: geodb, namespace: gaia, reason: owner_room, op: commit}
+          - exp_labels: {severity: warning, service: geodb, namespace: gaia, reason: owner_room}
             exp_annotations:
-              summary: geo-db refused a request with ResourceExhausted (owner_room, op commit)
+              summary: geo-db refused a request with ResourceExhausted (owner_room)
               description: >-
-                geodb_requests_refused_by_reason_total{reason="owner_room", op="commit"} rose
+                geodb_requests_refused_by_reason_total{reason="owner_room"} rose
                 (any increase in 15m for owner_room and claim_queue_expiry; more than 10 in 1h for
                 frame_or_outbox_bound and no_figures).
                 owner_room is a commit refused for its owner's room; frame_or_outbox_bound is a frame,
@@ -1217,11 +1248,11 @@ tests:
                 region's FIFO timed out at claim_timeout_ns; no_figures is any other ResourceExhausted
                 without figures (e.g. no thread for the deadline). Inspect serve logs and capacity metrics
                 for the named reason.
-          - exp_labels: {severity: warning, service: geodb, namespace: gaia, reason: claim_queue_expiry, op: execute_query}
+          - exp_labels: {severity: warning, service: geodb, namespace: gaia, reason: claim_queue_expiry}
             exp_annotations:
-              summary: geo-db refused a request with ResourceExhausted (claim_queue_expiry, op execute_query)
+              summary: geo-db refused a request with ResourceExhausted (claim_queue_expiry)
               description: >-
-                geodb_requests_refused_by_reason_total{reason="claim_queue_expiry", op="execute_query"} rose
+                geodb_requests_refused_by_reason_total{reason="claim_queue_expiry"} rose
                 (any increase in 15m for owner_room and claim_queue_expiry; more than 10 in 1h for
                 frame_or_outbox_bound and no_figures).
                 owner_room is a commit refused for its owner's room; frame_or_outbox_bound is a frame,
@@ -1233,11 +1264,11 @@ tests:
       - eval_time: 30m
         alertname: GeoDbResourceExhaustedByReason
         exp_alerts:
-          - exp_labels: {severity: warning, service: geodb, namespace: gaia, reason: frame_or_outbox_bound, op: execute_query}
+          - exp_labels: {severity: warning, service: geodb, namespace: gaia, reason: frame_or_outbox_bound}
             exp_annotations:
-              summary: geo-db refused a request with ResourceExhausted (frame_or_outbox_bound, op execute_query)
+              summary: geo-db refused a request with ResourceExhausted (frame_or_outbox_bound)
               description: >-
-                geodb_requests_refused_by_reason_total{reason="frame_or_outbox_bound", op="execute_query"} rose
+                geodb_requests_refused_by_reason_total{reason="frame_or_outbox_bound"} rose
                 (any increase in 15m for owner_room and claim_queue_expiry; more than 10 in 1h for
                 frame_or_outbox_bound and no_figures).
                 owner_room is a commit refused for its owner's room; frame_or_outbox_bound is a frame,

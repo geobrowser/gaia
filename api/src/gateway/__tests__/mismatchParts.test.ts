@@ -252,6 +252,30 @@ describe("gaia_api_gateway_shadow_postgres_seconds and gaia_api_gateway_shadow_g
 		expect(bucket("gaia_api_gateway_shadow_geodb_seconds", "entity", "0.25")).toBe(1)
 	})
 
+	it("records the time a shadow reports for its served read, not the whole run", async () => {
+		activateGatewayMetrics("relation")
+		const gateway = createGateway({
+			config: readGatewayConfig({GRAPHQL_GATEWAY: "on", GRAPHQL_GATEWAY_FIELDS: "relation=shadow"}),
+			delegate: async () =>
+				new Response(JSON.stringify({data: {}}), {headers: {"content-type": "application/json"}}),
+			shadows: new Map([
+				[
+					"relation",
+					async (context) => {
+						await sleep(80)
+						if (context.timing) context.timing.servedReadSeconds = 0.004
+					},
+				],
+			]),
+			random: () => 0,
+		})
+		await gateway(post('{ relation(id: "a") { id } }'), {})
+		await sleep(200)
+		expect(count("gaia_api_gateway_shadow_geodb_seconds", "relation")).toBe(1)
+		// 80 ms run, 4 ms served read: under the 10 ms edge, not the 80 ms run.
+		expect(bucket("gaia_api_gateway_shadow_geodb_seconds", "relation", "0.01")).toBe(1)
+	})
+
 	it("still times a shadow that throws, and does not time an unshadowed field", async () => {
 		activateGatewayMetrics("entity")
 		const gateway = createGateway({

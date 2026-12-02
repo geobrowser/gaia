@@ -2,14 +2,16 @@ import {readFileSync} from "node:fs"
 import {join} from "node:path"
 import {parse} from "graphql"
 import {describe, expect, it, vi} from "vitest"
-import {conformingId, type GeoCardRow} from "../../geodb/card"
+import {conformingId, type GeoCardRow, rowsFromGeoDbOutput} from "../../geodb/card"
 import {GeoDbError} from "../../geodb/client"
 import {entityRef, idPart, recordEntityId, textPart} from "../../proposals/governance/recordKey"
 import type {ResolveContext} from "../gateway"
 import {
 	createSpaceResolver,
 	MAX_SPACES_PER_PAGE,
+	membershipRowsOf,
 	planSpaceServe,
+	rolesOf,
 	SPACE_ADDRESS_COLUMNS,
 	SPACE_ADDRESS_KIND,
 	SPACE_BY_ADDRESS_COLUMNS,
@@ -672,6 +674,262 @@ describe("membership and voting settings", () => {
 						spaceVotingSetting: {flatSupportThreshold: "3"},
 					},
 				],
+			},
+		})
+	})
+})
+
+describe("governance membership read edge cases (membershipRowsOf, rolesOf, spaceServe)", () => {
+	const [MEMBER, EDITOR] = SPACE_MEMBERSHIP_PROPERTIES
+	/** Non-membership governance row on the Space entity (e.g. a subspace verified edge). */
+	const NON_ROLE_GOV_PROP = "4b9c5b2b6a4e4f32a0c8d1e2f3a4b5c6"
+	const entityA = conformingId("entity", A)
+	const idOf = (n: number) => `${n.toString(16).padStart(12, "0")}40008000${n.toString(16).padStart(12, "0")}`
+
+	/** Minimal in-memory governance membership store modelling grant (add + set_active true) and revoke (set_active false). */
+	function govStore(extraRows: GeoCardRow[] = []) {
+		const active = new Map<string, {prop: string; raw: string}>()
+		const key = (prop: string, gaia: string) => `${prop}:${gaia}`
+		return {
+			grant(prop: string, gaia: string) {
+				active.set(key(prop, gaia), {prop, raw: geoOf(gaia)})
+			},
+			revoke(prop: string, gaia: string) {
+				active.delete(key(prop, gaia))
+			},
+			rows(): GeoCardRow[] {
+				return [...extraRows, ...active.values()]
+			},
+		}
+	}
+
+	const makeDeps = (
+		own: GeoCardRow[],
+		govRows: GeoCardRow[],
+		opts: {governance?: string | null; knownGaia?: string[]} = {},
+	) => {
+		const governance = opts.governance === undefined ? GOV : opts.governance
+		const known = opts.knownGaia ?? [M1, M2, M3]
+		const byGeo = new Map(known.map((g) => [geoOf(g), g]))
+		const readCard = vi.fn(async ({geoSpaceId, entityId}: {geoSpaceId: string; entityId: string}) =>
+			geoSpaceId === GOV && entityId === entityA ? govRows : own,
+		)
+		const gaiaIdsOf = vi.fn(async (ids: readonly string[]) => {
+			const out = new Map<string, string>()
+			for (const id of ids) {
+				const gaia = byGeo.get(id)
+				if (gaia) out.set(id, gaia)
+			}
+			return out
+		})
+		return {
+			readCard,
+			gaiaIdsOf,
+			governance,
+			deps: {
+				geoDb: {readCard},
+				geoSpaceOf: async (s: string) => `geo-${s}`,
+				systemSpaceOf: async () => governance,
+				gaiaIdsOf,
+			},
+		}
+	}
+
+	const ROLES_Q = `{ space(id: "${A}") { id members { totalCount } editors { totalCount } membersList { memberSpaceId } editorsList { memberSpaceId } } }`
+	const serve = (d: ReturnType<typeof makeDeps>["deps"], query = ROLES_Q) =>
+		createSpaceResolver(d, "space")(context(query))
+
+	it("revoke after grant: revoked member is absent even when the stale own card still holds it", async () => {
+		const store = govStore()
+		store.grant(MEMBER, M1)
+		store.grant(MEMBER, M2)
+		store.grant(EDITOR, M3)
+		store.revoke(MEMBER, M2)
+
+		const staleOwn = ownCard("DAO", [role(MEMBER, M1), role(MEMBER, M2), role(EDITOR, M3)])
+		const m = makeDeps(staleOwn, store.rows())
+
+		const rows = await membershipRowsOf(m.deps, GOV, A, staleOwn)
+		expect(await rolesOf(m.deps, rows)).toEqual({member: [M1], editor: [M3]})
+		expect(await serve(m.deps)).toEqual({
+			ok: true,
+			data: {
+				space: {
+					id: A,
+					members: {totalCount: 1},
+					editors: {totalCount: 1},
+					membersList: [{memberSpaceId: M1}],
+					editorsList: [{memberSpaceId: M3}],
+				},
+			},
+		})
+	})
+
+	it("re-grant after revoke: member is present once", async () => {
+		const store = govStore()
+		store.grant(MEMBER, M1)
+		store.grant(EDITOR, M3)
+		store.revoke(MEMBER, M1)
+		store.grant(MEMBER, M1)
+
+		// Include a duplicate row to verify deduplication too.
+		const govRows = [...store.rows(), role(MEMBER, M1)]
+		const staleOwn = ownCard("DAO", [role(EDITOR, M3)])
+		const m = makeDeps(staleOwn, govRows)
+
+		const rows = await membershipRowsOf(m.deps, GOV, A, staleOwn)
+		expect(await rolesOf(m.deps, rows)).toEqual({member: [M1], editor: [M3]})
+		expect(await serve(m.deps)).toEqual({
+			ok: true,
+			data: {
+				space: {
+					id: A,
+					members: {totalCount: 1},
+					editors: {totalCount: 1},
+					membersList: [{memberSpaceId: M1}],
+					editorsList: [{memberSpaceId: M3}],
+				},
+			},
+		})
+	})
+
+	it("editor to member demotion: absent from editors, present in members", async () => {
+		const store = govStore()
+		store.grant(EDITOR, M1)
+		store.revoke(EDITOR, M1)
+		store.grant(MEMBER, M1)
+
+		const staleOwn = ownCard("DAO", [role(EDITOR, M1)])
+		const m = makeDeps(staleOwn, store.rows())
+
+		const rows = await membershipRowsOf(m.deps, GOV, A, staleOwn)
+		expect(await rolesOf(m.deps, rows)).toEqual({member: [M1], editor: []})
+		expect(await serve(m.deps)).toEqual({
+			ok: true,
+			data: {
+				space: {
+					id: A,
+					members: {totalCount: 1},
+					editors: {totalCount: 0},
+					membersList: [{memberSpaceId: M1}],
+					editorsList: [],
+				},
+			},
+		})
+	})
+
+	it("member with several roles: present in both members and editors, looked up once in gaiaIdsOf", async () => {
+		const store = govStore()
+		store.grant(MEMBER, M1)
+		store.grant(EDITOR, M1)
+		store.grant(MEMBER, M2)
+
+		const staleOwn = ownCard("DAO", [role(MEMBER, M2)])
+		const m = makeDeps(staleOwn, store.rows())
+
+		const rows = await membershipRowsOf(m.deps, GOV, A, staleOwn)
+		expect(await rolesOf(m.deps, rows)).toEqual({member: [M1, M2], editor: [M1]})
+		expect(m.gaiaIdsOf).toHaveBeenCalledWith([geoOf(M1), geoOf(M2)])
+		expect(await serve(m.deps)).toEqual({
+			ok: true,
+			data: {
+				space: {
+					id: A,
+					members: {totalCount: 2},
+					editors: {totalCount: 1},
+					membersList: [{memberSpaceId: M1}, {memberSpaceId: M2}],
+					editorsList: [{memberSpaceId: M1}],
+				},
+			},
+		})
+	})
+
+	it("Space whose governance rows exist but all role rows are revoked must NOT fall back to the stale own card", async () => {
+		// Governance entity exists (holds non-role governance row), and all membership roles were revoked.
+		const store = govStore([{prop: NON_ROLE_GOV_PROP, raw: geoOf(M3)}])
+		store.grant(MEMBER, M1)
+		store.grant(EDITOR, M2)
+		store.revoke(MEMBER, M1)
+		store.revoke(EDITOR, M2)
+
+		const staleOwn = ownCard("DAO", [role(MEMBER, M1), role(EDITOR, M2)])
+		const m = makeDeps(staleOwn, store.rows())
+
+		const rows = await membershipRowsOf(m.deps, GOV, A, staleOwn)
+		expect(rows).toEqual(store.rows())
+		expect(await rolesOf(m.deps, rows)).toBe("empty")
+		expect(await serve(m.deps)).toEqual({ok: false, reason: "empty"})
+	})
+
+	it("Space with no governance rows falls back to the own card (both when governance entity is empty and when governance Space is null)", async () => {
+		const own = ownCard("DAO", [role(MEMBER, M1), role(EDITOR, M3)])
+		const emptyGov = makeDeps(own, [])
+		expect(await membershipRowsOf(emptyGov.deps, GOV, A, own)).toBe(own)
+		expect(await serve(emptyGov.deps)).toEqual({
+			ok: true,
+			data: {
+				space: {
+					id: A,
+					members: {totalCount: 1},
+					editors: {totalCount: 1},
+					membersList: [{memberSpaceId: M1}],
+					editorsList: [{memberSpaceId: M3}],
+				},
+			},
+		})
+
+		const noGov = makeDeps(own, [], {governance: null})
+		expect(await membershipRowsOf(noGov.deps, null, A, own)).toBe(own)
+		expect(await serve(noGov.deps)).toEqual({
+			ok: true,
+			data: {
+				space: {
+					id: A,
+					members: {totalCount: 1},
+					editors: {totalCount: 1},
+					membersList: [{memberSpaceId: M1}],
+					editorsList: [{memberSpaceId: M3}],
+				},
+			},
+		})
+	})
+
+	it("handles more than one page (> 512) of role rows without truncation and preserves primary-key order", async () => {
+		const memberCount = 600
+		const editorCount = 25
+		const memberIds = Array.from({length: memberCount}, (_, i) => idOf(memberCount - i))
+		const editorIds = Array.from({length: editorCount}, (_, i) => idOf(10_000 + editorCount - i))
+		const allIds = [...memberIds, ...editorIds]
+
+		// Also exercise rowsFromGeoDbOutput parsing > 512 tab-separated lines.
+		const wire = [
+			...memberIds.map((id, i) => `${MEMBER}\t${geoOf(id)}\t${idOf(20_000 + i)}\t${entityA}\t1`),
+			...editorIds.map((id, i) => `${EDITOR}\t${geoOf(id)}\t${idOf(30_000 + i)}\t${entityA}\t1`),
+		].join("\n")
+		const govRows = rowsFromGeoDbOutput(wire, entityA)
+		expect(govRows).toHaveLength(memberCount + editorCount)
+
+		const staleOwn = ownCard("DAO", [role(MEMBER, M1)])
+		const m = makeDeps(staleOwn, govRows, {knownGaia: allIds})
+
+		const rows = await membershipRowsOf(m.deps, GOV, A, staleOwn)
+		expect(rows).toHaveLength(memberCount + editorCount)
+		const sortedMembers = [...memberIds].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+		const sortedEditors = [...editorIds].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+		expect(await rolesOf(m.deps, rows)).toEqual({member: sortedMembers, editor: sortedEditors})
+
+		const out = await serve(m.deps)
+		expect(out).toEqual({
+			ok: true,
+			data: {
+				space: {
+					id: A,
+					members: {totalCount: memberCount},
+					editors: {totalCount: editorCount},
+					// No `first`: PostGraphile's default page for space(id) is 100; totalCount stays whole.
+					membersList: sortedMembers.slice(0, 100).map((memberSpaceId) => ({memberSpaceId})),
+					editorsList: sortedEditors.map((memberSpaceId) => ({memberSpaceId})),
+				},
 			},
 		})
 	})
