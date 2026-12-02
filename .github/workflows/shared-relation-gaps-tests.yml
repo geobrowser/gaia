@@ -1,0 +1,22 @@
+name: shared-relation-gaps tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/check-shared-relation-gaps.py'
+      - 'scripts/test_check_shared_relation_gaps.py'
+      - '.github/workflows/shared-relation-gaps-tests.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/check-shared-relation-gaps.py'
+      - 'scripts/test_check_shared_relation_gaps.py'
+      - '.github/workflows/shared-relation-gaps-tests.yml'
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 -m unittest scripts/test_check_shared_relation_gaps.py
