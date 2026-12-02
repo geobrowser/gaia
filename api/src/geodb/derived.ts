@@ -24,6 +24,7 @@
  */
 
 import {spawn as nodeSpawn} from "node:child_process"
+import {type BackoffOptions, createReconnectBackoff} from "./backoff"
 import {GeoDbError, type PipeChild, type SpawnPipe} from "./client"
 import type {GeoDbCardConfig} from "./config"
 import {DERIVED_BACKING_OFF_MESSAGE} from "./failReason"
@@ -185,7 +186,6 @@ export const MAX_SCAN_ROWS = 512
 export const MAX_SCAN_PAGES = 64
 const FRAME = /^([+-])(\d{1,9})$/
 const STDERR_TAIL = 300
-const START_BACKOFF_MS = 1000
 /**
  * The serve closes a connection idle for 60 s (`idle_bound_ms`, geo-db `tools/serve.zig`) and mints each session's grant for
  * `grant_ttl_s` (300 s, `geodb/supervisor.sh`); `derived pipe` never pings. A worker that sat idle past either would fail the
@@ -486,10 +486,21 @@ type Pending = {
 
 export function createDerivedReader(
 	config: ReaderConfig,
-	options: {spawn?: SpawnPipe; now?: () => number} = {},
+	options: {
+		spawn?: SpawnPipe
+		now?: () => number
+		random?: BackoffOptions["random"]
+		backoffBaseMs?: number
+		backoffCapMs?: number
+	} = {},
 ): DerivedScanReader & DerivedScoresReader & DerivedCountsReader {
 	const spawn = options.spawn ?? defaultSpawn
 	const now = options.now ?? Date.now
+	const backoff = createReconnectBackoff({
+		baseMs: options.backoffBaseMs,
+		capMs: options.backoffCapMs,
+		random: options.random,
+	})
 	const queue: Pending[] = []
 	let child: PipeChild | null = null
 	let ready = false
@@ -497,7 +508,6 @@ export function createDerivedReader(
 	let current: Pending | null = null
 	let timer: ReturnType<typeof setTimeout> | null = null
 	let stderr = ""
-	let backoffUntil = 0
 	/** When the worker became ready, and when it last did anything (ready or answered): what its connection's life is judged by. */
 	let readyAt = 0
 	let activeAt = 0
@@ -520,7 +530,7 @@ export function createDerivedReader(
 	}
 
 	/** Kill the worker and reject the request it owed. `started` false (it never became ready) also rejects the queue. */
-	function stop(error: GeoDbError, started: boolean) {
+	function stop(error: GeoDbError, started: boolean, shouldBackoff = !started) {
 		const dead = child
 		child = null
 		ready = false
@@ -531,7 +541,7 @@ export function createDerivedReader(
 		try {
 			dead?.kill("SIGKILL")
 		} catch {}
-		if (!started) backoffUntil = now() + START_BACKOFF_MS
+		if (shouldBackoff) backoff.fail(now())
 		const failed = current
 		current = null
 		failed?.reject(error)
@@ -549,7 +559,11 @@ export function createDerivedReader(
 		})
 		const gone = (what: string) => {
 			if (child !== c) return
-			stop(new GeoDbError("client_failed", `geodb-client derived pipe ${what}: ${stderr}`.slice(0, 400)), ready)
+			stop(
+				new GeoDbError("client_failed", `geodb-client derived pipe ${what}: ${stderr}`.slice(0, 400)),
+				ready,
+				true,
+			)
 		}
 		c.on("exit", (code, signal) => gone(`exited (${String(signal ?? code)})`))
 		c.on("error", (error) => gone(`failed: ${String(error)}`))
@@ -587,7 +601,7 @@ export function createDerivedReader(
 		if (queue.length === 0) return
 		retireStale()
 		if (!child) {
-			if (now() < backoffUntil) {
+			if (backoff.remainingMs(now()) > 0) {
 				const error = new GeoDbError("client_failed", DERIVED_BACKING_OFF_MESSAGE)
 				for (const p of queue.splice(0)) p.reject(error)
 				return
@@ -660,6 +674,7 @@ export function createDerivedReader(
 			}
 			current = null
 			activeAt = now()
+			if (answered.line !== "revision") backoff.succeed()
 			if (timer) clearTimeout(timer)
 			timer = null
 			answered.resolve(body)
