@@ -56,6 +56,7 @@ import {
 	holdsStatement,
 	isPlainField,
 	type ListPlan,
+	narrowedProps,
 	orNull,
 	type PlannedColumns,
 	type PostgresCard,
@@ -70,6 +71,7 @@ import {
 	read,
 	readEverySpace,
 	readName,
+	readNarrowedProps,
 	readWide,
 	responseKeyOf,
 	secondsOrNull,
@@ -1854,9 +1856,6 @@ function onlyDerivedIn(light: LightCard, spaces: string[], emptyTextToo = false)
 	return seen > 0
 }
 
-/** Most (Space, property) reads one narrowed light read makes. */
-export const MAX_NARROWED_READS = 12
-
 /**
  * The selected properties of a light answer, read alone in each Space (`.args.property`, one read each), for an entity whose
  * whole card geo-db refused as too large. Null when the answer holds anything a narrowed read cannot judge (a filtered or
@@ -1869,49 +1868,13 @@ async function readNarrowed(
 	spaces: string[],
 	light: LightCard,
 	label: string,
-): Promise<WideRead | null> {
-	if (!deps.geoDb.readCards) return null
+): Promise<Extract<WideRead, {ok: true}> | null> {
 	if (
 		light.typeless.length + light.typeOnly.length + light.untypedValues.length + light.excludedValues.length > 0 ||
 		light.targetValues.length > 0
 	)
 		return null
-	const props = new Set<string>()
-	for (const row of light.card.values) props.add(conformingId("entity", row.property_id))
-	for (const row of light.card.relations) props.add(conformingId("entity", row.type_id))
-	for (const id of props) if (DERIVED_PROPERTIES.has(id)) props.delete(id)
-	if (props.size === 0 || props.size * spaces.length > MAX_NARROWED_READS) return null
-	if (deps.budget && !deps.budget.tryAcquire(props.size * spaces.length)) return null
-	const started = performance.now()
-	const card = conformingId("entity", entityId)
-	try {
-		const answers = await Promise.all(
-			spaces.map(async (spaceId) => {
-				const parts = await Promise.all(
-					[...props].map((property) =>
-						askGeoDbCards(deps, [card], [spaceId], {
-							names: true,
-							property,
-							...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
-						}).then((byEntity) => byEntity.get(card) ?? []),
-					),
-				)
-				return {spaceId, rows: parts.flat()}
-			}),
-		)
-		const bySpace = new Map(answers.map((a) => [a.spaceId, a.rows]))
-		const populated = spaces.filter((spaceId) => holdsStatement(bySpace.get(spaceId) ?? []))
-		return {
-			ok: true,
-			rows: answers.flatMap((a) => a.rows),
-			bySpace,
-			scope: {spaces, populated},
-			ms: Math.round(performance.now() - started),
-		}
-	} catch (error) {
-		deps.log.warn(`${label} narrowed read failed`, {entityId, spaces, error: String(error)})
-		return null
-	}
+	return readNarrowedProps(deps, entityId, spaces, narrowedProps(light.card.values, light.card.relations), label)
 }
 
 /**
