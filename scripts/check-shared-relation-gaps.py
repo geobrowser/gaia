@@ -150,13 +150,18 @@ def parse_card_frames(out, chunk):
     k = 0
     while pos < len(out) and k < len(chunk):
         nl = out.index(b"\n", pos)
-        n = int(out[pos:nl].decode()[1:])
+        header = out[pos:nl].decode()
+        if not header or header[0] not in ("+", "-"):
+            raise RuntimeError(f"unexpected frame header {header!r}")
+        n = int(header[1:])
         body = out[nl + 1 : nl + 1 + n].decode()
         pos = nl + 1 + n
         if pos < len(out) and out[pos : pos + 1] == b"\n":
             pos += 1
         space, _geo, entity, rels = chunk[k]
         k += 1
+        if header[0] == "-":
+            raise RuntimeError(f"refused frame for {space} {entity}: {body.strip()}")
         by_statement = {s: r for r, s in rels.items()}
         for line in body.split("\n"):
             c = line.split("\t")
@@ -178,7 +183,7 @@ def read_relations(path):
 
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub = ap.add_subparsers(dest="subcmd", required=True)
     sub.add_parser("relations")
     p = sub.add_parser("holds")
     p.add_argument("--relations", required=True)
@@ -189,13 +194,13 @@ def main(argv):
     p.add_argument("--holds", required=True)
     p.add_argument("--space-map")
     a = ap.parse_args(argv)
-    if a.cmd == "relations":
+    if a.subcmd == "relations":
         print("relation\tspace\tfrom\tkey")
         for r in sweep_relations(graphql_page):
             print("\t".join([r["relation"], r["space"], r["from"], str(r["key"])]))
         return 0
     rows = read_relations(a.relations)
-    if a.cmd == "holds":
+    if a.subcmd == "holds":
         space_map = {compact(k): compact(v if isinstance(v, str) else v["geo"]) for k, v in json.load(open(a.space_map)).items()}
         reqs = card_requests(shared_rows(rows), space_map)
         held = set()
