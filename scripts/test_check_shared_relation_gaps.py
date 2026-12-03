@@ -1,6 +1,12 @@
+import contextlib
 import importlib.util
+import io
+import json
 import os
+import subprocess
+import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("sweep", os.path.join(HERE, "check-shared-relation-gaps.py"))
@@ -66,9 +72,48 @@ class Sources(unittest.TestCase):
         got = s.parse_card_frames(out, [(A, "g1", s.conforming_id("entity", "f" * 32), {R: sid})])
         self.assertEqual(got, {(A, R)})
 
+    def test_parse_card_frames_raises_on_refusal_frame(self):
+        sid = s.conforming_id("statement", R)
+        err = "refused: busy\n"
+        out = b"ready\n" + f"-{len(err)}\n{err}".encode()
+        with self.assertRaisesRegex(RuntimeError, "refused"):
+            s.parse_card_frames(out, [(A, "g1", s.conforming_id("entity", "f" * 32), {R: sid})])
+
     def test_unmapped_space_is_reported_not_skipped(self):
         r = s.find_gaps([row(R, A), row(R, B)], {(A, R)}, unmapped={B})
         self.assertEqual(r["gaps"][0]["kind"], "unmapped-space")
+
+
+class Cli(unittest.TestCase):
+    def test_holds_subcommand_runs_holds_path_with_cmd_option(self):
+        sid = s.conforming_id("statement", R)
+        eid = s.conforming_id("entity", "f" * 32)
+        frame_a = f"x\ty\t{sid}\t{eid}\n"
+        pipe_out = b"ready\n" + f"+{len(frame_a)}\n{frame_a}".encode() + b"+0\n"
+
+        with tempfile.TemporaryDirectory() as td:
+            rel_path = os.path.join(td, "relations.tsv")
+            map_path = os.path.join(td, "space-map.json")
+            with open(rel_path, "w") as f:
+                f.write("relation\tspace\tfrom\tkey\n")
+                f.write(f"{R}\t{A}\t{'f' * 32}\t{KEY}\n")
+                f.write(f"{R}\t{B}\t{'f' * 32}\t{KEY}\n")
+            with open(map_path, "w") as f:
+                json.dump({A: "g1", B: "g2"}, f)
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with mock.patch.object(
+                s.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(["fake-client"], 0, stdout=pipe_out, stderr=b""),
+            ) as run_mock, contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                rc = s.main(["holds", "--relations", rel_path, "--space-map", map_path, "--cmd", "fake-client --arg pipe"])
+
+        self.assertEqual(rc, 0)
+        run_mock.assert_called_once()
+        self.assertEqual(run_mock.call_args.args[0], ["fake-client", "--arg", "pipe"])
+        self.assertEqual(stdout.getvalue().splitlines(), [f"{A}|{R}"])
 
 
 if __name__ == "__main__":
