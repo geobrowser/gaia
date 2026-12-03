@@ -4,6 +4,7 @@ import {tmpdir} from "node:os"
 import {join} from "node:path"
 import {beforeEach, describe, expect, it, vi} from "vitest"
 import {readGatewayConfig} from "../../gateway/config"
+import {isReadExhausted, isReadTooBig} from "../../gateway/entityShadow"
 import {createGateway} from "../../gateway/gateway"
 import {
 	__resetGatewayMetricsForTests,
@@ -22,8 +23,11 @@ import type {GeoDbCardConfig} from "../config"
 import {
 	BACKING_OFF_MESSAGE,
 	ERROR_LOG_MAX,
+	type ErrorCode,
+	errorCode,
 	errorLogFields,
 	FAIL_REASONS,
+	type FailReason,
 	failReason,
 	notedFailReason,
 	noteReadFailure,
@@ -374,5 +378,264 @@ describe("gaia_api_gateway_shadow_failed_total", () => {
 		await wait()
 		expect(series("other")).toBe("1")
 		expect(renderGatewayMetrics()).toContain('gaia_api_gateway_shadow_total{field="metas",result="failed"} 1')
+	})
+})
+
+describe("failReason and errorCode boundary message shapes", () => {
+	beforeEach(() => __resetGatewayMetricsForTests())
+
+	const cases: ReadonlyArray<{
+		label: string
+		error: GeoDbError
+		expectedReason: FailReason
+		expectedCode: ErrorCode
+	}> = [
+		{
+			label: "ResourceExhausted oversize (requested N limit M)",
+			error: new GeoDbError(
+				"client_failed",
+				"refused: ResourceExhausted ResourceExhausted requested 358768 limit 326176",
+			),
+			expectedReason: "client_failed",
+			expectedCode: "refused",
+		},
+		{
+			label: "ResourceExhausted oversize with fits",
+			error: new GeoDbError(
+				"client_failed",
+				"refused: ResourceExhausted ResourceExhausted requested 358768 limit 326176 fits 12",
+			),
+			expectedReason: "client_failed",
+			expectedCode: "refused",
+		},
+		{
+			label: "bare ResourceExhausted",
+			error: new GeoDbError("client_failed", "refused: ResourceExhausted ResourceExhausted"),
+			expectedReason: "client_failed",
+			expectedCode: "refused",
+		},
+		{
+			label: "ResourceExhausted opening shed",
+			error: new GeoDbError("client_failed", "refused: ResourceExhausted ResourceExhausted opening"),
+			expectedReason: "client_failed",
+			expectedCode: "refused",
+		},
+		{
+			label: "ResourceExhausted claim <class> shed",
+			error: new GeoDbError("client_failed", "refused: ResourceExhausted ResourceExhausted claim card"),
+			expectedReason: "client_failed",
+			expectedCode: "refused",
+		},
+		{
+			label: "ResourceExhausted claim derived shed",
+			error: new GeoDbError("client_failed", "refused: ResourceExhausted ResourceExhausted claim derived"),
+			expectedReason: "client_failed",
+			expectedCode: "refused",
+		},
+		{
+			label: "serve refused wire revision (direct)",
+			error: new GeoDbError(
+				"client_failed",
+				"serve refused wire revision 16 (this client speaks 9..16; the serve speaks up to 12)",
+			),
+			expectedReason: "client_failed",
+			expectedCode: "refused",
+		},
+		{
+			label: "serve refused wire revision during startup (start_failed precedes refused)",
+			error: new GeoDbError(
+				"client_failed",
+				"geodb-client did not start: serve refused wire revision 16 (this client speaks 9..16; the serve's answer did not name its own)",
+			),
+			expectedReason: "client_failed",
+			expectedCode: "start_failed",
+		},
+		{
+			label: "serve refused wire revision on worker exit (refused precedes worker_exit)",
+			error: new GeoDbError(
+				"client_failed",
+				"geodb-client exited with code 1: serve refused wire revision 16 (this client speaks 9..16; the serve speaks up to 12)",
+			),
+			expectedReason: "client_failed",
+			expectedCode: "refused",
+		},
+		{
+			label: "deadline exceeded (client read timeout)",
+			error: new GeoDbError("timeout", "geo-db read exceeded 500 ms"),
+			expectedReason: "timeout",
+			expectedCode: "none",
+		},
+		{
+			label: "deadline exceeded (derived read timeout)",
+			error: new GeoDbError("timeout", "derived read took longer than 500 ms"),
+			expectedReason: "timeout",
+			expectedCode: "none",
+		},
+		{
+			label: "deadline exceeded (serve refusal)",
+			error: new GeoDbError("client_failed", "refused: TransientFailure DeadlineExceeded"),
+			expectedReason: "client_failed",
+			expectedCode: "refused",
+		},
+		{
+			label: "socket closed (literal)",
+			error: new GeoDbError("client_failed", "socket closed"),
+			expectedReason: "client_failed",
+			expectedCode: "closed",
+		},
+		{
+			label: "client closed (pool shutdown)",
+			error: new GeoDbError("client_failed", "client closed"),
+			expectedReason: "client_failed",
+			expectedCode: "closed",
+		},
+		{
+			label: "derived reader closed",
+			error: new GeoDbError("client_failed", "derived reader closed"),
+			expectedReason: "client_failed",
+			expectedCode: "closed",
+		},
+		{
+			label: "geodb-client closed (closed$ precedes worker_exit)",
+			error: new GeoDbError("client_failed", "geodb-client closed"),
+			expectedReason: "client_failed",
+			expectedCode: "closed",
+		},
+		{
+			label: "transport closed frame",
+			error: new GeoDbError("client_failed", "error: TransportClosed"),
+			expectedReason: "client_failed",
+			expectedCode: "other_client",
+		},
+		{
+			label: "worker exit with TransportClosed",
+			error: new GeoDbError("client_failed", "geodb-client exited with code 1: error: TransportClosed"),
+			expectedReason: "client_failed",
+			expectedCode: "worker_exit",
+		},
+		{
+			label: "pool busy (card pool overloaded)",
+			error: new GeoDbError("overloaded", "16 geo-db reads already waiting"),
+			expectedReason: "other",
+			expectedCode: "none",
+		},
+		{
+			label: "pool busy (search queue overloaded)",
+			error: new GeoDbError("overloaded", "search queue full (4 running, 16 waiting)"),
+			expectedReason: "other",
+			expectedCode: "none",
+		},
+		{
+			label: "DefiniteRefusal MalformedRequest stays refused (does not hit lowercase malformed)",
+			error: new GeoDbError("client_failed", "refused: DefiniteRefusal MalformedRequest span 0..4"),
+			expectedReason: "client_failed",
+			expectedCode: "refused",
+		},
+		{
+			label: "malformed frame hits framing before malformed",
+			error: new GeoDbError("client_failed", "derived pipe answered a malformed frame"),
+			expectedReason: "client_failed",
+			expectedCode: "framing",
+		},
+		{
+			label: "poison_request code takes precedence over refused message",
+			error: new GeoDbError("client_failed", "refused: ResourceExhausted ResourceExhausted", "poison_request"),
+			expectedReason: "client_failed",
+			expectedCode: "poison_request",
+		},
+	]
+
+	it.each(cases)(
+		"$label -> reason=$expectedReason, error_code=$expectedCode",
+		({error, expectedReason, expectedCode}) => {
+			expect(failReason(error)).toBe(expectedReason)
+			expect(errorCode(error)).toBe(expectedCode)
+
+			activateGatewayMetrics("entitiesConnection")
+			withFailureScope(() => {
+				noteReadFailure(error)
+				recordGatewayShadow("entitiesConnection", "failed")
+			})
+			const text = renderGatewayMetrics()
+			expect(text).not.toContain(error.message)
+			expect(text).toContain(
+				`gaia_api_gateway_shadow_failed_total{field="entitiesConnection",reason="${expectedReason}",scope="one",error_code="${expectedCode}"} 1`,
+			)
+		},
+	)
+})
+
+describe("shed vs oversize matcher ordering", () => {
+	const boundaryCases: ReadonlyArray<{
+		label: string
+		error: GeoDbError
+		oversize: boolean
+		tooBig: boolean
+	}> = [
+		{
+			label: "requested N limit M -> oversize",
+			error: new GeoDbError(
+				"client_failed",
+				"refused: ResourceExhausted ResourceExhausted requested 358768 limit 326176",
+			),
+			oversize: true,
+			tooBig: true,
+		},
+		{
+			label: "requested N limit M fits K -> oversize",
+			error: new GeoDbError(
+				"client_failed",
+				"refused: ResourceExhausted ResourceExhausted requested 358768 limit 326176 fits 12",
+			),
+			oversize: true,
+			tooBig: true,
+		},
+		{
+			label: "bare ResourceExhausted -> shed, not oversize",
+			error: new GeoDbError("client_failed", "refused: ResourceExhausted ResourceExhausted"),
+			oversize: false,
+			tooBig: false,
+		},
+		{
+			label: "ResourceExhausted opening -> shed, not oversize",
+			error: new GeoDbError("client_failed", "refused: ResourceExhausted ResourceExhausted opening"),
+			oversize: false,
+			tooBig: false,
+		},
+		{
+			label: "ResourceExhausted claim <class> -> shed, not oversize",
+			error: new GeoDbError("client_failed", "refused: ResourceExhausted ResourceExhausted claim card"),
+			oversize: false,
+			tooBig: false,
+		},
+		{
+			label: "shed opening with requested/limit figures -> shed wins over oversize",
+			error: new GeoDbError(
+				"client_failed",
+				"refused: ResourceExhausted ResourceExhausted requested 358768 limit 326176 opening",
+			),
+			oversize: false,
+			tooBig: false,
+		},
+		{
+			label: "shed claim <class> with requested/limit figures -> shed wins over oversize",
+			error: new GeoDbError(
+				"client_failed",
+				"refused: ResourceExhausted ResourceExhausted requested 358768 limit 326176 claim card",
+			),
+			oversize: false,
+			tooBig: false,
+		},
+		{
+			label: "timeout -> not oversize, but tooBig",
+			error: new GeoDbError("timeout", "geo-db read exceeded 500 ms"),
+			oversize: false,
+			tooBig: true,
+		},
+	]
+
+	it.each(boundaryCases)("$label", ({error, oversize, tooBig}) => {
+		expect(isReadExhausted(error)).toBe(oversize)
+		expect(isReadTooBig(error)).toBe(tooBig)
 	})
 })
