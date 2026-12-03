@@ -54,7 +54,8 @@ const space = (id: string, name: string | null = "Alpha") => ({
 const metric = (name: string, labels: string) => {
 	const line = renderGatewayMetrics()
 		.split("\n")
-		.find((l) => l.startsWith(`${name}{${labels}}`))
+		// Later labels (geodb_build) may follow the ones asked for.
+		.find((l) => l.startsWith(`${name}{${labels}}`) || l.startsWith(`${name}{${labels},`))
 	return Number(line?.split(" ").pop())
 }
 
@@ -1460,6 +1461,301 @@ describe("page / topic selected without id", () => {
 		)
 		expect(out).toMatchObject({result: "match", uncompared: expect.arrayContaining(["nested_entity"])})
 		expect(out.result === "match" && out.detail.namesCompared).toBe(0)
+	})
+})
+
+describe("concurrent shadow reads when idmap rejects while cards succeed", () => {
+	const GOV = "ab".repeat(16)
+	const KIND = conformingId("entity", "88b3d6ad-288c-529c-a212-0e1c24819185")
+	const DAO = conformingId("entity", "afd76215-db11-5cba-81b9-e7f77f865805")
+	const [MEMBER, EDITOR] = SPACE_MEMBERSHIP_PROPERTIES
+	const M1 = "11111111111141118111111111111111"
+	const M2 = "22222222222242228222222222222222"
+	const TOPIC_GEO = "0d4f1a2b3c4d4e5f8a6b7c8d9e0f1a2b"
+	const TOPIC_GAIA = "7e57c0de7e57c0de7e57c0de7e57c0de"
+	const geoOf = (g: string) => `geo${g.slice(3)}`
+	const votingRec = recordEntityId(SPACE_VOTING_KIND, [idPart(SPACE_A)])
+	const topicRec = recordEntityId(SPACE_TOPIC_KIND, [idPart(SPACE_A)])
+
+	const deferred = <T>() => {
+		let resolve!: (value: T) => void
+		let reject!: (reason?: unknown) => void
+		const promise = new Promise<T>((res, rej) => {
+			resolve = res
+			reject = rej
+		})
+		return {promise, resolve, reject}
+	}
+
+	const trackUnhandled = async (fn: () => Promise<void>) => {
+		const unhandled: unknown[] = []
+		const onUnhandled = (reason: unknown) => unhandled.push(reason)
+		process.on("unhandledRejection", onUnhandled)
+		try {
+			await fn()
+			// Flush pending microtasks and one macrotask turn so any detached rejected promise surfaces.
+			for (let i = 0; i < 5; i++) await Promise.resolve()
+			await new Promise((r) => setTimeout(r, 0))
+			expect(unhandled).toEqual([])
+		} finally {
+			process.off("unhandledRejection", onUnhandled)
+		}
+	}
+
+	const resultCount = (field: "space" | "spaces", r: string) =>
+		metric("gaia_api_gateway_shadow_total", `field="${field}",result="${r}"`)
+	const stageCount = (field: "space" | "spaces", stage: "cards" | "idmap") =>
+		metric("gaia_api_gateway_shadow_stage_seconds_count", `field="${field}",stage="${stage}"`)
+	const stageSum = (field: "space" | "spaces", stage: "cards" | "idmap") =>
+		metric("gaia_api_gateway_shadow_stage_seconds_sum", `field="${field}",stage="${stage}"`)
+
+	it("space root: cards succeed and gaiaIdsOf (idmap) rejects -> one failed record, both stages timed, no unhandled rejection", async () => {
+		await trackUnhandled(async () => {
+			let now = 1000
+			const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => now)
+			try {
+				const votingGate = deferred<GeoCardRow[]>()
+				const pageGate = deferred<GeoCardRow[]>()
+				const readCard = vi.fn(async ({geoSpaceId, entityId}: {geoSpaceId: string; entityId: string}) => {
+					now += 12
+					if (geoSpaceId === GOV && entityId === conformingId("entity", SPACE_A))
+						return [
+							{prop: MEMBER, raw: geoOf(M1)},
+							{prop: EDITOR, raw: geoOf(M2)},
+						]
+					if (geoSpaceId === GOV && entityId === votingRec) return votingGate.promise
+					if (entityId === conformingId("entity", SPACE_A)) return [{prop: KIND, raw: DAO}]
+					return pageGate.promise
+				})
+				const geoSpaceOf = vi.fn(async (id: string) => {
+					now += 5
+					return id === SPACE_A ? `geo-${id}` : null
+				})
+				const gaiaIdsOf = vi.fn(async () => {
+					now += 25
+					throw new Error("idmap unavailable")
+				})
+				const log = {info: vi.fn(), warn: vi.fn()}
+				const q = `query S($id: UUID!) { space(id: $id) { id membersList { memberSpaceId } spaceVotingSetting { quorum } page { id name } } }`
+				const body = {
+					data: {
+						space: {
+							id: SPACE_A,
+							membersList: [{memberSpaceId: M1}],
+							spaceVotingSetting: {quorum: "2"},
+							page: {id: PAGE_A, name: "Alpha"},
+						},
+					},
+				}
+
+				await createSpaceShadow({
+					geoDb: {readCard} as never,
+					geoSpaceOf,
+					systemSpaceOf: vi.fn(async () => GOV),
+					gaiaIdsOf,
+					log,
+				})({
+					classification: {operationName: null, operationType: "query", rootFields: ["space"]},
+					params: {query: q, operationName: null, variables: {id: SPACE_A}},
+					document: parse(q),
+					response: new Response(JSON.stringify(body), {headers: {"content-type": "application/json"}}),
+				})
+
+				// Settle sibling prefetched card reads after the run has already failed: one resolves, one rejects.
+				votingGate.resolve([])
+				pageGate.reject(new Error("late page card failure"))
+
+				expect(resultCount("space", "failed")).toBe(1)
+				expect(resultCount("space", "match")).toBe(0)
+				expect(resultCount("space", "mismatch")).toBe(0)
+				expect(resultCount("space", "unsupported_selection")).toBe(0)
+				expect(
+					metric(
+						"gaia_api_gateway_shadow_failed_total",
+						'field="space",reason="other",scope="one",error_code="none"',
+					),
+				).toBe(1)
+				expect(stageCount("space", "cards")).toBe(1)
+				expect(stageCount("space", "idmap")).toBe(1)
+				expect(stageSum("space", "cards")).toBeGreaterThan(0)
+				expect(stageSum("space", "idmap")).toBeGreaterThanOrEqual(0.025)
+				expect(log.warn).toHaveBeenCalledTimes(1)
+				expect(log.warn.mock.calls[0]?.[0]).toBe("gateway space shadow errored")
+			} finally {
+				perfSpy.mockRestore()
+			}
+		})
+	})
+
+	it("spaces root: Space 1 cards succeed while Space 2 geoSpaceOf (idmap) rejects -> one failed record, no match/mismatch, no unhandled rejection", async () => {
+		await trackUnhandled(async () => {
+			let now = 2000
+			const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => now)
+			try {
+				const readCard = vi.fn(async ({geoSpaceId, entityId}: {geoSpaceId: string; entityId: string}) => {
+					now += 10
+					if (geoSpaceId === GOV && entityId === conformingId("entity", SPACE_A))
+						return [{prop: MEMBER, raw: geoOf(M1)}]
+					if (entityId === conformingId("entity", SPACE_A)) return [{prop: KIND, raw: DAO}]
+					return cardRows("Alpha")
+				})
+				const geoSpaceOf = vi.fn(async (id: string) => {
+					now += 15
+					if (id === SPACE_B) throw new Error("space map rejected")
+					return `geo-${id}`
+				})
+				const gaiaIdsOf = vi.fn(async (ids: readonly string[]) => {
+					now += 5
+					return new Map(ids.map((i) => [i, M1]))
+				})
+				const log = {info: vi.fn(), warn: vi.fn()}
+				const q = `query L($ids: [UUID!]!) { spaces(filter: {id: {in: $ids}}) { id membersList { memberSpaceId } page { id name } } }`
+				const body = {
+					data: {
+						spaces: [
+							{id: SPACE_A, membersList: [{memberSpaceId: M1}], page: {id: PAGE_A, name: "Alpha"}},
+							{id: SPACE_B, membersList: [{memberSpaceId: M1}], page: {id: PAGE_A, name: "Alpha"}},
+						],
+					},
+				}
+
+				await createSpacesShadow({
+					geoDb: {readCard} as never,
+					geoSpaceOf,
+					systemSpaceOf: vi.fn(async () => GOV),
+					gaiaIdsOf,
+					log,
+				})({
+					classification: {operationName: null, operationType: "query", rootFields: ["spaces"]},
+					params: {query: q, operationName: null, variables: {ids: [SPACE_A, SPACE_B]}},
+					document: parse(q),
+					response: new Response(JSON.stringify(body), {headers: {"content-type": "application/json"}}),
+				})
+
+				expect(resultCount("spaces", "failed")).toBe(1)
+				expect(resultCount("spaces", "match")).toBe(0)
+				expect(resultCount("spaces", "mismatch")).toBe(0)
+				expect(stageCount("spaces", "cards")).toBe(1)
+				expect(stageCount("spaces", "idmap")).toBe(1)
+				expect(stageSum("spaces", "cards")).toBeGreaterThan(0)
+				expect(stageSum("spaces", "idmap")).toBeGreaterThanOrEqual(0.015)
+				expect(log.warn).toHaveBeenCalledTimes(1)
+				expect(log.warn.mock.calls[0]?.[0]).toBe("gateway spaces shadow errored")
+			} finally {
+				perfSpy.mockRestore()
+			}
+		})
+	})
+
+	it("spaces root: Space 1 idmap rejects while Space 2 concurrent card reads settle later -> one failed record, no unhandled rejection", async () => {
+		await trackUnhandled(async () => {
+			let now = 3000
+			const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => now)
+			try {
+				const space2Card = deferred<GeoCardRow[]>()
+				const space2Page = deferred<GeoCardRow[]>()
+				const readCard = vi.fn(async ({entityId}: {geoSpaceId: string; entityId: string}) => {
+					now += 8
+					if (entityId === conformingId("entity", SPACE_B)) return space2Card.promise
+					return space2Page.promise
+				})
+				const geoSpaceOf = vi.fn(async (id: string) => {
+					now += 20
+					if (id === SPACE_A) throw new Error("first space idmap failed")
+					return `geo-${id}`
+				})
+				const log = {info: vi.fn(), warn: vi.fn()}
+				const q = `query L($ids: [UUID!]!) { spaces(filter: {id: {in: $ids}}) { id type page { id name } } }`
+				const body = {
+					data: {
+						spaces: [
+							{id: SPACE_A, type: "DAO", page: {id: PAGE_A, name: "Alpha"}},
+							{id: SPACE_B, type: "DAO", page: {id: PAGE_A, name: "Alpha"}},
+						],
+					},
+				}
+
+				await createSpacesShadow({
+					geoDb: {readCard} as never,
+					geoSpaceOf,
+					log,
+				})({
+					classification: {operationName: null, operationType: "query", rootFields: ["spaces"]},
+					params: {query: q, operationName: null, variables: {ids: [SPACE_A, SPACE_B]}},
+					document: parse(q),
+					response: new Response(JSON.stringify(body), {headers: {"content-type": "application/json"}}),
+				})
+
+				// Space 2's prefetched reads finish after runSpaces already returned failed (one resolves, one rejects).
+				space2Card.resolve([{prop: KIND, raw: DAO}])
+				space2Page.reject(new Error("detached space 2 page failure"))
+
+				expect(resultCount("spaces", "failed")).toBe(1)
+				expect(resultCount("spaces", "match")).toBe(0)
+				expect(resultCount("spaces", "mismatch")).toBe(0)
+				expect(stageCount("spaces", "cards")).toBe(1)
+				expect(stageCount("spaces", "idmap")).toBe(1)
+				expect(stageSum("spaces", "idmap")).toBeGreaterThanOrEqual(0.02)
+			} finally {
+				perfSpy.mockRestore()
+			}
+		})
+	})
+
+	it("space root: topicId card read succeeds and reverse idmap rejects -> one failed record with idmap and cards stages", async () => {
+		await trackUnhandled(async () => {
+			let now = 4000
+			const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => now)
+			try {
+				const readCard = vi.fn(async ({geoSpaceId, entityId}: {geoSpaceId: string; entityId: string}) => {
+					now += 10
+					if (geoSpaceId === GOV && entityId === topicRec)
+						return [
+							{prop: SPACE_TOPIC_COLUMNS.space, raw: entityRef(SPACE_A)},
+							{prop: SPACE_TOPIC_COLUMNS.topic, raw: TOPIC_GEO},
+						]
+					return cardRows("Alpha")
+				})
+				const geoSpaceOf = vi.fn(async (id: string) => {
+					now += 5
+					return id === SPACE_A ? `geo-${id}` : null
+				})
+				const gaiaIdsOf = vi.fn(async () => {
+					now += 30
+					throw new Error("reverse idmap timeout")
+				})
+				const log = {info: vi.fn(), warn: vi.fn()}
+				const q = `query S($id: UUID!) { space(id: $id) { id topicId page { id name } } }`
+				const body = {
+					data: {
+						space: {id: SPACE_A, topicId: TOPIC_GAIA, page: {id: PAGE_A, name: "Alpha"}},
+					},
+				}
+
+				await createSpaceShadow({
+					geoDb: {readCard} as never,
+					geoSpaceOf,
+					systemSpaceOf: vi.fn(async () => GOV),
+					gaiaIdsOf,
+					log,
+				})({
+					classification: {operationName: null, operationType: "query", rootFields: ["space"]},
+					params: {query: q, operationName: null, variables: {id: SPACE_A}},
+					document: parse(q),
+					response: new Response(JSON.stringify(body), {headers: {"content-type": "application/json"}}),
+				})
+
+				expect(resultCount("space", "failed")).toBe(1)
+				expect(resultCount("space", "match")).toBe(0)
+				expect(resultCount("space", "mismatch")).toBe(0)
+				expect(stageCount("space", "cards")).toBe(1)
+				expect(stageCount("space", "idmap")).toBe(1)
+				expect(stageSum("space", "cards")).toBeGreaterThan(0)
+				expect(stageSum("space", "idmap")).toBeGreaterThanOrEqual(0.03)
+			} finally {
+				perfSpy.mockRestore()
+			}
+		})
 	})
 })
 
