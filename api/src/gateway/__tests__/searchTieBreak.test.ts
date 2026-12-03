@@ -194,18 +194,17 @@ describe("rankAsServed exact-case name first", () => {
 		expect(await rankAsServed(dotless, {...args, text: "I\u015f\u0131k"}, {tieKeys})).toEqual([A, B])
 	})
 
-	// German sharp s: PG's `name_raw` has no icu_folding or 1-to-2 full case folding. `ß` (U+00DF) and capital `ẞ`
-	// (U+1E9E) fold 1-to-1 under both Lucene `case_insensitive: true` and JS `toLowerCase()`, while `ß` and `ss`/`SS`
-	// do not match in either PG or `orderLikePostgres`. Aligned with PG.
-	it("German sharp s: exact-case beats ß/ẞ and Straße/straße; ß does not fold to SS", async () => {
+	// German sharp s: the exact-name fold is geo-db's NFKC_Casefold (`foldName`), so `ß` (U+00DF), capital `ẞ`
+	// (U+1E9E) and `ss`/`SS` all fold to the same name. Among equal folds the exact-case hit still goes first.
+	it("German sharp s: exact-case beats ß/ẞ and Straße/straße; ß folds to SS like geo-db", async () => {
 		const tieKeys = keys({[A]: {score: 0.9, id: "a"}, [B]: {score: 0.1, id: "b"}, [C]: {score: 0.8, id: "c"}})
 		const sharp = scored([hit(A, 135, "STRA\u1e9eE"), hit(B, 129, "stra\u00dfe"), hit(C, 134, "Stra\u00dfe")])
 		expect(await rankAsServed(sharp, {...args, text: "stra\u00dfe"}, {tieKeys})).toEqual([B, A, C])
 		expect(await rankAsServed(sharp, {...args, text: "Stra\u00dfe"}, {tieKeys})).toEqual([C, A, B])
 
-		// "STRASSE" is non-exact against "Straße" (same as PG: no 1-to-2 ß <-> ss folding)
+		// "STRASSE" is an exact-name match against "Straße" (NFKC_Casefold folds ß to ss), so the higher score wins the tie
 		const ssVsSharp = scored([hit(A, 140, "STRASSE"), hit(B, 129, "Stra\u00dfe"), hit(C, 135, "stra\u00dfe")])
-		expect(await rankAsServed(ssVsSharp, {...args, text: "Stra\u00dfe"}, {tieKeys})).toEqual([B, C, A])
+		expect(await rankAsServed(ssVsSharp, {...args, text: "Stra\u00dfe"}, {tieKeys})).toEqual([B, A, C])
 	})
 
 	// Leading/trailing whitespace: PG trims the query (`opensearch.ts` / `graphqlSearchOpenSearchPlugin.ts`), while
