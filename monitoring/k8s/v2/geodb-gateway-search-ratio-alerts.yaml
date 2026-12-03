@@ -1,0 +1,39 @@
+# Recording rules for the two Friday search bars, so friday-read.sh, the GO-PACKET and a dashboard read one series
+# instead of each recomputing the ratio. The source series are not changed. The file is named *-alerts.yaml only
+# because deploy-monitoring-rules.yml applies that glob; it holds recording rules and no alerts.
+#
+#   gaia:search_top1_ratio:rate1h      same / (same + different) of gaia_api_gateway_shadow_search_top1_total, organic
+#                                      and probe origins, per field. Friday bar 0.60.
+#   gaia:search_compared_ratio:rate1h  gaia_api_gateway_shadow_search_total{outcome="compared"} over all of
+#                                      gaia_api_gateway_shadow_search_total plus gaia_api_gateway_shadow_total, per
+#                                      field. The same denominator as friday-read.sh and bin/scorecard.py. Friday bar 0.95.
+#
+# Both are raw (roll minutes are not excluded; the scorecard does that) and are empty while the 1h window holds no
+# samples, so they never read as 0. field is search or searchConnection.
+#
+# Tests: monitoring/k8s/v2/tests/run.sh.
+#
+# Applied by .github/workflows/deploy-monitoring-rules.yml on merge to main.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: geodb-gateway-search-ratio
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: geodb.gateway-search-ratio
+      rules:
+        - record: gaia:search_top1_ratio:rate1h
+          expr: |
+            sum by (field) (rate(gaia_api_gateway_shadow_search_top1_total{namespace="gaia", job="api", field=~"search|searchConnection", origin=~"organic|probe", result="same"}[1h]))
+              / sum by (field) (rate(gaia_api_gateway_shadow_search_top1_total{namespace="gaia", job="api", field=~"search|searchConnection", origin=~"organic|probe", result=~"same|different"}[1h]))
+
+        - record: gaia:search_compared_ratio:rate1h
+          expr: |
+            sum by (field) (rate(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field=~"search|searchConnection", outcome="compared"}[1h]))
+              / (
+                sum by (field) (rate(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field=~"search|searchConnection"}[1h]))
+                + sum by (field) (rate(gaia_api_gateway_shadow_total{namespace="gaia", job="api", field=~"search|searchConnection"}[1h]))
+              )

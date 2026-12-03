@@ -35,7 +35,7 @@ import type {RelationRecord, TranslateContext} from "./translate.js"
  */
 export type SpaceRecord = {geo: string | null; nonce: string; keyed: boolean; fresh?: true}
 /** `sig` is a digest of the intent list `intentsDone` indexes into (see `intentsSig`); absent on records an older feeder wrote. */
-export type Inflight = {offset: number; intentsDone: number; sig?: string}
+export type Inflight = {offset: number; intentsDone: number; sig?: string; deadLettered?: number}
 type OffsetsFile = {done: Record<string, number>; inflight: Record<string, Inflight>}
 
 /**
@@ -192,8 +192,21 @@ export class Store {
 		return p.intentsDone
 	}
 
-	saveProgress(partition: number, offset: number, intentsDone: number, sig?: string): void {
-		this.offsets.inflight[String(partition)] = sig === undefined ? {offset, intentsDone} : {offset, intentsDone, sig}
+	/**
+	 * Intents of `offset` dead-lettered by earlier attempts, under the same rule as `progress` (0 unless the saved record
+	 * is for this message and, with `sig`, this intent list). A resumed attempt adds it to its own count.
+	 */
+	deadLettered(partition: number, offset: number, sig?: string): number {
+		const p = this.offsets.inflight[String(partition)]
+		if (!p || p.offset !== offset) return 0
+		if (sig !== undefined && p.sig !== sig) return 0
+		return p.deadLettered ?? 0
+	}
+
+	saveProgress(partition: number, offset: number, intentsDone: number, sig?: string, deadLettered = 0): void {
+		const rec: Inflight = sig === undefined ? {offset, intentsDone} : {offset, intentsDone, sig}
+		if (deadLettered > 0) rec.deadLettered = deadLettered
+		this.offsets.inflight[String(partition)] = rec
 		this.flushOffsets()
 	}
 

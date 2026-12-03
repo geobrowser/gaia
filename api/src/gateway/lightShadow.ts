@@ -82,6 +82,7 @@ import {
 	type WideRead,
 	widenCrossSpace,
 } from "./entityShadow"
+import type {ShadowCaller} from "./gateway"
 import {
 	type MismatchPart,
 	type OrderSkipCause,
@@ -305,6 +306,7 @@ export function noteUnsupported(
 	operationName: string | null,
 	variables: Record<string, unknown> = {},
 	cause?: string,
+	caller?: ShadowCaller,
 ): void {
 	try {
 		let shape = shapeOfRoot(document, operationName, variables, field)
@@ -342,6 +344,8 @@ export function noteUnsupported(
 			operationName,
 			shape,
 			...(cause ? {cause} : {}),
+			clientIp: caller?.clientIp ?? null,
+			userAgent: caller?.userAgent ?? null,
 			roots,
 			query: redactedQuery(operation),
 		})

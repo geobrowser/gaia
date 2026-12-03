@@ -64,7 +64,9 @@ one, by `.github/workflows/deploy-monitoring-rules.yml` (rule tests gate it; kil
 | `indexer-alerts.yaml` | new: `IndexerMetricsMissing`, `IndexerHalted`, `IndexerDroppedData` and `IndexerRestartingRepeatedly` for the indexers below |
 | `api-security-alerts.yaml`, `api-security-dashboard.yaml` | new: probe, rejection-surge and detector-health alerts plus their dashboard, for the api's security signals (runbook: `docs/runbooks/graphql-probing.md`) |
 | `geodb-serve-dashboard.yaml` | new: Grafana panels for the serve's U5 counters `geodb_store_fold_refused_total`, `geodb_aura_sync_wait_ns_total` and `geodb_store_aura_warm_jobs_total`; `tests/dashboard-check.sh` (run by `tests/run.sh`) parses its JSON and PromQL and lints its series |
+| `geodb-feeder-dashboard.yaml` | new: Grafana panels for the geo-db feeder (`geodb:feeder_behind_seconds`, applied age, `serve_up`, `consumer_running`, edits and per-consumer lag, applied events per consumer, dead letters by kind, chunk/checkpoint failures, container restarts and memory headroom); validated by `tests/dashboard-check.sh` |
 | `geodb-relations-shadow-dashboard.yaml` | new: Grafana panels for `relationsConnection` shadow (`GEODB_RELATIONS_COUNT_SHADOW` soak and `GEODB_RELATION_GROUPED_FACETS_SHADOW` readiness: match/mismatch/failed/unsupported rates, unsupported reasons, and p95 geo-db vs Postgres latency delta); validated by `tests/dashboard-check.sh` |
+| `geodb-search-quality-dashboard.yaml` | new: Grafana panels for `search` and `searchConnection` shadow quality (organic top1 % with 60% bar line, compared % with 95% bar line, judged verdicts and degraded classes, uncompared/unsupported/skipped reasons, tie-key timeouts by path, and search/gateway shadow failed reasons); validated by `tests/dashboard-check.sh` |
 | `geo-chat-alerts.yaml` | new: `GeoChatRecordingFinalizeGivenUp` for the geo-chat-api gauge `geo_chat_debate_recordings_finalize_given_up` (geo-chat#366) |
 
 ## Deliberately not ported
