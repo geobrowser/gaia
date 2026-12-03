@@ -1043,7 +1043,11 @@ if (sharedGeoDb) {
 				search: searchClient,
 				readCards: sharedGeoDb.geoDb.readCards?.bind(sharedGeoDb.geoDb),
 				gaiaIdsOf: searchGaiaIdsOf,
-				tieKeys: createTieKeys({gaiaIdsOf: searchGaiaIdsOf, reader: createDerivedReader(geoDbCardConfig)}),
+				tieKeys: createTieKeys({
+					gaiaIdsOf: searchGaiaIdsOf,
+					// Kept warm like the shadow's: the serve's tie_keys is under the same deadline, so a cold worker would cost it the keys.
+					reader: createDerivedReader(geoDbCardConfig, {keepWarmMs: 30_000}),
+				}),
 				enabled: wireForRuntime
 					? () => searchServeEnvOn || readSourceSwitch.effectiveMode(field) === "on"
 					: searchServeEnvOn,

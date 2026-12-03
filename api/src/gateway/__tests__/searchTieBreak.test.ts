@@ -1,7 +1,8 @@
 import {describe, expect, it} from "vitest"
 import type {GeoDbSearchClient, SearchHit} from "../../geodb/search"
 import {NAME_PROPERTY} from "../entityShadow"
-import {capBm25Text, MAX_BM25_WORDS, rankAsServed, TieKeysDeadline} from "../searchShadow"
+import {__resetSearchCallMetricsForTests, renderSearchCallMetrics} from "../searchCallMetrics"
+import {capBm25Text, MAX_BM25_WORDS, rankAsServed, TIE_KEYS_DEADLINE_MS, TieKeysDeadline} from "../searchShadow"
 
 const id = (n: number) => `${String(n).padStart(8, "0")}00004000800000000000${String(n).padStart(4, "0")}`
 const A = id(1)
@@ -424,9 +425,9 @@ describe("rankAsServed tie-keys deadline", () => {
 	it("rejects with TieKeysDeadline, not a quiet fallback, when the shadow's deadline passes", async () => {
 		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
 		const started = Date.now()
-		await expect(rankAsServed(search, args, {tieKeys: slow, tieKeysDeadlineMs: 30})).rejects.toBeInstanceOf(
-			TieKeysDeadline,
-		)
+		await expect(
+			rankAsServed(search, args, {tieKeys: slow, tieKeysDeadlineMs: 30, tieKeysPath: "shadow"}),
+		).rejects.toBeInstanceOf(TieKeysDeadline)
 		expect(Date.now() - started).toBeLessThan(250)
 	})
 
@@ -437,15 +438,33 @@ describe("rankAsServed tie-keys deadline", () => {
 			seen = signal
 			return new Promise<never>(() => {})
 		}
-		await expect(rankAsServed(search, args, {tieKeys, tieKeysDeadlineMs: 20})).rejects.toBeInstanceOf(
-			TieKeysDeadline,
-		)
+		await expect(
+			rankAsServed(search, args, {tieKeys, tieKeysDeadlineMs: 20, tieKeysPath: "shadow"}),
+		).rejects.toBeInstanceOf(TieKeysDeadline)
 		expect(seen?.aborted).toBe(true)
 	})
 
-	it("serving sets no deadline: it waits for the keys and uses them", async () => {
+	it("serving has the same deadline and falls back to geo-db's order, counted under path=serve", async () => {
+		__resetSearchCallMetricsForTests()
 		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
-		expect(await rankAsServed(search, args, {tieKeys: slow})).toEqual([B, A, C])
+		const started = Date.now()
+		expect(await rankAsServed(search, args, {tieKeys: slow, tieKeysDeadlineMs: 30})).toEqual([A, B, C])
+		expect(Date.now() - started).toBeLessThan(250)
+		const out = renderSearchCallMetrics()
+		expect(out).toContain('gaia_api_search_tie_keys_timeout_total{path="serve"} 1')
+		expect(out).toContain('gaia_api_search_tie_keys_timeout_total{path="shadow"} 0')
+	})
+
+	it("defaults to the 400 ms deadline on both paths", async () => {
+		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
+		const tieKeys = async () => {
+			await new Promise((r) => setTimeout(r, TIE_KEYS_DEADLINE_MS + 150))
+			return new Map<string, {score: number; id: string}>()
+		}
+		expect(await rankAsServed(search, args, {tieKeys})).toEqual([A, B, C])
+		await expect(rankAsServed(search, args, {tieKeys, tieKeysPath: "shadow"})).rejects.toBeInstanceOf(
+			TieKeysDeadline,
+		)
 	})
 
 	it("a failed read still keeps geo-db's order", async () => {

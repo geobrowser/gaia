@@ -41,10 +41,12 @@ export async function timedSearchCall<T>(call: SearchCall, run: () => Promise<T>
 	}
 }
 
-let tieKeysTimeouts = 0
-/** A tie_keys read that outlived its deadline: the ranking went on with geo-db's order. */
-export function recordTieKeysTimeout(): void {
-	tieKeysTimeouts++
+export type TieKeysPath = "serve" | "shadow"
+const TIE_KEYS_PATHS: readonly TieKeysPath[] = ["serve", "shadow"]
+const tieKeysTimeouts = new Map<TieKeysPath, number>()
+/** A tie_keys read that outlived its deadline, on the serve path (ranking went on with geo-db's order) or the shadow's (the run is skipped). */
+export function recordTieKeysTimeout(path: TieKeysPath): void {
+	tieKeysTimeouts.set(path, (tieKeysTimeouts.get(path) ?? 0) + 1)
 }
 
 export function recordTypeaheadFallback(outcome: FallbackOutcome): void {
@@ -76,9 +78,11 @@ export function renderSearchCallMetrics(): string {
 	for (const o of FALLBACK_OUTCOMES)
 		lines.push(`gaia_api_search_typeahead_fallback_total{outcome="${o}"} ${fallback.get(o) ?? 0}`)
 	lines.push(
-		"# HELP gaia_api_search_tie_keys_timeout_total Ranked searches whose tie_keys read passed its deadline and fell back to geo-db's order.",
+		"# HELP gaia_api_search_tie_keys_timeout_total Ranked searches whose tie_keys read passed its deadline, by path: serve (answered with geo-db's order) or shadow (the run is skipped, not compared).",
 		"# TYPE gaia_api_search_tie_keys_timeout_total counter",
-		`gaia_api_search_tie_keys_timeout_total ${tieKeysTimeouts}`,
+		...TIE_KEYS_PATHS.map(
+			(path) => `gaia_api_search_tie_keys_timeout_total{path="${path}"} ${tieKeysTimeouts.get(path) ?? 0}`,
+		),
 	)
 	return `${lines.join("\n")}\n`
 }
@@ -87,5 +91,5 @@ export function renderSearchCallMetrics(): string {
 export function __resetSearchCallMetricsForTests(): void {
 	calls.clear()
 	fallback.clear()
-	tieKeysTimeouts = 0
+	tieKeysTimeouts.clear()
 }
