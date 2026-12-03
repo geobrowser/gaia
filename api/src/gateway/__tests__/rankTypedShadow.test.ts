@@ -310,6 +310,30 @@ describe("checkOp and the observer", () => {
 		expect(lines).toContain('gaia_api_rank_typed_shadow_unsupported_total{reason="throttled"} 1')
 	})
 
+	it("counts order_shape, empty_page and no_ids, and spends no geo-db read on them", async () => {
+		const r = reader([row(1, 3)])
+		const deps = {config, reader: r, budget, log}
+		createRankTypedObserver(deps) // mounts the series
+		const lead = (orderBy: string) =>
+			`query Q { entitiesConnection(typeId: "${T}", orderBy: [${orderBy}], first: 1) { nodes { id rankingScore } } }`
+		// A score order that does not lead the list: the compare only reads a RANKING_SCORE_DESC-led page.
+		await checkOp(deps, ops(lead("NAME_ASC, RANKING_SCORE_DESC"))[0]!, data([{id: id(1), rankingScore: 3}]))
+		await checkOp(deps, ops(lead("QUALITY_SCORE_DESC"))[0]!, data([{id: id(1), rankingScore: 3}]))
+		// A page of zero nodes.
+		await checkOp(deps, ops(query("first: 1"))[0]!, data([]))
+		// A page whose node carries no usable id.
+		await checkOp(deps, ops(query("first: 1"))[0]!, {entitiesConnection: {nodes: [{rankingScore: 3}]}})
+		await checkOp(deps, ops(query("first: 1"))[0]!, {
+			entitiesConnection: {nodes: [{id: "not-a-uuid", rankingScore: 3}]},
+		})
+		const lines = metric("gaia_api_rank_typed_shadow_unsupported_total{")
+		expect(lines).toContain('gaia_api_rank_typed_shadow_unsupported_total{reason="order_shape"} 2')
+		expect(lines).toContain('gaia_api_rank_typed_shadow_unsupported_total{reason="empty_page"} 1')
+		expect(lines).toContain('gaia_api_rank_typed_shadow_unsupported_total{reason="no_ids"} 2')
+		expect(r.scan).not.toHaveBeenCalled()
+		expect(r.get).not.toHaveBeenCalled()
+	})
+
 	it("counts a failed read and does not throw", async () => {
 		const r = reader([])
 		r.scan.mockRejectedValue(new Error("boom"))

@@ -282,7 +282,7 @@ describe("canonicalRequestLogging — load shedding vs genuine 5xx", () => {
 
 // The catch block in canonicalRequestLogging runs only when `next()` rejects. Hono's compose catches a thrown `Error`
 // below the middleware and hands it to `app.onError`, so `next()` resolves with the onError response and the catch is
-// skipped (those requests are logged by the "returned 500" path, with no failureClass). It is reached when something
+// skipped (those requests are logged by the "returned 500" path, which classifies `c.error`). It is reached when something
 // that is not an `Error` is thrown (compose rethrows those) or when onError itself throws. These pin what that path
 // reports: the db.failure_class span attribute and the failureClass log field.
 describe("canonicalRequestLogging — thrown errors that reach the catch path", () => {
@@ -339,9 +339,9 @@ describe("canonicalRequestLogging — thrown errors that reach the catch path", 
 		expect(spanSetAttribute).toHaveBeenCalledWith("http.response_time_ms", expect.any(Number))
 	})
 
-	it("a thrown Error never reaches the catch path: onError answers 500 and no failureClass is recorded", async () => {
-		// Pins today's behaviour: a real pool timeout (an Error) is logged as "returned 500" without failureClass, and
-		// the span gets no db.failure_class. The catch block's classification only applies to non-Error throws.
+	it("a thrown pool-connect timeout Error is answered 500 by onError and still logs and spans its failure class", async () => {
+		// A real pool timeout is an Error, so Hono routes it to onError and `next()` resolves: the catch path is skipped,
+		// and the class is read from `c.error` on the "returned 500" line and the span.
 		const app = setupApp(() => {
 			throw new Error("timeout exceeded when trying to connect")
 		})
@@ -349,9 +349,37 @@ describe("canonicalRequestLogging — thrown errors that reach the catch path", 
 		const res = await app.request("/test")
 
 		expect(res.status).toBe(500)
-		expect(log.error).toHaveBeenCalledWith("GET /test returned 500", expect.objectContaining({status: 500}))
+		expect(log.error).toHaveBeenCalledWith(
+			"GET /test returned 500",
+			expect.objectContaining({status: 500, failureClass: "pool_connect_timeout"}),
+		)
 		expect(failedCall()).toBeUndefined()
+		expect(spanSetAttribute).toHaveBeenCalledWith("db.failure_class", "pool_connect_timeout")
+	})
+
+	it("a thrown Error that is not a database failure logs no failureClass", async () => {
+		const app = setupApp(() => {
+			throw new Error("something else entirely")
+		})
+
+		const res = await app.request("/test")
+
+		expect(res.status).toBe(500)
+		const call = (log.error as ReturnType<typeof vi.fn>).mock.calls.find(([m]) => m === "GET /test returned 500")
+		expect(call?.[1]).not.toHaveProperty("failureClass")
 		expect(spanSetAttribute.mock.calls.map(([k]) => k)).not.toContain("db.failure_class")
+	})
+
+	it("a thrown client-abort Error stays a 499 info line with no failureClass", async () => {
+		const app = setupApp(() => {
+			throw makeAbortError()
+		})
+
+		const res = await app.request("/test")
+
+		expect(res.status).toBe(499)
+		expect(spanSetAttribute.mock.calls.map(([k]) => k)).not.toContain("db.failure_class")
+		expect(log.error).not.toHaveBeenCalled()
 	})
 
 	it("a non-Error AbortError-shaped throw is labelled connection_closed_abort on the catch path, not 499", async () => {
