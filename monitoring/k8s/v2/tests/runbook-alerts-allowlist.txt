@@ -26,7 +26,6 @@ GeoDbDeliveryWorkerLeaseLost # geodb-serve-fallback-alerts: baseline undocumente
 GeoDbDerivedImageNotUsed # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbDerivedRefusedCap # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbDerivedViewFailures # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
-GeoDbFeederDeleteRelationPredatesWindow # geodb-feeder-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbFeederEditMetaStalled # geodb-feeder-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbFeederSpaceEntitiesStalled # geodb-feeder-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbHostPoolHeadroomLow # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
