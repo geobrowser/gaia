@@ -988,3 +988,45 @@ describe("rankAsServed slot accounting against the real search queue", () => {
 		await third
 	})
 })
+
+describe("rankAsServed non-exact rerank: coverage rules", () => {
+	// Equal bm25 and equal global score everywhere, so only coverage and length decide. On a tie the key id decides,
+	// and `first` (the "wrong" one) gets the smaller key id, so a rule that stops separating the hits shows as a swap.
+	const tieKeys = keys({[A]: {score: 0.4, id: "a"}, [B]: {score: 0.4, id: "b"}})
+	const run = (text: string, first: SearchHit, second: SearchHit) =>
+		rankAsServed(scored([first, second]), {...args, text}, {tieKeys})
+	const multi = (entity: string, texts: string[]): SearchHit => ({entity, score: 40, texts})
+
+	it("a query of only stopwords falls back to all its tokens instead of scoring every hit zero coverage", async () => {
+		// With the fallback "the of rings" covers the query (200 - 40 ln 4); without it both cover 0 and the shorter text wins.
+		expect(await run("the of", hit(A, 40, "zzz"), hit(B, 40, "the of rings"))).toEqual([B, A])
+	})
+
+	it("drops stopwords from the wanted tokens when the query has content words", async () => {
+		// "the" is dropped, so "apple" alone is wanted: A covers it fully, B (which only has "the") covers nothing.
+		expect(await run("the apple", hit(A, 40, "the pear"), hit(B, 40, "apple pie"))).toEqual([B, A])
+	})
+
+	it("strips a trailing s from a token longer than 3 characters, on the query and the text alike", async () => {
+		expect(await run("dogs", hit(A, 40, "cat park"), hit(B, 40, "dog park"))).toEqual([B, A])
+		expect(await run("dog", hit(A, 40, "cat park"), hit(B, 40, "dogs park"))).toEqual([B, A])
+	})
+
+	it("leaves a 3-character token ending in s alone (bus is not bu)", async () => {
+		expect(await run("bus", hit(A, 40, "bu lane"), hit(B, 40, "bus lane"))).toEqual([B, A])
+	})
+
+	it("at equal coverage the hit's shortest covering text sets its length, so the shorter name leads", async () => {
+		// B's first text is long, its second short: its length is the short one (2 tokens) and beats A's 3.
+		const out = await run(
+			"red apple",
+			multi(A, ["red apple extra"]),
+			multi(B, ["apple red with a long tail of words", "apple red"]),
+		)
+		expect(out).toEqual([B, A])
+	})
+
+	it("at equal coverage and length neither hit is preferred: the key id order decides", async () => {
+		expect(await run("red apple", hit(A, 40, "apple red x"), hit(B, 40, "red apple y"))).toEqual([A, B])
+	})
+})
