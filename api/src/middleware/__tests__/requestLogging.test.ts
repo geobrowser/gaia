@@ -279,3 +279,89 @@ describe("canonicalRequestLogging — load shedding vs genuine 5xx", () => {
 		expect(log.info).not.toHaveBeenCalledWith("GET /test completed", expect.anything())
 	})
 })
+
+// The catch block in canonicalRequestLogging runs only when `next()` rejects. Hono's compose catches a thrown `Error`
+// below the middleware and hands it to `app.onError`, so `next()` resolves with the onError response and the catch is
+// skipped (those requests are logged by the "returned 500" path, with no failureClass). It is reached when something
+// that is not an `Error` is thrown (compose rethrows those) or when onError itself throws. These pin what that path
+// reports: the db.failure_class span attribute and the failureClass log field.
+describe("canonicalRequestLogging — thrown errors that reach the catch path", () => {
+	beforeEach(() => {
+		vi.clearAllMocks()
+	})
+
+	// A bare object, as some drivers reject with; compose rethrows it past onError's `instanceof Error` gate.
+	const poolTimeout = () => ({message: "timeout exceeded when trying to connect"})
+	const failedCall = () =>
+		(log.error as ReturnType<typeof vi.fn>).mock.calls.find(([m]) => String(m).endsWith("failed"))
+
+	async function hit(thrown: unknown) {
+		const app = setupApp(() => {
+			throw thrown
+		})
+		return Promise.resolve(app.request("/test")).catch((e: unknown) => e)
+	}
+
+	it("a thrown pool-connect timeout sets db.failure_class on the span and failureClass on the log", async () => {
+		await hit(poolTimeout())
+
+		expect(spanSetAttribute).toHaveBeenCalledWith("db.failure_class", "pool_connect_timeout")
+		expect(spanSetStatus).toHaveBeenCalledWith({code: SpanStatusCode.ERROR, message: "error"})
+		expect(log.error).toHaveBeenCalledWith(
+			"GET /test failed",
+			expect.objectContaining({
+				method: "GET",
+				path: "/test",
+				failureClass: "pool_connect_timeout",
+				error: "[object Object]",
+			}),
+		)
+		expect(spanEnd).toHaveBeenCalledTimes(1)
+	})
+
+	it("a statement timeout is classified the same way", async () => {
+		await hit({message: "canceling statement due to statement timeout"})
+
+		expect(spanSetAttribute).toHaveBeenCalledWith("db.failure_class", "statement_timeout")
+		expect(failedCall()?.[1]).toMatchObject({failureClass: "statement_timeout"})
+	})
+
+	it("an unclassified throw sets neither the span attribute nor the log field", async () => {
+		await hit({message: "something else entirely"})
+
+		expect(spanSetAttribute).not.toHaveBeenCalledWith("db.failure_class", expect.anything())
+		expect(spanSetAttribute.mock.calls.map(([k]) => k)).not.toContain("db.failure_class")
+		const call = failedCall()
+		expect(call).toBeDefined()
+		expect(call?.[1]).not.toHaveProperty("failureClass")
+		// The span is still marked as failed, and the response-time attribute is still set.
+		expect(spanSetStatus).toHaveBeenCalledWith({code: SpanStatusCode.ERROR, message: "error"})
+		expect(spanSetAttribute).toHaveBeenCalledWith("http.response_time_ms", expect.any(Number))
+	})
+
+	it("a thrown Error never reaches the catch path: onError answers 500 and no failureClass is recorded", async () => {
+		// Pins today's behaviour: a real pool timeout (an Error) is logged as "returned 500" without failureClass, and
+		// the span gets no db.failure_class. The catch block's classification only applies to non-Error throws.
+		const app = setupApp(() => {
+			throw new Error("timeout exceeded when trying to connect")
+		})
+
+		const res = await app.request("/test")
+
+		expect(res.status).toBe(500)
+		expect(log.error).toHaveBeenCalledWith("GET /test returned 500", expect.objectContaining({status: 500}))
+		expect(failedCall()).toBeUndefined()
+		expect(spanSetAttribute.mock.calls.map(([k]) => k)).not.toContain("db.failure_class")
+	})
+
+	it("a non-Error AbortError-shaped throw is labelled connection_closed_abort on the catch path, not 499", async () => {
+		// Pins today's behaviour, and it is a quirk: the catch path has no client-abort exemption. Here an abort that
+		// escapes onError's `instanceof Error` gate is logged at ERROR as a DB failure and the span is marked failed,
+		// whereas the same abort thrown as an Error is a 499 info line (see "client abort handling" above).
+		await hit({name: "AbortError", code: 20, message: "The connection was closed."})
+
+		expect(spanSetAttribute).toHaveBeenCalledWith("db.failure_class", "connection_closed_abort")
+		expect(spanSetStatus).toHaveBeenCalledWith({code: SpanStatusCode.ERROR, message: "error"})
+		expect(failedCall()?.[1]).toMatchObject({failureClass: "connection_closed_abort"})
+	})
+})

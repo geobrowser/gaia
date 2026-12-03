@@ -337,102 +337,106 @@ impl ScoresConsumer {
             }
         };
 
-        let scores_batch = HermesScoresBatch::decode(payload).map_err(|e| {
-            IngestError::parse(format!("Failed to decode HermesScoresBatch: {}", e))
-        })?;
+        parse_payload(payload)
+    }
+}
 
-        debug!(
-            entity_scores_count = scores_batch.entity_scores.len(),
-            perspective_scores_count = scores_batch.perspective_scores.len(),
-            space_scores_count = scores_batch.space_scores.len(),
-            batch_sequence = scores_batch.batch_sequence,
-            is_final = scores_batch.is_final,
-            "Parsed HermesScoresBatch"
-        );
+/// Decode a HermesScoresBatch payload into score events.
+///
+/// Rows whose id is not 16 bytes are skipped with a warning. An undecodable payload is an error;
+/// a payload that yields no events is `Ok(None)`.
+fn parse_payload(payload: &[u8]) -> Result<Option<PendingScoreMessage>, IngestError> {
+    let scores_batch = HermesScoresBatch::decode(payload)
+        .map_err(|e| IngestError::parse(format!("Failed to decode HermesScoresBatch: {}", e)))?;
 
-        let mut events = Vec::new();
+    debug!(
+        entity_scores_count = scores_batch.entity_scores.len(),
+        perspective_scores_count = scores_batch.perspective_scores.len(),
+        space_scores_count = scores_batch.space_scores.len(),
+        batch_sequence = scores_batch.batch_sequence,
+        is_final = scores_batch.is_final,
+        "Parsed HermesScoresBatch"
+    );
 
-        // Process entity global scores
-        for entity_score in &scores_batch.entity_scores {
-            if entity_score.entity_id.len() == 16 {
-                let bytes: [u8; 16] =
-                    entity_score.entity_id.as_slice().try_into().map_err(|_| {
-                        IngestError::parse("Failed to convert entity_id bytes".to_string())
-                    })?;
-                let entity_id = Uuid::from_bytes(bytes);
-                events.push(ScoreEvent::entity_global_score(
-                    entity_id,
-                    entity_score.score,
-                    entity_score.updated_at,
-                ));
-            } else {
-                warn!(
-                    entity_id_len = entity_score.entity_id.len(),
-                    "Invalid entity_id length in EntityScore, expected 16 bytes"
-                );
-            }
+    let mut events = Vec::new();
+
+    // Process entity global scores
+    for entity_score in &scores_batch.entity_scores {
+        if entity_score.entity_id.len() == 16 {
+            let bytes: [u8; 16] =
+                entity_score.entity_id.as_slice().try_into().map_err(|_| {
+                    IngestError::parse("Failed to convert entity_id bytes".to_string())
+                })?;
+            let entity_id = Uuid::from_bytes(bytes);
+            events.push(ScoreEvent::entity_global_score(
+                entity_id,
+                entity_score.score,
+                entity_score.updated_at,
+            ));
+        } else {
+            warn!(
+                entity_id_len = entity_score.entity_id.len(),
+                "Invalid entity_id length in EntityScore, expected 16 bytes"
+            );
         }
+    }
 
-        // Process space scores
-        for space_score in &scores_batch.space_scores {
-            if space_score.space_id.len() == 16 {
-                let bytes: [u8; 16] = space_score.space_id.as_slice().try_into().map_err(|_| {
+    // Process space scores
+    for space_score in &scores_batch.space_scores {
+        if space_score.space_id.len() == 16 {
+            let bytes: [u8; 16] =
+                space_score.space_id.as_slice().try_into().map_err(|_| {
                     IngestError::parse("Failed to convert space_id bytes".to_string())
                 })?;
-                let space_id = Uuid::from_bytes(bytes);
-                events.push(ScoreEvent::space_score(
-                    space_id,
-                    space_score.score,
-                    space_score.updated_at,
-                ));
-            } else {
-                warn!(
-                    space_id_len = space_score.space_id.len(),
-                    "Invalid space_id length in SpaceScore, expected 16 bytes"
-                );
-            }
+            let space_id = Uuid::from_bytes(bytes);
+            events.push(ScoreEvent::space_score(
+                space_id,
+                space_score.score,
+                space_score.updated_at,
+            ));
+        } else {
+            warn!(
+                space_id_len = space_score.space_id.len(),
+                "Invalid space_id length in SpaceScore, expected 16 bytes"
+            );
         }
-
-        // Process perspective scores (entity-space scores)
-        for perspective_score in &scores_batch.perspective_scores {
-            if perspective_score.entity_id.len() == 16 && perspective_score.space_id.len() == 16 {
-                let entity_bytes: [u8; 16] = perspective_score
-                    .entity_id
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| {
-                        IngestError::parse("Failed to convert entity_id bytes".to_string())
-                    })?;
-                let space_bytes: [u8; 16] = perspective_score
-                    .space_id
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| {
-                        IngestError::parse("Failed to convert space_id bytes".to_string())
-                    })?;
-                let entity_id = Uuid::from_bytes(entity_bytes);
-                let space_id = Uuid::from_bytes(space_bytes);
-                events.push(ScoreEvent::entity_space_score(
-                    entity_id,
-                    space_id,
-                    perspective_score.score,
-                    perspective_score.updated_at,
-                ));
-            } else {
-                warn!(
-                    entity_id_len = perspective_score.entity_id.len(),
-                    space_id_len = perspective_score.space_id.len(),
-                    "Invalid ID lengths in PerspectiveScore, expected 16 bytes each"
-                );
-            }
-        }
-
-        if events.is_empty() {
-            return Ok(None);
-        }
-
-        Ok(Some(PendingScoreMessage { events }))
     }
+
+    // Process perspective scores (entity-space scores)
+    for perspective_score in &scores_batch.perspective_scores {
+        if perspective_score.entity_id.len() == 16 && perspective_score.space_id.len() == 16 {
+            let entity_bytes: [u8; 16] = perspective_score
+                .entity_id
+                .as_slice()
+                .try_into()
+                .map_err(|_| IngestError::parse("Failed to convert entity_id bytes".to_string()))?;
+            let space_bytes: [u8; 16] = perspective_score
+                .space_id
+                .as_slice()
+                .try_into()
+                .map_err(|_| IngestError::parse("Failed to convert space_id bytes".to_string()))?;
+            let entity_id = Uuid::from_bytes(entity_bytes);
+            let space_id = Uuid::from_bytes(space_bytes);
+            events.push(ScoreEvent::entity_space_score(
+                entity_id,
+                space_id,
+                perspective_score.score,
+                perspective_score.updated_at,
+            ));
+        } else {
+            warn!(
+                entity_id_len = perspective_score.entity_id.len(),
+                space_id_len = perspective_score.space_id.len(),
+                "Invalid ID lengths in PerspectiveScore, expected 16 bytes each"
+            );
+        }
+    }
+
+    if events.is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some(PendingScoreMessage { events }))
 }
 
 #[cfg(test)]
@@ -444,5 +448,137 @@ mod tests {
         assert_eq!(ScoresConsumer::SCORES_TOPIC, "curation.scores");
         assert_eq!(ScoresConsumer::DEFAULT_BATCH_SIZE, 10);
         assert_eq!(ScoresConsumer::DEFAULT_BATCH_TIMEOUT_MS, 1000);
+    }
+
+    use crate::consumer::messages::ScoreEventType;
+    use hermes_schema::pb::scoring::{EntityScore, PerspectiveScore, SpaceScore};
+
+    fn id(n: u8) -> Vec<u8> {
+        vec![n; 16]
+    }
+
+    fn uuid(n: u8) -> Uuid {
+        Uuid::from_bytes([n; 16])
+    }
+
+    fn entity(id: Vec<u8>, score: f64, updated_at: u64) -> EntityScore {
+        EntityScore {
+            entity_id: id,
+            score,
+            updated_at,
+        }
+    }
+
+    fn space(id: Vec<u8>, score: f64, updated_at: u64) -> SpaceScore {
+        SpaceScore {
+            space_id: id,
+            score,
+            updated_at,
+        }
+    }
+
+    fn perspective(
+        entity_id: Vec<u8>,
+        space_id: Vec<u8>,
+        score: f64,
+        updated_at: u64,
+    ) -> PerspectiveScore {
+        PerspectiveScore {
+            entity_id,
+            space_id,
+            score,
+            updated_at,
+        }
+    }
+
+    fn parse(batch: &HermesScoresBatch) -> Result<Option<PendingScoreMessage>, IngestError> {
+        parse_payload(&batch.encode_to_vec())
+    }
+
+    #[test]
+    fn valid_mixed_batch_yields_entity_then_space_then_perspective_events() {
+        let batch = HermesScoresBatch {
+            entity_scores: vec![entity(id(1), 0.5, 100)],
+            perspective_scores: vec![perspective(id(3), id(4), 0.25, 300)],
+            space_scores: vec![space(id(2), 0.75, 200)],
+            ..Default::default()
+        };
+
+        let events = parse(&batch).unwrap().expect("events").events;
+
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].event_type, ScoreEventType::EntityGlobalScore);
+        assert_eq!(events[0].entity_id, Some(uuid(1)));
+        assert_eq!(events[0].space_id, None);
+        assert_eq!((events[0].score, events[0].updated_at), (0.5, 100));
+        assert_eq!(events[1].event_type, ScoreEventType::SpaceScore);
+        assert_eq!(events[1].entity_id, None);
+        assert_eq!(events[1].space_id, Some(uuid(2)));
+        assert_eq!((events[1].score, events[1].updated_at), (0.75, 200));
+        assert_eq!(events[2].event_type, ScoreEventType::EntitySpaceScore);
+        assert_eq!(events[2].entity_id, Some(uuid(3)));
+        assert_eq!(events[2].space_id, Some(uuid(4)));
+        assert_eq!((events[2].score, events[2].updated_at), (0.25, 300));
+    }
+
+    #[test]
+    fn a_15_byte_entity_id_is_skipped_and_the_other_rows_are_kept() {
+        let batch = HermesScoresBatch {
+            entity_scores: vec![entity(vec![9; 15], 0.1, 1), entity(id(1), 0.2, 2)],
+            space_scores: vec![space(vec![9; 17], 0.3, 3), space(id(2), 0.4, 4)],
+            ..Default::default()
+        };
+
+        let events = parse(&batch).unwrap().expect("events").events;
+
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].entity_id, Some(uuid(1)));
+        assert_eq!(events[1].space_id, Some(uuid(2)));
+    }
+
+    #[test]
+    fn a_perspective_with_one_bad_side_is_skipped() {
+        let batch = HermesScoresBatch {
+            perspective_scores: vec![
+                perspective(id(1), vec![2; 15], 0.1, 1),
+                perspective(vec![], id(2), 0.2, 2),
+                perspective(id(3), id(4), 0.3, 3),
+            ],
+            ..Default::default()
+        };
+
+        let events = parse(&batch).unwrap().expect("events").events;
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].entity_id, Some(uuid(3)));
+        assert_eq!(events[0].space_id, Some(uuid(4)));
+    }
+
+    #[test]
+    fn a_batch_of_only_bad_ids_yields_none() {
+        let batch = HermesScoresBatch {
+            entity_scores: vec![entity(vec![1; 8], 0.1, 1)],
+            perspective_scores: vec![perspective(vec![1; 16], vec![], 0.2, 2)],
+            space_scores: vec![space(vec![], 0.3, 3)],
+            ..Default::default()
+        };
+
+        assert!(parse(&batch).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_empty_payload_and_an_empty_batch_yield_none() {
+        assert!(parse_payload(&[]).unwrap().is_none());
+        assert!(parse(&HermesScoresBatch::default()).unwrap().is_none());
+    }
+
+    #[test]
+    fn undecodable_bytes_are_a_parse_error() {
+        // Field 1, length-delimited, claims 100 bytes but only 2 follow.
+        let err = parse_payload(&[0x0a, 0x64, 0x01, 0x02])
+            .err()
+            .expect("garbage must not decode");
+
+        assert!(matches!(err, IngestError::ParseError(_)), "got {err:?}");
     }
 }

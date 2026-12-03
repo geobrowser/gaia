@@ -28,6 +28,10 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   tests:
     name: Unit + e2e
@@ -93,7 +97,7 @@ jobs:
       - name: Apply database schema
         working-directory: ./api
         run: |
-          bun install
+          bun install --frozen-lockfile || { bun pm cache rm || true; bun install --frozen-lockfile || { bun pm cache rm || true; bun install --frozen-lockfile; }; }
           bun drizzle-kit migrate
         env:
           DATABASE_URL: "postgresql://test:test@localhost:5432/ranking_indexer_test"

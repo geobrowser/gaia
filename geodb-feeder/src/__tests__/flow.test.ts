@@ -725,8 +725,7 @@ describe("handleMessage", () => {
 		expect(retry.applied).toHaveLength(2)
 	})
 
-	// KNOWN GAP, pinned with it.fails: RED today. Remove `.fails` in the PR that persists the dead-letter count with the progress.
-	it.fails(
+	it(
 		"does not journal the edit when an interrupted attempt dead-lettered an intent and the retry finished the rest",
 		async () => {
 			// The dead letter of attempt one is in errors.jsonl, but `deadLettered` counts the retry's own attempt only, so a

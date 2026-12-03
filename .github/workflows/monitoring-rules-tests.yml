@@ -1,7 +1,7 @@
 name: monitoring rule tests
 
 # Runs monitoring/k8s/v2/tests/run.sh: promtool check + test over every PrometheusRule that has a
-# tests/<name>.test.yaml, then the geodb_* series lint against the golden /metrics copy.
+# tests/<name>.test.yaml, then the geodb_* series lint against the golden /metrics copy and the gaia_api_* series lint against api/src.
 # promtool and yq are pinned by exact version and verified by sha256 before use.
 # No `branches:` filter on pull_request, so a PR stacked on another PR branch is tested too.
 
@@ -16,6 +16,8 @@ on:
   pull_request:
     paths:
       - 'monitoring/k8s/**'
+      # lint-api-series.sh reads the series names api/src registers, so a rename there must re-run it.
+      - 'api/src/**'
       - '.github/workflows/monitoring-rules-tests.yml'
 
 env:

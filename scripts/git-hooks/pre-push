@@ -16,6 +16,12 @@
 # Changed crates are the workspace members (Cargo.toml [workspace].members) that own a
 # changed file. A change to the root Cargo.toml, Cargo.lock or rust-toolchain.toml lints
 # the whole workspace. GAIA_CLIPPY_ALL=1 always lints the whole workspace.
+#
+# Opt-in api step, GAIA_PREPUSH_API=1: when a pushed file is under api/, fetch origin/main,
+# merge the pushed tip into a throwaway worktree of it, and run `vitest related` on the changed
+# api files there. A branch stacked on a stale main passes locally and in CI-on-PR but collides
+# once a sibling PR merges (the 12-03 main reds); this catches it before the push. The worktree
+# is removed on every exit path. Needs api/node_modules (it is linked into the worktree).
 
 set -euo pipefail
 
@@ -23,10 +29,12 @@ root="$(git rev-parse --show-toplevel)"
 cd "$root"
 
 zero=0000000000000000000000000000000000000000
+tip=""
 changed=""
 while read -r local_ref local_sha _remote_ref remote_sha; do
   [ -n "${local_sha:-}" ] || continue
   [ "$local_sha" = "$zero" ] && continue # deleting a remote branch
+  tip="$local_sha"
   if [ "$remote_sha" = "$zero" ] || ! git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
     # New branch, or the remote tip is not local: compare against where it left main.
     base="$(git merge-base "$local_sha" origin/main 2>/dev/null || true)"
@@ -50,6 +58,44 @@ crate_name() {
   awk '/^\[package\]/{p=1; next} /^\[/{p=0} p && /^name *=/{gsub(/.*= *"|".*/, ""); print; exit}' "$1/Cargo.toml"
 }
 
+api_merge_guard_dir=""
+api_merge_guard_cleanup() {
+  [ -n "$api_merge_guard_dir" ] || return 0
+  git worktree remove --force "$api_merge_guard_dir" > /dev/null 2>&1 || rm -rf "$api_merge_guard_dir"
+  git worktree prune > /dev/null 2>&1 || true
+}
+
+# GAIA_PREPUSH_API=1: run the related api tests on <tip> merged into fresh origin/main.
+api_merge_guard() {
+  [ "${GAIA_PREPUSH_API:-0}" = "1" ] || return 0
+  [ -n "$tip" ] || return 0
+  local files
+  files="$(printf '%s\n' "$changed" | grep -E '^api/.*\.(ts|tsx)$' | sed 's|^api/||' || true)"
+  [ -n "$files" ] || return 0
+  [ -d api/node_modules ] || { echo "pre-push api: api/node_modules is missing; run: (cd api && bun install --frozen-lockfile)" >&2; exit 1; }
+  echo "pre-push api: fetching origin main" >&2
+  git fetch -q origin main || { echo "pre-push api: git fetch origin main failed" >&2; exit 1; }
+  api_merge_guard_dir="$(mktemp -d "${TMPDIR:-/tmp}/gaia-prepush-api.XXXXXX")"
+  trap api_merge_guard_cleanup EXIT
+  git worktree add -q --detach "$api_merge_guard_dir" origin/main
+  if ! git -C "$api_merge_guard_dir" merge --no-commit --no-ff "$tip" > /dev/null 2>&1; then
+    git -C "$api_merge_guard_dir" merge --abort > /dev/null 2>&1 || true
+    echo "pre-push api: $tip does not merge cleanly into origin/main; rebase first" >&2
+    exit 1
+  fi
+  ln -s "$root/api/node_modules" "$api_merge_guard_dir/api/node_modules"
+  local existing=()
+  while IFS= read -r f; do
+    [ -f "$api_merge_guard_dir/api/$f" ] && existing+=("$f")
+  done <<< "$files"
+  [ "${#existing[@]}" -gt 0 ] || return 0
+  echo "pre-push api: vitest related (${#existing[@]} files) on $tip merged into origin/main" >&2
+  if ! (cd "$api_merge_guard_dir/api" && bunx vitest related --run "${existing[@]}" >&2); then
+    echo "pre-push api: related api tests fail on $tip merged into origin/main. Skip once with GAIA_PREPUSH_API=0." >&2
+    exit 1
+  fi
+}
+
 whole=0
 [ "${GAIA_CLIPPY_ALL:-0}" = "1" ] && whole=1
 crates=()
@@ -70,6 +116,8 @@ while IFS= read -r f; do
   [ -n "$name" ] || continue
   case " ${crates[*]-} " in *" $name "*) ;; *) crates+=("$name") ;; esac
 done <<< "$changed"
+
+api_merge_guard
 
 if [ "$whole" = 0 ] && [ "${#crates[@]}" = 0 ]; then
   exit 0
