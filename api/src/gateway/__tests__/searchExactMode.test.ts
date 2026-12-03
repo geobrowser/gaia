@@ -84,6 +84,32 @@ describe("exact-name leg mode (ISS-862-514)", () => {
 		}
 	})
 
+	it("costs an old build one refused exact call per window, not one per request", async () => {
+		vi.useFakeTimers()
+		try {
+			const {search, calls} = clientWith(async (a) => {
+				if (a.mode === "exact") throw refusal("refused: invalid_argument unknown search mode")
+				return [hit(E, "Oil")]
+			})
+			// 200 requests spread over 4 minutes: only the first probes exact mode.
+			for (let i = 0; i < 200; i++) {
+				expect(await rank(search)).toEqual([E])
+				vi.advanceTimersByTime(1_200)
+			}
+			const early = legCalls(calls).map((c) => c.mode)
+			expect(early.filter((m) => m === "exact")).toHaveLength(1)
+			expect(early.filter((m) => m === "typeahead")).toHaveLength(200)
+			// Past the window (5:01 from the first refusal) one request probes again, the next stays latched.
+			vi.advanceTimersByTime(EXACT_MODE_RETRY_MS - 200 * 1_200 + 1_000)
+			calls.length = 0
+			await rank(search)
+			await rank(search)
+			expect(legCalls(calls).map((c) => c.mode)).toEqual(["exact", "typeahead", "typeahead"])
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
 	it("retries a refusal of the text itself as typeahead but does not latch", async () => {
 		const {search, calls} = clientWith(async () => {
 			throw refusal("refused: DefiniteRefusal DefiniteRefusal")
