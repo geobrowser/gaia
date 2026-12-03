@@ -14,6 +14,7 @@
 #   GatewayShadowTimeoutShareHigh  more than 50% of a field's failed shadow reads were timeouts over 15m, at least 10 failed, sustained 5m
 #   GatewayShadowMismatchRateHigh  more than 0.1% of a field's compared shadow reads mismatched over 6h, at least 1000 compared, sustained 30m (top part in annotation)
 #   GatewayShadowSlowerThanPostgres  geo-db shadow p99 over 2x the Postgres p99 for search or spaces, at least 100 compared in 1h
+#   GatewayServeTruncatedHigh      more than 20% of a served field's operations declined for truncation (page cut by the default page cap) over 30m, at least 20 operations, sustained 15m
 #   GatewayOnWithoutResolver       any increase in gaia_api_gateway_on_without_resolver_total over 10m, per field (mode on with no serve resolver)
 #
 # GatewayShadowFailing reads gaia_api_gateway_shadow_total{field,result}, the shadow path, not the served one.
@@ -225,6 +226,29 @@ spec:
               histogram_quantile(0.99, sum by (le) (rate(gaia_api_gateway_shadow_postgres_seconds_bucket{field="{{ $labels.field }}"}[1h]))).
               A geo-db p99 of 5 s is the top histogram bucket, so the true ratio is at least this.
               RUNBOOK section 7.
+
+        - alert: GatewayServeTruncatedHigh
+          # reason="truncated" is a by-design decline, so GatewayServeFallbackHigh does not count it. A field in mode
+          # on that keeps declining for it still answers (from Postgres), but the cut-over buys nothing for those
+          # shapes and the Postgres load comes back. The shape label names where it comes from.
+          expr: |
+            sum by (field) (increase(gaia_api_gateway_serve_truncated_total{namespace="gaia", job="api"}[30m]))
+              / sum by (field) (increase(gaia_api_gateway_served_total{namespace="gaia", job="api"}[30m]))
+              > 0.2
+            and
+            sum by (field) (increase(gaia_api_gateway_served_total{namespace="gaia", job="api"}[30m])) >= 20
+          for: 15m
+          labels:
+            severity: warning
+            service: api
+            namespace: gaia
+          annotations:
+            summary: More than 20% of served {{ $labels.field }} operations are declined because the page was truncated
+            description: >-
+              The field is in mode on but geo-db's answer was cut short by the default page cap, so the gateway
+              fell back to Postgres. Not a geo-db failure (GatewayServeFallbackHigh does not count it). Find the
+              page shape with sum by (shape) (increase(gaia_api_gateway_serve_truncated_total{field="{{ $labels.field }}"}[30m])).
+              RUNBOOK section 13.
 
         - alert: GatewayOnWithoutResolver
           expr: |

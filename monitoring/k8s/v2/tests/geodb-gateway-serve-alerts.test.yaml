@@ -931,3 +931,52 @@ tests:
                 overloaded, client_failed, bad_request, error, id_map). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entityCards"}[15m])).
                 RUNBOOK section 13.
+
+  # GatewayServeTruncatedHigh: truncated declines are not failure-class, so GatewayServeFallbackHigh stays quiet.
+  - name: truncated declines over 20 percent fire GatewayServeTruncatedHigh only
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="entitiesConnection", source="geodb"}'
+        values: '0+10x80'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="entitiesConnection", source="postgres"}'
+        values: '0+0x80'
+      - series: 'gaia_api_gateway_serve_truncated_total{namespace="gaia", job="api", field="entitiesConnection", shape="type_scan"}'
+        values: '0+4x80'
+      - series: 'gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", field="entitiesConnection", reason="truncated"}'
+        values: '0+4x80'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="entities", source="geodb"}'
+        values: '0+10x80'
+      - series: 'gaia_api_gateway_serve_truncated_total{namespace="gaia", job="api", field="entities", shape="type_scan"}'
+        values: '0+1x80'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: GatewayServeTruncatedHigh, exp_alerts: []}
+      - eval_time: 60m
+        alertname: GatewayServeTruncatedHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              field: entitiesConnection
+            exp_annotations:
+              summary: More than 20% of served entitiesConnection operations are declined because the page was truncated
+              description: >-
+                The field is in mode on but geo-db's answer was cut short by the default page cap, so the gateway
+                fell back to Postgres. Not a geo-db failure (GatewayServeFallbackHigh does not count it). Find the
+                page shape with sum by (shape) (increase(gaia_api_gateway_serve_truncated_total{field="entitiesConnection"}[30m])).
+                RUNBOOK section 13.
+      - {eval_time: 60m, alertname: GatewayServeFallbackHigh, exp_alerts: []}
+
+  - name: truncated declines at 20 percent or under 20 operations stay quiet
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="spaces", source="geodb"}'
+        values: '0+10x80'
+      - series: 'gaia_api_gateway_serve_truncated_total{namespace="gaia", job="api", field="spaces", shape="unknown"}'
+        values: '0+2x80'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="metas", source="geodb"}'
+        values: '0+0.5x80'
+      - series: 'gaia_api_gateway_serve_truncated_total{namespace="gaia", job="api", field="metas", shape="unknown"}'
+        values: '0+0.5x80'
+    alert_rule_test:
+      - {eval_time: 60m, alertname: GatewayServeTruncatedHigh, exp_alerts: []}
