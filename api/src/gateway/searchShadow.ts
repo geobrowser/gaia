@@ -664,11 +664,19 @@ export async function rankAsServed(
 	// overlap of the typeahead with the first card read (below) for the second card read. Only with a card read to
 	// save, and not in the every-Space scope, where the typeahead leg is capped and shed (it keeps the speculative path).
 	if (hooks.exclude && token !== null && !args.everySpace && bm25.length < first + EXCLUDE_READ_MARGIN) {
-		const typeahead = await runTypeahead(token)
+		// A non-shed typeahead failure only matters if the fallback was needed: when bm25's survivors fill the window it is
+		// swallowed, as the speculative path below does.
+		let typeaheadError: unknown
+		const typeahead = await runTypeahead(token).catch((error): string[] => {
+			if (error instanceof ShadowShed) throw error
+			typeaheadError = error
+			return []
+		})
 		if (hooks.aborted?.()) return null
 		const seen = new Set(bm25)
 		const survivors = await keep([...bm25, ...typeahead.filter((id) => !seen.has(id))], first)
 		const fromBm25 = survivors.filter((id) => seen.has(id)).length
+		if (typeaheadError !== undefined && fromBm25 < first) throw typeaheadError
 		recordTypeaheadFallback(fromBm25 < first ? "fired" : "not_needed")
 		return survivors.slice(0, first)
 	}
