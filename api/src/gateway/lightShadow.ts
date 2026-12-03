@@ -75,6 +75,7 @@ import {
 	secondsOrNull,
 	TYPES_PROPERTY,
 	Unsupported,
+	unreadOutcome,
 	uuidArg,
 	VALUE_COLUMNS,
 	VALUE_IGNORED,
@@ -980,7 +981,9 @@ const ENTITIES_ORDER_BY = /^(CREATED_AT|UPDATED_AT|RANKING_SCORE|QUALITY_SCORE|I
 function readOrderBy(value: unknown, uncompared: Set<UncomparedReason>): EntitiesOrder | null {
 	if (value === undefined || value === null) return null
 	const names = Array.isArray(value) ? value : [value]
-	if (names.length === 0 || names.length > 4) refuse("args")
+	// An empty list orders nothing (PostGraphile's default order), as `null` does; serving accepts it the same way.
+	if (names.length === 0) return null
+	if (names.length > 4) refuse("args")
 	for (const name of names) if (typeof name !== "string" || !ENTITIES_ORDER_BY.test(name)) refuse("args")
 	uncompared.add("order_completeness")
 	const only = names.length === 1 ? /^(CREATED_AT|UPDATED_AT)_(ASC|DESC)$/.exec(names[0] as string) : null
@@ -1923,7 +1926,7 @@ export async function checkLight(
 			narrowed = true
 		}
 	}
-	if (!read.ok) return read.result === "failed" ? {result: "failed"} : {result: "unsupported", reason: read.reason}
+	if (!read.ok) return unreadOutcome(read)
 
 	// An every-Space read keys its rows by geo-db Space id, a read of named Spaces by the ids it was given. A row's own
 	// Space is PostGraphile's id, so under an every-Space read it is mapped before it picks the Space's rows (the two
@@ -2372,7 +2375,7 @@ export type LightOutcome =
  */
 async function checkAbsent(deps: EntityShadowDeps, plan: LightEntityPlan, label: string): Promise<LightOutcome> {
 	const read = await readEverySpace(deps, plan.entityId, label)
-	if (!read.ok) return read.result === "failed" ? {result: "failed"} : {result: "unsupported", reason: read.reason}
+	if (!read.ok) return unreadOutcome(read)
 	const holders = read.scope.populated
 	return {
 		result: holders.length > 0 ? "mismatch" : "match",
