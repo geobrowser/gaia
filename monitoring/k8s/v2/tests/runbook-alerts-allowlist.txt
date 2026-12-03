@@ -39,5 +39,3 @@ GeoDbSnapshot4hStale # geodb-snapshot-alerts: baseline undocumented alert pendin
 GeoDbSpacesNearCap # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbStoreFoldRefused # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbWorkOpenRowsHigh # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
-GovernanceQueriesShadowShedGrowing # governance-shadow-alerts: baseline undocumented alert pending RUNBOOK row
-GovernanceShadowShedGrowing # governance-shadow-alerts: baseline undocumented alert pending RUNBOOK row
