@@ -40,8 +40,8 @@ describe("rankAsServed equal-score tie-break", () => {
 		expect(await rankAsServed(search, args, {tieKeys})).toEqual([B, A, C])
 	})
 
-	it("never reorders across different bm25 scores", async () => {
-		const search = scored([hit(A, 50), hit(B, 42), hit(C, 42)])
+	it("never reorders across a bm25 gap larger than the global-score swing", async () => {
+		const search = scored([hit(A, 150), hit(B, 42), hit(C, 42)])
 		const tieKeys = keys({
 			[A]: {score: 0, id: "a"},
 			[B]: {score: 0.2, id: "b"},
@@ -69,7 +69,7 @@ describe("rankAsServed equal-score tie-break", () => {
 		expect(await rankAsServed(search, args, {tieKeys})).toEqual([A, B])
 	})
 
-	it("only reads scores for tied runs inside the window", async () => {
+	it("reads the scores once, for the non-exact hits that start inside the window", async () => {
 		const search = scored([hit(A, 50), hit(B, 49), hit(C, 42), hit(D, 42), hit(E, 42)])
 		const asked: string[][] = []
 		const tieKeys = async (ids: string[]) => {
@@ -77,7 +77,8 @@ describe("rankAsServed equal-score tie-break", () => {
 			return new Map<string, {score: number; id: string}>()
 		}
 		await rankAsServed(search, {...args, first: 2}, {tieKeys})
-		expect(asked).toEqual([])
+		expect(asked).toHaveLength(1)
+		expect(asked[0]).toHaveLength(5)
 	})
 })
 
@@ -229,5 +230,29 @@ describe("rankAsServed exact-name leg", () => {
 		expect(asked.map((a) => a.mode)).toEqual(["bm25", "typeahead"])
 		expect(asked[0]?.optional).toBeUndefined()
 		expect(asked[1]?.optional).toBe(true)
+	})
+})
+
+describe("rankAsServed global score among non-exact hits", () => {
+	// Postgres's function_score adds (global score + 1) * 75 to every hit's text score, not only to exact-name hits, so a
+	// non-exact hit a few bm25 points behind but with a higher global score leads ("amazon web", "covid").
+	const q = {...args, text: "amazon web"}
+
+	it("amazon web: a 4 bm25 gap loses to a 0.76 against 0.04 global score", async () => {
+		const search = scored([hit(A, 168.4, "Amazon Web Services"), hit(B, 164.4, "Amazon Web Services (AWS)")])
+		const tieKeys = keys({[A]: {score: 0.04, id: "a"}, [B]: {score: 0.76, id: "b"}})
+		expect(await rankAsServed(search, q, {tieKeys})).toEqual([B, A])
+	})
+
+	it("keeps bm25 order when the gap is bigger than the global-score swing", async () => {
+		const search = scored([hit(A, 200, "Amazon Web Services"), hit(B, 100, "Amazon Web Services (AWS)")])
+		const tieKeys = keys({[A]: {score: 0, id: "a"}, [B]: {score: 1, id: "b"}})
+		expect(await rankAsServed(search, q, {tieKeys})).toEqual([A, B])
+	})
+
+	it("still puts an exact-name hit above any non-exact hit", async () => {
+		const search = scored([hit(C, 300, "Amazon Web Services"), hit(A, 120, "amazon web")])
+		const tieKeys = keys({[A]: {score: 0, id: "a"}, [C]: {score: 1, id: "c"}})
+		expect(await rankAsServed(search, q, {tieKeys})).toEqual([A, C])
 	})
 })
