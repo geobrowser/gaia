@@ -24,7 +24,10 @@ import {
 	analyzeLightEntities,
 	analyzeLightEntitiesConnection,
 	analyzeLightEntity,
+	MAX_EVERY_SPACE_SAMPLED,
+	MAX_SAMPLED_ENTITIES,
 	reverseCheck,
+	sampleNodes,
 	shapeOfRoot,
 } from "../lightShadow"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
@@ -2585,6 +2588,123 @@ describe("entities answers with no Space (every-Space reads)", () => {
 			await callQuery(s, body("x"))
 			expect(results()).toEqual({match: 1})
 			expect(s.readCards).not.toHaveBeenCalled()
+		})
+	})
+
+	// MAX_TARGET_CARDS (64): the most distinct targets one entity's target-values comparison reads. Past it, or with the
+	// switch off, the targets' own values are not compared. The operation never matches silently: a list that selects a
+	// target's `toEntity` always counts `nested_entity` uncompared, compared targets or not.
+	describe("the relation target-values cap", () => {
+		const typeId = "e550fe517e904b2c8fffdf13408f5634"
+		const edgeType = "0a1b2c3d4e5f4a6b8c7d8e9f0a1b2c3d"
+		const valueProp = "1a1b2c3d4e5f4a6b8c7d8e9f0a1b2c3e"
+		const targetOf = (i: number) => `9999${String(i).padStart(4, "0")}49998999999999999999`.slice(0, 32)
+		const query = `query { entities(first: 10, filter: {typeIds: {anyEqualTo: "${typeId}"}}) { id spaceIds relationsList(filter: {typeId: {is: "${edgeType}"}, spaceId: {in: ["${SPACE_B}"]}}) { toEntityId toEntity { valuesList(filter: {propertyId: {is: "${valueProp}"}}) { propertyId text } } } } }`
+		const run = async (count: number, on = true, held = "x") => {
+			const targets = Array.from({length: count}, (_, i) => targetOf(i))
+			const body = {
+				data: {
+					entities: [
+						{
+							id: FIRST.id,
+							spaceIds: [SPACE_B],
+							relationsList: targets.map((target) => ({
+								toEntityId: target,
+								toEntity: {valuesList: [{propertyId: valueProp, text: "x"}]},
+							})),
+						},
+					],
+				},
+			}
+			const typed = `${TYPES}\t${conformingId("entity", typeId)}\ts1\t${FIRST.id}\t-\t-\t1\n`
+			const edges = targets
+				.map(
+					(target, i) =>
+						`${conformingId("entity", edgeType)}\t${conformingId("entity", target)}\te${i}\t${FIRST.id}\t-\tTarget\t1\n`,
+				)
+				.join("")
+			const outputs = {[geoSpace(SPACE_B)]: typed + edges}
+			const readCards = vi.fn(async (args: {entityIds: string[]}) =>
+				args.entityIds.map((entity) => ({prop: valueProp, raw: held, entity})),
+			)
+			const deps = {
+				nestedTargetValues: on,
+				relationsTypeFilter: true,
+				multiSpace: true,
+				geoDb: {readCard: askOf(outputs), readCardSpaces: askSpacesOf(outputs), readCards},
+				geoSpaceOf: async (space: string) => geoSpace(space),
+				log: {info: vi.fn(), warn: vi.fn()},
+			}
+			await call(createPointReadShadows(deps).get("entities") as never, query, {}, body)
+			return readCards
+		}
+
+		it.each([63, 64])("compares %i distinct targets in one batch read", async (count) => {
+			const readCards = await run(count)
+			expect(results()).toEqual({match: 1})
+			expect(readCards).toHaveBeenCalledTimes(1)
+			expect(readCards.mock.calls[0]?.[0].entityIds).toHaveLength(count)
+		})
+
+		it("flags a differing target value at 64 targets", async () => {
+			await run(64, true, "y")
+			expect(results()).toEqual({mismatch: 1})
+		})
+
+		it("reads no card for 65 distinct targets: a differing value is not judged, nested_entity is counted", async () => {
+			const readCards = await run(65, true, "y")
+			expect(readCards).not.toHaveBeenCalled()
+			expect(results()).toEqual({match: 1})
+			expect(uncompared()).toMatchObject({nested_entity: 1})
+		})
+
+		it("counts nested_entity uncompared with the switch off", async () => {
+			const readCards = await run(1, false)
+			expect(readCards).not.toHaveBeenCalled()
+			expect(uncompared()).toMatchObject({nested_entity: 1})
+		})
+	})
+
+	// MAX_SAMPLED_ENTITIES (3) / MAX_EVERY_SPACE_SAMPLED (1): the entities of an answer that are compared; the rest are
+	// `sampled_rows`, which every `entities` plan counts uncompared.
+	describe("the sampled entity caps", () => {
+		const nodes = (n: number) => Array.from({length: n}, (_, i) => ({id: i}))
+		it("pins the caps", () => {
+			expect(MAX_SAMPLED_ENTITIES).toBe(3)
+			expect(MAX_EVERY_SPACE_SAMPLED).toBe(1)
+		})
+
+		it.each([
+			[2, [0, 1]],
+			[3, [0, 1, 2]],
+			[4, [0, 1, 3]],
+			[10, [0, 4, 9]],
+		])("samples an answer of %i entities evenly, first and last included", (n, ids) => {
+			expect(sampleNodes(nodes(n)).map((node) => (node as {id: number}).id)).toEqual(ids)
+		})
+
+		it.each([
+			[1, [0]],
+			[2, [0]],
+		])("compares only the first of an every-Space answer of %i", (n, ids) => {
+			expect(sampleNodes(nodes(n), MAX_EVERY_SPACE_SAMPLED).map((node) => (node as {id: number}).id)).toEqual(ids)
+		})
+	})
+
+	// MAX_TYPE_FILTER (20): the most Types a typeless relations list's filter may name; a wider one is not planned.
+	describe("the relations list type-filter cap", () => {
+		const edgeType = (i: number) => `0a1b2c3d4e5f4a6b8c7d${String(i).padStart(12, "0")}`
+		const queryOf = (count: number) =>
+			`query { entities(first: 10) { id spaceIds relationsList(filter: {typeId: {in: [${Array.from({length: count}, (_, i) => `"${edgeType(i)}"`).join(", ")}]}}) { toEntityId spaceId } } }`
+		it.each([1, 19, 20])("plans a filter of %i Types", (count) => {
+			expect(analyzeLightEntities(parse(queryOf(count)), null, {}, {relationsTypeFilter: true}).ok).toBe(true)
+		})
+
+		it.each([21, 22])("declines a filter of %i Types as an unsupported selection", (count) => {
+			expect(analyzeLightEntities(parse(queryOf(count)), null, {}, {relationsTypeFilter: true})).toEqual({
+				ok: false,
+				reason: "selection",
+			})
 		})
 	})
 
