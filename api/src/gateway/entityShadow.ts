@@ -1656,7 +1656,16 @@ export type EntityShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	propertyInfo?: boolean
 	/** Compare an unfiltered `allRelationsList { spaceId }` against geo-db's reference statements of the entity (`.args.relations = true`; `GEODB_RELATIONS_MEMBERSHIP_SHADOW`). */
 	relationsMembership?: boolean
+	/**
+	 * Seconds the feeder is behind Postgres, or null when that cannot be told (the feeder scaled to 0, a replay, a backlog). While it
+	 * is at least FEEDER_LAG_MIN_SECONDS, a card whose only difference is a statement Postgres holds and geo-db does not is reported
+	 * `uncompared{feeder_lag}` instead of a mismatch: the write has not reached geo-db yet. Absent: no guard.
+	 */
+	feederLagSeconds?: () => Promise<number | null>
 }
+
+/** A feeder lag under this is ordinary pipeline delay, not an outage the card diff should excuse. */
+export const FEEDER_LAG_MIN_SECONDS = 60
 
 export type CardCheck =
 	| {result: "failed"}
@@ -2211,7 +2220,22 @@ export async function checkCard(
 	if (datatypes?.mismatches.length) wrong.push("datatype")
 	if (facets?.uncompared && !uncompared.includes("relation_facets")) uncompared.push("relation_facets")
 	if (facets?.mismatches.length) wrong.push("relationFacets")
-	const result = isEmptyDiff(diff) && wrong.length === 0 ? "match" : "mismatch"
+	// Only Postgres-side statements missing from geo-db, while the feeder lags: the write is in flight, not wrong. An entity
+	// Postgres last updated before the lag began cannot be in flight, so it still counts.
+	let lag: number | null = null
+	if (deps.feederLagSeconds && diff.onlyPostgres.length > 0 && diff.onlyGeoDb.length === 0 && wrong.length === 0) {
+		try {
+			lag = await deps.feederLagSeconds()
+		} catch {
+			lag = null
+		}
+	}
+	const inFlight =
+		lag !== null &&
+		lag >= FEEDER_LAG_MIN_SECONDS &&
+		(postgres.updatedAt == null || postgres.updatedAt >= Math.floor(Date.now() / 1000) - lag - TIME_LAG_SECONDS)
+	if (inFlight) uncompared.push("feeder_lag")
+	const result = (isEmptyDiff(diff) || inFlight) && wrong.length === 0 ? "match" : "mismatch"
 	const detail: Record<string, unknown> = {
 		entityId,
 		spaceId: plan.spaceId,
