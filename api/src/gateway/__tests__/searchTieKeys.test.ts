@@ -177,3 +177,47 @@ describe("a refused tie-key read degrades the search", () => {
 		expect(stageCount("tie_keys")).toBe(1)
 	})
 })
+
+describe("an absent score row, a zero score and a NaN rank differently (global and local)", () => {
+	// A missing row comes back NaN, which the ranker reads as Postgres's default 0.08 (opensearch.ts DEFAULT_AVERAGE_SCORE);
+	// a real row scored 0 stays 0 and so ranks below the default. Postgres's rule: absent = 0.08, 0 = 0, 0.1 = 0.1.
+	const space = "c9f267dcb0d270c71ac3a45a64afd320"
+	const ids = new Map([1, 2, 3].map((n) => [`g${n}`, gaiaOf(n)]))
+	// g1 has a row scored 0, g2 has no row, g3 has a row scored 0.1, in either collection.
+	const rowOf = (key: string) =>
+		key.startsWith(gaiaOf(2).replaceAll("-", "")) ? null : key.startsWith(gaiaOf(1).replaceAll("-", "")) ? 0 : 0.1
+	const reader = (seen: number[]): DerivedReader => ({
+		get: async (c, key) => {
+			seen.push(c)
+			const score = rowOf(key)
+			return score === null ? null : ({score} as never)
+		},
+		close: () => {},
+	})
+	const hits = [1, 2, 3].map((n): SearchHit => ({entity: `g${n}`, score: 100, texts: ["red apple"]}))
+	const search: GeoDbSearchClient = {
+		searchLexical: async () => [],
+		searchLexicalScored: async ({mode}) => (mode === "bm25" ? hits : []),
+	}
+
+	it.each([
+		["global (collection 2)", undefined, 2],
+		["local (collection 3)", space, 3],
+	])("%s: absent is NaN, zero stays 0, and the order is 0.1, absent, 0", async (_name, scope, collection) => {
+		const seen: number[] = []
+		const tieKeys = createTieKeys({gaiaIdsOf: async () => ids, reader: reader(seen)})
+		const keys = await tieKeys(["g1", "g2", "g3"], scope)
+		expect(new Set(seen)).toEqual(new Set([collection]))
+		expect(keys.get("g1")?.score).toBe(0)
+		expect(Number.isNaN(keys.get("g2")?.score)).toBe(true)
+		expect(keys.get("g3")?.score).toBe(0.1)
+		const args = {
+			geoSpaceIds: ["22222222222242228222222222222222"],
+			text: "red apple",
+			first: 3,
+			scopeSpaceId: scope,
+		}
+		const out = await rankAsServed(search, args, {tieKeys: (i, s, sig) => tieKeys(i, s, sig)})
+		expect(out).toEqual(["g3", "g2", "g1"])
+	})
+})
