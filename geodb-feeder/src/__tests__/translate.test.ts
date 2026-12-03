@@ -92,6 +92,43 @@ describe("valueZon", () => {
 	})
 })
 
+describe("valueZon skip reasons", () => {
+	const cases: [string, {type: string; [k: string]: unknown}][] = [
+		["float-nonfinite", {type: "float", value: Number.POSITIVE_INFINITY}],
+		["float-nonfinite", {type: "float", value: Number.NaN}],
+		["decimal-bigmantissa", {type: "decimal", mantissa: {type: "big", value: 1n}, exponent: 0}],
+		["datetime-unparsable", {type: "datetime", value: "not a time"}],
+		["date-unparsable", {type: "date", value: "2020-5-1x"}],
+		["value-bytes", {type: "bytes", value: ""}],
+		["value-time", {type: "time", value: "10:00:00Z"}],
+		["value-schedule", {type: "schedule", value: "x"}],
+		["value-missing", {type: "missing"}],
+	]
+
+	it("each skip reason is returned by valueZon with the claims off", () => {
+		for (const [reason, v] of cases) expect(valueZon(v), reason).toEqual({skip: reason})
+	})
+
+	it("each skip reason is counted as skip:<reason> by translateOps and writes no value intent", () => {
+		for (const [reason, v] of cases) {
+			const r = translateOps(
+				[{type: "createEntity", id: id(1), values: [{property: id(20), value: v}]}],
+				context().ctx,
+			)
+			expect(r.stats[`skip:${reason}`], reason).toBe(1)
+			expect(r.intents.some((i) => i.includes(".set =")), reason).toBe(false)
+		}
+	})
+
+	it("with the claims on only time and schedule stop being skips", () => {
+		for (const [reason, v] of cases) {
+			const z = valueZon(v, true)
+			if (v.type === "time" || v.type === "schedule") expect("skip" in z, reason).toBe(false)
+			else expect(z, reason).toEqual({skip: reason})
+		}
+	})
+})
+
 // GEODB-CARD-VALUE-CELLS: with the value claims on, a value carries what geo-db's value cannot as claims about its
 // statement (`.unit`, `.kind`, `.original` on the `set`), so a card's datatypes cells print them.
 describe("valueZon with value claims", () => {
