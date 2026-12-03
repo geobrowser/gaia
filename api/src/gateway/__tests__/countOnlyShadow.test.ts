@@ -2,7 +2,7 @@ import {parse} from "graphql"
 import {afterEach, beforeEach, describe, expect, it, vi} from "vitest"
 import {typeCountFromGeoDbOutput} from "../../geodb/card"
 import {GeoDbError, typeCountDocument} from "../../geodb/client"
-import {checkCountOnly, isCountRefusal, totalCountsOf} from "../countOnlyShadow"
+import {COUNT_WHERE_GUARD, checkCountOnly, isCountRefusal, totalCountsOf} from "../countOnlyShadow"
 import {createEntitiesConnectionShadow} from "../entitiesConnectionShadow"
 import type {EntityShadowDeps} from "../entityShadow"
 import {analyzeCountOnly, type CountOnlyPlan} from "../lightShadow"
@@ -22,6 +22,14 @@ const counter = (alias: string, extra: string, targets: string, edgeOp = "is") =
 	`${alias}: entitiesConnection(${extra}filter: {and: [{relations: {some: {typeId: {is: "${EDGE}"}, toEntityId: {${edgeOp}: ${targets}}}}}, {typeIds: {overlaps: ["${TYPE}"]}}]}) { totalCount }`
 const plan = (body: string, variables: Record<string, unknown> = {}) =>
 	analyzeCountOnly(parse(`query { ${body} }`), null, variables)
+
+// The suites below test the count machinery itself; the guard that declines a count with `.where` is tested at the end.
+beforeEach(() => {
+	COUNT_WHERE_GUARD.declined = false
+})
+afterEach(() => {
+	COUNT_WHERE_GUARD.declined = true
+})
 
 describe("analyzeCountOnly", () => {
 	it("lowers the topic page counter: relation some + type overlaps, totalCount only", () => {
@@ -501,5 +509,27 @@ describe("checkCountOnly client_failed lowered-document log", () => {
 			await checkCountOnly(shadowDeps, ONE, body(1), "t")
 			expect(documentLogs(shadowDeps)).toHaveLength(0)
 		}
+	})
+})
+
+describe("count with a reference-term where is declined until geo-db's count fix rolls", () => {
+	beforeEach(() => {
+		COUNT_WHERE_GUARD.declined = true
+	})
+
+	it("records unsupported count_where_declined for a root with a where, and never reads geo-db", async () => {
+		const read = vi.fn(async () => ({members: 0, scanned: 90, complete: true}))
+		expect(await checkCountOnly(deps(read), ONE, body(7), "t")).toEqual({
+			result: "unsupported",
+			reason: "count_where_declined",
+		})
+		expect(read).not.toHaveBeenCalled()
+	})
+
+	it("still compares a root with no where", async () => {
+		const read = vi.fn(async () => ({members: 7, scanned: 90, complete: true}))
+		const plain: CountOnlyPlan = {roots: [{key: "n", spaceIds: [SPACE], typeId: TYPE, edge: null} as never]}
+		expect(await checkCountOnly(deps(read), plain, body(7), "t")).toMatchObject({result: "match"})
+		expect(read).toHaveBeenCalledTimes(1)
 	})
 })

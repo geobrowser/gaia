@@ -1,6 +1,7 @@
 import {parse} from "graphql"
-import {beforeEach, describe, expect, it, vi} from "vitest"
+import {afterEach, beforeEach, describe, expect, it, vi} from "vitest"
 import {GeoDbError} from "../../geodb/client"
+import {COUNT_WHERE_GUARD} from "../countOnlyShadow"
 import type {EntityShadowDeps} from "../entityShadow"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
 import {createPointReadShadows} from "../pointReadShadows"
@@ -26,6 +27,14 @@ const claimFilter = (targets: string, extra = "") =>
 const COUNT = "aggregates { distinctCount { fromEntityId } }"
 const analyze = (query: string, variables: Record<string, unknown> = {}) =>
 	analyzeRelationsDistinctCount(parse(query), null, variables)
+
+// The suites below test the count machinery itself; the guard that declines a count with `.where` is tested at the end.
+beforeEach(() => {
+	COUNT_WHERE_GUARD.declined = false
+})
+afterEach(() => {
+	COUNT_WHERE_GUARD.declined = true
+})
 
 describe("analyzeRelationsDistinctCount", () => {
 	it("lowers the claim record's claims counter (one-branch or, a claim excluded)", () => {
@@ -291,6 +300,22 @@ describe("the relationsConnection shadow with GEODB_RELATIONS_COUNT_SHADOW (Clai
 		await run(deps({readTypeCount: read}, {relationsCount: false}), body("4"))
 		expect(totals("relationsConnection")).toEqual({unsupported_selection: 1})
 		expect(totals("relationsConnection", "gaia_api_gateway_shadow_unsupported_total")).toEqual({count_only: 1})
+		expect(read).not.toHaveBeenCalled()
+	})
+})
+
+describe("relationsConnection distinct count is declined until geo-db's count fix rolls", () => {
+	beforeEach(() => {
+		COUNT_WHERE_GUARD.declined = true
+	})
+
+	it("records unsupported count_where_declined and never reads the count", async () => {
+		const read = counted(7)
+		const d = deps({readTypeCount: read, readCard: selfCard([])})
+		expect(await checkRelationsDistinctCount(d, PLAN, body("7"), "t")).toEqual({
+			result: "unsupported",
+			reason: "count_where_declined",
+		})
 		expect(read).not.toHaveBeenCalled()
 	})
 })
