@@ -1,6 +1,9 @@
 import {beforeEach, describe, expect, it} from "vitest"
+import {GeoDbError} from "../../geodb/client"
 import type {DerivedReader} from "../../geodb/derived"
+import type {GeoDbSearchClient, SearchHit} from "../../geodb/search"
 import {__resetSearchCallMetricsForTests, renderSearchCallMetrics} from "../searchCallMetrics"
+import {rankAsServed} from "../searchShadow"
 import {createTieKeys} from "../searchTieKeys"
 
 const gaiaOf = (n: number) => `aaaaaaaa-aaaa-4aaa-8aaa-${String(n).padStart(12, "0")}`
@@ -135,5 +138,42 @@ describe("createTieKeys", () => {
 		expect(read).toHaveLength(4)
 		expect(read.filter(([c]) => c === 3)).toEqual([])
 		expect(read.every(([c, key]) => c === 2 && key.length === 32)).toBe(true)
+	})
+})
+
+describe("a refused tie-key read degrades the search", () => {
+	beforeEach(() => __resetSearchCallMetricsForTests())
+	const named = (n: number): SearchHit => ({entity: `g${n}`, score: 10, texts: ["red apple"]})
+	const search: GeoDbSearchClient = {
+		searchLexical: async () => [],
+		searchLexicalScored: async ({mode}) => (mode === "bm25" ? [named(1), named(2), named(3)] : []),
+	}
+	const args = {geoSpaceIds: ["22222222222242228222222222222222"], text: "red apple", first: 3}
+	const gaia = new Map([1, 2, 3].map((n) => [`g${n}`, gaiaOf(n)]))
+	const readerWhere = (refuse: (key: string) => boolean): DerivedReader => ({
+		get: async (_c, key) => {
+			if (refuse(key)) throw new GeoDbError("client_failed", "ResourceExhausted: read budget")
+			return {score: 0.5} as never
+		},
+		close: () => {},
+	})
+
+	it("returns geo-db's order, does not throw, and times the one tie_keys call once, when one of the batched gets is refused", async () => {
+		const tieKeys = createTieKeys({gaiaIdsOf: async () => gaia, reader: readerWhere((k) => k.endsWith("2"))})
+		const out = await rankAsServed(search, args, {tieKeys: (ids, space, signal) => tieKeys(ids, space, signal)})
+		expect(out).toEqual(["g1", "g2", "g3"])
+		expect(stageCount("tie_keys")).toBe(1)
+		expect(stageCount("tie_keys_derived_get")).toBe(1)
+	})
+
+	it("reranks by score when no get is refused, so the degraded order above is the catch's doing", async () => {
+		const scored: DerivedReader = {
+			get: async (_c, key) => ({score: key.endsWith("3") ? 0.9 : 0.1}) as never,
+			close: () => {},
+		}
+		const tieKeys = createTieKeys({gaiaIdsOf: async () => gaia, reader: scored})
+		const out = await rankAsServed(search, args, {tieKeys: (ids, space, signal) => tieKeys(ids, space, signal)})
+		expect(out?.[0]).toBe("g3")
+		expect(stageCount("tie_keys")).toBe(1)
 	})
 })

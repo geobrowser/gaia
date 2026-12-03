@@ -507,6 +507,19 @@ describe("nested entities and cross-space fields (GEODB_ENTITY_NESTED_SERVE)", (
 			noBatch.geoDb = {readCard: async () => []} as unknown as EntityServeDeps["geoDb"]
 			expect(reason(await createEntityResolver(noBatch)(context(q)))).toBe("not_enabled")
 		})
+		it("declines unmapped_space when the filtered Space has no geo mapping or is not loaded, without reading cards", async () => {
+			const rows = [row(SPACE, NAME, "Thing"), row(SPACE, TYPE, TARGET)]
+			const noMapping = makeWide(rows, {
+				geoSpaceOf: Object.assign(async () => null, {all: async () => [SPACE, OTHER]}),
+			})
+			expect(reason(await createEntityResolver(noMapping.d)(context(q)))).toBe("unmapped_space")
+			expect(noMapping.readCards).not.toHaveBeenCalled()
+			expect(noMapping.readCard).not.toHaveBeenCalled()
+			const notLoaded = makeWide(rows, {allGeoSpaces: async () => [OTHER]})
+			expect(reason(await createEntityResolver(notLoaded.d)(context(q)))).toBe("unmapped_space")
+			expect(notLoaded.readCards).not.toHaveBeenCalled()
+			expect(notLoaded.readCard).not.toHaveBeenCalled()
+		})
 		it("is not planned without the flag", () => {
 			expect(() => planEntityServe(parse(q), null, {})).toThrow()
 		})
