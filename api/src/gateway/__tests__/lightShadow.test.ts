@@ -3522,6 +3522,72 @@ describe("entitiesOrderedByPropertyConnection shadow", () => {
 			expect(results()).toEqual({mismatch: 1})
 			expect(skipped()).toEqual({})
 		})
+
+		it("names the rows geo-db would have served in the mismatch, for either sort direction", async () => {
+			for (const direction of ["ASC", "DESC"]) {
+				__resetGatewayMetricsForTests()
+				const s = emptySetup([pageRow(1), pageRow(2)])
+				const asked = servable.replace("sortDirection: DESC", `sortDirection: ${direction}`)
+				await call(
+					s.shadow as never,
+					connection(asked, "pageInfo { endCursor }"),
+					{},
+					{data: {[ROOT]: {nodes: []}}},
+				)
+				expect(s.readEntitiesPage.mock.calls[0]?.[0]).toMatchObject({direction: direction.toLowerCase()})
+				expect(results()).toEqual({mismatch: 1})
+				expect(skipped()).toEqual({})
+			}
+		})
+
+		it("counts failed, not skipped, when the geo-db read errors", async () => {
+			const s = setup({})
+			const readEntitiesPage = vi.fn(async () => {
+				throw new Error("boom")
+			})
+			const gaiaIdsOf = async () => new Map<string, string>()
+			const deps = {...s.deps, orderPick: true, gaiaIdsOf, geoDb: {...s.deps.geoDb, readEntitiesPage}}
+			const shadow = createEntitiesOrderedConnectionShadow(deps as never)
+			await call(shadow as never, connection(servable), {}, {data: {[ROOT]: {nodes: []}}})
+			expect(results()).toEqual({failed: 1})
+			expect(skipped()).toEqual({})
+		})
+
+		it("stays skipped empty_answer where serving would decline the request (two Types)", async () => {
+			const s = emptySetup([pageRow(1)])
+			const two = `${args}, typeIds: ["${TYPE}", "${HEX}"]`
+			await call(s.shadow as never, connection(two), {}, {data: {[ROOT]: {nodes: []}}})
+			expect(s.readEntitiesPage).not.toHaveBeenCalled()
+			expect(results()).toEqual({})
+			expect(skipped()).toEqual({empty_answer: 1})
+		})
+
+		it("stays skipped empty_answer when the geo-db read is truncated (proves nothing)", async () => {
+			// `first: 5` asks for 5 entities; a read returning 5 distinct entities may hide ties past the cut.
+			const s = emptySetup([1, 2, 3, 4, 5].map(pageRow))
+			await call(
+				s.shadow as never,
+				connection(servable, "pageInfo { endCursor }"),
+				{},
+				{data: {[ROOT]: {nodes: []}}},
+			)
+			expect(results()).toEqual({})
+			expect(skipped()).toEqual({empty_answer: 1})
+		})
+
+		it("counts a mismatch for a non-empty Postgres page that geo-db holds nothing for", async () => {
+			const entities = list(2)
+			const s = setup(outputsFor(entities))
+			const readEntitiesPage = vi.fn(async () => [])
+			const readCards = vi.fn(async () => [])
+			const deps = {...s.deps, orderPick: true, geoDb: {...s.deps.geoDb, readEntitiesPage, readCards}}
+			const shadow = createEntitiesOrderedConnectionShadow(deps as never)
+			await call(shadow as never, connection(servable), {}, {data: {[ROOT]: {nodes: entities}}})
+			// The empty-page branch is not taken (Postgres returned rows); the ordinary card checks find geo-db empty.
+			expect(readEntitiesPage).not.toHaveBeenCalled()
+			expect(results()).toEqual({mismatch: 1})
+			expect(skipped()).toEqual({})
+		})
 	})
 
 	describe("a sampled answer with nothing to compare is counted skipped, never dropped", () => {
