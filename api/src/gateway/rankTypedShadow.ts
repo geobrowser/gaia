@@ -37,6 +37,7 @@
 import {type DocumentNode, type FieldNode, Kind, type SelectionSetNode, valueFromASTUntyped} from "graphql"
 import {GeoDbError} from "../geodb/client"
 import type {DerivedScan, DerivedScanReader} from "../geodb/derived"
+import {errorLogFields} from "../geodb/failReason"
 import {isValidUuid, normalizeUuid} from "../utils/uuid"
 import type {ClassifiedRequest} from "./classify"
 import {isEmptyFilter} from "./entityShadow"
@@ -547,7 +548,7 @@ export async function checkOp(deps: RankTypedDeps, op: RankOp, data: unknown): P
 		}
 	} catch (error) {
 		bump(results, `${mode}\tfailed`)
-		if (!(error instanceof GeoDbError)) deps.log.warn("rank typed shadow failed", {error: String(error)})
+		if (!(error instanceof GeoDbError)) deps.log.warn("rank typed shadow failed", errorLogFields(error))
 		return
 	}
 	if (outcome.result === "unsupported") return refuse(outcome.reason, mode)
@@ -592,7 +593,7 @@ export function createRankTypedObserver(deps: RankTypedDeps): ResponseObserver {
 				try {
 					await checkOp(deps, op, data)
 				} catch (error) {
-					deps.log.warn("rank typed shadow errored", {error: String(error)})
+					deps.log.warn("rank typed shadow errored", errorLogFields(error))
 				}
 			}
 		},

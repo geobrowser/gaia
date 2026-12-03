@@ -52,9 +52,12 @@ spec:
 
         # A geodb-client worker that dies before its `ready` line is a failed handshake (geo-db down, refusing, or
         # the key/binding wrong). Reads fall back or shadow-fail on their own, so nothing else pages it.
+        # `exit` and `broken` are a real worker fault and page at any rate. `timeout` is split out below: on
+        # 2026-12-03 12:11Z an HPA burst (12 to 21 api pods) made each new pod's workers time out against a busy
+        # geodb-0 and self-heal in minutes, which paged this alert with no exit or broken at all.
         - alert: ApiGeoDbWorkerHandshakeFailing
           expr: |
-            sum(rate(gaia_api_geodb_worker_start_failed_total{namespace="gaia", job="api"}[10m])) > 0
+            sum(rate(gaia_api_geodb_worker_start_failed_total{namespace="gaia", job="api", reason=~"exit|broken"}[10m])) > 0
           for: 10m
           labels:
             severity: warning
@@ -65,7 +68,28 @@ spec:
               API geodb-client workers ended before handshaking for 10 minutes. Break it down with
               sum by (reason) (rate(gaia_api_geodb_worker_start_failed_total[10m])): exit means the process died,
               broken means it printed something other than ready, timeout means a read's timer killed a worker still
-              starting. Pods stay out of the Service until the geo-db readiness wait passes.
+              starting (that reason has its own alert, ApiGeoDbWorkerHandshakeTimeouts). Pods stay out of the Service
+              until the geo-db readiness wait passes.
+
+        # Timeouts alone are normal during an HPA burst or a geodb-0 restart, so this pages only when most worker
+        # starts are timing out for a sustained 20 minutes (the 12-03 burst self-healed in under 10).
+        - alert: ApiGeoDbWorkerHandshakeTimeouts
+          expr: |
+            sum(rate(gaia_api_geodb_worker_start_failed_total{namespace="gaia", job="api", reason="timeout"}[10m]))
+            /
+            sum(rate(gaia_api_geodb_worker_starts_total{namespace="gaia", job="api"}[10m]))
+            > 0.5
+          for: 20m
+          labels:
+            severity: warning
+            service: api
+          annotations:
+            summary: Most geodb-client worker starts are timing out
+            description: >-
+              More than half of API geodb-client worker starts have timed out before their handshake for 20 minutes.
+              A short burst after an HPA scale-up is expected and does not page; this is sustained, so geodb-0 is
+              not answering new workers. Check geodb-0 load (GeoDbWorkerPoolSaturated) and
+              sum by (reason) (rate(gaia_api_geodb_worker_start_failed_total[10m])).
 
         # Restores the old cluster's pairing: saturation alone is normal and
         # self-correcting, saturation WITH a latency tail is not. Firing on the
@@ -210,3 +234,26 @@ spec:
               traffic. ApiHpaMaxedWithHighP99 and Api5xxRateHigh are blind until fixed. Check PodMonitor
               monitoring/envoy-gateway-proxy-metrics and the httproute/gaia/api/rule/* cluster name in
               monitoring/k8s/v2/gateway-metrics.yaml.
+
+        # Event-loop lag is measured by a 100 ms timer in api/src/geodb/metrics.ts
+        # (gaia_api_event_loop_lag_seconds, buckets 0.001..1s +Inf). Event-loop lag is the first
+        # symptom of a stalled API pod and delays every HTTP response and geodb-client pipe reply.
+        # 250 ms is an exact bucket boundary (le="0.25") and matches the geo-db serve timeout;
+        # `for: 10m` keeps short GC or startup spikes quiet while catching a sustained per-pod stall.
+        - alert: ApiEventLoopLagHigh
+          expr: |
+            histogram_quantile(
+              0.99,
+              sum by (pod, le) (rate(gaia_api_event_loop_lag_seconds_bucket{namespace="gaia", job="api"}[5m]))
+            ) > 0.25
+          for: 10m
+          labels:
+            severity: warning
+            service: api
+          annotations:
+            summary: API pod event-loop lag p99 is over 250 ms
+            description: >-
+              Pod {{ $labels.pod }} has sustained event-loop lag p99 above 250 ms ({{ $value | printf "%.3f" }}s)
+              for 10 minutes (100 ms timer in gaia_api_event_loop_lag_seconds). A stalled event loop delays
+              HTTP responses and geodb-client pipe replies on that pod. Check pod CPU throttling, heap/GC
+              pressure (`kubectl -n gaia top pod {{ $labels.pod }}`), and expensive GraphQL queries in its logs.

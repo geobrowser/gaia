@@ -407,6 +407,64 @@ describe("keyed shadow compare", () => {
 		})
 		expect(s.unmapped).toBe(1)
 	})
+
+	it("compares a journal-only Space Postgres lacks against 0 in the governance Space under keyed ids", async () => {
+		const f = fixture()
+		await ensureSystemSpace(f.deps, "governance")
+		const metrics = createMetrics()
+		const reads: [string, string][] = []
+		const keyedId = keyedStatementId(SPACE, ALICE, "member")
+		const s = await compareMembership({
+			pgMembers: async () => new Map(),
+			reader: {
+				reset: () => {},
+				entityRows: async (geo: string, entity: string) => {
+					reads.push([geo, entity])
+					return [{prop: ROLE_PROPERTY.member, value: "v", statement: keyedId, entity}]
+				},
+			},
+			spaces: () => ({}),
+			journalSpaces: () => [SPACE],
+			metrics,
+			sleep: async () => {},
+			target: keyedCompareTarget(f.systemSpaces),
+		})
+		expect(reads).toEqual([[GOV, subjectEntity(SPACE)]])
+		expect(s).toMatchObject({compared: 2, unmapped: 0, errors: 0})
+		expect(s.mismatched).toEqual([{space: SPACE, role: "member", pg: 0, geo: 1, missing: [], extra: [keyedId]}])
+		const text = metrics.render()
+		expect(text).toContain('geodb_feeder_membership_shadow_compares_total{result="mismatch",role="member"} 1')
+		expect(text).toContain('geodb_feeder_membership_shadow_compares_total{result="match",role="editor"} 1')
+		expect(text).toContain('geodb_feeder_membership_shadow_spaces{result="mismatch",role="member"} 1')
+		expect(text).toContain('geodb_feeder_membership_shadow_diff_ids{role="member",side="extra_in_geo"} 1')
+	})
+
+	it("flags a mismatch when the governance Space holds a legacy statementId instead of keyedStatementId", async () => {
+		const f = fixture()
+		await ensureSystemSpace(f.deps, "governance")
+		const metrics = createMetrics()
+		const legacyId = statementId(SPACE, ALICE, "member")
+		const s = await compareMembership({
+			pgMembers: async () => new Map([[SPACE, {member: [ALICE], editor: []}]]),
+			reader: {
+				reset: () => {},
+				entityRows: async (_geo: string, entity: string) => [
+					{prop: ROLE_PROPERTY.member, value: "v", statement: legacyId, entity},
+				],
+			},
+			spaces: () => ({}),
+			journalSpaces: () => [],
+			metrics,
+			sleep: async () => {},
+			target: keyedCompareTarget(f.systemSpaces),
+		})
+		expect(s.mismatched).toEqual([
+			{space: SPACE, role: "member", pg: 1, geo: 1, missing: [ALICE], extra: [legacyId]},
+		])
+		expect(metrics.render()).toContain(
+			'geodb_feeder_membership_shadow_compares_total{result="mismatch",role="member"} 1',
+		)
+	})
 })
 
 describe("keyed backfill gate", () => {

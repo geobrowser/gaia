@@ -9,6 +9,13 @@
 #
 #   GeoDbDataVolumeUsedHigh      over 75% used for 15m (warning): time to delete a kept rollback store or grow the PVC
 #   GeoDbDataVolumeUsedCritical  over 90% used for 10m (critical): serve and a migrate Job are close to ENOSPC
+#   GeoDbDataVolumeFillingFast   free space forecast to hit zero within 24h on both a 6h and a 1h trend, for 90m
+#                                (warning): a fast fill that would cross 90% and ENOSPC between two evaluations
+#
+# Measured on 12-03 over the prior 7 days (15m steps): used 50.3 to 52.1 GB of 211 GB, a net slope of about 0.11 GB/day,
+# the largest 6h growth 1.24 GB and the largest single 15m step 0.57 GB. A one-off step of that size makes a 6h linear
+# fit look steep until the step leaves the window, so the rule also requires the 1h trend to agree and holds 90m: a
+# step then flat clears the 1h fit within the hour and never fires, a steady fill fires 90m after it starts.
 #
 #   kubectl apply -f monitoring/k8s/v2/geodb-data-volume-alerts.yaml
 apiVersion: monitoring.coreos.com/v1
@@ -56,3 +63,25 @@ spec:
             description: >-
               data-geodb-0 has been over 90% used for 10m, so serve writes and a migrate Job can hit ENOSPC. Free
               space or grow the PVC now; see geodb/RUNBOOK.md section 6 (geo-db data volume).
+
+        - alert: GeoDbDataVolumeFillingFast
+          expr: |
+            min by (namespace, persistentvolumeclaim) (
+              predict_linear(kubelet_volume_stats_available_bytes{namespace="gaia", persistentvolumeclaim="data-geodb-0"}[6h], 24 * 3600)
+            ) < 0
+            and
+            min by (namespace, persistentvolumeclaim) (
+              predict_linear(kubelet_volume_stats_available_bytes{namespace="gaia", persistentvolumeclaim="data-geodb-0"}[1h], 24 * 3600)
+            ) < 0
+          for: 90m
+          labels:
+            severity: warning
+            service: geodb
+            namespace: gaia
+          annotations:
+            summary: The geo-db data volume is on course to fill within 24 hours
+            description: >-
+              data-geodb-0 free space is forecast to reach zero within 24h on both its 6h and 1h trends, sustained for
+              90m. Find what is writing (a migrate or snapshot spool, a runaway store) and stop it or grow the PVC before
+              the 75% and 90% alerts; see geodb/RUNBOOK.md section 6 (geo-db data volume). Never restart geodb-0
+              (serve) to free space.

@@ -1,6 +1,7 @@
 import type {DocumentNode} from "graphql"
 import {readCallerOf, withReadCaller} from "../geodb/caller"
 import {type ShadowStore, withFailureScope} from "../geodb/failReason"
+import {extractClientIp} from "../utils/clientIp"
 import {type Classification, classifyRequestWithDocument, type GraphqlRequestParams} from "./classify"
 import {DEFAULT_FIELD_MODE, DEFAULT_SHADOW_MAX_IN_FLIGHT, type FieldMode, type GatewayConfig} from "./config"
 import {
@@ -32,6 +33,12 @@ import {
  * `serveTimeoutMs`, goes to `delegate` (PostGraphile) untouched.
  */
 
+/** Caller identity extracted from the incoming HTTP request headers (for sampled diagnostic logs). */
+export type ShadowCaller = {
+	clientIp: string | null
+	userAgent: string | null
+}
+
 /** What a field's shadow gets: the request as parsed and PostGraphile's answer (a clone, safe to read). */
 export type ShadowContext = {
 	classification: Classification
@@ -40,6 +47,8 @@ export type ShadowContext = {
 	response: Response
 	/** True when the request carried `x-gateway-probe` (a synthetic probe, not a client's request). */
 	probe?: boolean
+	/** Caller identity (`clientIp` via rightmost `X-Forwarded-For`, `userAgent` truncated) for sampled diagnostic logs. */
+	caller?: ShadowCaller
 	/**
 	 * Set by the gateway; a shadow may fill `servedReadSeconds` with the time of the one geo-db read serving would make.
 	 * `gaia_api_gateway_shadow_geodb_seconds` (the series bar L reads) then records that, not the whole run.
@@ -229,15 +238,32 @@ function noteOnWithoutResolver(field: string): void {
 	)
 }
 
+const MAX_USER_AGENT_LOGGED = 256
+
+function callerFromHeaders(headers: Headers): ShadowCaller {
+	const rawUa = headers.get("user-agent")
+	const userAgent =
+		rawUa === null
+			? null
+			: rawUa.length > MAX_USER_AGENT_LOGGED
+				? `${rawUa.slice(0, MAX_USER_AGENT_LOGGED)}…`
+				: rawUa
+	return {
+		clientIp: extractClientIp(headers),
+		userAgent,
+	}
+}
+
 function scheduleShadow<Ctx>(
 	deps: GatewayDeps<Ctx>,
 	classified: {classification: Classification; params: GraphqlRequestParams | null; document: DocumentNode | null},
 	response: Response,
 	postgresSeconds: number,
 	inFlight: {count: number},
-	probe = false,
+	requestHeaders: Headers,
 ): void {
 	try {
+		const probe = requestHeaders.get("x-gateway-probe") !== null
 		const {classification, params, document} = classified
 		const shadows = deps.shadows
 		if (!shadows || !params || !document) return
@@ -285,6 +311,7 @@ function scheduleShadow<Ctx>(
 			recordGatewayShadowSkipped(field, "pool_busy")
 			return
 		}
+		const caller = callerFromHeaders(requestHeaders)
 		const clone = response.clone()
 		inFlight.count += 1
 		const done = new Promise<void>((resolve) => {
@@ -295,7 +322,7 @@ function scheduleShadow<Ctx>(
 				withFailureScope(
 					() =>
 						withReadCaller(readCallerOf(field), () =>
-							shadow({classification, params, document, response: clone, probe, timing}),
+							shadow({classification, params, document, response: clone, probe, timing, caller}),
 						),
 					store,
 				)
@@ -453,7 +480,7 @@ export function createGateway<Ctx>(deps: GatewayDeps<Ctx>): Delegate<Ctx> {
 			response,
 			(performance.now() - delegated) / 1000,
 			shadowsInFlight,
-			request.headers.get("x-gateway-probe") !== null,
+			request.headers,
 		)
 		scheduleObservers(deps, classified, response, shadowsInFlight)
 		return response

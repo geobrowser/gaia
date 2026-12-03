@@ -2294,6 +2294,7 @@ export function countLight(
 	field: string,
 	outcome: LightOutcome,
 	context: Record<string, unknown>,
+	mismatchLogGate?: () => {log: boolean; suppressed: number},
 ): void {
 	if (outcome.result === "skip") {
 		recordGatewayShadowSkipped(field, outcome.reason ?? "answer_errors")
@@ -2316,15 +2317,22 @@ export function countLight(
 	for (const reason of new Set(outcome.uncompared)) recordGatewayUncompared(field, reason)
 	if (outcome.orderSkip) recordGatewayOrderCheckSkipped(field, outcome.orderSkip)
 	recordGatewayShadow(field, outcome.result)
-	if (outcome.result === "mismatch") recordGatewayMismatchParts(field, mismatchPartsOf(outcome.detail))
-	if (outcome.result === "mismatch")
-		deps.log.warn(`gateway ${field} shadow mismatch (light)`, {...context, ...outcome.detail})
+	if (outcome.result === "mismatch") {
+		recordGatewayMismatchParts(field, mismatchPartsOf(outcome.detail))
+		const gate = mismatchLogGate ? mismatchLogGate() : {log: true, suppressed: 0}
+		if (gate.log)
+			deps.log.warn(`gateway ${field} shadow mismatch (light)`, {
+				...context,
+				...outcome.detail,
+				...(gate.suppressed > 0 ? {suppressed: gate.suppressed} : {}),
+			})
+	}
 }
 
 /** The `entity` shadow for the gateway. Registers its metric series; never throws. */
 export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 	activateGatewayMetrics(ENTITY_FIELD)
-	const shadow: FieldShadow = async ({params, document, classification, response}) => {
+	const shadow: FieldShadow = async ({params, document, classification, response, caller}) => {
 		let entityId: string | null = null
 		try {
 			const analysis = analyzeEntityOperation(document, classification.operationName, params.variables)
@@ -2400,7 +2408,16 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 				const reason = analysis.reason === "not_single_root" ? light.reason : analysis.reason
 				recordGatewayShadow(ENTITY_FIELD, "unsupported_selection")
 				recordGatewayUnsupported(ENTITY_FIELD, reason)
-				noteUnsupported(deps, ENTITY_FIELD, reason, document, classification.operationName, params.variables)
+				noteUnsupported(
+					deps,
+					ENTITY_FIELD,
+					reason,
+					document,
+					classification.operationName,
+					params.variables,
+					undefined,
+					caller,
+				)
 				return
 			}
 			const {plan} = analysis

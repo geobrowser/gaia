@@ -67,6 +67,33 @@ export const createEntitiesOrderedShadow = (deps: EntityShadowDeps): FieldShadow
 export const createEntitiesOrderedConnectionShadow = (deps: EntityShadowDeps): FieldShadow =>
 	createLightListShadow(ENTITIES_ORDERED_CONNECTION_FIELD, {ordered: true, connection: true}, deps)
 
+/** Rate-limit window for `entitiesOrderedByPropertyConnection` mismatch sample logs. */
+export const EOBPC_MISMATCH_LOG_WINDOW_MS = 60_000
+/** Most `entitiesOrderedByPropertyConnection` mismatch logs emitted per window per shadow instance. */
+export const EOBPC_MISMATCH_LOG_MAX_PER_WINDOW = 10
+
+function createMismatchLogGate(windowMs: number, maxPerWindow: number): () => {log: boolean; suppressed: number} {
+	let windowStart = 0
+	let emittedInWindow = 0
+	let suppressed = 0
+	return () => {
+		const now = Date.now()
+		if (emittedInWindow === 0 || now - windowStart >= windowMs) {
+			windowStart = now
+			emittedInWindow = 1
+			const dropped = suppressed
+			suppressed = 0
+			return {log: true, suppressed: dropped}
+		}
+		if (emittedInWindow < maxPerWindow) {
+			emittedInWindow++
+			return {log: true, suppressed: 0}
+		}
+		suppressed++
+		return {log: false, suppressed: 0}
+	}
+}
+
 function createLightListShadow(
 	field: string,
 	mode: {connection?: boolean; ordered?: boolean},
@@ -75,7 +102,11 @@ function createLightListShadow(
 	activateGatewayMetrics(field)
 	const label = `gateway ${field} shadow`
 	const isEntitiesConnection = mode.connection === true && !mode.ordered
-	const shadow: FieldShadow = async ({params, document, classification, response}) => {
+	const mismatchLogGate =
+		field === ENTITIES_ORDERED_CONNECTION_FIELD
+			? createMismatchLogGate(EOBPC_MISMATCH_LOG_WINDOW_MS, EOBPC_MISMATCH_LOG_MAX_PER_WINDOW)
+			: undefined
+	const shadow: FieldShadow = async ({params, document, classification, response, caller}) => {
 		const shape = () => requestShape(document, field, params.variables)
 		try {
 			const opts = {
@@ -136,6 +167,7 @@ function createLightListShadow(
 					classification.operationName,
 					params.variables,
 					analysis.cause,
+					caller,
 				)
 				return
 			}
@@ -150,10 +182,16 @@ function createLightListShadow(
 				"plans" in analysis.plan
 					? await runLightEntitiesMulti(deps, analysis.plan, body, label)
 					: await runLight(deps, analysis.plan, body, label)
-			countLight(deps, field, outcome, {
-				operationName: classification.operationName,
-				...shape(),
-			})
+			countLight(
+				deps,
+				field,
+				outcome,
+				{
+					operationName: classification.operationName,
+					...shape(),
+				},
+				mismatchLogGate,
+			)
 		} catch (error) {
 			// The response is already gone; count it and move on.
 			try {
