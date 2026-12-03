@@ -246,7 +246,25 @@ const fields = new Set<string>()
 const results = new Map<string, number>()
 const unsupported = new Map<string, number>()
 const failed = new Map<string, number>()
+/**
+ * Why a property-order check left the page's order unverified (a bounded label of
+ * `gaia_api_gateway_shadow_order_check_skipped_total`). `derived_property`: the sort property is one geo-db never holds.
+ */
+export const ORDER_SKIP_CAUSES = [
+	"no_card_reader",
+	"fewer_than_two_ids",
+	"unordered_data_type",
+	"too_many_spaces",
+	"derived_property",
+	"budget",
+	"space_not_loaded",
+	"row_without_space",
+	"nothing_placed",
+] as const
+export type OrderSkipCause = (typeof ORDER_SKIP_CAUSES)[number]
+
 const uncompared = new Map<string, number>()
+const orderCheckSkipped = new Map<string, number>()
 const shapes = new Map<string, number>()
 const mismatchParts = new Map<string, number>()
 const requests = new Map<string, number>()
@@ -394,6 +412,11 @@ export function recordGatewayUnsupported(field: string, reason: UnsupportedReaso
 
 export function recordGatewayUncompared(field: string, reason: UncomparedReason): void {
 	bump(uncompared, `${field}\t${reason}`)
+}
+
+/** A compared page whose named property order was not checked, and why (see ORDER_SKIP_CAUSES). */
+export function recordGatewayOrderCheckSkipped(field: string, cause: OrderSkipCause): void {
+	bump(orderCheckSkipped, `${field}\t${cause}`)
 }
 
 /**
@@ -545,6 +568,15 @@ export function renderGatewayMetrics(): string {
 				`gaia_api_gateway_shadow_uncompared_total{field="${field}",reason="${reason}"} ${uncompared.get(`${field}\t${reason}`) ?? 0}`,
 			)
 	lines.push(
+		"# HELP gaia_api_gateway_shadow_order_check_skipped_total Compared pages that named a property order whose order check was skipped (so order_completeness stayed uncompared), by root field and cause: derived_property (a sort property geo-db never holds), fewer_than_two_ids, unordered_data_type, too_many_spaces, budget, space_not_loaded, row_without_space, nothing_placed (no pair of the page could be placed) or no_card_reader.",
+		"# TYPE gaia_api_gateway_shadow_order_check_skipped_total counter",
+	)
+	for (const field of fields)
+		for (const cause of ORDER_SKIP_CAUSES)
+			lines.push(
+				`gaia_api_gateway_shadow_order_check_skipped_total{field="${field}",cause="${cause}"} ${orderCheckSkipped.get(`${field}\t${cause}`) ?? 0}`,
+			)
+	lines.push(
 		"# HELP gaia_api_gateway_shadow_unsupported_shape_total Unsupported shadowed operations by root field, reason and argument shape (argument names and filter keys with their operators, no values).",
 		"# TYPE gaia_api_gateway_shadow_unsupported_shape_total counter",
 	)
@@ -563,6 +595,7 @@ export function __resetGatewayMetricsForTests(): void {
 	results.clear()
 	unsupported.clear()
 	uncompared.clear()
+	orderCheckSkipped.clear()
 	failed.clear()
 	shapes.clear()
 	mismatchParts.clear()

@@ -83,6 +83,7 @@ import {
 } from "./entityShadow"
 import {
 	type MismatchPart,
+	type OrderSkipCause,
 	recordGatewayUnsupportedShape,
 	type SkippedReason,
 	type UncomparedReason,
@@ -2358,7 +2359,13 @@ export type LightOutcome =
 	| {result: "skip"; reason?: SkippedReason}
 	| {result: "failed"}
 	| {result: "unsupported"; reason: UnsupportedReason}
-	| {result: "match" | "mismatch"; uncompared: UncomparedReason[]; detail: Record<string, unknown>}
+	| {
+			result: "match" | "mismatch"
+			uncompared: UncomparedReason[]
+			detail: Record<string, unknown>
+			/** The page named a property order and its check was skipped for this reason: the order stayed unverified. */
+			orderSkip?: OrderSkipCause
+	  }
 
 /**
  * PostGraphile has no entity of this id: geo-db must hold no statement about it in any loaded Space. A Space geo-db
@@ -2475,7 +2482,8 @@ export async function runLight(
 	const propertyOrder =
 		plan.kind === "entities" && plan.propertyOrder
 			? await checkPropertyOrder(deps, plan.propertyOrder, pageIds, label)
-			: ({result: "skip"} as const)
+			: // No named order: nothing is counted (the skip is only reported when the plan names a property order).
+				({result: "skip", cause: "no_card_reader"} as const)
 	const checks: {id: string; check: LightCheck; backlink?: true}[] = []
 	const backlinkUncompared = new Set<UncomparedReason>()
 	for (const {id, node} of entities) {
@@ -2585,7 +2593,14 @@ export async function runLight(
 		)
 			uncompared.delete(reason)
 	for (const r of backlinkUncompared) uncompared.add(r)
-	return {result: "match", uncompared: [...uncompared], detail: {entities: checks.length}}
+	return {
+		result: "match",
+		uncompared: [...uncompared],
+		detail: {entities: checks.length},
+		...(propertyOrder.result === "skip" && plan.kind === "entities" && plan.propertyOrder
+			? {orderSkip: propertyOrder.cause}
+			: {}),
+	}
 }
 
 /**

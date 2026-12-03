@@ -86,6 +86,7 @@ import {analyzeLightEntityMulti, type LightOutcome, noteUnsupported, runLightEnt
 import {
 	activateGatewayMetrics,
 	recordGatewayMismatchParts,
+	recordGatewayOrderCheckSkipped,
 	recordGatewayShadow,
 	recordGatewayShadowSkipped,
 	recordGatewayUncompared,
@@ -2251,6 +2252,7 @@ export function countLight(
 		return
 	}
 	for (const reason of new Set(outcome.uncompared)) recordGatewayUncompared(field, reason)
+	if (outcome.orderSkip) recordGatewayOrderCheckSkipped(field, outcome.orderSkip)
 	recordGatewayShadow(field, outcome.result)
 	if (outcome.result === "mismatch") recordGatewayMismatchParts(field, mismatchPartsOf(outcome.detail))
 	if (outcome.result === "mismatch")
