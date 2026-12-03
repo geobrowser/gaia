@@ -83,7 +83,11 @@ import {
 	recordTypeFilter,
 	type SearchOrigin,
 	sampleDegraded,
+	sampleGeodbEmpty,
 } from "./searchMetrics"
+
+/** A final token this short (characters) is likely a partial word the user is still typing. */
+const PREFIX_LIKE_MAX_TOKEN = 4
 
 export const SEARCH_FIELD = "search"
 export const SEARCH_CONNECTION_FIELD = "searchConnection"
@@ -1001,6 +1005,19 @@ function createSearchShadow(
 					postgresTop1: postgres[0],
 					geodbTop1: geodb[0],
 				})
+			// Organic only: why does geo-db return nothing where PostGraphile has hits? Lengths and flags only, no query text.
+			if (origin === "organic" && verdict.outcome === "geodb_empty" && sampleGeodbEmpty()) {
+				const tokens = queryTokens(plan.query)
+				const lastTokenLength = tokens.length === 0 ? 0 : [...(tokens[tokens.length - 1] as string)].length
+				deps.log.info(`${label} geo-db empty, PostGraphile not (sampled 1 in 4, at most 10 a minute)`, {
+					queryLength: plan.query.length,
+					tokenCount: tokens.length,
+					lastTokenLength,
+					finalTokenPrefixLike: tokens.length > 0 && lastTokenLength <= PREFIX_LIKE_MAX_TOKEN,
+					spaceScoped: plan.spaceId !== null,
+					postgresHits: postgres.length,
+				})
+			}
 			compareMs += performance.now() - compareStart
 			compared = true
 			let top1NameSame: boolean | undefined

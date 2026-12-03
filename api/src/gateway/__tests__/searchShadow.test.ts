@@ -17,6 +17,7 @@ import {
 	normalizeName,
 	overlapBucket,
 	resultCountBucket,
+	sampleGeodbEmpty,
 } from "../searchMetrics"
 import {
 	analyzeSearchOperation,
@@ -88,6 +89,61 @@ const metric = (name: string) =>
 beforeEach(() => {
 	__resetGatewayMetricsForTests()
 	__resetSearchMetricsForTests()
+})
+
+describe("organic geo-db-empty diagnostic log", () => {
+	const pg = ids(5)
+	const body = {data: {search: pg.map((id) => ({id}))}}
+	const emptyLines = (log: {info: {mock: {calls: unknown[][]}}}) =>
+		log.info.mock.calls.filter((c) => String(c[0]).includes("geo-db empty"))
+
+	it("logs lengths and flags, never the query text, for an organic geodb_empty search", async () => {
+		const {shadows, log} = setup([])
+		await run(shadows, "search", SEARCH, body, {q: "ada lov", spaceId: SPACE})
+		const lines = emptyLines(log)
+		expect(lines).toHaveLength(1)
+		const fields = lines[0]?.[1] as Record<string, unknown>
+		expect(fields).toEqual({
+			queryLength: 7,
+			tokenCount: 2,
+			lastTokenLength: 3,
+			finalTokenPrefixLike: true,
+			spaceScoped: true,
+			postgresHits: 5,
+		})
+		expect(JSON.stringify(lines[0])).not.toContain("ada lov")
+	})
+
+	it("marks a long final token as not prefix-like and a null spaceId as unscoped", async () => {
+		const {shadows, log} = setup([])
+		await run(shadows, "search", SEARCH, body, {q: "ada lovelace", spaceId: null})
+		const fields = emptyLines(log)[0]?.[1] as Record<string, unknown>
+		expect(fields).toMatchObject({
+			finalTokenPrefixLike: false,
+			spaceScoped: false,
+			tokenCount: 2,
+			lastTokenLength: 8,
+		})
+	})
+
+	it("does not log for probe origin or for other outcomes", async () => {
+		const probe = setup([])
+		await run(probe.shadows, "search", SEARCH, body, undefined, true)
+		expect(emptyLines(probe.log)).toHaveLength(0)
+		const compared = setup(pg.map(geo))
+		await run(compared.shadows, "search", SEARCH, body)
+		expect(emptyLines(compared.log)).toHaveLength(0)
+	})
+
+	it("samples 1 in 4, at most 10 a minute", () => {
+		const t = 1_000_000
+		const first = Array.from({length: 40}, () => sampleGeodbEmpty(t))
+		expect(first.filter(Boolean)).toHaveLength(10)
+		expect(first.slice(0, 5)).toEqual([true, false, false, false, true])
+		// the next minute opens a new window
+		const later = Array.from({length: 4}, () => sampleGeodbEmpty(t + 60_000))
+		expect(later.filter(Boolean)).toHaveLength(1)
+	})
 })
 
 describe("origin label (probe or organic)", () => {
