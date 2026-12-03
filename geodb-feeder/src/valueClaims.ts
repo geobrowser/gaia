@@ -15,6 +15,9 @@
  *   geo-db holds is never written.
  * It creates no entity (one geo-db lacks is left to the Space backfill), writes no relation and founds no Space.
  *
+ * `maxEntities` (BACKFILL_MAX_ENTITIES) is checked before each batch, so the cap is rounded up to a whole batch: batch 3
+ * with a cap of 4 stops after 6 entities. A rerun resumes at the Space's cursor.
+ *
  * A property with two or more statements in the entity's cell is skipped and counted (`cellsAmbiguous`): which of them
  * holds the Postgres value cannot be told.
  *

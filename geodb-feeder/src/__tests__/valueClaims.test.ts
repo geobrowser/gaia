@@ -1,4 +1,4 @@
-import {existsSync, mkdtempSync, rmSync} from "node:fs"
+import {existsSync, mkdtempSync, readFileSync, rmSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 import {blake3} from "@noble/hashes/blake3"
@@ -364,6 +364,23 @@ describe("runValueClaims", () => {
 		await runValueClaims(mk(store(), src, w), OPTS)
 		expect(all(w)).not.toContain(`.statement = "${cid("statement", rid.replaceAll("-", ""))}"`)
 		expect(all(w)).toContain(`.property = "${pk(1)}", .value = .{ .number = 5 }, .unit = "${cid("entity", UNIT)}"`)
+	})
+
+	it("checks the cap at the batch boundary, so it rounds up to a whole batch, and a rerun finishes the Space", async () => {
+		const ids = [1, 2, 3, 4, 5, 6, 7].map(ent)
+		const src = source({[SPACE]: ids})
+		const s = store([])
+		const w = world()
+		const capped = await runValueClaims(mk(s, src, w), {...OPTS, batch: 3, maxEntities: 4})
+		// batches of 3: after the first 3 the cap (4) is not reached, after 6 it is
+		expect(capped).toMatchObject({stoppedAtLimit: true, entities: 6, spaces: 1})
+		const cursor = JSON.parse(readFileSync(`${s.dir}/value-claims/cursor.json`, "utf8"))
+		expect(cursor.done[SPACE]).toBe(6)
+		const rest = await runValueClaims(mk(new Store(s.dir), src, w), {...OPTS, batch: 3, maxEntities: 4})
+		expect(rest).toMatchObject({stoppedAtLimit: false, entities: 1, spaces: 1})
+		expect(src.lists).toBe(1)
+		const done = JSON.parse(readFileSync(`${s.dir}/value-claims/cursor.json`, "utf8"))
+		expect(done.done[SPACE]).toBe(7)
 	})
 
 	it("never writes a property the exclude set names", async () => {
