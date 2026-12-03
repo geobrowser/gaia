@@ -264,18 +264,20 @@ export function createMetasShadow(deps: Deps): FieldShadow {
 		document: Parameters<typeof noteUnsupported>[3],
 		operationName: string | null,
 		variables: Record<string, unknown>,
+		caller?: Parameters<typeof noteUnsupported>[7],
 	) => {
 		recordGatewayShadow(METAS_FIELD, "unsupported_selection")
 		recordGatewayUnsupported(METAS_FIELD, reason)
-		noteUnsupported(deps, METAS_FIELD, reason, document, operationName, variables)
+		noteUnsupported(deps, METAS_FIELD, reason, document, operationName, variables, undefined, caller)
 	}
-	return async ({params, document, classification, response}) => {
+	return async ({params, document, classification, response, caller}) => {
 		try {
 			const {reader} = deps
-			if (!reader) return unsupported("no_geodb_home", document, classification.operationName, params.variables)
+			if (!reader)
+				return unsupported("no_geodb_home", document, classification.operationName, params.variables, caller)
 			const analysis = analyzeMetas(document, classification.operationName, params.variables)
 			if (!analysis.ok)
-				return unsupported(analysis.reason, document, classification.operationName, params.variables)
+				return unsupported(analysis.reason, document, classification.operationName, params.variables, caller)
 			let body: unknown
 			try {
 				body = await response.json()

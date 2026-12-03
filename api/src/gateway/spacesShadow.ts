@@ -735,13 +735,22 @@ export async function runSpaces(
 function createSpaceRootShadow(field: typeof SPACES_FIELD | typeof SPACE_FIELD, deps: SpacesShadowDeps): FieldShadow {
 	activateGatewayMetrics(field)
 	activateGatewayShadowStages(field, ["cards", "idmap"])
-	return async ({params, document, classification, response}) => {
+	return async ({params, document, classification, response, caller}) => {
 		try {
 			const analysis = analyzeSpaces(document, classification.operationName, params.variables, field)
 			if (!analysis.ok) {
 				recordGatewayShadow(field, "unsupported_selection")
 				recordGatewayUnsupported(field, analysis.reason)
-				noteUnsupported(deps, field, analysis.reason, document, classification.operationName, params.variables)
+				noteUnsupported(
+					deps,
+					field,
+					analysis.reason,
+					document,
+					classification.operationName,
+					params.variables,
+					undefined,
+					caller,
+				)
 				return
 			}
 			let body: unknown

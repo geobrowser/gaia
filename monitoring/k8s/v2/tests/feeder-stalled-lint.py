@@ -11,7 +11,8 @@ except `GeoDbFeederStalled`) must:
   2. Either carry an `unless ... geodb_feeder_<y>_events_total` clause or be listed in
      ALLOWLIST as `<alert> # justification (10+ chars)`.
   3. Match `<x>` in `*_consumer_lag` with `<y>` in `*_events_total` (allowing singular
-     `<y>` for plural `<x>`, e.g. `votes_consumer_lag` with `vote_events_total`).
+     `<y>` for plural `<x>`, e.g. `votes_consumer_lag` with `vote_events_total`, or
+     `space_entities_consumer_lag` with `space_entity_events_total`).
 
 An allowlist entry whose alert already carries an `unless ... _events_total` clause (or
 no longer exists) is reported as unused so exceptions are removed once fixed.
@@ -33,7 +34,10 @@ def camel_to_snake(name):
 
 
 def consumers_match(lag_consumer, events_consumer):
-    return lag_consumer == events_consumer or lag_consumer == events_consumer + "s"
+    if lag_consumer in (events_consumer, events_consumer + "s"):
+        return True
+    # `space_entities_consumer_lag` with `space_entity_events_total`: plural -ies, singular -y.
+    return events_consumer.endswith("y") and lag_consumer == events_consumer[:-1] + "ies"
 
 
 def load_allowlist(path):

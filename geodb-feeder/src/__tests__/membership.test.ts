@@ -335,14 +335,21 @@ describe("compareMembership", () => {
 	})
 
 	it("compares a Space Postgres no longer has rows for against the empty set", async () => {
+		const metrics = createMetrics()
 		const s = await compareMembership({
 			pgMembers: async () => new Map(),
 			reader: {reset: () => {}, entityRows: async () => geoRows([sid(ALICE)], ROLE_PROPERTY.member)},
 			spaces: () => ({[SPACE]: {geo: GEO, nonce: "n", keyed: true}}),
 			journalSpaces: () => [SPACE],
-			metrics: createMetrics(),
+			metrics,
 		})
+		expect(s).toMatchObject({compared: 2, unmapped: 0, errors: 0})
 		expect(s.mismatched).toEqual([{space: SPACE, role: "member", pg: 0, geo: 1, missing: [], extra: [sid(ALICE)]}])
+		const text = metrics.render()
+		expect(text).toContain('geodb_feeder_membership_shadow_compares_total{result="mismatch",role="member"} 1')
+		expect(text).toContain('geodb_feeder_membership_shadow_compares_total{result="match",role="editor"} 1')
+		expect(text).toContain('geodb_feeder_membership_shadow_spaces{result="mismatch",role="member"} 1')
+		expect(text).toContain('geodb_feeder_membership_shadow_diff_ids{role="member",side="extra_in_geo"} 1')
 	})
 })
 

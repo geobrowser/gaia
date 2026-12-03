@@ -1455,7 +1455,7 @@ export async function checkRelationsRoots(
 function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ_FIELDS)[number]): FieldShadow {
 	activateGatewayMetrics(field)
 	const label = `gateway ${field} shadow`
-	const shadow: FieldShadow = async ({params, document, classification, response, timing}) => {
+	const shadow: FieldShadow = async ({params, document, classification, response, timing, caller}) => {
 		try {
 			const analysis = analyzePointRead(field, document, classification.operationName, params.variables)
 			if (!analysis.ok && analysis.reason === "count_only" && field === RELATIONS_CONNECTION_FIELD) {
@@ -1526,7 +1526,16 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 							: analysis.reason
 				recordGatewayShadow(field, "unsupported_selection")
 				recordGatewayUnsupported(field, reason)
-				noteUnsupported(deps, field, reason, document, classification.operationName, params.variables)
+				noteUnsupported(
+					deps,
+					field,
+					reason,
+					document,
+					classification.operationName,
+					params.variables,
+					undefined,
+					caller,
+				)
 				return
 			}
 			if (!analysis.ok) {
@@ -1557,7 +1566,16 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 				const reason = generic && light && !light.ok ? light.reason : analysis.reason
 				recordGatewayShadow(field, "unsupported_selection")
 				recordGatewayUnsupported(field, reason)
-				noteUnsupported(deps, field, reason, document, classification.operationName, params.variables)
+				noteUnsupported(
+					deps,
+					field,
+					reason,
+					document,
+					classification.operationName,
+					params.variables,
+					undefined,
+					caller,
+				)
 				return
 			}
 			const {plan} = analysis

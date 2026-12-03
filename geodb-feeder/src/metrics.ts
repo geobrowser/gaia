@@ -69,10 +69,11 @@ export function observeFreshness(h: Histogram, kafkaTimestampMs: string | undefi
 	h.observe(Math.max(0, nowMs - sent) / 1000)
 }
 
-export function createMetrics() {
+export function createMetrics(nowMs = Date.now()) {
 	const counter = (name: string, help: string) => new Series(name, help, "counter")
 	const gauge = (name: string, help: string) => new Series(name, help, "gauge")
 	const m = {
+		processStartTime: gauge("geodb_feeder_process_start_time_seconds", "Unix time the feeder process started."),
 		edits: counter(
 			"geodb_feeder_edits_total",
 			"Kafka messages fully applied to geo-db, by outcome (applied, empty, dead_letter).",
@@ -378,6 +379,7 @@ export function createMetrics() {
 			FRESHNESS_BUCKETS,
 		),
 	}
+	m.processStartTime.set({}, nowMs / 1000)
 	const render = () => `${[...Object.values(m)].map((s) => s.render()).join("\n")}\n`
 	return {...m, render}
 }

@@ -93,3 +93,45 @@ tests:
         values: '100x60'
     alert_rule_test:
       - {eval_time: 50m, alertname: GeoDbDataVolumeUsedHigh, exp_alerts: []}
+
+  # Free space falling 0.05 per minute from 60 (of 100) is out in 20h: the 6h and 1h trends agree, so it fires once
+  # the 90m `for` has passed.
+  - name: a steady fill fires the filling-fast warning after 90m
+    interval: 1m
+    input_series:
+      - series: 'kubelet_volume_stats_available_bytes{namespace="gaia", persistentvolumeclaim="data-geodb-0"}'
+        values: '60-0.05x600'
+    alert_rule_test:
+      - {eval_time: 60m, alertname: GeoDbDataVolumeFillingFast, exp_alerts: []}
+      - eval_time: 300m
+        alertname: GeoDbDataVolumeFillingFast
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb, namespace: gaia, persistentvolumeclaim: data-geodb-0}
+            exp_annotations:
+              summary: The geo-db data volume is on course to fill within 24 hours
+              description: >-
+                data-geodb-0 free space is forecast to reach zero within 24h on both its 6h and 1h trends, sustained for
+                90m. Find what is writing (a migrate or snapshot spool, a runaway store) and stop it or grow the PVC before
+                the 75% and 90% alerts; see geodb/RUNBOOK.md section 6 (geo-db data volume). Never restart geodb-0
+                (serve) to free space.
+
+  - name: flat free space does not fire the filling-fast warning
+    interval: 1m
+    input_series:
+      - series: 'kubelet_volume_stats_available_bytes{namespace="gaia", persistentvolumeclaim="data-geodb-0"}'
+        values: '60x600'
+    alert_rule_test:
+      - {eval_time: 500m, alertname: GeoDbDataVolumeFillingFast, exp_alerts: []}
+
+  # A one-off step (free 60 to 30 at 4h) that then flattens: the 6h fit stays steep for 6h, but the 1h fit is flat an
+  # hour later, so the pending alert is dropped before its 90m `for`.
+  - name: a one-off step that flattens does not fire the filling-fast warning
+    interval: 1m
+    input_series:
+      - series: 'kubelet_volume_stats_available_bytes{namespace="gaia", persistentvolumeclaim="data-geodb-0"}'
+        values: '60x240 30x360'
+    alert_rule_test:
+      - {eval_time: 270m, alertname: GeoDbDataVolumeFillingFast, exp_alerts: []}
+      - {eval_time: 330m, alertname: GeoDbDataVolumeFillingFast, exp_alerts: []}
+      - {eval_time: 560m, alertname: GeoDbDataVolumeFillingFast, exp_alerts: []}
+
