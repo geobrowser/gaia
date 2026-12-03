@@ -270,3 +270,26 @@ tests:
       - expr: gaia:gateway_shadow_mismatch_ratio:rate1h
         eval_time: 90m
         exp_samples: []
+
+  # Read seconds by caller: the recording rule sums over pods and shapes per caller and ignores another
+  # namespace. search = 60 s/min on one pod (shape one) + 120 s/min on another (shape many) = 3 s/s,
+  # entity = 30 s/min = 0.5 s/s. A series in another namespace (600 s/min) must not leak in.
+  - name: caller read seconds rate sums pods and shapes per caller and ignores other namespaces
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_reads_by_caller_seconds_total{namespace="gaia", job="api", pod="api-0", caller="search", shape="one"}'
+        values: '0+60x30'
+      - series: 'gaia_api_geodb_reads_by_caller_seconds_total{namespace="gaia", job="api", pod="api-1", caller="search", shape="many"}'
+        values: '0+120x30'
+      - series: 'gaia_api_geodb_reads_by_caller_seconds_total{namespace="gaia", job="api", pod="api-0", caller="entity", shape="one"}'
+        values: '0+30x30'
+      - series: 'gaia_api_geodb_reads_by_caller_seconds_total{namespace="other", job="api", pod="api-0", caller="entity", shape="one"}'
+        values: '0+600x30'
+    promql_expr_test:
+      - expr: caller:geodb_reads_seconds:rate5m
+        eval_time: 20m
+        exp_samples:
+          - labels: 'caller:geodb_reads_seconds:rate5m{caller="search"}'
+            value: 3
+          - labels: 'caller:geodb_reads_seconds:rate5m{caller="entity"}'
+            value: 0.5
