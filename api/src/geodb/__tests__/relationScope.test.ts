@@ -9,9 +9,18 @@ import {
 
 const REL = "a".repeat(32)
 const SPACE = "5".repeat(32)
+const SPACE_B = "6".repeat(32)
 const row = [{prop: "p", raw: "r", entity: "e".repeat(32)}] as GeoCardRow[]
+const rowB = [{prop: "p", raw: "r", entity: "f".repeat(32)}] as GeoCardRow[]
 
 const scope = (s: string) => Number(renderRelationReadScopeMetrics().match(new RegExp(`scope="${s}"\\} (\\d+)`))?.[1])
+
+/** In-memory geo-db keyed by geoSpaceId -> relationId -> rows; `*` (undefined geoSpaceId) scans every Space. */
+const multiSpaceRead = (store: Record<string, Record<string, GeoCardRow[]>>) =>
+	vi.fn(async ({relationId, geoSpaceId}: {relationId: string; geoSpaceId?: string}) => {
+		if (geoSpaceId) return store[geoSpaceId]?.[relationId] ?? []
+		return Object.values(store).flatMap((space) => space[relationId] ?? [])
+	})
 
 beforeEach(() => __resetRelationReadScopeMetricsForTests())
 
@@ -57,6 +66,55 @@ describe("readRelationEntityScoped", () => {
 			readRelationEntityScoped({readRelationEntity}, {relationId: REL, geoSpaceId: SPACE}),
 		).rejects.toThrow("boom")
 		expect(readRelationEntity).toHaveBeenCalledTimes(1)
+	})
+
+	it("returns the same empty answer for a closed relation both scoped and unscoped", async () => {
+		const readRelationEntity = multiSpaceRead({[SPACE]: {}})
+		const scoped = await readRelationEntityScoped({readRelationEntity}, {relationId: REL, geoSpaceId: SPACE})
+		const unscoped = await readRelationEntityScoped({readRelationEntity}, {relationId: REL})
+		expect(scoped).toEqual([])
+		expect(unscoped).toEqual(scoped)
+		expect(readRelationEntity.mock.calls.map(([a]) => a.geoSpaceId)).toEqual([SPACE, undefined, undefined])
+		expect([scope("one"), scope("star"), scope("fallback")]).toEqual([0, 1, 1])
+	})
+
+	it("returns only the requested Space's row when a relation is present in two Spaces", async () => {
+		const readRelationEntity = multiSpaceRead({
+			[SPACE]: {[REL]: row},
+			[SPACE_B]: {[REL]: rowB},
+		})
+		const fromA = await readRelationEntityScoped({readRelationEntity}, {relationId: REL, geoSpaceId: SPACE})
+		const fromB = await readRelationEntityScoped({readRelationEntity}, {relationId: REL, geoSpaceId: SPACE_B})
+		const fromAll = await readRelationEntityScoped({readRelationEntity}, {relationId: REL})
+		expect(fromA).toEqual(row)
+		expect(fromB).toEqual(rowB)
+		expect(fromAll).toEqual([...row, ...rowB])
+		expect(readRelationEntity.mock.calls.map(([a]) => a.geoSpaceId)).toEqual([SPACE, SPACE_B, undefined])
+		expect([scope("one"), scope("star"), scope("fallback")]).toEqual([2, 1, 0])
+	})
+
+	it("never returns a stale Space's row after a scoped miss", async () => {
+		const store: Record<string, Record<string, GeoCardRow[]>> = {
+			[SPACE]: {[REL]: row},
+			[SPACE_B]: {},
+		}
+		const readRelationEntity = multiSpaceRead(store)
+
+		// Relation is removed from SPACE (stale) and now lives in SPACE_B.
+		delete store[SPACE]?.[REL]
+		store[SPACE_B] = {[REL]: rowB}
+		const moved = await readRelationEntityScoped({readRelationEntity}, {relationId: REL, geoSpaceId: SPACE})
+		expect(moved).toEqual(rowB)
+		expect(moved).not.toEqual(row)
+		expect(readRelationEntity.mock.calls.map(([a]) => a.geoSpaceId)).toEqual([SPACE, undefined])
+
+		// Relation is closed everywhere: scoped miss falls back to `*` and returns empty, never stale `row`.
+		readRelationEntity.mockClear()
+		delete store[SPACE_B]?.[REL]
+		const closed = await readRelationEntityScoped({readRelationEntity}, {relationId: REL, geoSpaceId: SPACE})
+		expect(closed).toEqual([])
+		expect(readRelationEntity.mock.calls.map(([a]) => a.geoSpaceId)).toEqual([SPACE, undefined])
+		expect([scope("one"), scope("star"), scope("fallback")]).toEqual([0, 0, 2])
 	})
 })
 
