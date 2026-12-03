@@ -370,6 +370,11 @@ spec:
               value: "on"
             - name: GEODB_BACKLINK_READS
               value: "on"
+            # Extended empty-answer probe: after a relationsConnection shadow is skipped as empty_answer, probe the
+            # no_space and first-page backlink shapes and count the result on gaia_api_gateway_shadow_empty_probe_total.
+            # Its extra reads draw on the shared budgets, so it stays "off" until the read-go; shadow only.
+            - name: GEODB_EMPTY_PROBE_EXTENDED
+              value: "off"
             # The search shadow drops the types Postgres excludes (default block/media types, Comment, Claim) from geo-db's
             # hits before comparing, so the overlap is like for like. "off" compares unfiltered. Shadow only.
             - name: GEODB_SEARCH_TYPE_FILTER
