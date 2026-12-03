@@ -1,13 +1,16 @@
 import {parse} from "graphql"
 import {beforeEach, describe, expect, it, vi} from "vitest"
-import {noteUnsupported, redactedQuery} from "../lightShadow"
+import {__resetUnsupportedNotedForTests, noteUnsupported, redactedQuery} from "../lightShadow"
 import {__resetGatewayMetricsForTests} from "../metrics"
 
 const UUID = "5093b6ab-1b48-4111-9dd3-1275b5413ddb"
 const QUERY = `{ entities(filter: {id: {in: ["${UUID}", "x"]}}, first: 50) { id name(x: "secret") valuesList { text } } }`
 
 describe("unsupported log", () => {
-	beforeEach(() => __resetGatewayMetricsForTests())
+	beforeEach(() => {
+		__resetGatewayMetricsForTests()
+		__resetUnsupportedNotedForTests()
+	})
 
 	it("redacts every literal but keeps names, keys and small integers", () => {
 		const operation = parse(QUERY).definitions[0]

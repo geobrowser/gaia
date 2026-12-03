@@ -186,6 +186,12 @@ const MAX_SHAPES = 150
 const shapesSeen = new Set<string>()
 const MAX_NOTED = 200
 
+/** Test hook: forget the per-process unsupported-shape dedupe and shape budget. */
+export function __resetUnsupportedNotedForTests(): void {
+	noted.clear()
+	shapesSeen.clear()
+}
+
 /** A value's shape: an object's keys (sorted), each with its own shape; a list's distinct element shapes. No values. */
 function describeShape(value: unknown, depth: number): string {
 	if (depth > MAX_SHAPE_DEPTH) return "..."
