@@ -35,7 +35,8 @@
  *   (no geo-db, journal, cursor or space-map write), and skips the Kafka precondition (it needs no stopped feeder).
  */
 import kafkajs from "kafkajs"
-import {excludeFrom, parseScope, runBackfill} from "./backfill.js"
+import {excludeFrom, runBackfill} from "./backfill.js"
+import {parseBackfillEnv} from "./backfillEnv.js"
 import {loadConfig} from "./config.js"
 import {GeoDb, spawnRunner} from "./geodb.js"
 import {runHeldRepair} from "./heldRepair.js"
@@ -72,43 +73,7 @@ async function main(): Promise<void> {
 	const env = process.env
 	const config = loadConfig(env)
 	const environment = env.ENVIRONMENT ?? "testnet"
-	const mode = env.BACKFILL_MODE ?? "spaces"
-	if (
-		mode !== "spaces" &&
-		mode !== "held-repair" &&
-		mode !== "relation-seed" &&
-		mode !== "value-claims" &&
-		mode !== "relation-legacy-map"
-	) {
-		throw new Error(
-			`BACKFILL_MODE must be "spaces", "held-repair", "relation-seed", "value-claims" or "relation-legacy-map", not ${JSON.stringify(mode)}`,
-		)
-	}
-	const relationSeed = mode === "relation-seed"
-	const valueClaims = mode === "value-claims"
-	const relationLegacyMap = mode === "relation-legacy-map"
-	// The targeted passes: no founding, no space map. Held-repair, the relation seed and the legacy map take no Space scope; value-claims does.
-	const heldRepair = mode === "held-repair" || relationSeed || valueClaims || relationLegacyMap
-	if (heldRepair && env.DRY_RUN !== "0" && env.DRY_RUN !== "1") {
-		throw new Error('DRY_RUN is required ("1" counts only, "0" writes); the manifest placeholder was not replaced')
-	}
-	const dryRun = env.DRY_RUN === "1"
-	if (dryRun && !heldRepair)
-		throw new Error(
-			'DRY_RUN is only for BACKFILL_MODE="held-repair", "relation-seed", "value-claims" or "relation-legacy-map"',
-		)
-	if (
-		valueClaims &&
-		(!env.BACKFILL_SPACES || env.BACKFILL_SPACES.includes("__") || env.BACKFILL_SPACES.trim() === "all")
-	) {
-		throw new Error('BACKFILL_SPACES is required for value-claims ("mapped" or a comma list, never "all")')
-	}
-	if (!heldRepair && (!env.BACKFILL_SPACES || env.BACKFILL_SPACES.includes("__"))) {
-		throw new Error(
-			'BACKFILL_SPACES is required ("mapped", "all" or a comma list); the manifest placeholder was not replaced',
-		)
-	}
-	const scope = parseScope(heldRepair && !valueClaims ? "mapped" : env.BACKFILL_SPACES)
+	const {mode, dryRun, scope, heldRepair, valueClaims, relationSeed, relationLegacyMap} = parseBackfillEnv(env)
 	const databaseUrl = env.DATABASE_URL
 	if (!databaseUrl) throw new Error("DATABASE_URL is required")
 	const opts = {

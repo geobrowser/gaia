@@ -10,6 +10,15 @@ on:
       - 'hermes-kafka/**'
       - 'wire/**'
       - 'api/**'
+      # The job only boots `bun run main.ts` from api/. Tests, docs, k8s manifests and
+      # the README are not in its import graph, so they must not start the 14-minute run.
+      - '!api/**/__tests__/**'
+      - '!api/src/test-support/**'
+      - '!api/drizzle/tests/**'
+      - '!api/docs/**'
+      - '!api/k8s/**'
+      - '!api/README.md'
+      - '!api/vitest.config.ts'
       - 'search-indexer/tests/load-test/**'
       - '.github/workflows/search-indexer-e2e-tests.yml'
   pull_request:
@@ -21,6 +30,15 @@ on:
       - 'hermes-kafka/**'
       - 'wire/**'
       - 'api/**'
+      # The job only boots `bun run main.ts` from api/. Tests, docs, k8s manifests and
+      # the README are not in its import graph, so they must not start the 14-minute run.
+      - '!api/**/__tests__/**'
+      - '!api/src/test-support/**'
+      - '!api/drizzle/tests/**'
+      - '!api/docs/**'
+      - '!api/k8s/**'
+      - '!api/README.md'
+      - '!api/vitest.config.ts'
       - 'search-indexer/tests/load-test/**'
       - '.github/workflows/search-indexer-e2e-tests.yml'
   workflow_dispatch:
@@ -30,6 +48,10 @@ env:
   DATABASE_URL: postgresql://test_user:test_password@localhost:5432/gaia_test
   KAFKA_BROKER: localhost:9092
   OPENSEARCH_URL: http://localhost:9200
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   e2e-tests:
@@ -110,9 +132,10 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
+          # `cargo build --package search-indexer` runs from the repo root, so the
+          # shared target dir is ./target. The load-test crate is its own workspace.
           workspaces: |
-            ./search-indexer
-            ./search-indexer-repository
+            .
             ./search-indexer/tests/load-test
 
       - name: Setup Bun

@@ -1,0 +1,739 @@
+# Grafana dashboard: shadow results for all 14 switchable fields in geodb-read-source:
+#   - 13 GraphQL gateway root fields (entity, entities, relation, relations, relationsConnection,
+#     search, searchConnection, entitiesConnection, entitiesOrderedByProperty,
+#     entitiesOrderedByPropertyConnection, spaces, space, metas) via gaia_api_gateway_shadow_*
+#     (api/src/gateway/metrics.ts)
+#   - entityCards (REST entity-card route) via gaia_api_geodb_card_shadow_* and
+#     gaia_api_{geodb,postgres}_card_read_seconds_* (api/src/geodb/metrics.ts)
+# Covers per-field result rates, failed ratio and reasons, mismatch ratio and mismatch by part,
+# and geo-db vs Postgres p99 latency. Read-only: adds no alerts or recording rules.
+# Loaded by the Grafana sidecar via the grafana_dashboard label.
+#   kubectl apply -f monitoring/k8s/v2/geodb-gateway-shadow-dashboard.yaml
+apiVersion: v1
+data:
+  geodb-gateway-shadow.json: |-
+    {
+      "id": null,
+      "uid": "geodb-gateway-shadow",
+      "title": "geo-db gateway: shadow results (all 14 switchable fields)",
+      "tags": [
+        "geodb",
+        "gateway",
+        "shadow",
+        "observability"
+      ],
+      "timezone": "browser",
+      "schemaVersion": 39,
+      "version": 1,
+      "refresh": "1m",
+      "time": {
+        "from": "now-24h",
+        "to": "now"
+      },
+      "templating": {
+        "list": [
+          {
+            "name": "datasource",
+            "type": "datasource",
+            "query": "prometheus",
+            "current": {
+              "selected": true,
+              "text": "Prometheus",
+              "value": "Prometheus"
+            }
+          },
+          {
+            "name": "field",
+            "label": "Gateway field",
+            "type": "custom",
+            "multi": true,
+            "includeAll": true,
+            "allValue": ".*",
+            "query": "entity,entities,relation,relations,relationsConnection,search,searchConnection,entitiesConnection,entitiesOrderedByProperty,entitiesOrderedByPropertyConnection,spaces,space,metas",
+            "current": {
+              "selected": true,
+              "text": [
+                "All"
+              ],
+              "value": [
+                "$__all"
+              ]
+            },
+            "options": [
+              { "selected": true, "text": "All", "value": "$__all" },
+              { "selected": false, "text": "entity", "value": "entity" },
+              { "selected": false, "text": "entities", "value": "entities" },
+              { "selected": false, "text": "relation", "value": "relation" },
+              { "selected": false, "text": "relations", "value": "relations" },
+              { "selected": false, "text": "relationsConnection", "value": "relationsConnection" },
+              { "selected": false, "text": "search", "value": "search" },
+              { "selected": false, "text": "searchConnection", "value": "searchConnection" },
+              { "selected": false, "text": "entitiesConnection", "value": "entitiesConnection" },
+              { "selected": false, "text": "entitiesOrderedByProperty", "value": "entitiesOrderedByProperty" },
+              { "selected": false, "text": "entitiesOrderedByPropertyConnection", "value": "entitiesOrderedByPropertyConnection" },
+              { "selected": false, "text": "spaces", "value": "spaces" },
+              { "selected": false, "text": "space", "value": "space" },
+              { "selected": false, "text": "metas", "value": "metas" }
+            ]
+          }
+        ]
+      },
+      "panels": [
+        {
+          "type": "row",
+          "title": "Per-field shadow result rates (13 GraphQL gateway fields)",
+          "id": 1,
+          "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+          "collapsed": false,
+          "panels": []
+        },
+        {
+          "type": "timeseries",
+          "title": "Shadow result rates by field and result",
+          "description": "Rate of gaia_api_gateway_shadow_total grouped by field and result (match, mismatch, failed, unsupported_selection, refused_busy, both_empty, postgres_empty).",
+          "id": 2,
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 1 },
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "sum by (field, result) (rate(gaia_api_gateway_shadow_total{namespace=\"gaia\", job=\"api\", field=~\"$field\"}[$__rate_interval]))",
+              "refId": "A",
+              "legendFormat": "{{field}} — {{result}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 10, "showPoints": "never" }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+            "tooltip": { "mode": "multi" }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Match, mismatch and failed rates by field",
+          "description": "Per-field rate of compared shadow results (match, mismatch) and failed reads.",
+          "id": 3,
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 1 },
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "sum by (field) (rate(gaia_api_gateway_shadow_total{namespace=\"gaia\", job=\"api\", field=~\"$field\", result=\"match\"}[$__rate_interval]))",
+              "refId": "A",
+              "legendFormat": "{{field}} match"
+            },
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "sum by (field) (rate(gaia_api_gateway_shadow_total{namespace=\"gaia\", job=\"api\", field=~\"$field\", result=\"mismatch\"}[$__rate_interval]))",
+              "refId": "B",
+              "legendFormat": "{{field}} mismatch"
+            },
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "sum by (field) (rate(gaia_api_gateway_shadow_total{namespace=\"gaia\", job=\"api\", field=~\"$field\", result=\"failed\"}[$__rate_interval]))",
+              "refId": "C",
+              "legendFormat": "{{field}} failed"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 10, "showPoints": "never" }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+            "tooltip": { "mode": "multi" }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Unsupported, refused_busy and skipped rates by field",
+          "description": "Operations that could not be compared: unsupported_selection, refused_busy, and sampled shadows skipped (in_flight, pool_busy, empty_answer, etc.).",
+          "id": 4,
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 9 },
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "sum by (field) (rate(gaia_api_gateway_shadow_total{namespace=\"gaia\", job=\"api\", field=~\"$field\", result=\"unsupported_selection\"}[$__rate_interval]))",
+              "refId": "A",
+              "legendFormat": "{{field}} unsupported"
+            },
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "sum by (field) (rate(gaia_api_gateway_shadow_total{namespace=\"gaia\", job=\"api\", field=~\"$field\", result=\"refused_busy\"}[$__rate_interval]))",
+              "refId": "B",
+              "legendFormat": "{{field}} refused_busy"
+            },
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "sum by (field) (rate(gaia_api_gateway_shadow_skipped_total{namespace=\"gaia\", job=\"api\", field=~\"$field\"}[$__rate_interval]))",
+              "refId": "C",
+              "legendFormat": "{{field}} skipped"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 10, "showPoints": "never" }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+            "tooltip": { "mode": "multi" }
+          }
+        },
+        {
+          "type": "table",
+          "title": "Shadow result rates snapshot by field",
+          "description": "Current per-field rate (ops/s) of match, mismatch, failed, unsupported_selection, and refused_busy over $__rate_interval.",
+          "id": 5,
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 9 },
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "sum by (field) (rate(gaia_api_gateway_shadow_total{namespace=\"gaia\", job=\"api\", field=~\"$field\", result=\"match\"}[$__rate_interval]))",
+              "refId": "A",
+              "format": "table",
+              "instant": true,
+              "range": false
+            },
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "sum by (field) (rate(gaia_api_gateway_shadow_total{namespace=\"gaia\", job=\"api\", field=~\"$field\", result=\"mismatch\"}[$__rate_interval]))",
+              "refId": "B",
+              "format": "table",
+              "instant": true,
+              "range": false
+            },
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "sum by (field) (rate(gaia_api_gateway_shadow_total{namespace=\"gaia\", job=\"api\", field=~\"$field\", result=\"failed\"}[$__rate_interval]))",
+              "refId": "C",
+              "format": "table",
+              "instant": true,
+              "range": false
+            },
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "sum by (field) (rate(gaia_api_gateway_shadow_total{namespace=\"gaia\", job=\"api\", field=~\"$field\", result=\"unsupported_selection\"}[$__rate_interval]))",
+              "refId": "D",
+              "format": "table",
+              "instant": true,
+              "range": false
+            },
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "sum by (field) (rate(gaia_api_gateway_shadow_total{namespace=\"gaia\", job=\"api\", field=~\"$field\", result=\"refused_busy\"}[$__rate_interval]))",
+              "refId": "E",
+              "format": "table",
+              "instant": true,
+              "range": false
+            }
+          ],
+          "transformations": [
+            { "id": "merge", "options": {} },
+            {
+              "id": "organize",
+              "options": {
+                "excludeByName": { "Time": true },
+                "renameByName": {
+                  "field": "Field",
+                  "Value #A": "match/s",
+                  "Value #B": "mismatch/s",
+                  "Value #C": "failed/s",
+                  "Value #D": "unsupported/s",
+                  "Value #E": "refused_busy/s"
+                }
+              }
+            }
+          ],
+          "fieldConfig": {
+            "defaults": { "decimals": 3 },
+            "overrides": []
+          },
+          "options": {
+            "showHeader": true,
+            "sortBy": [{ "displayName": "Field", "desc": false }]
+          }
+        },
+        {
+          "type": "row",
+          "title": "Failed ratio and failure breakdown (GraphQL gateway fields)",
+          "id": 6,
+          "gridPos": { "h": 1, "w": 24, "x": 0, "y": 17 },
+          "collapsed": false,
+          "panels": []
+        },
+        {
+          "type": "timeseries",
+          "title": "Failed ratio by field (1h rolling)",
+          "description": "failed / (match + mismatch + failed) per field over 1h rolling windows. Scorecard bar: < 0.5%.",
+          "id": 7,
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 18 },
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "100 * sum by (field) (increase(gaia_api_gateway_shadow_total{namespace=\"gaia\", job=\"api\", field=~\"$field\", result=\"failed\"}[1h])) / clamp_min(sum by (field) (increase(gaia_api_gateway_shadow_total{namespace=\"gaia\", job=\"api\", field=~\"$field\", result=~\"match|mismatch|failed\"}[1h])), 1)",
+              "refId": "A",
+              "legendFormat": "{{field}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "green", "value": null },
+                  { "color": "red", "value": 0.5 }
+                ]
+              },
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never",
+                "thresholdsStyle": { "mode": "line" }
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+            "tooltip": { "mode": "multi" }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Failed shadow rate by field, reason and error_code",
+          "description": "Non-zero rate of gaia_api_gateway_shadow_failed_total broken down by field, reason (timeout, client_failed, cooling_down, other), and GeoDbError error_code.",
+          "id": 8,
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 18 },
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "sum by (field, reason, error_code) (rate(gaia_api_gateway_shadow_failed_total{namespace=\"gaia\", job=\"api\", field=~\"$field\"}[$__rate_interval])) > 0",
+              "refId": "A",
+              "legendFormat": "{{field}} {{reason}} ({{error_code}})"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 10, "showPoints": "never" }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+            "tooltip": { "mode": "multi" }
+          }
+        },
+        {
+          "type": "row",
+          "title": "Mismatch ratio and mismatch by part (GraphQL gateway fields)",
+          "id": 9,
+          "gridPos": { "h": 1, "w": 24, "x": 0, "y": 26 },
+          "collapsed": false,
+          "panels": []
+        },
+        {
+          "type": "timeseries",
+          "title": "Mismatch ratio by field (1h rolling)",
+          "description": "mismatch / (match + mismatch) per field over 1h rolling windows. Scorecard bar: < 0.5%.",
+          "id": 10,
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 27 },
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "100 * sum by (field) (increase(gaia_api_gateway_shadow_total{namespace=\"gaia\", job=\"api\", field=~\"$field\", result=\"mismatch\"}[1h])) / clamp_min(sum by (field) (increase(gaia_api_gateway_shadow_total{namespace=\"gaia\", job=\"api\", field=~\"$field\", result=~\"match|mismatch\"}[1h])), 1)",
+              "refId": "A",
+              "legendFormat": "{{field}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "green", "value": null },
+                  { "color": "red", "value": 0.5 }
+                ]
+              },
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never",
+                "thresholdsStyle": { "mode": "line" }
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+            "tooltip": { "mode": "multi" }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Mismatch rate by field and part",
+          "description": "Non-zero rate of gaia_api_gateway_shadow_mismatch_total grouped by field and differing part. One operation counts each differing part once.",
+          "id": 11,
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 27 },
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "sum by (field, part) (rate(gaia_api_gateway_shadow_mismatch_total{namespace=\"gaia\", job=\"api\", field=~\"$field\"}[$__rate_interval])) > 0",
+              "refId": "A",
+              "legendFormat": "{{field}}:{{part}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 10, "showPoints": "never" }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+            "tooltip": { "mode": "multi" }
+          }
+        },
+        {
+          "type": "table",
+          "title": "Mismatch totals by field and part ($__range)",
+          "description": "Total gaia_api_gateway_shadow_mismatch_total over the dashboard time range, grouped by field and part.",
+          "id": 12,
+          "gridPos": { "h": 8, "w": 24, "x": 0, "y": 35 },
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "sum by (field, part) (increase(gaia_api_gateway_shadow_mismatch_total{namespace=\"gaia\", job=\"api\", field=~\"$field\"}[$__range])) > 0",
+              "refId": "A",
+              "format": "table",
+              "instant": true,
+              "range": false
+            }
+          ],
+          "transformations": [
+            {
+              "id": "organize",
+              "options": {
+                "excludeByName": { "Time": true },
+                "renameByName": {
+                  "field": "Field",
+                  "part": "Part",
+                  "Value": "Mismatches"
+                }
+              }
+            }
+          ],
+          "fieldConfig": {
+            "defaults": { "decimals": 0 },
+            "overrides": []
+          },
+          "options": {
+            "showHeader": true,
+            "sortBy": [{ "displayName": "Mismatches", "desc": true }]
+          }
+        },
+        {
+          "type": "row",
+          "title": "p99 latency: geo-db vs Postgres (GraphQL gateway fields)",
+          "id": 13,
+          "gridPos": { "h": 1, "w": 24, "x": 0, "y": 43 },
+          "collapsed": false,
+          "panels": []
+        },
+        {
+          "type": "timeseries",
+          "title": "p99 latency: geo-db shadow by field",
+          "description": "histogram_quantile(0.99) over gaia_api_gateway_shadow_geodb_seconds_bucket (summed across scopes) per field.",
+          "id": 14,
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 44 },
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "histogram_quantile(0.99, sum by (field, le) (rate(gaia_api_gateway_shadow_geodb_seconds_bucket{namespace=\"gaia\", job=\"api\", field=~\"$field\"}[$__rate_interval])))",
+              "refId": "A",
+              "legendFormat": "{{field}} geodb p99"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 10, "showPoints": "never" }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+            "tooltip": { "mode": "multi" }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "p99 latency: Postgres shadow by field",
+          "description": "histogram_quantile(0.99) over gaia_api_gateway_shadow_postgres_seconds_bucket per field.",
+          "id": 15,
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 44 },
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "histogram_quantile(0.99, sum by (field, le) (rate(gaia_api_gateway_shadow_postgres_seconds_bucket{namespace=\"gaia\", job=\"api\", field=~\"$field\"}[$__rate_interval])))",
+              "refId": "A",
+              "legendFormat": "{{field}} postgres p99"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 10, "showPoints": "never" }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+            "tooltip": { "mode": "multi" }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "p99 latency ratio: geo-db / Postgres by field",
+          "description": "Ratio of geo-db p99 to Postgres p99 per field. Values <= 1.0 mean geo-db is at least as fast as Postgres; scorecard bar is 2.0x.",
+          "id": 16,
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 52 },
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "histogram_quantile(0.99, sum by (field, le) (rate(gaia_api_gateway_shadow_geodb_seconds_bucket{namespace=\"gaia\", job=\"api\", field=~\"$field\"}[$__rate_interval]))) / histogram_quantile(0.99, sum by (field, le) (rate(gaia_api_gateway_shadow_postgres_seconds_bucket{namespace=\"gaia\", job=\"api\", field=~\"$field\"}[$__rate_interval])))",
+              "refId": "A",
+              "legendFormat": "{{field}} p99 ratio"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "decimals": 2,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "green", "value": null },
+                  { "color": "red", "value": 2 }
+                ]
+              },
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never",
+                "thresholdsStyle": { "mode": "line" }
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+            "tooltip": { "mode": "multi" }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "p99 latency delta: geo-db - Postgres by field",
+          "description": "geo-db p99 minus Postgres p99 per field. Negative values mean geo-db is faster than Postgres.",
+          "id": 17,
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 52 },
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "histogram_quantile(0.99, sum by (field, le) (rate(gaia_api_gateway_shadow_geodb_seconds_bucket{namespace=\"gaia\", job=\"api\", field=~\"$field\"}[$__rate_interval]))) - histogram_quantile(0.99, sum by (field, le) (rate(gaia_api_gateway_shadow_postgres_seconds_bucket{namespace=\"gaia\", job=\"api\", field=~\"$field\"}[$__rate_interval])))",
+              "refId": "A",
+              "legendFormat": "{{field}} delta"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 10, "showPoints": "never" }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+            "tooltip": { "mode": "multi" }
+          }
+        },
+        {
+          "type": "row",
+          "title": "Field 14: entityCards shadow (REST entity-card route)",
+          "id": 18,
+          "gridPos": { "h": 1, "w": 24, "x": 0, "y": 60 },
+          "collapsed": false,
+          "panels": []
+        },
+        {
+          "type": "timeseries",
+          "title": "entityCards shadow result rates",
+          "description": "Rate of gaia_api_geodb_card_shadow_total by result (match, only_postgres, only_geodb, both, failed).",
+          "id": 19,
+          "gridPos": { "h": 8, "w": 8, "x": 0, "y": 61 },
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "sum by (result) (rate(gaia_api_geodb_card_shadow_total{namespace=\"gaia\", job=\"api\"}[$__rate_interval]))",
+              "refId": "A",
+              "legendFormat": "{{result}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 10, "showPoints": "never" }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+            "tooltip": { "mode": "multi" }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "entityCards failed % and diff % (1h rolling)",
+          "description": "1h rolling failed ratio and diff ratio (only_postgres + only_geodb + both over non-failed comparisons) for entityCards.",
+          "id": 20,
+          "gridPos": { "h": 8, "w": 8, "x": 8, "y": 61 },
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "100 * sum(increase(gaia_api_geodb_card_shadow_total{namespace=\"gaia\", job=\"api\", result=\"failed\"}[1h])) / clamp_min(sum(increase(gaia_api_geodb_card_shadow_total{namespace=\"gaia\", job=\"api\"}[1h])), 1)",
+              "refId": "A",
+              "legendFormat": "entityCards failed %"
+            },
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "100 * sum(increase(gaia_api_geodb_card_shadow_total{namespace=\"gaia\", job=\"api\", result=~\"only_postgres|only_geodb|both\"}[1h])) / clamp_min(sum(increase(gaia_api_geodb_card_shadow_total{namespace=\"gaia\", job=\"api\", result!=\"failed\"}[1h])), 1)",
+              "refId": "B",
+              "legendFormat": "entityCards diff %"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "green", "value": null },
+                  { "color": "red", "value": 0.5 }
+                ]
+              },
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never",
+                "thresholdsStyle": { "mode": "line" }
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+            "tooltip": { "mode": "multi" }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "entityCards p99 latency: geo-db vs Postgres",
+          "description": "p99 latency of geo-db card reads (gaia_api_geodb_card_read_seconds_bucket) vs Postgres card reads (gaia_api_postgres_card_read_seconds_bucket) for outcome=ok.",
+          "id": 21,
+          "gridPos": { "h": 8, "w": 8, "x": 16, "y": 61 },
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "histogram_quantile(0.99, sum by (le) (rate(gaia_api_geodb_card_read_seconds_bucket{namespace=\"gaia\", job=\"api\", outcome=\"ok\"}[$__rate_interval])))",
+              "refId": "A",
+              "legendFormat": "geodb card p99"
+            },
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "histogram_quantile(0.99, sum by (le) (rate(gaia_api_postgres_card_read_seconds_bucket{namespace=\"gaia\", job=\"api\", outcome=\"ok\"}[$__rate_interval])))",
+              "refId": "B",
+              "legendFormat": "postgres card p99"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 10, "showPoints": "never" }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+            "tooltip": { "mode": "multi" }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "entityCards shadow failed reasons",
+          "description": "Rate of gaia_api_geodb_card_shadow_failed_total by reason (timeout, client_failed, cooling_down, other).",
+          "id": 22,
+          "gridPos": { "h": 6, "w": 24, "x": 0, "y": 69 },
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "sum by (reason) (rate(gaia_api_geodb_card_shadow_failed_total{namespace=\"gaia\", job=\"api\"}[$__rate_interval]))",
+              "refId": "A",
+              "legendFormat": "{{reason}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 10, "showPoints": "never" }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+            "tooltip": { "mode": "multi" }
+          }
+        }
+      ]
+    }
+kind: ConfigMap
+metadata:
+  labels:
+    app: kube-prometheus-stack-grafana
+    grafana_dashboard: "1"
+    release: kube-prometheus-stack
+  name: geodb-gateway-shadow-dashboard
+  namespace: monitoring
