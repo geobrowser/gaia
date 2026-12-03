@@ -42,7 +42,7 @@ import {
 	TOPIC_FEED_TYPE_COUNTS_FIELD,
 } from "./src/gateway/rankedReadsServe"
 import {createRankTypedObserver, readRankTypedConfig} from "./src/gateway/rankTypedShadow"
-import {createReadBudget} from "./src/gateway/readBudget"
+import {budgetNumber, createReadBudget} from "./src/gateway/readBudget"
 import {
 	createReadSourceSwitch,
 	ENTITY_CARDS_FIELD,
@@ -886,10 +886,6 @@ app.get("/", swaggerUI({url: "/openapi"}))
 // Wide reads (an entity read in every one of its spaces) share one budget of about one geo-db card read a second.
 // The rates are per api pod and tunable (GATEWAY_SHADOW_READS_PER_SECOND, _BURST; every-Space: GATEWAY_SHADOW_EVERY_SPACE_PER_SECOND,
 // _BURST): 11-06 the entity shadow's throttled refusals were 75 of its 85 unsupported_selection (88%).
-const budgetNumber = (raw: string | undefined, fallback: number, max: number) => {
-	const n = Number(raw)
-	return Number.isFinite(n) && n > 0 ? Math.min(n, max) : fallback
-}
 const wideReadBudget = createReadBudget({
 	perSecond: budgetNumber(process.env.GATEWAY_SHADOW_READS_PER_SECOND, 1, 20),
 	burst: budgetNumber(process.env.GATEWAY_SHADOW_READS_BURST, 5, 100),

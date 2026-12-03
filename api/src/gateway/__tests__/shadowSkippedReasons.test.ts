@@ -71,6 +71,22 @@ describe("gaia_api_gateway_shadow_skipped_total reason labels", () => {
 		)
 	})
 
+	it("every shape emptyShape returns is a registered EMPTY_SHAPES value, and every registered shape is reachable", () => {
+		const src = readFileSync(join(GATEWAY_DIR, "pointReadShadows.ts"), "utf8")
+		const start = src.indexOf("function emptyShape(")
+		expect(start).toBeGreaterThan(-1)
+		const body = src.slice(start, src.indexOf("\n}\n", start))
+		const returned = new Set<string>()
+		for (const m of body.matchAll(/return\s+"([a-z_]+)"/g)) returned.add(m[1] as string)
+		const registered = new Set<string>(EMPTY_SHAPES)
+		// a shape literal returned but not registered turns this red (tsc would too; this holds it at runtime)
+		expect([...returned].filter((r) => !registered.has(r))).toEqual([])
+		// and no registered shape is dead
+		expect(EMPTY_SHAPES.filter((r) => !returned.has(r))).toEqual([])
+		expect(new Set(EMPTY_SHAPES).size).toBe(EMPTY_SHAPES.length)
+		for (const r of EMPTY_SHAPES) expect(r).toMatch(/^[a-z]+(_[a-z]+)*$/)
+	})
+
 	it("the metric's HELP text names every registered reason", () => {
 		const help = renderGatewayMetrics()
 			.split("\n")

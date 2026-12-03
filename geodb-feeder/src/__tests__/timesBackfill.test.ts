@@ -61,12 +61,24 @@ function setup(
 	return {deps, applied, reader, store}
 }
 
-const row = (e: string, prop: string): GeoDbRow => ({
+const row = (e: string, prop: string, value = "instant:1.000000000"): GeoDbRow => ({
 	prop,
-	value: "instant:1.000000000",
+	value,
 	statement: `s${e}${prop}`,
 	entity: e,
 })
+const SET_RE =
+	/\.set = \.\{ \.entity = "([0-9a-f]{32})", \.property = "([0-9a-f]{32})", \.value = \.\{ \.instant = "(\d+)" \} \}/g
+
+function recordAppliedSets(held: Record<string, GeoDbRow[]>, geo: string, zon: string): void {
+	for (const m of zon.matchAll(SET_RE)) {
+		const [, entity, prop, instant] = m as unknown as [string, string, string, string]
+		const key = `${geo}|${entity}`
+		const rows = held[key] ?? []
+		rows.push(row(entity, prop, instant))
+		held[key] = rows
+	}
+}
 const name = (n: number): GeoDbRow => ({
 	prop: cid("entity", "11111111111141118111111111111111"),
 	value: "x",
@@ -220,5 +232,144 @@ describe("runTimesBackfill", () => {
 		await runTimesBackfill(w.deps, OPTS)
 		expect((await runTimesBackfill(w.deps, OPTS)).entities).toBe(0)
 		expect((await runTimesBackfill(w.deps, {...OPTS, fresh: true})).entities).toBe(1)
+	})
+
+	it("resumes from the saved cursor after a crash between apply and cursor save without writing a second copy", async () => {
+		const held: Record<string, GeoDbRow[]> = {}
+		const times: Times = {}
+		for (let i = 1; i <= 5; i++) {
+			held[`${GEO}|${cid("entity", hex(i))}`] = [name(i)]
+			times[ent(i)] = {created_at: "1700000000", updated_at: "1700000500"}
+		}
+		const w = setup(times, held)
+		const listedSpaces: string[] = []
+		const origList = w.deps.source.listEntities
+		w.deps.source.listEntities = async (s) => {
+			listedSpaces.push(s)
+			return origList(s)
+		}
+		const readEntities: string[] = []
+		const origRows = w.deps.reader.entityRows
+		w.deps.reader.entityRows = async (geo, e) => {
+			readEntities.push(e)
+			return origRows(geo, e)
+		}
+		const origApply = w.deps.db.apply
+		w.deps.db.apply = async (zon: string) => {
+			const res = await origApply(zon)
+			const geo = /\.space = "([0-9a-f]{32})"/.exec(zon)?.[1] ?? ""
+			recordAppliedSets(held, geo, zon)
+			return res
+		}
+		// Crash right after batch 2 (entities 3..4) applies, before its cursor is saved.
+		let pauses = 0
+		w.deps.sleep = async () => {
+			pauses++
+			if (pauses === 2) throw new Error("simulated OOM after apply")
+		}
+		await expect(runTimesBackfill(w.deps, {...OPTS, pauseMs: 1})).rejects.toThrow("simulated OOM after apply")
+
+		const cp = `${w.store.dir}/times-backfill/cursor.json`
+		const savedAfterCrash = JSON.parse(readFileSync(cp, "utf8")) as {done: Record<string, number>}
+		expect(savedAfterCrash.done[SPACE]).toBe(2)
+
+		// Entities 1..4 already hold both times in geo-db; entity 5 has neither.
+		for (let i = 1; i <= 4; i++) {
+			const rows = held[`${GEO}|${cid("entity", hex(i))}`] ?? []
+			expect(rows.filter((r) => r.prop === CREATED_AT_PROPERTY)).toHaveLength(1)
+			expect(rows.filter((r) => r.prop === UPDATED_AT_PROPERTY)).toHaveLength(1)
+		}
+		expect(
+			(held[`${GEO}|${cid("entity", hex(5))}`] ?? []).filter((r) => r.prop === CREATED_AT_PROPERTY),
+		).toHaveLength(0)
+
+		// Rerun from the saved cursor without fresh: reuses list, skips 1..2, emits nothing for 3..4, stamps only 5.
+		w.applied.length = 0
+		readEntities.length = 0
+		w.deps.sleep = async () => {}
+		const rerun = await runTimesBackfill(w.deps, OPTS)
+
+		expect(listedSpaces.filter((s) => s === SPACE)).toHaveLength(1)
+		expect(readEntities).toEqual([3, 4, 5].map((i) => cid("entity", hex(i))))
+		expect(rerun).toMatchObject({
+			entities: 3,
+			alreadyHeld: 4,
+			createdWritten: 1,
+			updatedWritten: 1,
+			deadLettered: 0,
+		})
+		const rerunZon = w.applied.map((a) => a.zon).join("\n")
+		for (let i = 1; i <= 4; i++) expect(rerunZon).not.toContain(`.entity = "${cid("entity", hex(i))}"`)
+		expect(rerunZon).toContain(`.entity = "${cid("entity", hex(5))}"`)
+
+		const savedAfterRerun = JSON.parse(readFileSync(cp, "utf8")) as {done: Record<string, number>}
+		expect(savedAfterRerun.done[SPACE]).toBe(5)
+		for (let i = 1; i <= 5; i++) {
+			const rows = held[`${GEO}|${cid("entity", hex(i))}`] ?? []
+			expect(rows.filter((r) => r.prop === CREATED_AT_PROPERTY)).toHaveLength(1)
+			expect(rows.filter((r) => r.prop === UPDATED_AT_PROPERTY)).toHaveLength(1)
+		}
+	})
+
+	it("does not overwrite a live-written updatedAt that is newer than Postgres across a crash-and-rerun", async () => {
+		const e1 = cid("entity", hex(1))
+		const e2 = cid("entity", hex(2))
+		const e3 = cid("entity", hex(3))
+		const liveUpdatedAt = "1799999999000000"
+		const pgCreatedAt = "1700000000000000"
+		const pgUpdatedAt = "1700000500000000"
+		const held: Record<string, GeoDbRow[]> = {
+			[`${GEO}|${e1}`]: [name(1), row(e1, UPDATED_AT_PROPERTY, liveUpdatedAt)],
+			[`${GEO}|${e2}`]: [name(2)],
+			[`${GEO}|${e3}`]: [name(3)],
+		}
+		const times: Times = {
+			[ent(1)]: {created_at: "1700000000", updated_at: "1700000500"},
+			[ent(2)]: {created_at: "1700000000", updated_at: "1700000500"},
+			[ent(3)]: {created_at: "1700000000", updated_at: "1700000500"},
+		}
+		const w = setup(times, held, {[SPACE]: [ent(1), ent(2), ent(3)]})
+		const origApply = w.deps.db.apply
+		w.deps.db.apply = async (zon: string) => {
+			const res = await origApply(zon)
+			const geo = /\.space = "([0-9a-f]{32})"/.exec(zon)?.[1] ?? ""
+			recordAppliedSets(held, geo, zon)
+			return res
+		}
+		// Crash right after batch 1 (entities 1..2) applies, before cursor save.
+		w.deps.sleep = async () => {
+			throw new Error("simulated OOM after apply")
+		}
+		await expect(runTimesBackfill(w.deps, {...OPTS, pauseMs: 1})).rejects.toThrow("simulated OOM after apply")
+
+		// Before rerun, a live edit writes a newer updatedAt on entity 3.
+		held[`${GEO}|${e3}`]?.push(row(e3, UPDATED_AT_PROPERTY, liveUpdatedAt))
+
+		w.applied.length = 0
+		w.deps.sleep = async () => {}
+		const rerun = await runTimesBackfill(w.deps, OPTS)
+
+		expect(rerun).toMatchObject({
+			entities: 3,
+			alreadyHeld: 5,
+			createdWritten: 1,
+			updatedWritten: 0,
+			deadLettered: 0,
+		})
+		const rerunZon = w.applied.map((a) => a.zon).join("\n")
+		expect(rerunZon).toContain(`.entity = "${e3}", .property = "${CREATED_AT_PROPERTY}"`)
+		expect(rerunZon).not.toContain(UPDATED_AT_PROPERTY)
+		expect(rerunZon).not.toContain(`.entity = "${e1}"`)
+		expect(rerunZon).not.toContain(`.entity = "${e2}"`)
+
+		// Newer live-written updatedAt values are untouched; no duplicate rows exist.
+		for (const e of [e1, e3]) {
+			const rows = held[`${GEO}|${e}`] ?? []
+			expect(rows.filter((r) => r.prop === CREATED_AT_PROPERTY).map((r) => r.value)).toEqual([pgCreatedAt])
+			expect(rows.filter((r) => r.prop === UPDATED_AT_PROPERTY).map((r) => r.value)).toEqual([liveUpdatedAt])
+		}
+		const rows2 = held[`${GEO}|${e2}`] ?? []
+		expect(rows2.filter((r) => r.prop === CREATED_AT_PROPERTY).map((r) => r.value)).toEqual([pgCreatedAt])
+		expect(rows2.filter((r) => r.prop === UPDATED_AT_PROPERTY).map((r) => r.value)).toEqual([pgUpdatedAt])
 	})
 })

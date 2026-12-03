@@ -45,6 +45,67 @@ enum Target {
     Relation(Uuid, Uuid),
 }
 
+/// One version row of a chain: `(id, valid_from_key, valid_to_key)`.
+type ChainRow = (Uuid, i64, Option<i64>);
+
+/// Result of relinking one target's version chain.
+#[derive(Debug, PartialEq, Eq)]
+struct ChainFix {
+    /// `(version id, new valid_to_key)` for every row whose valid_to must change, in
+    /// valid_from order.
+    updates: Vec<(Uuid, Option<i64>)>,
+    /// True when at least one update was needed.
+    was_corrupt: bool,
+    /// The row that is genuinely open (valid_to IS NULL) once `updates` are applied,
+    /// or `None` when the chain is empty or fully closed (e.g. ends in an Unset/Delete).
+    open_row: Option<Uuid>,
+}
+
+/// Pure relink rule shared by the value and relation chain loops.
+///
+/// Rows are ordered by valid_from_key (stable, so duplicate keys keep input order).
+/// Each row's valid_to must equal the next row's valid_from exactly. The last row has no
+/// successor: a closed last row is NOT corruption (a legitimate Unset/Delete closes a
+/// version without opening another, same invariant as audit_batch_replay); only an
+/// inversion (valid_to < valid_from) is, and it is repaired by reopening the row.
+fn relink_chain(mut rows: Vec<ChainRow>) -> ChainFix {
+    rows.sort_by_key(|(_, vf, _)| *vf);
+    let mut updates: Vec<(Uuid, Option<i64>)> = Vec::new();
+    // Post-fix valid_to per row, used to find whichever row is genuinely open once these
+    // fixes land, rather than assuming it is always `rows.last()`.
+    let mut fixed_valid_to: Vec<Option<i64>> = rows.iter().map(|(_, _, vt)| *vt).collect();
+    for i in 0..rows.len() {
+        let (id, vf, vt) = rows[i];
+        match rows.get(i + 1) {
+            Some((_, next_vf, _)) => {
+                if vt != Some(*next_vf) {
+                    updates.push((id, Some(*next_vf)));
+                    fixed_valid_to[i] = Some(*next_vf);
+                }
+            }
+            None => {
+                if let Some(actual_vt) = vt {
+                    if actual_vt < vf {
+                        updates.push((id, None));
+                        fixed_valid_to[i] = None;
+                    }
+                }
+            }
+        }
+    }
+    let open_row = rows
+        .iter()
+        .zip(fixed_valid_to.iter())
+        .rev()
+        .find(|(_, vt)| vt.is_none())
+        .map(|((id, _, _), _)| *id);
+    ChainFix {
+        was_corrupt: !updates.is_empty(),
+        updates,
+        open_row,
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), IndexerError> {
     dotenv::dotenv().ok();
@@ -248,7 +309,6 @@ async fn main() -> Result<(), IndexerError> {
     // a target backed by zero value_versions rows still gets checked —
     // that's exactly the "live row is a pure orphan" case: no chain to
     // relink, but a stale live row may still need deleting.
-    type ChainRow = (Uuid, i64, Option<i64>); // (id, valid_from_key, valid_to_key)
     let mut value_chains: HashMap<(Uuid, Uuid, Uuid), Vec<ChainRow>> =
         value_targets.iter().map(|&t| (t, Vec::new())).collect();
     for (e, p, s, id, vf, vt) in value_rows {
@@ -271,44 +331,10 @@ async fn main() -> Result<(), IndexerError> {
     let mut delete_live_value_ids: Vec<String> = Vec::new();
     let mut corrupt_value_targets = 0usize;
 
-    for ((entity_id, property_id, space_id), mut rows) in value_chains {
-        rows.sort_by_key(|(_, vf, _)| *vf);
-        let mut was_corrupt = false;
-        // Post-fix valid_to per row, applied below — used afterward to
-        // find whichever row is genuinely open once these fixes land,
-        // rather than assuming it's always `rows.last()`.
-        let mut fixed_valid_to: Vec<Option<i64>> = rows.iter().map(|(_, _, vt)| *vt).collect();
-        for i in 0..rows.len() {
-            let (id, vf, vt) = rows[i];
-            match rows.get(i + 1) {
-                Some((_, next_vf, _)) => {
-                    // A real next row exists for this target — the
-                    // hand-off must match it exactly.
-                    if vt != Some(*next_vf) {
-                        was_corrupt = true;
-                        update_value_valid_to.push((id, Some(*next_vf)));
-                        fixed_valid_to[i] = Some(*next_vf);
-                    }
-                }
-                None => {
-                    // No successor exists in this target's history. That's
-                    // not evidence of anything on its own — the last touch
-                    // may have legitimately been an Unset/Delete, which
-                    // closes a version without opening a new one (see
-                    // audit_batch_replay's identical invariant). Only a
-                    // genuine inversion (closed before it opened) is
-                    // corruption here.
-                    if let Some(actual_vt) = vt {
-                        if actual_vt < vf {
-                            was_corrupt = true;
-                            update_value_valid_to.push((id, None));
-                            fixed_valid_to[i] = None;
-                        }
-                    }
-                }
-            }
-        }
-        if was_corrupt {
+    for ((entity_id, property_id, space_id), rows) in value_chains {
+        let fix = relink_chain(rows);
+        update_value_valid_to.extend(fix.updates);
+        if fix.was_corrupt {
             corrupt_value_targets += 1;
         }
         // Always resync regardless of `was_corrupt`, not just when the
@@ -321,13 +347,7 @@ async fn main() -> Result<(), IndexerError> {
         // with nothing currently valid for this target at all.
         let live_id =
             handlers::edits::derive_value_id(&entity_id, &property_id, &space_id).to_string();
-        let currently_open = rows
-            .iter()
-            .zip(fixed_valid_to.iter())
-            .rev()
-            .find(|(_, vt)| vt.is_none())
-            .map(|((id, _, _), _)| *id);
-        match currently_open {
+        match fix.open_row {
             Some(open_id) => {
                 sync_live_value.push((live_id, open_id));
             }
@@ -357,46 +377,13 @@ async fn main() -> Result<(), IndexerError> {
         .map(|&(r, _)| (r, Vec::new()))
         .collect();
 
-    for ((relation_id, space_id), mut rows) in relation_chains {
-        rows.sort_by_key(|(_, vf, _)| *vf);
-        let mut was_corrupt = false;
-        let mut fixed_valid_to: Vec<Option<i64>> = rows.iter().map(|(_, _, vt)| *vt).collect();
-        for i in 0..rows.len() {
-            let (id, vf, vt) = rows[i];
-            match rows.get(i + 1) {
-                Some((_, next_vf, _)) => {
-                    if vt != Some(*next_vf) {
-                        was_corrupt = true;
-                        update_relation_valid_to.push((id, Some(*next_vf)));
-                        fixed_valid_to[i] = Some(*next_vf);
-                    }
-                }
-                None => {
-                    // No successor — only a genuine inversion is
-                    // corruption; a legitimate Unset/Delete closes a
-                    // version without opening a new one and is not itself
-                    // evidence of anything (same invariant as values,
-                    // above, and as audit_batch_replay).
-                    if let Some(actual_vt) = vt {
-                        if actual_vt < vf {
-                            was_corrupt = true;
-                            update_relation_valid_to.push((id, None));
-                            fixed_valid_to[i] = None;
-                        }
-                    }
-                }
-            }
-        }
-        if was_corrupt {
+    for ((relation_id, space_id), rows) in relation_chains {
+        let fix = relink_chain(rows);
+        update_relation_valid_to.extend(fix.updates);
+        if fix.was_corrupt {
             corrupt_relation_targets += 1;
         }
-        let currently_open = rows
-            .iter()
-            .zip(fixed_valid_to.iter())
-            .rev()
-            .find(|(_, vt)| vt.is_none())
-            .map(|((id, _, _), _)| *id);
-        if let Some(open_id) = currently_open {
+        if let Some(open_id) = fix.open_row {
             open_per_relation
                 .entry(relation_id)
                 .or_default()
@@ -576,4 +563,120 @@ async fn main() -> Result<(), IndexerError> {
     println!("\nExecuted successfully.");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(n: u128) -> Uuid {
+        Uuid::from_u128(n)
+    }
+
+    #[test]
+    fn empty_chain_has_nothing_to_fix_and_no_open_row() {
+        let fix = relink_chain(vec![]);
+        assert_eq!(
+            fix,
+            ChainFix {
+                updates: vec![],
+                was_corrupt: false,
+                open_row: None
+            }
+        );
+    }
+
+    #[test]
+    fn single_open_row_is_a_no_op() {
+        let fix = relink_chain(vec![(id(1), 10, None)]);
+        assert!(fix.updates.is_empty());
+        assert!(!fix.was_corrupt);
+        assert_eq!(fix.open_row, Some(id(1)));
+    }
+
+    #[test]
+    fn correct_chain_is_a_no_op() {
+        let fix = relink_chain(vec![
+            (id(1), 10, Some(20)),
+            (id(2), 20, Some(30)),
+            (id(3), 30, None),
+        ]);
+        assert!(fix.updates.is_empty());
+        assert!(!fix.was_corrupt);
+        assert_eq!(fix.open_row, Some(id(3)));
+    }
+
+    #[test]
+    fn out_of_order_input_is_sorted_by_valid_from() {
+        let fix = relink_chain(vec![
+            (id(3), 30, None),
+            (id(1), 10, Some(20)),
+            (id(2), 20, Some(30)),
+        ]);
+        assert!(fix.updates.is_empty());
+        assert!(!fix.was_corrupt);
+        assert_eq!(fix.open_row, Some(id(3)));
+    }
+
+    #[test]
+    fn mid_chain_gap_is_relinked_to_the_next_valid_from() {
+        // Row 1 closes at 15 but the next row opens at 20.
+        let fix = relink_chain(vec![(id(1), 10, Some(15)), (id(2), 20, None)]);
+        assert_eq!(fix.updates, vec![(id(1), Some(20))]);
+        assert!(fix.was_corrupt);
+        assert_eq!(fix.open_row, Some(id(2)));
+    }
+
+    #[test]
+    fn mid_chain_row_left_open_is_closed_at_the_next_valid_from() {
+        let fix = relink_chain(vec![(id(1), 10, None), (id(2), 20, None)]);
+        assert_eq!(fix.updates, vec![(id(1), Some(20))]);
+        assert!(fix.was_corrupt);
+        assert_eq!(fix.open_row, Some(id(2)));
+    }
+
+    #[test]
+    fn last_row_closed_legitimately_is_not_corruption_and_nothing_is_open() {
+        // Closed by an Unset/Delete: valid_to >= valid_from with no successor.
+        let fix = relink_chain(vec![(id(1), 10, Some(20)), (id(2), 20, Some(25))]);
+        assert!(fix.updates.is_empty());
+        assert!(!fix.was_corrupt);
+        assert_eq!(fix.open_row, None);
+    }
+
+    #[test]
+    fn last_row_closed_at_its_own_valid_from_is_not_inverted() {
+        let fix = relink_chain(vec![(id(1), 10, Some(10))]);
+        assert!(fix.updates.is_empty());
+        assert!(!fix.was_corrupt);
+        assert_eq!(fix.open_row, None);
+    }
+
+    #[test]
+    fn last_row_with_valid_to_before_valid_from_is_reopened() {
+        let fix = relink_chain(vec![(id(1), 10, Some(20)), (id(2), 20, Some(5))]);
+        assert_eq!(fix.updates, vec![(id(2), None)]);
+        assert!(fix.was_corrupt);
+        assert_eq!(fix.open_row, Some(id(2)));
+    }
+
+    #[test]
+    fn duplicate_valid_from_keys_keep_input_order_and_link_to_each_other() {
+        // Stable sort: id(1) precedes id(2) at the same key, so id(1) must close at 10.
+        let fix = relink_chain(vec![(id(1), 10, None), (id(2), 10, None)]);
+        assert_eq!(fix.updates, vec![(id(1), Some(10))]);
+        assert!(fix.was_corrupt);
+        assert_eq!(fix.open_row, Some(id(2)));
+    }
+
+    #[test]
+    fn open_row_is_the_latest_open_one_not_simply_the_last_row() {
+        // Last row legitimately closed, an earlier row is correctly linked: nothing open.
+        let fix = relink_chain(vec![
+            (id(1), 10, Some(20)),
+            (id(2), 20, Some(30)),
+            (id(3), 30, Some(40)),
+        ]);
+        assert_eq!(fix.open_row, None);
+    }
 }

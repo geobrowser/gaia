@@ -1,4 +1,4 @@
-import {describe, expect, it} from "vitest"
+import {describe, expect, it, vi} from "vitest"
 import type {GeoDbCardConfig} from "../../geodb/config"
 import {createCliGeoDbSearchClient, type GeoDbSearchClient, type SearchHit} from "../../geodb/search"
 import {NAME_PROPERTY} from "../entityShadow"
@@ -752,6 +752,40 @@ describe("rankAsServed tie-keys deadline", () => {
 		expect(await rankAsServed(search, args, {tieKeys, tieKeysPath: "shadow"})).toEqual([A, B, C])
 	})
 
+	it("the default bound is exactly TIE_KEYS_DEADLINE_MS: keys at the bound minus 1 ms rerank, at the bound plus 1 ms they are dropped", async () => {
+		expect(TIE_KEYS_DEADLINE_MS).toBe(400)
+		vi.useFakeTimers()
+		try {
+			const lateBy = async (ms: number, path?: "shadow") => {
+				__resetSearchCallMetricsForTests()
+				const tieKeys = async () => {
+					await new Promise((r) => setTimeout(r, ms))
+					return new Map([
+						[A, {score: 0.1, id: "a"}],
+						[B, {score: 0.9, id: "b"}],
+						[C, {score: 0.5, id: "c"}],
+					])
+				}
+				const run = rankAsServed(scored([hit(A, 42), hit(B, 42), hit(C, 42)]), args, {
+					tieKeys,
+					...(path ? {tieKeysPath: path} : {}),
+				})
+				await vi.advanceTimersByTimeAsync(TIE_KEYS_DEADLINE_MS + 5)
+				return run
+			}
+			for (const path of [undefined, "shadow"] as const) {
+				expect(await lateBy(TIE_KEYS_DEADLINE_MS - 1, path)).toEqual([B, C, A])
+				expect(renderSearchCallMetrics()).not.toMatch(/tie_keys_timeout_total\{path="\w+"\} [1-9]/)
+				expect(await lateBy(TIE_KEYS_DEADLINE_MS + 1, path)).toEqual([A, B, C])
+				expect(renderSearchCallMetrics()).toContain(
+					`gaia_api_search_tie_keys_timeout_total{path="${path ?? "serve"}"} 1`,
+				)
+			}
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
 	it("a failed read still keeps geo-db's order", async () => {
 		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
 		const tieKeys = async () => Promise.reject(new Error("boom"))
@@ -986,5 +1020,47 @@ describe("rankAsServed slot accounting against the real search queue", () => {
 		expect(calls.map((c) => c.mode)).toEqual(["bm25", "bm25", "bm25"])
 		calls[2]?.settle("ok")
 		await third
+	})
+})
+
+describe("rankAsServed non-exact rerank: coverage rules", () => {
+	// Equal bm25 and equal global score everywhere, so only coverage and length decide. On a tie the key id decides,
+	// and `first` (the "wrong" one) gets the smaller key id, so a rule that stops separating the hits shows as a swap.
+	const tieKeys = keys({[A]: {score: 0.4, id: "a"}, [B]: {score: 0.4, id: "b"}})
+	const run = (text: string, first: SearchHit, second: SearchHit) =>
+		rankAsServed(scored([first, second]), {...args, text}, {tieKeys})
+	const multi = (entity: string, texts: string[]): SearchHit => ({entity, score: 40, texts})
+
+	it("a query of only stopwords falls back to all its tokens instead of scoring every hit zero coverage", async () => {
+		// With the fallback "the of rings" covers the query (200 - 40 ln 4); without it both cover 0 and the shorter text wins.
+		expect(await run("the of", hit(A, 40, "zzz"), hit(B, 40, "the of rings"))).toEqual([B, A])
+	})
+
+	it("drops stopwords from the wanted tokens when the query has content words", async () => {
+		// "the" is dropped, so "apple" alone is wanted: A covers it fully, B (which only has "the") covers nothing.
+		expect(await run("the apple", hit(A, 40, "the pear"), hit(B, 40, "apple pie"))).toEqual([B, A])
+	})
+
+	it("strips a trailing s from a token longer than 3 characters, on the query and the text alike", async () => {
+		expect(await run("dogs", hit(A, 40, "cat park"), hit(B, 40, "dog park"))).toEqual([B, A])
+		expect(await run("dog", hit(A, 40, "cat park"), hit(B, 40, "dogs park"))).toEqual([B, A])
+	})
+
+	it("leaves a 3-character token ending in s alone (bus is not bu)", async () => {
+		expect(await run("bus", hit(A, 40, "bu lane"), hit(B, 40, "bus lane"))).toEqual([B, A])
+	})
+
+	it("at equal coverage the hit's shortest covering text sets its length, so the shorter name leads", async () => {
+		// B's first text is long, its second short: its length is the short one (2 tokens) and beats A's 3.
+		const out = await run(
+			"red apple",
+			multi(A, ["red apple extra"]),
+			multi(B, ["apple red with a long tail of words", "apple red"]),
+		)
+		expect(out).toEqual([B, A])
+	})
+
+	it("at equal coverage and length neither hit is preferred: the key id order decides", async () => {
+		expect(await run("red apple", hit(A, 40, "apple red x"), hit(B, 40, "red apple y"))).toEqual([A, B])
 	})
 })

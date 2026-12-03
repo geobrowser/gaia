@@ -1,4 +1,4 @@
-import {mkdtempSync} from "node:fs"
+import {mkdtempSync, readFileSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 import {describe, expect, it} from "vitest"
@@ -293,6 +293,35 @@ describe("replay-edit arguments and payload", () => {
 		expect(() => parseArgs([...good, "--apply", "--dry-run"])).toThrow(/exclusive/)
 		expect(() => parseArgs(good.map((a) => (a === "7" ? "__BLOCK__" : a)))).toThrow(/placeholder/)
 		expect(() => parseArgs(good.filter((a) => a !== "--created-at" && a !== "9"))).toThrow(/--created-at/)
+	})
+
+	it("only the exact --apply token writes: look-alike modes are a dry run or refused", () => {
+		for (const mode of ["", "apply", "true", "1", "--dry-run", "-apply"]) {
+			expect(parseArgs([...good, mode]).apply).toBe(false)
+		}
+		for (const mode of ["--apply=true", "--apply=false", "--APPLY", "--apply "]) {
+			expect(() => parseArgs([...good, mode])).toThrow(/unknown flag/)
+		}
+	})
+
+	it("the Job manifest ends in a __MODE__ placeholder that refuses to start unreplaced and defaults to no write", () => {
+		const yaml = readFileSync(new URL("../../../geodb/k8s/v2/geodb-replay-edit-job.yaml", import.meta.url), "utf8")
+		const line = yaml.split("\n").find((l) => l.includes('args: ["--uri"'))
+		expect(line).toBeDefined()
+		const args = JSON.parse((line as string).trim().replace(/^args:\s*/, "")) as string[]
+		expect(args.at(-1)).toBe("__MODE__")
+		expect(args).not.toContain("--apply")
+		expect(() => parseArgs(args)).toThrow(/placeholder/)
+		const filled = args.map((a) =>
+			a
+				.replace("__URI__", "ipfs://bafyexample")
+				.replace("__SPACE__", GAIA)
+				.replace("__BLOCK__", "7")
+				.replace("__CREATED_AT__", "9")
+				.replace("__EDIT__", "742e60d91fc0490ea4cd3579bd19c72c"),
+		)
+		expect(parseArgs(filled.map((a) => (a === "__MODE__" ? "--dry-run" : a))).apply).toBe(false)
+		expect(parseArgs(filled.map((a) => (a === "__MODE__" ? "--apply" : a))).apply).toBe(true)
 	})
 
 	it("builds gateway URLs and refuses non-https gateways and non-ipfs URIs", () => {
