@@ -39,6 +39,8 @@ function fakePipe(
 		keepWarmMs?: number
 		grantTtlMs?: number
 		pipeTimed?: boolean
+		/** Pin the reconnect backoff window at a minute, so a test of "still backing off" never outlasts it. */
+		holdBackoff?: boolean
 	} = {},
 ) {
 	const dir = mkdtempSync(join(tmpdir(), "geodb-pipe-"))
@@ -80,6 +82,8 @@ ${body}
 		},
 		...(options.keepWarmMs ? {keepWarmMs: options.keepWarmMs} : {}),
 		...(options.grantTtlMs ? {grantTtlMs: options.grantTtlMs} : {}),
+		// The default backoff is full jitter from 250 ms, as little as 1 ms: a slow runner outlasts it mid-test.
+		...(options.holdBackoff ? {backoffBaseMs: 60_000, backoffCapMs: 60_000, random: () => 0.999} : {}),
 	})
 	return {client, starts: () => starts}
 }
@@ -732,10 +736,13 @@ lines(() => process.exit(3))
 	})
 
 	it("backs off after a worker fails to start instead of starting one per request", async () => {
-		const {client, starts} = fakePipe(`
+		const {client, starts} = fakePipe(
+			`
 console.error("--binding b: connect: ConnectionRefused")
 process.exit(1)
-`)
+`,
+			{holdBackoff: true},
+		)
 		await expect(client.readCard({geoSpaceId: SPACE, entityId: ENTITY})).rejects.toMatchObject({
 			reason: "client_failed",
 			message: expect.stringContaining("ConnectionRefused"),
@@ -766,7 +773,7 @@ lines(() => {})
 	})
 
 	it("still backs off after a worker exits or answers wrongly before ready", async () => {
-		const {client, starts} = fakePipe(`process.stdout.write("garbage\\n")\nprocess.exit(1)`)
+		const {client, starts} = fakePipe(`process.stdout.write("garbage\\n")\nprocess.exit(1)`, {holdBackoff: true})
 		await expect(client.readCard({geoSpaceId: SPACE, entityId: ENTITY})).rejects.toMatchObject({
 			reason: "client_failed",
 		})
