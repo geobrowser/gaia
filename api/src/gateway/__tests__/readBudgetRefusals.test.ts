@@ -97,6 +97,7 @@ describe("createdAt page read", () => {
 		`query { entitiesConnection(first: 2, typeId: "${TYPE}", spaceId: "${SPACE}", filter: {createdAt: {greaterThanOrEqualTo: "1700000000"}}, orderBy: [CREATED_AT_DESC]) { nodes { id createdAt } pageInfo { endCursor hasNextPage } } }`,
 	)
 	const plan = planCreatedAtServe(document, null, {})
+	if (!plan) throw new Error("not planned")
 	const body = {data: {[plan.key]: {nodes: []}}}
 	for (const [name, error, want] of [
 		["a size refusal", SIZE, {result: "unsupported", reason: "created_at_refused"}],
