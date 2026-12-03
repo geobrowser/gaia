@@ -1,0 +1,156 @@
+import {mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs"
+import {tmpdir} from "node:os"
+import path from "node:path"
+import {afterEach, beforeEach, describe, expect, it} from "vitest"
+import {readGatewayConfig} from "../config"
+import {routeOperation} from "../gateway"
+import {createReadSourceSwitch, ENTITY_CARDS_FIELD} from "../readSourceSwitch"
+
+// Patrick's rule: nothing flips a field's read source before his per-field go. Every field must resolve to
+// Postgres (mode "off", or "shadow" which still answers from Postgres) unless its key is explicitly "on".
+
+const GRAPHQL_FIELDS = [
+	"entity",
+	"entities",
+	"entitiesConnection",
+	"entitiesOrderedByProperty",
+	"entitiesOrderedByPropertyConnection",
+	"metas",
+	"relation",
+	"relations",
+	"relationsConnection",
+	"space",
+	"spaces",
+	"search",
+	"searchConnection",
+] as const
+// entityCards is the REST card route, switched under the same ConfigMap but not a GraphQL root field.
+const ALL_FIELDS = [...GRAPHQL_FIELDS, ENTITY_CARDS_FIELD] as const
+
+const classification = (field: string) => ({
+	operationName: null,
+	operationType: "query" as const,
+	rootFields: [field],
+})
+
+describe("read-source fail-safe over all 14 fields", () => {
+	let dir: string
+	let filePath: string
+	beforeEach(() => {
+		dir = mkdtempSync(path.join(tmpdir(), "read-source-failsafe-"))
+		filePath = path.join(dir, "read-source.json")
+	})
+	afterEach(() => rmSync(dir, {recursive: true, force: true}))
+
+	it("covers exactly 14 distinct fields", () => {
+		expect(new Set(ALL_FIELDS).size).toBe(14)
+	})
+
+	const cases: Array<[string, (field: string) => string | null]> = [
+		["absent key", () => JSON.stringify({fields: {}})],
+		["no fields object", () => JSON.stringify({})],
+		["empty string", (f) => JSON.stringify({fields: {[f]: ""}})],
+		["whitespace", (f) => JSON.stringify({fields: {[f]: "  "}})],
+		["garbage string", (f) => JSON.stringify({fields: {[f]: "banana"}})],
+		["wrong case", (f) => JSON.stringify({fields: {[f]: "ON"}})],
+		["boolean true", (f) => JSON.stringify({fields: {[f]: true}})],
+		["number", (f) => JSON.stringify({fields: {[f]: 1}})],
+		["null", (f) => JSON.stringify({fields: {[f]: null}})],
+		["object", (f) => JSON.stringify({fields: {[f]: {mode: "on"}}})],
+		["malformed JSON", () => "{not json"],
+		["missing file", () => null],
+	]
+
+	for (const [label, build] of cases) {
+		it(`${label} resolves every field to Postgres (off) and never routes to a serve`, async () => {
+			for (const field of ALL_FIELDS) {
+				const body = build(field)
+				if (body !== null) writeFileSync(filePath, body, "utf8")
+				const sw = createReadSourceSwitch({
+					path: path.join(dir, body === null ? "missing.json" : "read-source.json"),
+					refreshMs: 1,
+					now: () => Date.now(),
+					log: {info: () => {}, warn: () => {}},
+				})
+				await sw.refreshIfDue()
+				expect(sw.effectiveMode(field), `${label}: ${field}`).toBe("off")
+				expect(sw.configuredMode(field), `${label}: ${field}`).toBe("off")
+				if (field === ENTITY_CARDS_FIELD) continue
+				const route = routeOperation(
+					readGatewayConfig({GRAPHQL_GATEWAY: "on"}),
+					new Map<string, unknown>([[field, {}]]),
+					classification(field),
+					sw,
+					new Map<string, unknown>([[field, {}]]),
+				)
+				expect(route.kind, `${label}: ${field}`).toBe("delegate")
+			}
+		})
+	}
+
+	it("an invalid value over a shadow startup default stays shadow, never on", async () => {
+		for (const field of ALL_FIELDS) {
+			writeFileSync(filePath, JSON.stringify({fields: {[field]: "garbage"}}), "utf8")
+			const sw = createReadSourceSwitch({
+				path: filePath,
+				defaults: new Map([[field, "shadow" as const]]),
+				refreshMs: 1,
+				now: () => Date.now(),
+				log: {info: () => {}, warn: () => {}},
+			})
+			await sw.refreshIfDue()
+			expect(sw.effectiveMode(field), field).toBe("shadow")
+		}
+	})
+
+	it("env GRAPHQL_GATEWAY_FIELDS absent, empty or garbage gives off for every field", () => {
+		const garbage = GRAPHQL_FIELDS.map((f) => `${f}=banana`).join(",")
+		const empty = GRAPHQL_FIELDS.map((f) => `${f}=`).join(",")
+		const bare = GRAPHQL_FIELDS.join(",")
+		for (const raw of [undefined, "", garbage, empty, bare]) {
+			const cfg = readGatewayConfig({GRAPHQL_GATEWAY: "on", GRAPHQL_GATEWAY_FIELDS: raw})
+			for (const field of GRAPHQL_FIELDS) {
+				expect(cfg.fieldModes.get(field) ?? "off", `${String(raw)}: ${field}`).toBe("off")
+			}
+		}
+	})
+})
+
+describe("shipped api.yaml and ConfigMap defaults set no serve mode", () => {
+	const manifest = readFileSync(new URL("../../../k8s/v2/api.yaml", import.meta.url), "utf8")
+	const configMap = readFileSync(new URL("../../../k8s/v2/geodb-read-source-configmap.yaml", import.meta.url), "utf8")
+	const envValue = (name: string): string | undefined =>
+		new RegExp(`- name: ${name}\\n\\s+value: "?([^"\\n]*)"?`).exec(manifest)?.[1]
+
+	it("GRAPHQL_GATEWAY_FIELDS lists only shadow or off, never on", () => {
+		const raw = envValue("GRAPHQL_GATEWAY_FIELDS") ?? ""
+		expect(raw).toBeTruthy()
+		const modes = raw.split(",").map((entry) => entry.split("=")[1]?.trim())
+		expect(modes.length).toBeGreaterThan(0)
+		for (const mode of modes) expect(["shadow", "off"]).toContain(mode)
+		const cfg = readGatewayConfig({GRAPHQL_GATEWAY_FIELDS: raw})
+		for (const [field, mode] of cfg.fieldModes) expect(mode, field).not.toBe("on")
+	})
+
+	it("GEODB_ENTITY_CARDS is not on", () => {
+		expect(["shadow", "off"]).toContain(envValue("GEODB_ENTITY_CARDS"))
+	})
+
+	it("every *_SERVE env var in api.yaml is off", () => {
+		const names = [...manifest.matchAll(/- name: ([A-Z0-9_]*SERVE[A-Z0-9_]*)\n/g)].map((m) => m[1] as string)
+		const serveFlags = names.filter((n) => /_SERVE$/.test(n))
+		expect(serveFlags).toContain("GEODB_SEARCH_SERVE")
+		for (const name of serveFlags) expect(envValue(name), name).toBe("off")
+	})
+
+	it("ships no serve-mode or read-source-mode override env var", () => {
+		expect(manifest).not.toMatch(/- name: [A-Z0-9_]*(SERVE_MODE|READ_SOURCE_MODE|GEODB_READ_SOURCE_FIELDS)\b/)
+	})
+
+	it("the ConfigMap ships all 14 fields as shadow, none on", () => {
+		const json = /read-source\.json: \|\n([\s\S]*)$/.exec(configMap)?.[1] ?? ""
+		const parsed = JSON.parse(json) as {fields: Record<string, string>}
+		expect(Object.keys(parsed.fields).sort()).toEqual([...ALL_FIELDS].sort())
+		for (const [field, mode] of Object.entries(parsed.fields)) expect(mode, field).toBe("shadow")
+	})
+})
