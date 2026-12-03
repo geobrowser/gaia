@@ -908,7 +908,7 @@ tests:
               summary: More than 10% of served entity operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entity"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -920,7 +920,7 @@ tests:
               summary: More than 10% of served entities operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entities"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -932,7 +932,7 @@ tests:
               summary: More than 10% of served relation operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="relation"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -944,7 +944,7 @@ tests:
               summary: More than 10% of served relations operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="relations"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -956,7 +956,7 @@ tests:
               summary: More than 10% of served relationsConnection operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="relationsConnection"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -968,7 +968,7 @@ tests:
               summary: More than 10% of served search operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="search"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -980,7 +980,7 @@ tests:
               summary: More than 10% of served searchConnection operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="searchConnection"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -992,7 +992,7 @@ tests:
               summary: More than 10% of served entitiesConnection operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entitiesConnection"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -1004,7 +1004,7 @@ tests:
               summary: More than 10% of served entitiesOrderedByProperty operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entitiesOrderedByProperty"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -1016,7 +1016,7 @@ tests:
               summary: More than 10% of served entitiesOrderedByPropertyConnection operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entitiesOrderedByPropertyConnection"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -1028,7 +1028,7 @@ tests:
               summary: More than 10% of served spaces operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="spaces"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -1040,7 +1040,7 @@ tests:
               summary: More than 10% of served space operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="space"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -1052,7 +1052,7 @@ tests:
               summary: More than 10% of served metas operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="metas"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -1064,7 +1064,7 @@ tests:
               summary: More than 10% of served entityCards operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entityCards"}[15m])).
                 RUNBOOK section 13.
 
