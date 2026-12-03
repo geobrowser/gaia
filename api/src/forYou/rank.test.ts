@@ -8,7 +8,7 @@ import {
 	seenCounts,
 	type TopicWeight,
 } from "./rank"
-import {forYouVersion, parsePool, parseSeen} from "./router"
+import {forYouVersion, MAX_RECENT_VIEWS, parsePool, parseSeen, SEEN_BOUNDS} from "./router"
 
 // The migration's defaults (0102_for_you_serving.sql) and the live tau.
 const CONFIG: ForYouConfig = {maxBoostDays: 6, interestHalfSaturation: 2, explorationShare: 0.1, maxTopics: 50}
@@ -380,5 +380,120 @@ describe("parseSeen", () => {
 	it("marks the served version", () => {
 		expect(forYouVersion(7, true, true)).toBe("for-you-2.7+seen.1")
 		expect(forYouVersion(7)).toBe("for-you-1.7")
+	})
+})
+
+describe("parseSeen boundaries", () => {
+	const A = "0F0F0000-0000-4000-8000-0000000000A1"
+	const B = "0f0f0000-0000-4000-8000-0000000000b2"
+	const dashless = (u: string) => u.replaceAll("-", "").toLowerCase()
+	const ok = (minViews: number, days: number) => ({minViews, days})
+
+	it("accepts minViews and days inclusive at both bounds", () => {
+		const {minViews, days} = SEEN_BOUNDS
+		for (const [m, d] of [
+			[minViews.min, days.min],
+			[minViews.max, days.max],
+		] as const)
+			expect(parseSeen(ok(m, d))).toEqual({minViews: m, days: d, recent: [], engagedIds: []})
+	})
+
+	it("refuses one below, one above and non-integers on each of minViews and days", () => {
+		const {minViews, days} = SEEN_BOUNDS
+		for (const bad of [minViews.min - 1, minViews.max + 1, 1.5, Number.NaN, "2", null, undefined])
+			expect(typeof parseSeen(ok(bad as number, days.min))).toBe("string")
+		for (const bad of [days.min - 1, days.max + 1, 1.5, Number.NaN, "2", null, undefined])
+			expect(typeof parseSeen(ok(minViews.min, bad as number))).toBe("string")
+	})
+
+	it("names the offending field in the refusal", () => {
+		expect(parseSeen(ok(0, 3))).toMatch(/seen\.minViews/)
+		expect(parseSeen(ok(2, 31))).toMatch(/seen\.days/)
+	})
+
+	it("refuses a seen that is not an object", () => {
+		for (const bad of ["x", 3, true, [ok(2, 3)]]) expect(parseSeen(bad)).toBe("seen must be an object")
+	})
+
+	it("takes exactly MAX_RECENT_VIEWS recent views and refuses one more", () => {
+		const view = {entityId: A, at: 1}
+		expect(parseSeen({...ok(2, 3), recent: Array.from({length: MAX_RECENT_VIEWS}, () => view)})).toMatchObject({
+			recent: expect.any(Array),
+		})
+		expect(parseSeen({...ok(2, 3), recent: Array.from({length: MAX_RECENT_VIEWS + 1}, () => view)})).toBe(
+			`at most ${MAX_RECENT_VIEWS} seen.recent views`,
+		)
+	})
+
+	it("refuses a recent that is not an array, and treats null as absent", () => {
+		expect(parseSeen({...ok(2, 3), recent: {}})).toBe("seen.recent must be an array")
+		expect(parseSeen({...ok(2, 3), recent: null})).toEqual({minViews: 2, days: 3, recent: [], engagedIds: []})
+	})
+
+	it("refuses a recent view that is null, lacks an entityId, or has a non-finite or non-numeric at", () => {
+		const msg = "every seen.recent view must be {entityId: UUID, at: epoch seconds}"
+		for (const view of [
+			null,
+			undefined,
+			{at: 1},
+			{entityId: A},
+			{entityId: A, at: Number.NaN},
+			{entityId: A, at: Number.POSITIVE_INFINITY},
+			{entityId: A, at: Number.NEGATIVE_INFINITY},
+			{entityId: A, at: null},
+			{entityId: 5, at: 1},
+		])
+			expect(parseSeen({...ok(2, 3), recent: [view]})).toBe(msg)
+	})
+
+	it("keeps a recent view's at as given, including zero and negatives, and returns dashless lower-case ids", () => {
+		expect(
+			parseSeen({
+				...ok(2, 3),
+				recent: [
+					{entityId: A, at: 0},
+					{entityId: B, at: -5},
+				],
+			}),
+		).toMatchObject({
+			recent: [
+				{entityId: dashless(A), at: 0},
+				{entityId: dashless(B), at: -5},
+			],
+		})
+	})
+
+	it("does not dedupe recent views: repeated views are what is being counted", () => {
+		const r = parseSeen({
+			...ok(2, 3),
+			recent: [
+				{entityId: A, at: 1},
+				{entityId: A, at: 2},
+			],
+		})
+		expect(r).toMatchObject({recent: [{at: 1}, {at: 2}]})
+	})
+
+	it("returns engagedIds dashless and lower-case, deduped across spellings", () => {
+		const r = parseSeen({...ok(2, 3), engagedIds: [A, dashless(A), B, A.toLowerCase()]})
+		expect(r).toMatchObject({engagedIds: [dashless(A), dashless(B)]})
+	})
+
+	it("takes 2000 engagedIds and refuses 2001, counting before deduping", () => {
+		const n = (i: number) => `0f0f0000-0000-4000-8000-${i.toString(16).padStart(12, "0")}`
+		const ids = (count: number) => Array.from({length: count}, (_, i) => n(i))
+		const accepted = parseSeen({...ok(2, 3), engagedIds: ids(2000)})
+		expect(typeof accepted).toBe("object")
+		expect((accepted as {engagedIds: string[]}).engagedIds).toHaveLength(2000)
+		expect(parseSeen({...ok(2, 3), engagedIds: ids(2001)})).toBe("at most 2000 seen.engagedIds")
+		// 2001 copies of one id is still refused: the cap is on the list the client sent.
+		expect(parseSeen({...ok(2, 3), engagedIds: Array.from({length: 2001}, () => A)})).toBe(
+			"at most 2000 seen.engagedIds",
+		)
+	})
+
+	it("refuses engagedIds that are not an array or hold a non-UUID", () => {
+		expect(parseSeen({...ok(2, 3), engagedIds: "x"})).toBe("seen.engagedIds must be an array")
+		expect(parseSeen({...ok(2, 3), engagedIds: [A, 7]})).toBe("every seen.engagedIds entry must be a UUID")
 	})
 })
