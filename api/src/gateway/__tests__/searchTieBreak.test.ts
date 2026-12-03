@@ -834,6 +834,25 @@ describe("exact-name leg word bound", () => {
 		expect(exactLegApplies(`  ${words(MAX_EXACT_LEG_WORDS)},  `)).toBe(true)
 	})
 
+	it.each([
+		["space", " "],
+		["comma", ","],
+		["semicolon", ";"],
+		["pipe", "|"],
+		["tab", "\t"],
+		["mixed", ",;|"],
+	])("counts words split by %s the same way: 12 run the leg, 13 skip it", (_name, sep) => {
+		const n = (k: number) => Array.from({length: k}, (_, i) => `w${i + 1}`).join(sep)
+		expect(exactLegApplies(n(MAX_EXACT_LEG_WORDS))).toBe(true)
+		expect(exactLegApplies(n(MAX_EXACT_LEG_WORDS + 1))).toBe(false)
+		expect(exactLegApplies(`${sep}${n(MAX_EXACT_LEG_WORDS)}${sep}`)).toBe(true)
+	})
+
+	it("a text under the bm25 cap keeps the same string, internal comma included", () => {
+		const text = "w1, w2 w3 w4 w5 w6 w7 w8 w9 w10"
+		expect(capBm25Text(text)).toBe(text)
+	})
+
 	it("a text at the bound still finds its exact-name hit", async () => {
 		const text = words(MAX_EXACT_LEG_WORDS)
 		const {search, calls} = spy([hit(A, 5, text)])
