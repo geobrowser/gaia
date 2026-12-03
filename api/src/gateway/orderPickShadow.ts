@@ -29,7 +29,7 @@ import {CREATED_AT_PROPERTY, conformingId, instantNanos, UPDATED_AT_PROPERTY} fr
 import {GeoDbError} from "../geodb/client"
 import {noteEverySpaceRead} from "../geodb/failReason"
 import {observeGeoDbRead} from "../geodb/metrics"
-import {type EntityShadowDeps, MAX_EVERY_SPACES, scopeOfSpaces} from "./entityShadow"
+import {type EntityShadowDeps, isReadExhausted, MAX_EVERY_SPACES, scopeOfSpaces} from "./entityShadow"
 import type {EntitiesOrder, LightEntitiesPlan} from "./lightShadow"
 import type {UncomparedReason, UnsupportedReason} from "./metrics"
 
@@ -115,6 +115,8 @@ export async function checkOrderedPage(
 			reason: error instanceof GeoDbError ? error.reason : "error",
 			error: String(error),
 		})
+		// Refused for its size: no page came back to judge (#2097). A shed refusal and a timeout stay failed.
+		if (isReadExhausted(error)) return {result: "unsupported", reason: "read_budget"}
 		return {result: "failed"}
 	}
 	const geoPage = entries.slice(0, first)

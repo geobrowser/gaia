@@ -19,7 +19,7 @@ import {GeoDbError, MAX_PAGE} from "../geodb/client"
 import {observeGeoDbRead} from "../geodb/metrics"
 import {cursorOffset} from "./entitiesOrderedByPropertyConnectionServe"
 import {type OrderedPlan, readOrderedSet} from "./entitiesOrderedByPropertyServe"
-import type {EntityShadowDeps} from "./entityShadow"
+import {type EntityShadowDeps, isReadExhausted} from "./entityShadow"
 import type {LightEntitiesPlan, LightOutcome} from "./lightShadow"
 
 const EXACT_DATA_TYPES = new Set(["integer", "float", "decimal", "boolean", "date", "datetime"])
@@ -104,6 +104,8 @@ export async function checkEmptyOrderedPage(
 				error: String(error),
 			})
 		} catch {}
+		// Refused for its size: no page came back to judge (#2097). A shed refusal and a timeout stay failed.
+		if (isReadExhausted(error)) return {result: "unsupported", reason: "read_budget"}
 		return {result: "failed"}
 	}
 }
