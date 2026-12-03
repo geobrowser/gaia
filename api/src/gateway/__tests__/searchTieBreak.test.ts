@@ -582,6 +582,42 @@ describe("rankAsServed scoped to one Space, non-exact hits", () => {
 		expect(await rankAsServed(search, q, {tieKeys})).toEqual([A, B])
 	})
 
+	it("a local score of exactly 0 is a real row, not a missing one: it trails an unscored hit only by the 0.08 gap", async () => {
+		const search = scored([hit(A, 200, "Amazon Web Services"), hit(C, 164.4, "Amazon Web Platform")])
+		// A at local 0 against C unscored (0.08): the 6 point boost gap does not cover a 35 point bm25 lead
+		const {tieKeys} = local({[A]: 0})
+		expect(await rankAsServed(search, q, {tieKeys})).toEqual([A, C])
+	})
+
+	it("ignores a hit's global score when it has no local row: it takes 0.08, not its global score", async () => {
+		const search = scored([hit(A, 168.4, "Amazon Web Services"), hit(B, 164.4, "Amazon Web Platform")])
+		// A's global score is 1 (it would lead by 4 bm25 + 70 points) but it has no local row; B has local 0.5
+		const {tieKeys, asked} = local({[B]: 0.5}, {[A]: 1, [B]: 0})
+		expect(await rankAsServed(search, q, {tieKeys})).toEqual([B, A])
+		expect(asked).toEqual([space])
+	})
+
+	it("ranks by bm25 alone when no hit has a local row, all of them taking the same 0.08", async () => {
+		const search = scored([hit(B, 160, "Amazon Web Services"), hit(A, 170, "Amazon Web Platform")])
+		const {tieKeys} = local({})
+		// B has the lower id but the lower bm25: equal local boosts fall through to bm25, not to the id
+		expect(await rankAsServed(search, q, {tieKeys})).toEqual([A, B])
+	})
+
+	it("equal local scores leave bm25 to decide, and the id only breaks an equal sum", async () => {
+		const bm25 = scored([hit(B, 170, "Amazon Web Services"), hit(A, 160, "Amazon Web Platform")])
+		const {tieKeys} = local({[A]: 0.5, [B]: 0.5})
+		expect(await rankAsServed(bm25, q, {tieKeys})).toEqual([B, A])
+		const tied = scored([hit(B, 160, "Amazon Web Services"), hit(A, 160, "Amazon Web Platform")])
+		expect(await rankAsServed(tied, q, {tieKeys})).toEqual([A, B])
+	})
+
+	it("clamps a local score above 1 like the global one, so 1.4 and 1 tie and the id decides", async () => {
+		const search = scored([hit(B, 160, "Amazon Web Services"), hit(A, 160, "Amazon Web Platform")])
+		const {tieKeys} = local({[A]: 1, [B]: 1.4})
+		expect(await rankAsServed(search, q, {tieKeys})).toEqual([A, B])
+	})
+
 	it("still puts an exact-name hit above a non-exact one with a far better local score", async () => {
 		const search = scored([hit(C, 300, "Amazon Web Services"), hit(A, 120, "amazon web")])
 		const {tieKeys} = local({[A]: 0, [C]: 1})
