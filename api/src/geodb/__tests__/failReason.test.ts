@@ -21,9 +21,11 @@ import {createPipeGeoDbClient, GeoDbError} from "../client"
 import type {GeoDbCardConfig} from "../config"
 import {
 	BACKING_OFF_MESSAGE,
+	DERIVED_BACKING_OFF_MESSAGE,
 	ERROR_LOG_MAX,
 	errorLogFields,
 	FAIL_REASONS,
+	type FailReason,
 	failReason,
 	notedFailReason,
 	noteReadFailure,
@@ -111,6 +113,106 @@ describe("failReason", () => {
 		const client = fakePipe(NEVER_ANSWERS, 300)
 		expect(await notedAfter(client)).toBe("timeout")
 		client.close()
+	})
+})
+
+describe("FailReason union exhaustiveness", () => {
+	const FAIL_REASON_FIXTURES: Record<FailReason, ReadonlyArray<{input: string; toError: () => unknown}>> = {
+		timeout: [
+			{
+				input: "deadline exceeded after 2000ms",
+				toError: () => new GeoDbError("timeout", "deadline exceeded after 2000ms"),
+			},
+		],
+		client_failed: [
+			{
+				input: "refused: DefiniteRefusal X",
+				toError: () => new GeoDbError("client_failed", "refused: DefiniteRefusal X"),
+			},
+			{
+				input: "geodb-client exited with code 1",
+				toError: () => new GeoDbError("client_failed", "geodb-client exited with code 1"),
+			},
+		],
+		cooling_down: [
+			{
+				input: BACKING_OFF_MESSAGE,
+				toError: () => new GeoDbError("client_failed", BACKING_OFF_MESSAGE),
+			},
+			{
+				input: DERIVED_BACKING_OFF_MESSAGE,
+				toError: () => new GeoDbError("client_failed", DERIVED_BACKING_OFF_MESSAGE),
+			},
+		],
+		revision_skew: [
+			{
+				input: "serve refused wire revision 17 (this client speaks 12..16)",
+				toError: () =>
+					new GeoDbError("client_failed", "serve refused wire revision 17 (this client speaks 12..16)"),
+			},
+		],
+		other: [
+			{
+				input: "queue full",
+				toError: () => new GeoDbError("overloaded", "queue full"),
+			},
+			{
+				input: "invalid entity id",
+				toError: () => new GeoDbError("bad_request", "invalid entity id"),
+			},
+			{
+				input: "unclassified runtime failure",
+				toError: () => new Error("unclassified runtime failure"),
+			},
+		],
+	}
+
+	it("every FailReason member has at least one fixture input string that maps to it", () => {
+		expect(Object.keys(FAIL_REASON_FIXTURES).sort()).toEqual([...FAIL_REASONS].sort())
+		for (const reason of FAIL_REASONS) {
+			const cases = FAIL_REASON_FIXTURES[reason]
+			expect(cases.length, `expected at least one fixture for FailReason "${reason}"`).toBeGreaterThanOrEqual(1)
+			for (const {input, toError} of cases) {
+				expect(input.length, `fixture input for "${reason}" must be non-empty`).toBeGreaterThan(0)
+				expect(failReason(toError()), `input "${input}" should map to "${reason}"`).toBe(reason)
+			}
+		}
+	})
+
+	it("has no free-text fallback other than 'other'", () => {
+		const freeTextInputs: unknown[] = [
+			...FAIL_REASONS.map((r) => new Error(r)),
+			new Error(BACKING_OFF_MESSAGE),
+			new Error(DERIVED_BACKING_OFF_MESSAGE),
+			new Error("serve refused wire revision 17 (this client speaks 12..16)"),
+			new Error("arbitrary free text with entity 073ff16be7fe4591a984c325d629d92d"),
+			new Error(""),
+			"timeout",
+			"client_failed",
+			"revision_skew",
+			"arbitrary string",
+			"",
+			42,
+			null,
+			undefined,
+			{name: "GeoDbError", reason: "timeout", message: "not an Error instance"},
+			new GeoDbError("revision_skew" as never, "unknown GeoDbError reason"),
+			new GeoDbError("cooling_down" as never, "unknown GeoDbError reason"),
+			new GeoDbError("custom_free_text_reason" as never, "free text"),
+			new GeoDbError("" as never, "empty reason"),
+			new GeoDbError(undefined as never, "missing reason"),
+		]
+		for (const input of freeTextInputs) {
+			expect(failReason(input)).toBe("other")
+		}
+
+		const allowed = new Set<string>(FAIL_REASONS)
+		for (const message of ["arbitrary free text 123e4567", "unrecognized_label", "timeout", "revision_skew", ""]) {
+			const mapped = failReason(new GeoDbError("client_failed", message))
+			expect(allowed.has(mapped)).toBe(true)
+			expect(mapped).toBe("client_failed")
+			expect(mapped).not.toBe(message)
+		}
 	})
 })
 
