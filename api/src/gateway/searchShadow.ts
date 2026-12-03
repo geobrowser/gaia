@@ -356,16 +356,39 @@ export async function rankAsServed(
 			search.searchLexical({...base, text: capBm25Text(text), mode: "bm25"}),
 		)
 	if (hooks.aborted?.()) return null
-	const hits = await keep(bm25, first)
 	const token = finalToken(text)
+	const runTypeahead = (t: string) => {
+		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())
+		return leg(() =>
+			timedSearchCall("typeahead_fallback", () => search.searchLexical({...base, text: t, mode: "typeahead"})),
+		)
+	}
+	const firstKeep = keep(bm25, first)
+	let speculative: Promise<{ok: true; value: string[]} | {ok: false; error: unknown}> | undefined
+	let speculativeShed: ShadowShed | undefined
+	if (hooks.exclude && token !== null && bm25.length < first + EXCLUDE_READ_MARGIN) {
+		// Overlap the final-token typeahead with the first card_exclude when bm25 returned fewer raw hits than the
+		// exclude read window (likely to need the fallback); discard its result if bm25 survivors fill `first`.
+		speculative = runTypeahead(token).then(
+			(value) => ({ok: true as const, value}),
+			(error) => {
+				if (error instanceof ShadowShed) speculativeShed = error
+				return {ok: false as const, error}
+			},
+		)
+	}
+	const hits = await firstKeep
+	if (hooks.aborted?.()) return null
 	recordTypeaheadFallback(hits.length < first && token !== null ? "fired" : "not_needed")
 	if (hits.length < first && token !== null) {
-		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())
-		const typeahead = await leg(() =>
-			timedSearchCall("typeahead_fallback", () =>
-				search.searchLexical({...base, text: token, mode: "typeahead"}),
-			),
-		)
+		let typeahead: string[]
+		if (speculative) {
+			const settled = await speculative
+			if (!settled.ok) throw settled.error
+			typeahead = settled.value
+		} else {
+			typeahead = await runTypeahead(token)
+		}
 		if (hooks.aborted?.()) return null
 		const seen = new Set(bm25)
 		const kept = await keep(
@@ -374,6 +397,9 @@ export async function rankAsServed(
 			"card_exclude_fallback",
 		)
 		hits.push(...kept.slice(0, first - hits.length))
+	} else if (speculativeShed) {
+		// A shed every-Space typeahead leg already recorded a skip; end the shadow as skipped only, not also compared.
+		throw speculativeShed
 	}
 	return hits
 }
