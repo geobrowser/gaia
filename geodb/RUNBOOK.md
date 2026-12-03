@@ -571,19 +571,33 @@ carry the same claims). Values geo-db lacks (time, schedule) are written whole t
 - **Order: after the pin roll and after the 69-Space backfill, and before `GEODB_VALUE_CLAIMS` goes on for the live feeder.**
   A replayed live `set` over a cell without its claims would otherwise be written without them.
 - Final line `value-claims done`: `entities`, `valuesHeld`, `claimsToWrite` (what a real run writes), `claimsAlreadyHeld`,
-  `valuesMissing`, `cellsAmbiguous`, `entitiesAbsent`, `spacesUnmapped`, `claimsWritten`, `deadLettered` (must be 0).
-- Runtime (see the PR for the derivation): about 0.7k entities/s measured for the read-only card pass, so the dry run over the
-  mapped Spaces (~1.18M entities in the backfill's lists) is about 30 to 45 minutes; a real run 1 to 1.5 hours, at most about
-  2.5 hours if the public `entitiesConnection` counts (2.35M entity-in-Space pairs) are the real list sizes. The largest Space
-  (647,765 by that count) is about a quarter of it; `BACKFILL_MAX_ENTITIES` stages a first run.
+  `valuesMissing`, `cellsAmbiguous`, `entitiesAbsent`, `spacesUnmapped`, `claimsWritten`, `valuesWritten`, `deadLettered` (must be 0).
+- Runtime: the 2026-12-03 testnet run over all mapped Spaces (2,112,606 entities) took **5,642 s (1 h 34 m)** for the dry run
+  and **12,199 s (3 h 23 m)** for the real run — longer than the pre-run estimate (30–45 min dry, 1–1.5 h real, which assumed
+  ~1.18M entities). `BACKFILL_MAX_ENTITIES` stages a first run.
+- **Hold merges touching `geodb-feeder/` while the Job holds `geodb-feeder-state`.** The real run holds the ReadWriteOnce
+  `geodb-feeder-state` PVC with `deployment/geodb-feeder` scaled to `0`. Any merge to `main` touching `geodb-feeder/`
+  triggers `deploy-v2-on-merge.yml`, which re-applies `geodb/k8s/v2/geodb-feeder.yaml` (`replicas: 1`). Because the Job still
+  holds the RWO claim, the new feeder pod stays stuck in `Init:0/1` until the Job finishes (seen on 2026-12-03 when #2137
+  merged mid-run) and the rollout check stalls. Hold feeder-path merges until the Job finishes and is deleted, or add
+  `geodb-feeder` to `AUTO_DEPLOY_V2_SKIP` for the duration of the run.
 
 ```bash
 sed -e "s|geodb-feeder:latest|geodb-feeder:$TAG|" -e "s|geodb:73e7093303|geodb:$NEWPIN|" \
     -e "s|__DRY_RUN__|1|" -e "s|__SPACES__|mapped|" geodb/k8s/v2/geodb-value-claims-job.yaml | $K apply -f -
 $K logs -f job/geodb-value-claims   # "value-claims plan", per-Space lines, "value-claims done"
 $K delete job geodb-value-claims
-# real run: feeder to 0 (as §2b steps 0-1), same sed with __DRY_RUN__ -> 0, optionally BACKFILL_MAX_ENTITIES for a staged first run.
+# real run: hold geodb-feeder/ merges, feeder to 0 (as §2b steps 0-1), same sed with __DRY_RUN__ -> 0, optionally BACKFILL_MAX_ENTITIES for a staged first run.
 ```
+
+#### Record of the testnet run (12-03)
+
+- Dry run (`DRY_RUN=1`): `5,642 s` (1 h 34 m).
+- Real run (`DRY_RUN=0`): `12,199 s` (3 h 23 m); final counters: `entities=2,112,606`, `claimsWritten=363,620`,
+  `valuesWritten=403`, `deadLettered=0`.
+- Mid-run RWO PVC roll trap: #2137 merged while the Job was running and touched `geodb-feeder/`, causing
+  `deploy-v2-on-merge.yml` to re-apply `replicas: 1`; the replacement `geodb-feeder` pod remained `Init:0/1` waiting on the
+  RWO `geodb-feeder-state` claim until the Job completed.
 
 ### 2b-quater. Relation-seed (records for relations that predate GEODB_RELATION_POSITIONS)
 
