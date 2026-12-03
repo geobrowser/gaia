@@ -3264,6 +3264,53 @@ describe("entitiesConnection with the light selection", () => {
 		expect(uncompared()).toMatchObject({total_count: 1})
 	})
 
+	describe("totalCount, pageInfo and nodes.length disagreeing", () => {
+		// The shadow judges the nodes on their cards only: totalCount is `total_count` (uncompared) and pageInfo is not
+		// read, so a totalCount that contradicts the page's own nodes is NOT a mismatch. These pin that disclosure.
+		const WITH = "totalCount pageInfo { hasNextPage endCursor }"
+		const shape = async (
+			nodes: Entity[],
+			totalCount: number,
+			pageInfo: {hasNextPage: boolean; endCursor: string | null},
+		) => {
+			const s = setup(outputsFor(nodes))
+			const shadow = createEntitiesConnectionShadow({...s.deps, derivedFields: false})
+			await call(
+				shadow as never,
+				connection(args, WITH),
+				{},
+				{data: {entitiesConnection: {totalCount, nodes, pageInfo}}},
+			)
+		}
+
+		it("a last page shorter than first matches, with total_count and nothing else uncompared", async () => {
+			await shape(list(2), 7, {hasNextPage: false, endCursor: "c2"})
+			expect(results()).toEqual({match: 1})
+			expect(uncompared()).toMatchObject({total_count: 1})
+		})
+
+		it("a page of exactly first, with more after it, matches the same way", async () => {
+			await shape(list(5), 12, {hasNextPage: true, endCursor: "c5"})
+			expect(results()).toEqual({match: 1})
+			expect(uncompared()).toMatchObject({total_count: 1})
+		})
+
+		it("a zero-result page is skipped as empty_answer: nothing is judged, so no total_count either", async () => {
+			await shape([], 0, {hasNextPage: false, endCursor: null})
+			expect(results()).toEqual({})
+			expect(skipped()).toEqual({empty_answer: 1})
+			expect(uncompared()).toEqual({})
+		})
+
+		it("a totalCount that contradicts nodes.length or hasNextPage is not a mismatch (known gap: totalCount is never judged)", async () => {
+			// 2 nodes but totalCount 1 and hasNextPage true on a short page: self-inconsistent, still `match`.
+			await shape(list(2), 1, {hasNextPage: true, endCursor: "c2"})
+			expect(results()).toEqual({match: 1})
+			expect(results().mismatch).toBeUndefined()
+			expect(uncompared()).toMatchObject({total_count: 1})
+		})
+	})
+
 	it("flags a node that differs from geo-db", async () => {
 		const entities = list(1)
 		const s = setup(outputsFor(entities))
