@@ -76,24 +76,27 @@ describe("search shadow metric labels are bounded", () => {
 		}
 		for (const field of ["search", "searchConnection"])
 			for (const origin of SEARCH_ORIGINS)
-				for (const [pg, geo] of Object.values(lists) as [string[], string[]][]) {
-					recordSearchComparison(
-						field,
-						pg,
-						geo,
-						{query: QUERY, postgresName: QUERY, geodbName: QUERY},
-						origin,
-					)
-					recordSearchComparison(
-						field,
-						pg,
-						geo,
-						{query: QUERY, postgresName: "other", geodbName: QUERY},
-						origin,
-					)
-					recordSearchComparison(field, pg, geo, undefined, origin)
-					for (const reason of SEARCH_FAILURE_REASONS) recordSearchFailure(field, reason, origin)
-				}
+				for (const scope of SEARCH_SCOPES)
+					for (const [pg, geo] of Object.values(lists) as [string[], string[]][]) {
+						recordSearchComparison(
+							field,
+							pg,
+							geo,
+							{query: QUERY, postgresName: QUERY, geodbName: QUERY},
+							origin,
+							scope,
+						)
+						recordSearchComparison(
+							field,
+							pg,
+							geo,
+							{query: QUERY, postgresName: "other", geodbName: QUERY},
+							origin,
+							scope,
+						)
+						recordSearchComparison(field, pg, geo, undefined, origin, scope)
+						for (const reason of SEARCH_FAILURE_REASONS) recordSearchFailure(field, reason, origin)
+					}
 		for (const field of ["search", "searchConnection"]) {
 			for (const r of TYPE_FILTER_RESULTS) recordTypeFilter(field, r)
 			recordTop1Name(field, QUERY, QUERY)
