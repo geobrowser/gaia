@@ -38,7 +38,6 @@
  */
 
 import {type FieldNode, Kind, type SelectionSetNode, valueFromASTUntyped} from "graphql"
-
 import {conformingId} from "../geodb/card"
 import {type GeoDbCardClient, GeoDbError} from "../geodb/client"
 import {noteReadFailure} from "../geodb/failReason"
@@ -72,6 +71,7 @@ import {
 	recordGatewayShadowSkipped,
 	recordGatewayUnsupported,
 } from "./metrics"
+import {recordTypeaheadFallback, type SearchCall, timedSearchCall} from "./searchCallMetrics"
 import {
 	activateSearchMetrics,
 	compareRanked,
@@ -278,7 +278,11 @@ export async function rankAsServed(
 	// A Type filter drops most hits, so it asks for the most one search returns.
 	const ask = args.filtered ? SERVE_MAX_ASK : Math.min(SERVE_MAX_ASK, Math.max(SERVE_MIN_ASK, first * 3))
 	const base = {geoSpaceIds, limit: ask, ...(args.everySpace ? {everySpace: true} : {})}
-	const keep = hooks.exclude ?? (async (hits: string[], limit: number) => hits.slice(0, limit))
+	const exclude = hooks.exclude ?? (async (hits: string[], limit: number) => hits.slice(0, limit))
+	const keep = (hits: string[], limit: number, call: SearchCall = "card_exclude") =>
+		hooks.exclude ? timedSearchCall(call, () => exclude(hits, limit)) : exclude(hits, limit)
+	const tieKeys: TieKeys | undefined =
+		hooks.tieKeys && ((ids) => timedSearchCall("tie_keys", () => hooks.tieKeys?.(ids) as ReturnType<TieKeys>))
 	let bm25: string[]
 	if (search.searchLexicalScored) {
 		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())
@@ -286,29 +290,46 @@ export async function rankAsServed(
 		// when hundreds of hits tie, the entity named like the query can sit outside bm25's window, and the
 		// typeahead of the whole text finds it by its Name. It is `optional`: it only runs on a free slot and never
 		// queues, so a request holds one place in the pod's search queue, not two. A failed or skipped leg adds nothing.
-		const bm25Search = search.searchLexicalScored({...base, text, mode: "bm25"})
-		const exactLeg = leg(
-			() =>
-				search.searchLexicalScored?.({...base, text, mode: "typeahead", prop: NAME_PROPERTY, optional: true}) ??
-				Promise.resolve([]),
+		const bm25Search = timedSearchCall(
+			"bm25",
+			() => search.searchLexicalScored?.({...base, text, mode: "bm25"}) ?? Promise.resolve([]),
+		)
+		const exactLeg = leg(() =>
+			timedSearchCall(
+				"exact_leg",
+				() =>
+					search.searchLexicalScored?.({
+						...base,
+						text,
+						mode: "typeahead",
+						prop: NAME_PROPERTY,
+						optional: true,
+					}) ?? Promise.resolve([]),
+			),
 		)
 			.then((found) => exactNameHits(found, text))
 			.catch((): SearchHit[] => [])
 		const [scored, exact] = await Promise.all([bm25Search, exactLeg])
 		if (hooks.aborted?.()) return null
-		bm25 = await orderLikePostgres(mergeExact(scored, exact), text, first, hooks.tieKeys)
-	} else bm25 = await search.searchLexical({...base, text, mode: "bm25"})
+		bm25 = await orderLikePostgres(mergeExact(scored, exact), text, first, tieKeys)
+	} else bm25 = await timedSearchCall("bm25", () => search.searchLexical({...base, text, mode: "bm25"}))
 	if (hooks.aborted?.()) return null
 	const hits = await keep(bm25, first)
 	const token = finalToken(text)
+	recordTypeaheadFallback(hits.length < first && token !== null ? "fired" : "not_needed")
 	if (hits.length < first && token !== null) {
 		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())
-		const typeahead = await leg(() => search.searchLexical({...base, text: token, mode: "typeahead"}))
+		const typeahead = await leg(() =>
+			timedSearchCall("typeahead_fallback", () =>
+				search.searchLexical({...base, text: token, mode: "typeahead"}),
+			),
+		)
 		if (hooks.aborted?.()) return null
 		const seen = new Set(bm25)
 		const kept = await keep(
 			typeahead.filter((id) => !seen.has(id)),
 			first,
+			"card_exclude_fallback",
 		)
 		hits.push(...kept.slice(0, first - hits.length))
 	}

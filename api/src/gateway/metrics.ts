@@ -8,6 +8,7 @@
 import {geodbBuildLabel} from "../geodb/build"
 import {FAIL_REASONS, notedFailReason, notedReadScope, READ_SCOPES, type ReadScope} from "../geodb/failReason"
 import {__resetSearchCacheMetricsForTests, renderSearchCacheMetrics} from "../geodb/searchCache"
+import {__resetSearchCallMetricsForTests, renderSearchCallMetrics} from "./searchCallMetrics"
 import {__resetSearchMetricsForTests, renderSearchMetrics} from "./searchMetrics"
 
 /**
@@ -393,7 +394,7 @@ function renderOnWithoutResolver(): string {
 
 export function renderGatewayMetrics(): string {
 	if (fields.size === 0)
-		return `${renderFieldRequests()}${renderSearchMetrics()}${renderSearchCacheMetrics()}${renderOnWithoutResolver()}`
+		return `${renderFieldRequests()}${renderSearchMetrics()}${renderSearchCallMetrics()}${renderSearchCacheMetrics()}${renderOnWithoutResolver()}`
 	const build = geodbBuildLabel()
 	const lines = [
 		"# HELP gaia_api_gateway_shadow_total Gateway shadow comparisons by root field and result: match, mismatch, unsupported_selection (geo-db cannot answer the selection), refused_busy (the serve refused the read at once because its share of the worker pool for it was taken; not a read failure) or failed (geo-db read failed). Carries geodb_build, the geo-db pin the pod runs against.",
@@ -522,7 +523,7 @@ export function renderGatewayMetrics(): string {
 			`gaia_api_gateway_shadow_unsupported_shape_total{field="${field}",reason="${reason}",shape="${shape}"} ${count}`,
 		)
 	}
-	return `${lines.join("\n")}\n${renderFieldRequests()}${renderSearchMetrics()}${renderSearchCacheMetrics()}${renderOnWithoutResolver()}`
+	return `${lines.join("\n")}\n${renderFieldRequests()}${renderSearchMetrics()}${renderSearchCallMetrics()}${renderSearchCacheMetrics()}${renderOnWithoutResolver()}`
 }
 
 /** Reset accumulated state. Tests only. */
@@ -544,5 +545,6 @@ export function __resetGatewayMetricsForTests(): void {
 	stageLatency.clear()
 	stageFields.clear()
 	__resetSearchMetricsForTests()
+	__resetSearchCallMetricsForTests()
 	__resetSearchCacheMetricsForTests()
 }
