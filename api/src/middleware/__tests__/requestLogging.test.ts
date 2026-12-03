@@ -299,7 +299,7 @@ describe("canonicalRequestLogging — thrown errors that reach the catch path", 
 		const app = setupApp(() => {
 			throw thrown
 		})
-		return app.request("/test").catch((e) => e)
+		return Promise.resolve(app.request("/test")).catch((e: unknown) => e)
 	}
 
 	it("a thrown pool-connect timeout sets db.failure_class on the span and failureClass on the log", async () => {
