@@ -886,6 +886,10 @@ export function poolSaturated(
 export type PipeGeoDbClient = GeoDbCardClient & {
 	/** The pool's load now, for a caller that would rather not send an optional read into a saturated pool. */
 	load(): PoolLoad
+	/** Start every idle slot's worker now, without waiting for a first read (a pool otherwise starts none until it has read). */
+	warmUp(): void
+	/** Whether at least one worker has handshaken. */
+	isReady(): boolean
 	/** Stop every worker. */
 	close(): void
 }
@@ -1366,6 +1370,10 @@ export function createPipeGeoDbClient(
 		return answers
 			.flat()
 			.sort((a, b) => (a.entity === b.entity ? a.space.localeCompare(b.space) : a.entity.localeCompare(b.entity)))
+	}
+
+	function warmUp() {
+		for (const slot of slots) if (slot.child === null && slot.request === null) start(slot, "ahead")
 	}
 
 	/**
@@ -1981,6 +1989,10 @@ export function createPipeGeoDbClient(
 				busy: slots.filter((slot) => slot.request !== null).length,
 				queued: queued(),
 			}
+		},
+		warmUp,
+		isReady() {
+			return slots.some((slot) => slot.ready)
 		},
 		close() {
 			clearInterval(warmTimer)

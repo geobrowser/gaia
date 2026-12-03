@@ -1,7 +1,7 @@
 import {parse} from "graphql"
 import {describe, expect, it, vi} from "vitest"
 import {CREATED_AT_PROPERTY, pageRowsFromGeoDbOutput} from "../../geodb/card"
-import {createdAtPageDocument, GeoDbError, MAX_PAGE} from "../../geodb/client"
+import {createdAtPageDocument, GeoDbError, MAX_LINE_SPACES, MAX_PAGE} from "../../geodb/client"
 import {createdAtCursor, planCreatedAtServe} from "../entitiesConnectionCreatedAtServe"
 import {createEntitiesConnectionResolver} from "../entitiesConnectionServe"
 import type {EntitiesServeDeps} from "../entitiesServe"
@@ -169,6 +169,24 @@ describe("planCreatedAtServe", () => {
 		expect(reason(RECENT, {since: `${T0}`})).toBe("ok")
 		expect(reason(EXPLORE())).toBe("ok")
 		expect(reason(EXPLORE(`, offset: 2, spaceIds: {in: ["${SPACE}"]}`))).toBe("ok")
+	})
+
+	it("accepts the range written as an and of createdAt terms, planned as the one-clause range", () => {
+		// The live createdAt page (nodes + pageInfo) states its bounds as `and: [{createdAt: {greaterThan}}, {createdAt: {lessThanOrEqualTo}}]`.
+		const andForm = `{ entitiesConnection(typeId: "${TYPE}", first: 3, filter: {and: [{createdAt: {greaterThan: "${T0}"}}, {createdAt: {lessThanOrEqualTo: "${T0 + 100}"}}]}, orderBy: [CREATED_AT_DESC, ID_DESC]) { nodes { id createdAt } pageInfo { endCursor hasNextPage } } }`
+		const plain = `{ entitiesConnection(typeId: "${TYPE}", first: 3, filter: {createdAt: {greaterThan: "${T0}", lessThanOrEqualTo: "${T0 + 100}"}}, orderBy: [CREATED_AT_DESC, ID_DESC]) { nodes { id createdAt } pageInfo { endCursor hasNextPage } } }`
+		expect(planCreatedAtServe(parse(andForm), null, {})).toEqual(planCreatedAtServe(parse(plain), null, {}))
+		const twoFloors = `{ entitiesConnection(typeId: "${TYPE}", first: 3, filter: {and: [{createdAt: {greaterThan: "${T0}"}}, {createdAt: {greaterThanOrEqualTo: "${T0 + 50}"}}]}, orderBy: [CREATED_AT_DESC]) { nodes { id } } }`
+		expect(planCreatedAtServe(parse(twoFloors), null, {})).toMatchObject({gte: T0 + 50, lt: null})
+	})
+
+	it("still declines an and that holds anything but createdAt terms", () => {
+		const q = (and: string) =>
+			`{ entitiesConnection(typeId: "${TYPE}", first: 3, filter: {and: [${and}]}, orderBy: [CREATED_AT_DESC]) { nodes { id } } }`
+		expect(reason(q(`{createdAt: {greaterThan: "${T0}"}}, {typeIds: {overlaps: ["${TYPE}"]}}`))).toBe("filter")
+		expect(reason(q(""))).toBe("filter")
+		expect(reason(q(`{createdAt: {greaterThan: "${T0}"}, typeIds: {overlaps: ["${TYPE}"]}}`))).toBe("filter")
+		expect(reason(q(`{or: [{createdAt: {greaterThan: "${T0}"}}]}`))).toBe("filter")
 	})
 
 	it("is not this form without a filter or an order", () => {
@@ -370,6 +388,31 @@ describe("serving the createdAt page", () => {
 			ok: false,
 			reason: "unmapped_space",
 		})
+	})
+
+	it("declines a page naming more Spaces than a line reads, with no store call", async () => {
+		const spaces = (n: number) => Array.from({length: n}, (_, i) => `"${hex(i + 1)}"`).join(", ")
+		const over = make(members(), {multiSpace: true})
+		const geoSpaceOf = vi.fn(async (s: string) => s)
+		over.deps.geoSpaceOf = geoSpaceOf
+		expect(await run(over.deps, EXPLORE(`, spaceIds: {in: [${spaces(MAX_LINE_SPACES + 1)}]}`))).toEqual({
+			ok: false,
+			reason: "many_spaces",
+		})
+		expect(over.readTypeCreatedAt).not.toHaveBeenCalled()
+		expect(geoSpaceOf).not.toHaveBeenCalled()
+		// exactly the cap is still read
+		const atCap = make(members(), {multiSpace: true})
+		const served = await run(atCap.deps, EXPLORE(`, spaceIds: {in: [${spaces(MAX_LINE_SPACES)}]}`))
+		expect(served.ok).toBe(true)
+		expect(atCap.readTypeCreatedAt).toHaveBeenCalledTimes(1)
+	})
+
+	it("declines `error` when the store read throws something that is not a GeoDbError", async () => {
+		const broken = make(members(), {allGeoSpaces: async () => [SPACE]})
+		broken.readTypeCreatedAt.mockRejectedValue(new Error("socket hang up"))
+		expect(await run(broken.deps, EXPLORE())).toEqual({ok: false, reason: "error"})
+		expect(broken.readTypeCreatedAt).toHaveBeenCalledTimes(1)
 	})
 
 	it("leaves the unordered typed page to the type scan", async () => {

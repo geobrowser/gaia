@@ -1212,7 +1212,14 @@ function createSearchShadow(
 					}
 				}
 			}
-			const verdict = recordSearchComparison(field, postgres, geodb, names, origin)
+			const verdict = recordSearchComparison(
+				field,
+				postgres,
+				geodb,
+				names,
+				origin,
+				plan.spaceId ? "one" : "every",
+			)
 			if (verdict.verdict === "degraded" && sampleDegraded())
 				deps.log.warn(`${label} degraded (sampled 1 in 50)`, {
 					query: plan.query,
@@ -1221,10 +1228,11 @@ function createSearchShadow(
 					geodbTop1: geodb[0],
 				})
 			// Organic only: why does geo-db return nothing where PostGraphile has hits? Lengths and flags only, no query text.
+			// warn, not info: info is only a Sentry breadcrumb, and only warn and error reach stdout (services/telemetry.ts).
 			if (origin === "organic" && verdict.outcome === "geodb_empty" && sampleGeodbEmpty()) {
 				const tokens = queryTokens(plan.query)
 				const lastTokenLength = tokens.length === 0 ? 0 : [...(tokens[tokens.length - 1] as string)].length
-				deps.log.info(`${label} geo-db empty, PostGraphile not (sampled 1 in 4, at most 10 a minute)`, {
+				deps.log.warn(`${label} geo-db empty, PostGraphile not (sampled 1 in 4, at most 10 a minute)`, {
 					queryLength: plan.query.length,
 					tokenCount: tokens.length,
 					lastTokenLength,
