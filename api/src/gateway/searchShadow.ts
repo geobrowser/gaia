@@ -177,6 +177,61 @@ const EXACT_RERANK_MAX = 50
 /** Likewise for the non-exact hits that follow them. */
 const NON_EXACT_RERANK_MAX = 50
 
+/**
+ * Below the exact-name hits geo-db's bm25 is not Postgres's text score: it sums every matched statement, so a long
+ * description that repeats the query words outscores the short name Postgres puts first (its name clauses carry the
+ * field-length norm and the +50 name-coverage / +100 real-match bonuses). The non-exact rerank therefore weighs, per hit:
+ * bm25 and the global boost down, and the matched text's coverage of the query's content words up, with a log length
+ * penalty. Fitted on 167 organic queries (train/holdout, see the PR), not derived from Postgres's constants.
+ */
+const NON_EXACT_BM25_WEIGHT = 0.1
+const NON_EXACT_GLOBAL_WEIGHT = 0.1
+const NON_EXACT_COVERAGE_BONUS = 200
+const NON_EXACT_LENGTH_PENALTY = 40
+const COVERAGE_STOPWORDS = new Set([
+	"the",
+	"a",
+	"an",
+	"of",
+	"and",
+	"in",
+	"on",
+	"for",
+	"to",
+	"is",
+	"what",
+	"how",
+	"with",
+	"by",
+	"at",
+	"vs",
+	"or",
+])
+
+const coverageTokens = (text: string): string[] =>
+	(text.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? []).map((t) =>
+		t.length > 3 && t.endsWith("s") ? t.slice(0, -1) : t,
+	)
+
+/** Fraction of the query's content words (stopwords dropped unless all are) found in the best-matching text, and that text's token count. */
+function textCoverage(queryTokens: string[], texts: string[]): {coverage: number; length: number} {
+	const content = queryTokens.filter((t) => !COVERAGE_STOPWORDS.has(t))
+	const want = content.length > 0 ? content : queryTokens
+	let best = {coverage: 0, length: 0}
+	for (const text of texts) {
+		const tokens = coverageTokens(text)
+		const have = new Set(tokens)
+		const coverage = want.length === 0 ? 0 : want.filter((t) => have.has(t)).length / want.length
+		if (
+			coverage > best.coverage ||
+			(coverage === best.coverage && best.length > 0 && tokens.length < best.length) ||
+			best.length === 0
+		)
+			best = {coverage, length: tokens.length}
+	}
+	return best
+}
+
 /** The `apostrophe_folded_keyword` normalizer of Postgres's name_raw: Unicode apostrophes to ASCII, nothing else (no case fold, no trim). */
 const foldApostrophes = (text: string): string => text.replace(/[\u2018\u2019\u02bc]/g, "'")
 
@@ -259,8 +314,20 @@ export async function orderLikePostgres(
 					rows.splice(0, exactRun.length, ...sorted)
 				}
 				if (restReranked) {
-					const combined = (r: (typeof rows)[number]) =>
-						r.hit.score + (global(r.hit.entity) + SCORE_SHIFT) * SCORE_BOOST
+					const queryTokens = coverageTokens(text)
+					const fitted = new Map(
+						restRun.map((r) => {
+							const {coverage, length} = textCoverage(queryTokens, r.hit.texts)
+							return [
+								r.hit.entity,
+								NON_EXACT_BM25_WEIGHT * r.hit.score +
+									NON_EXACT_GLOBAL_WEIGHT * (global(r.hit.entity) + SCORE_SHIFT) * SCORE_BOOST +
+									NON_EXACT_COVERAGE_BONUS * coverage -
+									NON_EXACT_LENGTH_PENALTY * Math.log(1 + length),
+							] as const
+						}),
+					)
+					const combined = (r: (typeof rows)[number]) => fitted.get(r.hit.entity) ?? 0
 					const sorted = [...restRun].sort((a, b) => {
 						const ka = keys.get(a.hit.entity)
 						const kb = keys.get(b.hit.entity)

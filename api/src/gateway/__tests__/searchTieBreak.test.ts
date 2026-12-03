@@ -254,13 +254,13 @@ describe("rankAsServed global score among non-exact hits", () => {
 	const q = {...args, text: "amazon web"}
 
 	it("amazon web: a 4 bm25 gap loses to a 0.76 against 0.04 global score", async () => {
-		const search = scored([hit(A, 168.4, "Amazon Web Services"), hit(B, 164.4, "Amazon Web Services (AWS)")])
+		const search = scored([hit(A, 168.4, "Amazon Web Services"), hit(B, 164.4, "Amazon Web Platform")])
 		const tieKeys = keys({[A]: {score: 0.04, id: "a"}, [B]: {score: 0.76, id: "b"}})
 		expect(await rankAsServed(search, q, {tieKeys})).toEqual([B, A])
 	})
 
 	it("keeps bm25 order when the gap is bigger than the global-score swing", async () => {
-		const search = scored([hit(A, 200, "Amazon Web Services"), hit(B, 100, "Amazon Web Services (AWS)")])
+		const search = scored([hit(A, 200, "Amazon Web Services"), hit(B, 100, "Amazon Web Platform")])
 		const tieKeys = keys({[A]: {score: 0, id: "a"}, [B]: {score: 1, id: "b"}})
 		expect(await rankAsServed(search, q, {tieKeys})).toEqual([A, B])
 	})
@@ -269,6 +269,34 @@ describe("rankAsServed global score among non-exact hits", () => {
 		const search = scored([hit(C, 300, "Amazon Web Services"), hit(A, 120, "amazon web")])
 		const tieKeys = keys({[A]: {score: 0, id: "a"}, [C]: {score: 1, id: "c"}})
 		expect(await rankAsServed(search, q, {tieKeys})).toEqual([A, C])
+	})
+})
+
+describe("rankAsServed non-exact hits: name coverage and length", () => {
+	// geo-db's bm25 sums every matched statement, so a long description repeating the words can outscore the short name
+	// Postgres leads with. Among non-exact hits the rerank adds a coverage bonus and a log length penalty (fitted).
+	const q = {...args, text: "amazon web"}
+	const tieKeys = keys({[A]: {score: 0.4, id: "a"}, [B]: {score: 0.4, id: "b"}, [C]: {score: 0.4, id: "c"}})
+
+	it("leads with the short name over a long text with a higher bm25", async () => {
+		const long = "Amazon Web Services announced a new region and a long list of products for customers"
+		const search = scored([hit(A, 220, long), hit(B, 40, "Amazon Web Services")])
+		expect(await rankAsServed(search, q, {tieKeys})).toEqual([B, A])
+	})
+
+	it("leads with the hit holding every query word over a partial match with a higher bm25", async () => {
+		const search = scored([hit(A, 90, "Amazon Prime"), hit(B, 60, "Amazon Web Services")])
+		expect(await rankAsServed(search, q, {tieKeys})).toEqual([B, A])
+	})
+
+	it("ignores stopwords and a plural s when measuring coverage", async () => {
+		const search = scored([hit(A, 60, "Amazon Prime"), hit(B, 50, "Web of Amazons")])
+		expect(await rankAsServed(search, {...args, text: "the amazon web"}, {tieKeys})).toEqual([B, A])
+	})
+
+	it("keeps the bm25 order for hits of equal coverage and length when global scores tie", async () => {
+		const search = scored([hit(A, 50, "Amazon Web Services"), hit(B, 80, "Amazon Web Platform")])
+		expect(await rankAsServed(search, q, {tieKeys})).toEqual([B, A])
 	})
 })
 
@@ -289,7 +317,7 @@ describe("rankAsServed scoped to one Space, non-exact hits", () => {
 	}
 
 	it("re-ranks by the Space-local score, not the global one, and tells the read the Space", async () => {
-		const search = scored([hit(A, 168.4, "Amazon Web Services"), hit(B, 164.4, "Amazon Web Services (AWS)")])
+		const search = scored([hit(A, 168.4, "Amazon Web Services"), hit(B, 164.4, "Amazon Web Platform")])
 		// global favours A, local favours B by 0.76 (57 points) against a 4 bm25 gap
 		const {tieKeys, asked} = local({[A]: 0.04, [B]: 0.8}, {[A]: 1, [B]: 0})
 		expect(await rankAsServed(search, q, {tieKeys})).toEqual([B, A])
@@ -299,14 +327,14 @@ describe("rankAsServed scoped to one Space, non-exact hits", () => {
 	})
 
 	it("keeps bm25 order across a gap bigger than the local-score swing", async () => {
-		const search = scored([hit(A, 200, "Amazon Web Services"), hit(B, 100, "Amazon Web Services (AWS)")])
+		const search = scored([hit(A, 200, "Amazon Web Services"), hit(B, 100, "Amazon Web Platform")])
 		const {tieKeys} = local({[A]: 0, [B]: 1})
 		expect(await rankAsServed(search, q, {tieKeys})).toEqual([A, B])
 	})
 
 	it("treats a hit with no local score as 0.08, like Postgres's missing entity_space_score", async () => {
 		// C unscored (0.08 -> 81 points) beats A at local 0 (75 points) by 6 points, which beats a 4 point bm25 lead
-		const search = scored([hit(A, 168.4, "Amazon Web Services"), hit(C, 164.4, "Amazon Web Services (AWS)")])
+		const search = scored([hit(A, 168.4, "Amazon Web Services"), hit(C, 164.4, "Amazon Web Platform")])
 		const {tieKeys} = local({[A]: 0})
 		expect(await rankAsServed(search, q, {tieKeys})).toEqual([C, A])
 		// but below a real local score of 0.05 (78.75 points) it still trails
@@ -315,7 +343,7 @@ describe("rankAsServed scoped to one Space, non-exact hits", () => {
 	})
 
 	it("breaks an equal local sum by entity id ascending", async () => {
-		const search = scored([hit(B, 160, "Amazon Web Services"), hit(A, 160, "Amazon Web Services (AWS)")])
+		const search = scored([hit(B, 160, "Amazon Web Services"), hit(A, 160, "Amazon Web Platform")])
 		const {tieKeys} = local({[A]: 0.5, [B]: 0.5})
 		expect(await rankAsServed(search, q, {tieKeys})).toEqual([A, B])
 	})
