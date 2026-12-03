@@ -1,4 +1,4 @@
-import {describe, expect, it} from "vitest"
+import {describe, expect, it, vi} from "vitest"
 import {createMetrics, observeFreshness} from "../metrics.js"
 
 const line = (text: string, series: string) =>
@@ -46,5 +46,40 @@ describe("applied message timestamp", () => {
 		expect(line(text, 'geodb_feeder_applied_message_timestamp_seconds{partition="0"}')).toBe("1700000000")
 		expect(line(text, 'geodb_feeder_applied_message_timestamp_seconds{partition="1"}')).toBe("1700000050.5")
 		expect(text).toContain("# TYPE geodb_feeder_last_applied_timestamp_seconds gauge")
+	})
+})
+
+describe("process start time", () => {
+	it("exports geodb_feeder_process_start_time_seconds exactly once at boot and is not reset by scrapes", () => {
+		vi.useFakeTimers()
+		try {
+			vi.setSystemTime(1_700_000_000_500)
+			const m = createMetrics()
+
+			const first = m.render()
+			const firstSamples = first
+				.split("\n")
+				.filter((l) => /^geodb_feeder_process_start_time_seconds(?:\{| )/.test(l))
+			expect(first).toContain("# TYPE geodb_feeder_process_start_time_seconds gauge")
+			expect(firstSamples).toEqual(["geodb_feeder_process_start_time_seconds 1700000000.5"])
+
+			vi.advanceTimersByTime(60_000)
+			const second = m.render()
+			const secondSamples = second
+				.split("\n")
+				.filter((l) => /^geodb_feeder_process_start_time_seconds(?:\{| )/.test(l))
+			expect(secondSamples).toEqual(["geodb_feeder_process_start_time_seconds 1700000000.5"])
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("defaults to current wall-clock Unix seconds at boot", () => {
+		const before = Date.now() / 1000
+		const m = createMetrics()
+		const after = Date.now() / 1000
+		const val = Number(line(m.render(), "geodb_feeder_process_start_time_seconds"))
+		expect(val).toBeGreaterThanOrEqual(before)
+		expect(val).toBeLessThanOrEqual(after)
 	})
 })
