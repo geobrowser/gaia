@@ -966,7 +966,8 @@ export function planEntitySelection(
 		} else if (light && options.derivedFields && DERIVED_FIELDS.includes(fieldName) && isPlainField(field)) {
 			uncompared.add("derived_fields")
 		} else if (light && fieldName === "typeIds" && isPlainField(field)) {
-			// The light selection only: `typeIds` is the same Types statements as `types { id }`, as a list of ids.
+			// The light selection only: `typeIds` is the Types as a list of ids, but deduplicated (`entities_type_ids` is
+			// array_agg(DISTINCT)), unlike `types { id }`, which has one row per relation: it is compared as a set.
 			// Beside `types { id name }` (either order) it is the same answer twice: the `types` list is compared.
 			if (types) uncompared.add("types_alias")
 			else types = {key, idKey: null, nameKey: null, plain: true}
@@ -1382,15 +1383,18 @@ export function compareDerived(
 	textField("description", DESCRIPTION_PROPERTY)
 
 	if (card.types !== undefined) {
-		// `entities_types` has no ORDER BY and gives one row per relation, so its order is the planner's and a Type held
-		// in two Spaces (or by a doubled relation) appears twice: the lists are compared as multisets, order ignored.
+		// `types { id }` is `entities_types`: no ORDER BY and one row per relation, so a Type held in two Spaces (or by a
+		// doubled relation) appears twice, and the lists are compared as multisets, order ignored. `typeIds` is
+		// `entities_type_ids`, array_agg(DISTINCT): one entry per Type, so it is compared as a set (counts collapse to 1).
+		const plainSet = plan.types?.plain === true
 		const postgresCount = new Map<string, number>()
 		for (const id of card.types) {
 			const conforming = conformingId("entity", id)
-			postgresCount.set(conforming, (postgresCount.get(conforming) ?? 0) + 1)
+			postgresCount.set(conforming, plainSet ? 1 : (postgresCount.get(conforming) ?? 0) + 1)
 		}
 		const geoCount = new Map<string, number>()
-		for (const row of geo) if (row.prop === TYPES_PROPERTY) geoCount.set(row.raw, (geoCount.get(row.raw) ?? 0) + 1)
+		for (const row of geo)
+			if (row.prop === TYPES_PROPERTY) geoCount.set(row.raw, plainSet ? 1 : (geoCount.get(row.raw) ?? 0) + 1)
 		// A scoped list leaves out the Types that live in other Spaces, so geo-db holding more is no difference.
 		const scoped = plan.types?.scoped === true
 		const missing = !scoped && [...geoCount.keys()].some((id) => !postgresCount.has(id))
