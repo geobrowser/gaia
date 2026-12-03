@@ -60,6 +60,41 @@ tests:
     alert_rule_test:
       - {eval_time: 30m, alertname: ApiHpaAtMaxReplicas, exp_alerts: []}
 
+  # Api5xxRateHigh: > 0.02 for 10m. Sustained 3% fires, 1.5% stays quiet, a 5m spike never reaches the `for`.
+  - name: api 5xx ratio above 2% for 15m fires
+    interval: 1m
+    input_series:
+      - series: 'api:gateway_5xx_ratio:rate5m'
+        values: '0.03x30'
+    alert_rule_test:
+      - {eval_time: 8m, alertname: Api5xxRateHigh, exp_alerts: []}
+      - eval_time: 20m
+        alertname: Api5xxRateHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+            exp_annotations:
+              summary: API 5xx rate above 2%
+              description: More than 2% of gateway responses for the API have been 5xx for 10 minutes.
+
+  - name: api 5xx ratio below 2% stays silent
+    interval: 1m
+    input_series:
+      - series: 'api:gateway_5xx_ratio:rate5m'
+        values: '0.015x30'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: Api5xxRateHigh, exp_alerts: []}
+
+  - name: a 5m 5xx spike stays silent
+    interval: 1m
+    input_series:
+      - series: 'api:gateway_5xx_ratio:rate5m'
+        values: '0.05x5 0.001x25'
+    alert_rule_test:
+      - {eval_time: 6m, alertname: Api5xxRateHigh, exp_alerts: []}
+      - {eval_time: 15m, alertname: Api5xxRateHigh, exp_alerts: []}
+
   # (a) Envoy Gateway scrape target up and both api:gateway_* series present while api has traffic -> quiet.
   - name: gateway metrics present with api traffic stays silent
     interval: 1m
