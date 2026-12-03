@@ -187,3 +187,71 @@ describe("createRelationResolver", () => {
 		expect(metrics).toContain('gaia_api_gateway_serve_fallback_total{field="relation",reason="selection"} 1')
 	})
 })
+
+describe("createRelationResolver decline pins", () => {
+	const OTHER = "bb000000000040008000000000000002"
+
+	it("declines error, not the first entity, when the relation resolves to more than one entity", async () => {
+		const {deps} = make([
+			{prop: PROP, raw: "", entity: FROM},
+			{prop: PROP, raw: "", entity: OTHER},
+		])
+		const gaiaIdsOf = vi.fn(deps.gaiaIdsOf as NonNullable<RelationServeDeps["gaiaIdsOf"]>)
+		expect(await createRelationResolver({...deps, gaiaIdsOf})(context(Q))).toEqual({ok: false, reason: "error"})
+		expect(gaiaIdsOf).not.toHaveBeenCalled()
+	})
+
+	it("serves when several rows name the same single entity", async () => {
+		const {deps} = make([
+			{prop: PROP, raw: "", entity: FROM},
+			{prop: PROP, raw: "", entity: FROM},
+		])
+		expect(await createRelationResolver(deps)(context(Q))).toMatchObject({ok: true})
+	})
+
+	it("declines timeout when the signal aborts during the id mapping, with no partial data", async () => {
+		const controller = new AbortController()
+		const {deps} = make([{prop: PROP, raw: "", entity: FROM}], {
+			gaiaIdsOf: async (ids) => {
+				controller.abort()
+				return new Map(ids.map((id) => [id, id]))
+			},
+		})
+		expect(await createRelationResolver(deps)({...context(Q), signal: controller.signal})).toEqual({
+			ok: false,
+			reason: "timeout",
+		})
+	})
+
+	it("declines timeout when the signal is already aborted after the read returns", async () => {
+		const controller = new AbortController()
+		controller.abort()
+		const {deps} = make([{prop: PROP, raw: "", entity: FROM}])
+		expect(await createRelationResolver(deps)({...context(Q), signal: controller.signal})).toEqual({
+			ok: false,
+			reason: "timeout",
+		})
+	})
+
+	it("counts each decline once under its own reason through createGateway", async () => {
+		__resetServeMetricsForTests()
+		const post = () =>
+			new Request("http://api/graphql", {
+				method: "POST",
+				headers: {"content-type": "application/json"},
+				body: JSON.stringify({query: Q}),
+			})
+		const config = readGatewayConfig({GRAPHQL_GATEWAY: "on", GRAPHQL_GATEWAY_FIELDS: "relation=on"})
+		const delegate = vi.fn(async () => new Response("pg"))
+		const {deps} = make([
+			{prop: PROP, raw: "", entity: FROM},
+			{prop: PROP, raw: "", entity: OTHER},
+		])
+		const run = createGateway({config, delegate, resolvers: new Map([["relation", createRelationResolver(deps)]])})
+		expect(await (await run(post(), {})).text()).toBe("pg")
+		expect(delegate).toHaveBeenCalledTimes(1)
+		const metrics = renderServeMetrics()
+		expect(metrics).toContain('gaia_api_gateway_serve_fallback_total{field="relation",reason="error"} 1')
+		expect(metrics).not.toContain('serve_fallback_total{field="relation",reason="timeout"')
+	})
+})
