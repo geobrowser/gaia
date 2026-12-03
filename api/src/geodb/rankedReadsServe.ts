@@ -190,6 +190,33 @@ export function appliedBlockOf(value: string): number | null {
 }
 
 /**
+ * The uncapped last-applied block of an applied-block row's value (`<held>:<json>`), or null when malformed.
+ *
+ * When a dead-letter hold caps the prefix watermark below the feeder's live progress, the feeder writes `"uncapped":<block>`
+ * in the JSON body (geodb-feeder/src/appliedBlock.ts). Readers that need liveness rather than completeness (such as the
+ * entity-shadow feeder-lag guard) use this instead of `appliedBlockOf` so an old dead-letter hold does not read stuck high.
+ * Falls back to `appliedBlockOf` when `"uncapped"` is absent (no hold, or a row written by an older feeder). Pure.
+ */
+export function uncappedAppliedBlockOf(value: string): number | null {
+	const held = appliedBlockOf(value)
+	if (held === null) return null
+	const colon = value.indexOf(":")
+	if (colon < 0) return held
+	try {
+		const parsed = JSON.parse(value.slice(colon + 1)) as unknown
+		if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+			const uncapped = (parsed as Record<string, unknown>).uncapped
+			if (typeof uncapped === "number" && Number.isSafeInteger(uncapped) && uncapped >= 0) {
+				return Math.max(held, uncapped)
+			}
+		}
+	} catch {
+		// Non-JSON cursor payload (e.g. older format): fall back to the prefix block.
+	}
+	return held
+}
+
+/**
  * Lag from the feeder's applied-block row against Postgres's head, cached for `cacheMs`. A read that fails, a missing row or a
  * missing head is `null` (and cached too, so a broken source is not hammered). A geo-db ahead of the head reads as lag 0.
  */
@@ -235,6 +262,74 @@ export async function readPgHeadBlock(db: Database): Promise<number | null> {
 	}
 	const head = result.rows?.[0]?.head
 	return head === null || head === undefined ? null : Number(head)
+}
+
+export const DEFAULT_FEEDER_LAG_CACHE_MS = 15_000
+
+/**
+ * Seconds since the oldest `public.edit_versions` row above `appliedBlock` was created, or 0 when geo-db has applied
+ * every block in `edit_versions`. Single index seek on `(block_number, sequence)`.
+ */
+export async function readPgOldestUnappliedSeconds(
+	db: Database,
+	appliedBlock: number,
+	now: () => number = Date.now,
+): Promise<number> {
+	const result = (await db.execute(
+		sql`SELECT EXTRACT(EPOCH FROM created_at)::double precision AS created_at
+			FROM public.edit_versions
+			WHERE block_number > ${appliedBlock}
+			ORDER BY block_number ASC, sequence ASC
+			LIMIT 1`,
+	)) as {rows?: {created_at: number | string | null}[]}
+	const raw = result.rows?.[0]?.created_at
+	if (raw === null || raw === undefined) return 0
+	const createdAt = Number(raw)
+	if (!Number.isFinite(createdAt)) return 0
+	return Math.max(0, Math.floor(now() / 1000) - createdAt)
+}
+
+/**
+ * Feeder lag in seconds for the entity-shadow guard (`EntityShadowDeps.feederLagSeconds`), derived from the feeder's
+ * applied-block row's uncapped watermark (`uncappedAppliedBlockOf`) against `public.edit_versions`.
+ *
+ * Uses the uncapped watermark rather than the held prefix (`appliedBlockOf`) so a dead-letter hold thousands of blocks
+ * below the chain head does not read stuck high while the feeder is healthy. Any missing/malformed row or read error
+ * returns `null` (preserving the guard's fail-open behaviour), cached for `cacheMs` with single-flight deduplication.
+ */
+export function createAppliedBlockLagSeconds(deps: {
+	reader: Pick<DerivedReader, "get">
+	oldestUnappliedSeconds: (appliedBlock: number) => Promise<number | null>
+	cacheMs?: number
+	now?: () => number
+}): () => Promise<number | null> {
+	const now = deps.now ?? Date.now
+	const cacheMs = deps.cacheMs ?? DEFAULT_FEEDER_LAG_CACHE_MS
+	let at = Number.NEGATIVE_INFINITY
+	let cached: number | null = null
+	let pending: Promise<number | null> | null = null
+	const measure = async (): Promise<number | null> => {
+		try {
+			const row = await deps.reader.get(CURSORS_COLLECTION, APPLIED_KEY_HEX)
+			if (row === null) return null
+			const applied = uncappedAppliedBlockOf(row.value.toString("utf8"))
+			if (applied === null) return null
+			const seconds = await deps.oldestUnappliedSeconds(applied)
+			return seconds === null || !Number.isFinite(seconds) ? null : Math.max(0, seconds)
+		} catch {
+			return null
+		}
+	}
+	return async () => {
+		if (now() - at < cacheMs) return cached
+		pending ??= measure().then((lag) => {
+			cached = lag
+			at = now()
+			pending = null
+			return lag
+		})
+		return pending
+	}
 }
 
 // ---- the switch ------------------------------------------------------------------------------------------------------------
