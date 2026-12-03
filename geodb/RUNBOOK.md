@@ -2607,6 +2607,22 @@ What not to do:
 - Do not restart the vote-indexer to clear the lag unless cause 1 is shown: the restart re-copies the whole table and adds load.
 - Do not flip `GEODB_DERIVED_MIRROR` or any serve, claim-source or read flag to silence the alert.
 
+### Gateway serve and shadow alerts (monitoring/k8s/v2/geodb-gateway-serve-alerts.yaml)
+
+All 9 rules are `severity: warning`, `service: api`, `namespace: gaia`. The serve rules (`GatewayServeFallbackHigh`, `GatewayServeLatencyHigh`, `GatewayReadSourceAutoReverted`, `GatewayOnWithoutResolver`) stay silent while every field is `"off"` or `"shadow"`. Reverts use ConfigMap `geodb-read-source` (`read-source.json`) with a fresh `lastFlipAt` timestamp — no pod restart (§13.2 / §13.4).
+
+| alert | means | first check | action |
+| --- | --- | --- | --- |
+| `GatewayServeFallbackHigh` | Failure-class fallbacks (`timeout\|overloaded\|client_failed\|bad_request\|error\|id_map`) > 10% of `gaia_api_gateway_served_total` over 15m (`>= 20` ops, `for: 5m`) for a field in mode `"on"`; translator/design declines (`args`, `selection`, `filter`, `definite_refusal`, `refused_busy`, `ranked_read_fallback`) are excluded | `sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="<field>"}[15m]))`; check `$K logs geodb-0 --tail=100`, `api` logs, and `gaia_api_gateway_read_source_reverted{field="<field>"}` | Revert `<field>` to `"shadow"` in ConfigMap `geodb-read-source` with a fresh `lastFlipAt` (§13.4), then diagnose the failing reason before re-enabling |
+| `GatewayServeLatencyHigh` | Served p99 (`gaia_api_gateway_serve_seconds_bucket{outcome="served"}`) > 250 ms (`GRAPHQL_GATEWAY_SERVE_TIMEOUT_MS`) over 15m (`>= 20` served in `gaia_api_gateway_serve_seconds_count{outcome="served"}`, `for: 5m`) | `histogram_quantile(0.99, sum by (le) (rate(gaia_api_gateway_serve_seconds_bucket{field="<field>", outcome="served"}[15m])))`; check `geodb-0` saturation (`GeoDbWorkerPoolSaturated`, `GeoDbParkWaitSustained`) and `api` HPA | Revert `<field>` to `"shadow"` in ConfigMap `geodb-read-source` with a fresh `lastFlipAt` (§13.4) before timeouts cascade into fallbacks or auto-revert |
+| `GatewayReadSourceAutoReverted` | `max by (field) (gaia_api_gateway_read_source_reverted) > 0` (`for: 1m`): a pod latched `<field>` back to Postgres after crossing > 10% failure-class fallbacks or > 250 ms served p99 over 15m (min 100 ops/pod); persists across restarts via `reverted.<field>` | `sum by (reason) (increase(gaia_api_gateway_read_source_auto_revert_total{field="<field>"}[1h]))` and `kubectl -n gaia get cm geodb-read-source -o jsonpath='{.data.read-source\.json}'` | Traffic is already on Postgres. Patch `.fields.<field>` to `"shadow"` with a fresh `lastFlipAt` in ConfigMap `geodb-read-source`; keep `reverted.<field>` while diagnosing and clear it (`del(.reverted[$f])`, §13.2) only once ready to resume |
+| `GatewayShadowFailing` | More than 10% of compared shadow reads (`result=~"match\|mismatch\|failed"`, excluding `refused_busy` and `unsupported_selection`) in `gaia_api_gateway_shadow_total` failed or mismatched over 1h (`>= 30` compared, `for: 30m`) | `sum by (result) (increase(gaia_api_gateway_shadow_total{field="<field>"}[1h]))` and `sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="<field>"}[1h]))`; check feeder freshness and `geodb-0` health | Do not flip `<field>` to `"on"`. If load from a recently flipped sibling field is saturating `geodb-0`, revert that flipped field to `"shadow"` in ConfigMap `geodb-read-source` (with fresh `lastFlipAt`); if `<field>`'s own shadow is harmful, set `.fields.<field>` to `"off"` |
+| `GatewayShadowFailedShareHigh` | More than 1.5% of compared shadow reads (`gaia_api_gateway_shadow_total`) failed (`result="failed"`, excluding mismatches) over 1h (`>= 100` compared, `for: 30m`) — breaches the 1.5% failed bar | `sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="<field>"}[1h]))`; check `geodb-0` logs, worker pool saturation, and recent `api` rolls | Hold any planned flip of `<field>` to `"on"`. If triggered after flipping another field to `"on"` (shared `geodb-0` contention), revert the flipped field to `"shadow"` in ConfigMap `geodb-read-source` with a fresh `lastFlipAt` |
+| `GatewayShadowTimeoutShareHigh` | More than 50% of failed shadow reads (`gaia_api_gateway_shadow_failed_total`) over 15m (`>= 10` failed, `for: 5m`) had `reason="timeout"` (also catches post-`api`-roll timeout bursts) | `sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="<field>"}[15m]))`; check `$K get pods -l app=api` for a recent roll and `geodb-0` pool/queue metrics | If transient from an `api` roll, confirm it clears within 15m; if sustained or caused by a flipped field saturating `geodb-0`, revert the flipped field to `"shadow"` in ConfigMap `geodb-read-source` with a fresh `lastFlipAt` |
+| `GatewayShadowMismatchRateHigh` | More than 0.1% of compared shadow reads (`gaia_api_gateway_shadow_total`) mismatched (`result="mismatch"`) over 6h (`>= 1000` compared, `for: 30m`); `top_part` annotation names the leading mismatch part | Read `top_part` in the alert, then `sum by (part) (increase(gaia_api_gateway_shadow_mismatch_total{field="<field>"}[6h]))` and `sum by (result) (increase(gaia_api_gateway_shadow_total{field="<field>"}[6h]))`; check `geodb:feeder_behind_seconds` and dead letters | Block flipping `<field>` to `"on"` until the mismatch cause is fixed. If `<field>` was just reverted from `"on"`, keep `.fields.<field>` at `"shadow"` in ConfigMap `geodb-read-source` while investigating |
+| `GatewayShadowSlowerThanPostgres` | geo-db shadow p99 (`gaia_api_gateway_shadow_geodb_seconds_bucket`) > 2x Postgres shadow p99 (`gaia_api_gateway_shadow_postgres_seconds_bucket`) for `field=~"search\|spaces"` over 1h (`>= 100` compared in `gaia_api_gateway_shadow_total`, `for: 30m`); 5 s is the top bucket (lower bound) | Compare `histogram_quantile(0.99, sum by (le) (rate(gaia_api_gateway_shadow_geodb_seconds_bucket{field="<field>"}[1h])))` vs `..._postgres_seconds_bucket`; check `GeoDbWorkerPoolSaturated`, `GeoDbLexicalTypeaheadShareRefusalsHigh`, and recent rolls | Hold flipping `search` or `spaces` to `"on"`. If a flipped sibling field is contending on `geodb-0`, revert that flipped field to `"shadow"` in ConfigMap `geodb-read-source` with a fresh `lastFlipAt` |
+| `GatewayOnWithoutResolver` | `sum by (field) (increase(gaia_api_gateway_on_without_resolver_total[10m])) > 0` (`for: 1m`): `<field>` is `"on"` without a registered serve resolver, so the gateway answered from Postgres and kept shadowing | `sum by (field) (increase(gaia_api_gateway_on_without_resolver_total{field="<field>"}[10m]))` and inspect ConfigMap `geodb-read-source` (`read-source.json`) and `GRAPHQL_GATEWAY_FIELDS` on `deploy/api` | Immediately patch `.fields.<field>` back to `"shadow"` (or `"off"`) with a fresh `lastFlipAt` in ConfigMap `geodb-read-source` (§13.4) — or fix `GRAPHQL_GATEWAY_FIELDS` if set via env — until a serve resolver is deployed |
+
 ### Roll-excluded windows: scorecard, recording rules, and alert muting
 
 An `api` Deployment rollout, a `geodb-0` pin roll or restart, or a `geodb-feeder` restart/scale-to-0 produces a short
@@ -2705,6 +2721,54 @@ Alertmanager silences:
   load signal (how often the share is taken), not a read failure; the warn line "refused by geo-db: its every-Space
   typeahead share is taken" carries it. Any other `ResourceExhausted` (one that names `opening` or a `claim`, or a
   bound's figures) and any other `client_failed` still count `failed`. Only the search shadow emits the label today.
+- Gateway shadow mismatch parts (`gaia_api_gateway_shadow_mismatch_total{field,part}`; the alert's `top_part`
+  annotation names the leading one over 6h). One operation counts each part once, so the parts can sum to more than
+  `mismatch`. The closed set is `MISMATCH_PARTS` in `api/src/gateway/metrics.ts`; a test fails when a part is missing
+  from this table. Look at feeder lag and dead letters before treating any part as a defect: most parts are transient
+  while the feeder is behind.
+
+  | part | meaning | first thing to check |
+  | --- | --- | --- |
+  | `statements_missing` | Postgres has a statement (value or relation) geo-db's card lacks. | Feeder lag (`geodb_feeder_lag`), then whether the edit sits in the dead letters (`errors.jsonl`) or the replay list; a recurring id means a lost edit, a transient one means lag. |
+  | `statements_extra` | geo-db holds a statement Postgres does not. | An edit applied to geo-db but reverted or never written in Postgres (geo-db-only deletes); check the entity's Space and the edit's block. |
+  | `name` | The entity name differs. | Whether the name's value claim is the latest on both sides; feeder lag first, then a name edit in a Space the read does not cover. |
+  | `description` | The entity description differs. | As for `name`: latest description claim on both sides and feeder lag. |
+  | `types` | The entity's type ids differ. | The Types relations of the entity in both stores; a type added or removed in the last minutes is lag. |
+  | `types_names` | The names resolved for the entity's types differ. | The type entities' own names (a `name` mismatch on the type), then the Space the name is read from. |
+  | `space_ids` | The set of Spaces holding the entity differs. | Whether the entity has statements in a Space the feeder has not founded or has dead-lettered (`space_cap`). |
+  | `updated_at` | The entity's updatedAt differs. | The newest edit time on both sides; a lagging feeder shows an older geo-db value. |
+  | `created_at` | The entity's createdAt differs. | The oldest edit time on both sides; edits from before the backfill floor read differently. |
+  | `all_values_list` | The `allValuesList` derived list differs. | The statement lists first (`statements_missing` / `statements_extra`); this part usually follows them. |
+  | `property_names` | Resolved property names differ. | The property entities' names, then feeder lag on the property's Space. |
+  | `type_names` | Resolved type names differ. | The type entities' names, then feeder lag. |
+  | `to_entity_names` | Resolved names of relation target entities differ. | The target entities' names and their Spaces. |
+  | `from_entity_names` | Resolved names of relation source entities differ. | The source entities' names and their Spaces. |
+  | `nested_entity` | A nested entity inside the answer differs. | Read the detail's `nestedMismatches` keys: each names the nested entity and the part that differed. |
+  | `property_info` | A property's data type or info differs. | The property entity's data type claim on both sides. |
+  | `relations_membership` | The set of relations on an entity differs. | Relation ids in the detail; check the relation edits against feeder lag and dead letters. |
+  | `relation_count` | A relation count differs (per root or per entity). | The detail's differing roots; compare the relation lists of one of them. |
+  | `relation_facets` | Grouped relation facets (counts per type or property) differ. | The differing roots in the detail; then as for `relation_count`. |
+  | `relation_edge` | A single relation's edge fields (from, to, type, position) differ. | The one relation by id in both stores; positions are backfilled separately (relation-seed). |
+  | `relation_from_entity` | The from-entity attached to a relation differs. | The relation's from entity and its Space in both stores. |
+  | `backlink_rows` | The backlink row set differs. | The relation rows pointing at the entity: onlyPostgres versus onlyGeoDb in the detail, then feeder lag. |
+  | `unmet_filter` | A returned row does not satisfy the request's filter. | The filter in the request against the row's claims; a row from the wrong Space shows here. |
+  | `not_in_space` | An entity the answer returns is not in the Space the request names. | Whether the entity has statements in that Space on each side. |
+  | `filter_breach` | A filtered request returned a row outside its filter. | The filter, and whether the breach is on the geo-db or the Postgres side. |
+  | `ordered_page` | An ordered page differs in order or membership. | The order key and the page window; ties and the cursor first, then lag. |
+  | `type_scan` | A type-scan page differs. | The type id's membership list on both sides; lag on the type's Spaces. |
+  | `property_order` | Order by a property differs. | The ordering property's claims on the differing rows; null versus missing ordering. |
+  | `absent_in_postgres` | geo-db holds the entity or Space, Postgres does not. | The entity in Postgres through the api; a deleted-in-Postgres or geo-db-only entity. |
+  | `space_type` | A Space's type differs. | The Space row's type in Postgres and the Space entity's claim in geo-db. |
+  | `space_address` | A Space's address differs. | The Space's address records on both sides (the keyed space-addresses mirror). |
+  | `space_topic_id` | A Space's topic id differs. | The Space topics mirror (`GEODB_SPACE_TOPICS`) and its feeder lag. |
+  | `space_members` | A Space's member list differs. | Feeder lag on the membership consumer first, then the Space's governance entity: it holds one role per account, so an account that is both member and editor shows in only one list. |
+  | `space_editors` | A Space's editor list differs. | As for `space_members`: membership consumer lag, then the governance entity. |
+  | `space_voting` | A Space's voting settings differ. | The keyed space-voting-settings record (`GEODB_SPACE_VOTING_SETTINGS`); a DAO with no record yet reads as differing. |
+  | `page_info` | `pageInfo.hasNextPage` differs on a createdAt page. | The page size and total on both sides; a one-row difference at the boundary is usually lag. |
+  | `page_cursor` | `pageInfo.endCursor` differs on a createdAt page. | The last row of each page; if the rows differ see `ordered_page`. |
+  | `datatype` | A value renders as a different datatype (text, boolean, reference). | The property's data type on both sides and the raw value. |
+  | `count_total` | A totalCount-only entitiesConnection differs. | The root's count on both sides; the topic page counters are the usual caller. |
+  | `other` | A mismatch no named part explains. | Read the full detail line in the api log; a new detail key without a part lands here, so add the part. |
 - Upgrading geo-db: build a new image tag, change the pinned tag in `geodb/k8s/v2/geodb.yaml` and
   `api/k8s/v2/api.yaml` together, and redeploy. Read the geo-db release notes for store-format changes first. A change of the store's persistent revision needs §8 first.
 
@@ -3847,6 +3911,22 @@ If anything turns red and the cause is unclear: put every flag from the last ste
 whole day goes wrong, restore the pair from §9c, which reached serving in about 20 s; it is the only recovery source.
 Once a flipped field (R4 or R5) clears the 10-minute post-check above, follow [§13.4a](#134a-first-24-h-post-flip-watch-pack-dashboards-alerts-and-revert-criteria) for the first 24 h watch.
 
+**Gateway serve and shadow alert response (`monitoring/k8s/v2/geodb-gateway-serve-alerts.yaml`):**
+
+During a flip or post-flip watch, any of the 9 `Gateway*` alerts firing requires the response below (full rule definitions in §6; revert one-liner in R4 above and §13.4a):
+
+| Alert | Meaning | First check | Action (including ConfigMap `geodb-read-source` revert) |
+| --- | --- | --- | --- |
+| `GatewayServeFallbackHigh` | Failure-class fallbacks (`timeout\|overloaded\|client_failed\|bad_request\|error\|id_map`) > 10% of `gaia_api_gateway_served_total` (`>= 20` ops / 15m, `for: 5m`) | `sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="<field>"}[15m]))`; `$K logs geodb-0 --tail=100` | Revert `.fields.<field>` to `"shadow"` with fresh `lastFlipAt` in ConfigMap `geodb-read-source`, then diagnose |
+| `GatewayServeLatencyHigh` | Served p99 (`gaia_api_gateway_serve_seconds_bucket{outcome="served"}`) > 250 ms (`>= 20` served / 15m, `for: 5m`) | `histogram_quantile(0.99, sum by (le) (rate(gaia_api_gateway_serve_seconds_bucket{field="<field>", outcome="served"}[15m])))`; check `geodb-0` saturation | Revert `.fields.<field>` to `"shadow"` with fresh `lastFlipAt` in ConfigMap `geodb-read-source` before auto-revert trips |
+| `GatewayReadSourceAutoReverted` | `gaia_api_gateway_read_source_reverted > 0` (`for: 1m`): pod latched `<field>` back to Postgres (> 10% failure-class fallbacks or > 250 ms p99 over 15m, min 100 ops/pod) | `sum by (reason) (increase(gaia_api_gateway_read_source_auto_revert_total{field="<field>"}[1h]))`; read `reverted.<field>` in `geodb-read-source` | Traffic is already on Postgres; patch `.fields.<field>` to `"shadow"` with fresh `lastFlipAt` and only clear `del(.reverted[$f])` (§13.2) after root cause is fixed |
+| `GatewayOnWithoutResolver` | `gaia_api_gateway_on_without_resolver_total` increased in 10m (`for: 1m`): field is `"on"` with no serve resolver | `sum by (field) (increase(gaia_api_gateway_on_without_resolver_total{field="<field>"}[10m]))`; inspect `geodb-read-source` and `GRAPHQL_GATEWAY_FIELDS` | Immediately patch `.fields.<field>` to `"shadow"` (or `"off"`) with fresh `lastFlipAt` in ConfigMap `geodb-read-source` |
+| `GatewayShadowFailing` | > 10% of compared shadow reads (`gaia_api_gateway_shadow_total`, `match\|mismatch\|failed`) failed or mismatched over 1h (`>= 30` compared, `for: 30m`) | `sum by (result) (increase(gaia_api_gateway_shadow_total{field="<field>"}[1h]))` and `gaia_api_gateway_shadow_failed_total` by `reason` | Hold flipping `<field>`; if caused by contention from a flipped field, revert that flipped field to `"shadow"` in ConfigMap `geodb-read-source` (fresh `lastFlipAt`) |
+| `GatewayShadowFailedShareHigh` | > 1.5% of compared shadow reads failed (`result="failed"`) over 1h (`>= 100` compared, `for: 30m`) | `sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="<field>"}[1h]))`; check `geodb-0` saturation and recent `api` rolls | Hold flipping `<field>`; if triggered after flipping another field, revert the flipped field to `"shadow"` in ConfigMap `geodb-read-source` (fresh `lastFlipAt`) |
+| `GatewayShadowTimeoutShareHigh` | > 50% of failed shadow reads (`gaia_api_gateway_shadow_failed_total`) were `reason="timeout"` over 15m (`>= 10` failed, `for: 5m`) | `sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="<field>"}[15m]))`; check for a recent `api` roll vs `geodb-0` load | Confirm roll burst clears in 15m; if sustained under a flipped field's load, revert the flipped field to `"shadow"` in ConfigMap `geodb-read-source` (fresh `lastFlipAt`) |
+| `GatewayShadowMismatchRateHigh` | > 0.1% of compared shadow reads mismatched (`result="mismatch"`) over 6h (`>= 1000` compared, `for: 30m`); `top_part` names the leading part | Check `top_part`, then `sum by (part) (increase(gaia_api_gateway_shadow_mismatch_total{field="<field>"}[6h]))` and feeder lag | Hold flipping `<field>`; if `<field>` was just reverted from `"on"`, keep `.fields.<field>` at `"shadow"` in ConfigMap `geodb-read-source` until fixed |
+| `GatewayShadowSlowerThanPostgres` | geo-db shadow p99 > 2x Postgres shadow p99 (`gaia_api_gateway_shadow_{geodb,postgres}_seconds_bucket`) for `search\|spaces` over 1h (`>= 100` compared, `for: 30m`) | Compare geo-db vs Postgres 1h p99 histograms and check `GeoDbWorkerPoolSaturated` / `GeoDbLexicalTypeaheadShareRefusalsHigh` | Hold flipping `search`/`spaces`; if a flipped sibling field is contending on `geodb-0`, revert that flipped field to `"shadow"` in ConfigMap `geodb-read-source` (fresh `lastFlipAt`) |
+
 #### 13.4a First 24 h post-flip watch pack (dashboards, alerts, and revert criteria)
 
 After flipping a gateway field (R4) or `entityCards` (R5) to `"on"` in ConfigMap `geodb-read-source`, hold for **24 h**
@@ -3882,7 +3962,7 @@ pin change for 24 h). Check at **T+10 m** (§13.4), **T+1 h** (first full 1 h ra
 - **Serve health & saturation** (`monitoring/k8s/v2/geodb-serve-alerts.yaml`):
   - `GeoDbServeCrashLoop` (>= 2 restarts in 10m, critical), `GeoDbServeRestarting` (>= 3 in 30m), `GeoDbServeNotReady` (`for: 20m`), `GeoDbStoreFenced` (`geodb_store_fenced == 1`, `for: 1m`, critical), `GeoDbRoomsAtCap` (`for: 5m`, critical), `GeoDbRoomsNearCap` (90%, `for: 10m`), `GeoDbWorkerPoolSaturated` (`for: 10m`), `GeoDbWorkerQueueGrowing` (`for: 10m`), `GeoDbClaimsRefused` (15m), `GeoDbParkWaitSustained` (> 100ms, `for: 10m`), `GeoDbLexicalTypeaheadShareRefusalsHigh` (> 60 in 15m, `for: 15m`, relevant for `search`/`searchConnection`), `GeoDbResourceExhaustedByReason` (15m).
 - **Remaining shadowed fields** (`monitoring/k8s/v2/geodb-gateway-serve-alerts.yaml`):
-  - `GatewayShadowFailedShareHigh` (> 1.5% failed over 1h, >= 100 compared, `for: 30m`), `GatewayShadowMismatchRateHigh` (> 0.1% mismatch over 6h, >= 1000 compared, `for: 30m`), `GatewayShadowTimeoutShareHigh` (> 50% of failures are timeouts over 15m, >= 10 failed, `for: 5m`), `GatewayShadowSlowerThanPostgres` (geo-db shadow p99 > 2x Postgres p99 for `search|spaces` over 1h, >= 100 compared, `for: 30m`). A regression on unflipped fields under the flipped field's traffic signals shared `geodb-0` contention.
+  - `GatewayShadowFailing` (> 10% failed or mismatch over 1h, >= 30 compared, `for: 30m`), `GatewayShadowFailedShareHigh` (> 1.5% failed over 1h, >= 100 compared, `for: 30m`), `GatewayShadowMismatchRateHigh` (> 0.1% mismatch over 6h, >= 1000 compared, `for: 30m`), `GatewayShadowTimeoutShareHigh` (> 50% of failures are timeouts over 15m, >= 10 failed, `for: 5m`), `GatewayShadowSlowerThanPostgres` (geo-db shadow p99 > 2x Postgres p99 for `search|spaces` over 1h, >= 100 compared, `for: 30m`). A regression on unflipped fields under the flipped field's traffic signals shared `geodb-0` contention.
 
 **Revert criteria tied to the scorecard bars:**
 
