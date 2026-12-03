@@ -32,6 +32,7 @@ import {observeGeoDbRead} from "../geodb/metrics"
 import {type EntityShadowDeps, isReadExhausted, MAX_EVERY_SPACES, scopeOfSpaces} from "./entityShadow"
 import type {EntitiesOrder, LightEntitiesPlan} from "./lightShadow"
 import type {UncomparedReason, UnsupportedReason} from "./metrics"
+import {recordShadowWouldBeReadBudget} from "./readBudgetWouldBe"
 
 export type OrderPageCheck =
 	| {result: "skip"}
@@ -115,8 +116,8 @@ export async function checkOrderedPage(
 			reason: error instanceof GeoDbError ? error.reason : "error",
 			error: String(error),
 		})
-		// Refused for its size: no page came back to judge (#2097). A shed refusal and a timeout stay failed.
-		if (isReadExhausted(error)) return {result: "unsupported", reason: "read_budget"}
+		// Counted failed as before; a size refusal is also counted under its own observe-only name.
+		if (isReadExhausted(error)) recordShadowWouldBeReadBudget(label, "ordered_page")
 		return {result: "failed"}
 	}
 	const geoPage = entries.slice(0, first)

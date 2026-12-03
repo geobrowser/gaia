@@ -21,6 +21,7 @@ import {cursorOffset} from "./entitiesOrderedByPropertyConnectionServe"
 import {type OrderedPlan, readOrderedSet} from "./entitiesOrderedByPropertyServe"
 import {type EntityShadowDeps, isReadExhausted} from "./entityShadow"
 import type {LightEntitiesPlan, LightOutcome} from "./lightShadow"
+import {recordShadowWouldBeReadBudget} from "./readBudgetWouldBe"
 
 const EXACT_DATA_TYPES = new Set(["integer", "float", "decimal", "boolean", "date", "datetime"])
 /** PostGraphile's pagination cap on the connection, which serving declines past. */
@@ -104,8 +105,8 @@ export async function checkEmptyOrderedPage(
 				error: String(error),
 			})
 		} catch {}
-		// Refused for its size: no page came back to judge (#2097). A shed refusal and a timeout stay failed.
-		if (isReadExhausted(error)) return {result: "unsupported", reason: "read_budget"}
+		// Counted failed as before; a size refusal is also counted under its own observe-only name.
+		if (isReadExhausted(error)) recordShadowWouldBeReadBudget(label, "empty_ordered_page")
 		return {result: "failed"}
 	}
 }
