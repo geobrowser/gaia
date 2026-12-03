@@ -1696,6 +1696,7 @@ export type WideRead =
 	| {ok: false; result: "failed"; exhausted?: true; refused?: true}
 	| {ok: false; result: "unsupported"; reason: UnsupportedReason}
 
+const SHED_REFUSAL = /\b(?:opening|claim \S+)$/
 const READ_BUDGET_REFUSAL = /\bResourceExhausted\b.*\brequested \d+ limit \d+\b/
 
 /**
@@ -1705,7 +1706,12 @@ const READ_BUDGET_REFUSAL = /\bResourceExhausted\b.*\brequested \d+ limit \d+\b/
  * not help and stays a failure.
  */
 export function isReadExhausted(error: unknown): boolean {
-	return error instanceof GeoDbError && error.reason === "client_failed" && READ_BUDGET_REFUSAL.test(error.message)
+	return (
+		error instanceof GeoDbError &&
+		error.reason === "client_failed" &&
+		!SHED_REFUSAL.test(error.message) &&
+		READ_BUDGET_REFUSAL.test(error.message)
+	)
 }
 
 /**
