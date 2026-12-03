@@ -230,4 +230,19 @@ describe("rankAsServed exact-name leg", () => {
 		expect(asked[0]?.optional).toBeUndefined()
 		expect(asked[1]?.optional).toBe(true)
 	})
+
+	it("scoped to one Space: ties are broken by the Space-local score, which the tie-key read is told about", async () => {
+		const space = "c9f267dcb0d270c71ac3a45a64afd320"
+		const search = scored([hit(A, 42), hit(B, 42)])
+		const asked: (string | undefined)[] = []
+		const tieKeys = async (ids: string[], scope?: string) => {
+			asked.push(scope)
+			// global score favours A, the Space-local score favours B (Postgres's SPACE_SINGLE boost is entity_space_score)
+			const score = (i: string) => (scope ? (i === B ? 1 : 0.4888) : i === A ? 1.6 : 0.4)
+			return new Map(ids.map((i) => [i, {score: score(i), id: i}]))
+		}
+		expect(await rankAsServed(search, {...args, scopeSpaceId: space}, {tieKeys})).toEqual([B, A])
+		expect(asked).toEqual([space])
+		expect(await rankAsServed(search, args, {tieKeys})).toEqual([A, B])
+	})
 })
