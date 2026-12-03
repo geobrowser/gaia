@@ -164,7 +164,7 @@ jobs:
         env:
           RUST_BACKTRACE: 1
 
-      # These three files hold 21 cases (12 + 5 + 4) that no workflow ran: all are
+      # These four files hold 39 cases (12 + 5 + 4 + 18) that no workflow ran: all are
       # #[ignore] so a bare `cargo test` skips them. They need only the migrated
       # Postgres above. It runs LAST: the cases insert
       # spaces and entities, and the e2e assertions above count rows (exactly 18
@@ -174,11 +174,12 @@ jobs:
       - name: Run storage integration tests (ignored by default)
         run: |
           set -euo pipefail
-          min=21
+          min=39
           cargo test --package kg-indexer \
             --test governance_storage_integration \
             --test subspace_integration \
             --test system_relations_integration \
+            --test delete_entity_integration \
             -- --ignored --test-threads=1 2>&1 | tee storage-integration.log
           passed=$(grep -E '^test result: ok\.' storage-integration.log \
             | sed -E 's/^test result: ok\. ([0-9]+) passed.*/\1/' \
