@@ -90,8 +90,8 @@ import {
 	recordTypeFilter,
 	type SearchOrigin,
 	sampleDegraded,
-	sampleTop1Miss,
 	sampleGeodbEmpty,
+	sampleTop1Miss,
 } from "./searchMetrics"
 
 /** A final token this short (characters) is likely a partial word the user is still typing. */
