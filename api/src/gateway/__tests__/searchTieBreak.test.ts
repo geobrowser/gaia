@@ -748,4 +748,18 @@ describe("exact-name leg word bound", () => {
 		// only the final-token fallback (window short) may use the slot, never the exact leg
 		expect(slots).toBeLessThanOrEqual(1)
 	})
+	it("every-Space search with identical ties: the tie-key read gets no Space, so only global scores break the tie", async () => {
+		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
+		const asked: (string | undefined)[] = []
+		const tieKeys = async (ids: string[], scope?: string) => {
+			asked.push(scope)
+			// a Space-local read would favour C, the global score favours A then B
+			const score = (i: string) => (scope ? (i === C ? 1 : 0.1) : i === A ? 0.9 : i === B ? 0.5 : 0.2)
+			return new Map(ids.map((i) => [i, {score: score(i), id: i}]))
+		}
+		expect(await rankAsServed(search, {...args, everySpace: true}, {tieKeys})).toEqual([A, B, C])
+		expect(await rankAsServed(search, args, {tieKeys})).toEqual([A, B, C])
+		expect(asked).toEqual([undefined, undefined])
+		expect(asked.every((s) => s === undefined)).toBe(true)
+	})
 })
