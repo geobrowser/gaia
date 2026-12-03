@@ -102,6 +102,8 @@ export const UNSUPPORTED_REASONS = [
 	"bad_layout",
 	"ties",
 	"throttled",
+	"in_flight",
+	"pool_busy",
 ] as const
 export const UNCOMPARED_REASONS = [
 	"filter",
@@ -571,6 +573,9 @@ export function createRankTypedObserver(deps: RankTypedDeps): ResponseObserver {
 			if (ops.length === 0) return false
 			countRankOps(ops)
 			return config.mode === "on" && draw() < config.sampleRate
+		},
+		skipped(reason) {
+			bump(unsupported, reason)
 		},
 		async observe({document, params, response}: ShadowContext) {
 			const ops = rankOps(document, params.operationName, params.variables)

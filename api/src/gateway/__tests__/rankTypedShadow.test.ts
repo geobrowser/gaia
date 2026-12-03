@@ -257,6 +257,45 @@ describe("checkOp and the observer", () => {
 		).toBe(true)
 	})
 
+	it("through the gateway: an observer honours the in-flight cap and the pool shed, and is counted", async () => {
+		const r = reader([row(1, 3)])
+		const observer = createRankTypedObserver({config, reader: r, budget, log})
+		const body = JSON.stringify({data: data([{id: id(1), rankingScore: 3}])})
+		const send = (gateway: ReturnType<typeof createGateway<object>>) =>
+			gateway(
+				new Request("http://api/graphql", {
+					method: "POST",
+					headers: {"content-type": "application/json"},
+					body: JSON.stringify({query: query("first: 1"), operationName: "Q"}),
+				}),
+				{},
+			)
+		const make = (extra: {shadowShed?: () => boolean; maxInFlight?: number}) =>
+			createGateway({
+				config: {...readGatewayConfig({GRAPHQL_GATEWAY: "on"}), shadowMaxInFlight: extra.maxInFlight},
+				delegate: async () => new Response(body, {headers: {"content-type": "application/json"}}),
+				observers: [observer],
+				shadowShed: extra.shadowShed,
+			})
+		// Shed: nothing is read, one skip is counted.
+		await send(make({shadowShed: () => true}))
+		await new Promise((resolve) => setTimeout(resolve, 20))
+		expect(r.scan).not.toHaveBeenCalled()
+		expect(metric("gaia_api_rank_typed_shadow_unsupported_total{")).toContain(
+			'gaia_api_rank_typed_shadow_unsupported_total{reason="pool_busy"} 1',
+		)
+		// Cap of zero: nothing is read, counted as in_flight.
+		await send(make({maxInFlight: 0}))
+		await new Promise((resolve) => setTimeout(resolve, 20))
+		expect(r.scan).not.toHaveBeenCalled()
+		expect(metric("gaia_api_rank_typed_shadow_unsupported_total{")).toContain(
+			'gaia_api_rank_typed_shadow_unsupported_total{reason="in_flight"} 1',
+		)
+		// Not shed and under the cap: it runs.
+		await send(make({}))
+		await vi.waitFor(() => expect(r.scan).toHaveBeenCalledTimes(1))
+	})
+
 	it("counts the unsupported reasons", async () => {
 		const r = reader([])
 		const deps = {config, reader: r, budget, log}

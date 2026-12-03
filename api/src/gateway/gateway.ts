@@ -64,6 +64,8 @@ export type ResponseObserver = {
 		document: DocumentNode | null
 	}) => boolean
 	observe: (context: ShadowContext) => Promise<void>
+	/** Called instead of `observe` when the gateway's in-flight cap or pool shed stopped a sampled run. */
+	skipped?: (reason: "in_flight" | "pool_busy") => void
 }
 
 /** PostGraphile responses larger than this are not shadowed, so a clone never holds a huge body. */
@@ -343,6 +345,7 @@ function scheduleObservers<Ctx>(
 	deps: GatewayDeps<Ctx>,
 	classified: {classification: Classification; params: GraphqlRequestParams | null; document: DocumentNode | null},
 	response: Response,
+	inFlight: {count: number},
 ): void {
 	for (const observer of deps.observers ?? []) {
 		try {
@@ -350,11 +353,24 @@ function scheduleObservers<Ctx>(
 			if (!observer.inspect(classified) || !params || !document) continue
 			if (!response.ok || !(response.headers.get("content-type") ?? "").includes("json")) continue
 			if (Number(response.headers.get("content-length") ?? 0) > MAX_SHADOW_RESPONSE_BYTES) continue
+			// An observer that reads geo-db is bounded like a field shadow: shares its in-flight cap and pool shed.
+			if (inFlight.count >= (deps.config.shadowMaxInFlight ?? DEFAULT_SHADOW_MAX_IN_FLIGHT)) {
+				observer.skipped?.("in_flight")
+				continue
+			}
+			if (deps.shadowShed?.()) {
+				observer.skipped?.("pool_busy")
+				continue
+			}
 			const clone = response.clone()
+			inFlight.count += 1
 			setTimeout(() => {
 				observer
 					.observe({classification: classified.classification, params, document, response: clone})
 					.catch(() => {})
+					.finally(() => {
+						inFlight.count -= 1
+					})
 			}, 0)
 		} catch {
 			// An observer must never fail a read.
@@ -439,7 +455,7 @@ export function createGateway<Ctx>(deps: GatewayDeps<Ctx>): Delegate<Ctx> {
 			shadowsInFlight,
 			request.headers.get("x-gateway-probe") !== null,
 		)
-		scheduleObservers(deps, classified, response)
+		scheduleObservers(deps, classified, response, shadowsInFlight)
 		return response
 	}
 }
