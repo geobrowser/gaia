@@ -475,4 +475,51 @@ describe("runValueClaims", () => {
 		expect(all(w)).not.toContain(sid(1, 1))
 		expect(all(w)).not.toContain("12:00")
 	})
+
+	describe("the claims read retries", () => {
+		const flaky = (w: ReturnType<typeof world>, failures: number) => {
+			const log = {calls: 0, resets: 0, sleeps: [] as number[]}
+			w.reader.entityValueClaimRows = async (g, e) => {
+				if (log.calls++ < failures) throw new Error("pipe closed")
+				return w.rows.get(`${g}|${e}`) ?? []
+			}
+			w.reader.reset = () => {
+				log.resets++
+			}
+			return log
+		}
+		const one = () => source({[SPACE]: [ent(1)]})
+
+		it("fails twice then succeeds: resets the reader each time, backs off 500 then 1000 ms, loses no intent", async () => {
+			const clean = world()
+			await runValueClaims(mk(store(), one(), clean), OPTS)
+			const w = world()
+			const log = flaky(w, 2)
+			const deps = mk(store(), one(), w)
+			deps.sleep = async (ms) => {
+				log.sleeps.push(ms)
+			}
+			const stats = await runValueClaims(deps, OPTS)
+			expect(log).toEqual({calls: 3, resets: 2, sleeps: [500, 1000]})
+			expect(stats.deadLettered).toBe(0)
+			expect(stats.claimsToWrite).toBeGreaterThan(0)
+			expect(all(w)).toBe(all(clean))
+		})
+
+		it("fails four times: rethrows, the batch stays inflight in the cursor and nothing is applied", async () => {
+			const w = world()
+			const log = flaky(w, 4)
+			const s = store()
+			const deps = mk(s, one(), w)
+			deps.sleep = async (ms) => {
+				log.sleeps.push(ms)
+			}
+			await expect(runValueClaims(deps, OPTS)).rejects.toThrow("pipe closed")
+			expect(log).toEqual({calls: 4, resets: 4, sleeps: [500, 1000, 1500, 2000]})
+			expect(w.applied).toEqual([])
+			const cursor = JSON.parse(readFileSync(`${s.dir}/value-claims/cursor.json`, "utf8"))
+			expect(cursor.inflight).toEqual({space: SPACE, from: 0, to: 1})
+			expect(cursor.done[SPACE]).toBeUndefined()
+		})
+	})
 })
