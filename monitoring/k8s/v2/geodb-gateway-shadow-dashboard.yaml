@@ -726,6 +726,175 @@ data:
             "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
             "tooltip": { "mode": "multi" }
           }
+        },
+        {
+          "type": "row",
+          "title": "Diagnostics: ranking-order shadow uncompared parts and geo-db read cost by caller",
+          "id": 23,
+          "gridPos": {
+            "h": 1,
+            "w": 24,
+            "x": 0,
+            "y": 75
+          },
+          "collapsed": false,
+          "panels": []
+        },
+        {
+          "type": "timeseries",
+          "title": "Rank-typed shadow: uncompared parts by reason",
+          "description": "Rate of gaia_api_rank_typed_shadow_uncompared_total by reason (filter, cursor, ties, unscored_tail, no_score_field, sampled_rows): parts of a ranking-order page the shadow could not check. A match covers the checked parts only.",
+          "id": 24,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 76
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum by (reason) (rate(gaia_api_rank_typed_shadow_uncompared_total{namespace=\"gaia\", job=\"api\"}[$__rate_interval]))",
+              "refId": "A",
+              "legendFormat": "{{reason}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "mean",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "geo-db read seconds per second by caller (top 8)",
+          "description": "Rate of gaia_api_geodb_reads_by_caller_seconds_total by caller (the gateway field, serve, or other that asked), queue wait through parse; the heaviest caller is the top line. Recorded as caller:geodb_reads_seconds:rate5m.",
+          "id": 25,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 76
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "topk(8, sum by (caller) (rate(gaia_api_geodb_reads_by_caller_seconds_total{namespace=\"gaia\", job=\"api\"}[$__rate_interval])))",
+              "refId": "A",
+              "legendFormat": "{{caller}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "mean",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "geo-db reads per second by caller and shape",
+          "description": "Rate of gaia_api_geodb_reads_by_caller_total by caller and shape; divide read seconds by this for a mean per read.",
+          "id": 26,
+          "gridPos": {
+            "h": 7,
+            "w": 24,
+            "x": 0,
+            "y": 84
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum by (caller, shape) (rate(gaia_api_geodb_reads_by_caller_total{namespace=\"gaia\", job=\"api\"}[$__rate_interval]))",
+              "refId": "A",
+              "legendFormat": "{{caller}} {{shape}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "mean",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
         }
       ]
     }
