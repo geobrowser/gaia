@@ -1120,3 +1120,45 @@ describe("rankAsServed non-exact rerank: coverage rules", () => {
 		expect(await run("red apple", hit(A, 40, "apple red x"), hit(B, 40, "red apple y"))).toEqual([A, B])
 	})
 })
+
+describe("rankAsServed typeahead fallback order", () => {
+	// bm25 finds nothing (an unfinished final word), so the final-token typeahead supplies every hit.
+	const fallback = (ids: string[]): GeoDbSearchClient => ({
+		searchLexical: async () => ids,
+		searchLexicalScored: async () => [],
+	})
+
+	it("orders the appended typeahead hits by global score, highest first, not by geo-db's order", async () => {
+		const tieKeys = keys({
+			[A]: {score: 0.1, id: "a"},
+			[B]: {score: 0.9, id: "b"},
+			[C]: {score: 0.5, id: "c"},
+		})
+		expect(await rankAsServed(fallback([A, B, C]), args, {tieKeys})).toEqual([B, C, A])
+	})
+
+	it("breaks a global-score tie by the key id and puts an unscored hit after scored ones", async () => {
+		const tieKeys = keys({
+			[A]: {score: 0.5, id: "0002"},
+			[B]: {score: 0.5, id: "0001"},
+		})
+		expect(await rankAsServed(fallback([C, A, B]), args, {tieKeys})).toEqual([B, A, C])
+	})
+
+	it("keeps geo-db's order when the key read fails, and with no reader", async () => {
+		const failing = async (): Promise<never> => {
+			throw new Error("down")
+		}
+		expect(await rankAsServed(fallback([A, B, C]), args, {tieKeys: failing})).toEqual([A, B, C])
+		expect(await rankAsServed(fallback([A, B, C]), args)).toEqual([A, B, C])
+	})
+
+	it("never moves a bm25 hit below a fallback hit", async () => {
+		const search: GeoDbSearchClient = {
+			searchLexical: async () => [B, C],
+			searchLexicalScored: async () => [hit(A, 42)],
+		}
+		const tieKeys = keys({[A]: {score: 0, id: "a"}, [B]: {score: 1, id: "b"}, [C]: {score: 0.5, id: "c"}})
+		expect(await rankAsServed(search, args, {tieKeys})).toEqual([A, B, C])
+	})
+})
