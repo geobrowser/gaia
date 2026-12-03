@@ -90,6 +90,7 @@ import {
 	recordTypeFilter,
 	type SearchOrigin,
 	sampleDegraded,
+	sampleTop1Miss,
 	sampleGeodbEmpty,
 } from "./searchMetrics"
 
@@ -1219,6 +1220,19 @@ function createSearchShadow(
 					class: verdict.class,
 					postgresTop1: postgres[0],
 					geodbTop1: geodb[0],
+				})
+			// A top1 miss, sampled about once a minute, for offline replay: shape class, scope, sizes, the two top1 ids and
+			// each one's rank on the other side. Ids and numbers only: no query text, no names, no Space ids.
+			if (verdict.outcome === "compared" && verdict.top1Same === false && sampleTop1Miss())
+				deps.log.warn(`${label} top1 miss (sampled about 1 a minute)`, {
+					class: verdict.class ?? "none",
+					scope: plan.spaceId ? "one" : "every",
+					postgresCount: postgres.length,
+					geodbCount: geodb.length,
+					postgresTop1: postgres[0],
+					geodbTop1: geodb[0],
+					geodbRankOfPostgresTop1: geodb.indexOf(postgres[0] as string),
+					postgresRankOfGeodbTop1: postgres.indexOf(geodb[0] as string),
 				})
 			// Organic only: why does geo-db return nothing where PostGraphile has hits? Lengths and flags only, no query text.
 			// warn, not info: info is only a Sentry breadcrumb, and only warn and error reach stdout (services/telemetry.ts).

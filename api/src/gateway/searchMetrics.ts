@@ -137,6 +137,17 @@ export function sampleDegraded(): boolean {
 	return degradedSeen++ % DEGRADED_LOG_EVERY === 0
 }
 
+/** At most one top1-miss replay line a minute, so the log stays readable and no query-rate cost accrues. */
+export const TOP1_MISS_LOG_WINDOW_MS = 60_000
+let top1MissWindowStart: number | undefined
+
+/** True for the first top1 miss and then at most one per TOP1_MISS_LOG_WINDOW_MS. */
+export function sampleTop1Miss(now: number = Date.now()): boolean {
+	if (top1MissWindowStart !== undefined && now - top1MissWindowStart < TOP1_MISS_LOG_WINDOW_MS) return false
+	top1MissWindowStart = now
+	return true
+}
+
 export const GEODB_EMPTY_LOG_EVERY = 4
 export const GEODB_EMPTY_LOG_PER_MINUTE = 10
 let geodbEmptySeen = 0
@@ -306,6 +317,7 @@ export function __resetSearchMetricsForTests(): void {
 	fields.clear()
 	counts.clear()
 	degradedSeen = 0
+	top1MissWindowStart = undefined
 	geodbEmptySeen = 0
 	geodbEmptyWindowStart = 0
 	geodbEmptyInWindow = 0
