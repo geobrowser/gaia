@@ -1212,7 +1212,14 @@ function createSearchShadow(
 					}
 				}
 			}
-			const verdict = recordSearchComparison(field, postgres, geodb, names, origin)
+			const verdict = recordSearchComparison(
+				field,
+				postgres,
+				geodb,
+				names,
+				origin,
+				plan.spaceId ? "one" : "every",
+			)
 			if (verdict.verdict === "degraded" && sampleDegraded())
 				deps.log.warn(`${label} degraded (sampled 1 in 50)`, {
 					query: plan.query,
