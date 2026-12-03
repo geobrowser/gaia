@@ -296,6 +296,34 @@ describe("checkOp and the observer", () => {
 		await vi.waitFor(() => expect(r.scan).toHaveBeenCalledTimes(1))
 	})
 
+	it("neutral in count mode (the live setting): cap and pool shed never touch the observer, the order counter still moves", async () => {
+		const r = reader([row(1, 3)])
+		const observer = createRankTypedObserver({config: {...config, mode: "count"}, reader: r, budget, log})
+		const skipped = vi.spyOn(observer, "skipped")
+		const body = JSON.stringify({data: data([{id: id(1), rankingScore: 3}])})
+		const gateway = createGateway({
+			config: {...readGatewayConfig({GRAPHQL_GATEWAY: "on"}), shadowMaxInFlight: 0},
+			delegate: async () => new Response(body, {headers: {"content-type": "application/json"}}),
+			observers: [observer],
+			shadowShed: () => true,
+		})
+		const res = await gateway(
+			new Request("http://api/graphql", {
+				method: "POST",
+				headers: {"content-type": "application/json"},
+				body: JSON.stringify({query: query("first: 1"), operationName: "Q"}),
+			}),
+			{},
+		)
+		expect(await res.text()).toBe(body)
+		await new Promise((resolve) => setTimeout(resolve, 20))
+		expect(skipped).not.toHaveBeenCalled()
+		expect(r.scan).not.toHaveBeenCalled()
+		expect(metric("gaia_api_ranking_score_orders_total{").filter((l) => !l.endsWith(" 0"))).toHaveLength(1)
+		// Count mode never exports the shadow series, so the new in_flight / pool_busy reasons are invisible.
+		expect(renderRankTypedMetrics()).not.toContain("rank_typed_shadow")
+	})
+
 	it("counts the unsupported reasons", async () => {
 		const r = reader([])
 		const deps = {config, reader: r, budget, log}
