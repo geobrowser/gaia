@@ -255,6 +255,69 @@ describe("createEntitiesOrderedByPropertyResolver", () => {
 		})
 	})
 
+	describe("entities with a null or blank value of the property", () => {
+		const ask = (direction: "ASC" | "DESC", extra = "first: 10") =>
+			`{ entitiesOrderedByProperty(propertyId: "${PROP}", spaceIds: ["${SPACE}"], typeIds: ["${TYPE}"], dataType: "integer", sortDirection: ${direction}, ${extra}) { id } }`
+		const serve = (rows: GeoPageRow[], q: string) =>
+			createEntitiesOrderedByPropertyResolver(make(rows).deps)(context(q))
+		// B holds a blank cell only, C holds a value of another property only, A and D hold values.
+		const D = "4b9f649e38b24b9a8e3c1b6a0b3c3c3a"
+		const rows = [row(A, "7"), row(B, "  "), row(C, "ignored", OTHER_PROP), row(D, "3")]
+
+		it("leaves them out of an ascending and a descending page alike, never first or last", async () => {
+			expect(await serve(rows, ask("ASC"))).toEqual({
+				ok: true,
+				data: {entitiesOrderedByProperty: [{id: D}, {id: A}]},
+			})
+			expect(await serve(rows, ask("DESC"))).toEqual({
+				ok: true,
+				data: {entitiesOrderedByProperty: [{id: A}, {id: D}]},
+			})
+		})
+
+		it("does not let a blank cell displace a real value of the same entity, in either direction", async () => {
+			const both = [row(A, ""), row(A, "7"), row(D, "3"), row(D, " ")]
+			for (const direction of ["ASC", "DESC"] as const) {
+				expect(await serve(both, ask(direction))).toEqual({
+					ok: true,
+					data: {entitiesOrderedByProperty: direction === "ASC" ? [{id: D}, {id: A}] : [{id: A}, {id: D}]},
+				})
+			}
+		})
+
+		it("pages across the valued/unvalued boundary without ever listing an unvalued entity", async () => {
+			// Four entities seen, two valued. Offset 2 starts exactly where the valued ones end.
+			const past = await serve(rows, ask("ASC", "first: 10, offset: 2"))
+			expect(past).toEqual({ok: true, data: {entitiesOrderedByProperty: []}})
+			// The unvalued entities still count as seen, so a window no wider than the seen set declines (falls back to
+			// PostGraphile) rather than risk a cut page; it never serves an unvalued entity.
+			const narrow = await serve(rows, ask("DESC", "first: 1, offset: 1"))
+			expect(narrow).toEqual({ok: false, reason: "truncated"})
+			const wide = await serve(rows, ask("DESC", "first: 4, offset: 1"))
+			expect(wide).toEqual({ok: true, data: {entitiesOrderedByProperty: [{id: D}]}})
+		})
+
+		it("serves an all-unvalued set as an empty page and counts no scored entity", async () => {
+			expect(await serve([row(B, ""), row(C, "   ")], ask("ASC"))).toEqual({
+				ok: true,
+				data: {entitiesOrderedByProperty: []},
+			})
+		})
+
+		it("treats includeWithoutValue null or false as the default and declines true", async () => {
+			const withArg = (v: string) => ask("ASC", `first: 10, includeWithoutValue: ${v}`)
+			expect(await serve(rows, withArg("false"))).toEqual({
+				ok: true,
+				data: {entitiesOrderedByProperty: [{id: D}, {id: A}]},
+			})
+			expect(await serve(rows, withArg("null"))).toEqual({
+				ok: true,
+				data: {entitiesOrderedByProperty: [{id: D}, {id: A}]},
+			})
+			expect(await serve(rows, withArg("true"))).toEqual({ok: false, reason: "args"})
+		})
+	})
+
 	it("applies offset and first to the whole set", async () => {
 		const q = `{ entitiesOrderedByProperty(propertyId: "${PROP}", spaceIds: ["${SPACE}"], typeIds: ["${TYPE}"], dataType: "integer", sortDirection: DESC, first: 3, offset: 1) { id } }`
 		const {deps, readEntitiesPage} = make([row(A, "10"), row(B, "30"), row(C, "20")])
