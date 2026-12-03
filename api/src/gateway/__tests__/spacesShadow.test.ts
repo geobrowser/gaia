@@ -2005,3 +2005,64 @@ describe("unsupported_selection reason table (spaces and space)", () => {
 		expect(d.readCard).not.toHaveBeenCalled()
 	})
 })
+
+describe("shadow errored log fields", () => {
+	const HUGE = `secret-request-value-${"x".repeat(5000)}`
+	const warned = (log: {warn: ReturnType<typeof vi.fn>}) => {
+		expect(log.warn).toHaveBeenCalledTimes(1)
+		const [message, fields] = log.warn.mock.calls[0] as [string, Record<string, unknown>]
+		return {message, fields}
+	}
+
+	it.each([
+		["spaces", QUERY, "gateway spaces shadow errored"],
+		["space", `query S($id: UUID!) { space(id: $id) { id page { id name } } }`, "gateway space shadow errored"],
+	] as const)("%s: carries class, reason-free capped text and no raw error string", async (field, query, message) => {
+		const d = deps({fail: true})
+		d.readCard.mockImplementation(async () => {
+			throw new Error(HUGE)
+		})
+		const body = field === "spaces" ? {data: {spaces: [space(SPACE_A)]}} : {data: {space: space(SPACE_A)}}
+		const shadow = field === "spaces" ? createSpacesShadow(d) : createSpaceShadow(d)
+		await shadow({
+			classification: {operationName: null, operationType: "query", rootFields: [field]},
+			params: {query, operationName: null, variables: {id: SPACE_A}},
+			document: parse(query),
+			response: new Response(JSON.stringify(body)),
+		})
+		const w = warned(d.log)
+		expect(w.message).toBe(message)
+		expect(w.fields.errorClass).toBe("Error")
+		expect((w.fields.errorMessage as string).length).toBe(300)
+		expect(w.fields).not.toHaveProperty("error")
+		expect(JSON.stringify(w.fields).length).toBeLessThan(400)
+	})
+
+	it("metas: an outer failure is logged with the 200-char cap and counted failed", async () => {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const q = `{ metas { nodes { id blockNumber } } }`
+		const boom = {
+			get: vi.fn(async () => {
+				throw new Error(HUGE)
+			}),
+			close: vi.fn(),
+		}
+		await createMetasShadow({log, reader: boom})({
+			classification: {operationName: null, operationType: "query", rootFields: ["metas"]},
+			// Reading the variables throws, which only the outer catch sees.
+			params: {
+				query: q,
+				operationName: null,
+				get variables(): Record<string, unknown> {
+					throw new Error(HUGE)
+				},
+			},
+			document: parse(q),
+			response: new Response("{}"),
+		})
+		const w = warned(log)
+		expect(w.message).toBe("gateway metas shadow errored")
+		expect((w.fields.errorMessage as string).length).toBeLessThanOrEqual(200)
+		expect(metric("gaia_api_gateway_shadow_total", 'field="metas",result="failed"')).toBe(1)
+	})
+})

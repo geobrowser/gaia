@@ -52,6 +52,7 @@ import {
 	statementsFromPostgres,
 } from "../geodb/card"
 import {GeoDbError} from "../geodb/client"
+import {errorLogFields} from "../geodb/failReason"
 import {readRelationEntityScoped} from "../geodb/relationScope"
 import {askGeoDb, askGeoDbCards, askGeoDbRelationClaims, askGeoDbSlice} from "../geodb/service"
 import {defaultLimitForDepth} from "../kg/paginationCapPlugin"
@@ -1639,7 +1640,7 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 			// The response is already gone; count it and move on.
 			try {
 				recordGatewayShadow(field, "failed")
-				deps.log.warn(`${label} errored`, {error: String(error)})
+				deps.log.warn(`${label} errored`, errorLogFields(error))
 			} catch {}
 		}
 	}
