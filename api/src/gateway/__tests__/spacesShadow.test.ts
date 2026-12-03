@@ -681,7 +681,21 @@ describe("space / spaces members, editors and voting settings", () => {
 		expect(m('part="space_members"')).toBe(1)
 		expect(m('part="space_editors"')).toBe(1)
 		expect(m('part="space_voting"')).toBe(1)
-		const logged = JSON.stringify(d.log.warn.mock.calls)
+		// Account ids appear only under the bounded sample keys, never anywhere else in the log line.
+		const {
+			membersSampleExtraInGeoDb,
+			membersSampleMissingInGeoDb,
+			editorsSampleExtraInGeoDb,
+			editorsSampleMissingInGeoDb,
+			...rest
+		} = d.log.warn.mock.calls[0]?.[1] as Record<string, unknown>
+		void [
+			membersSampleExtraInGeoDb,
+			membersSampleMissingInGeoDb,
+			editorsSampleExtraInGeoDb,
+			editorsSampleMissingInGeoDb,
+		]
+		const logged = JSON.stringify([d.log.warn.mock.calls[0]?.[0], rest])
 		for (const v of [M1, M2, M3]) expect(logged).not.toContain(v)
 	})
 	it("reports how many members PostgreSQL holds that geo-db lacks and the reverse, counts only", async () => {
@@ -694,6 +708,48 @@ describe("space / spaces members, editors and voting settings", () => {
 		})
 		await run(d, served({members: {totalCount: 2}}))
 		expect(d.log.warn.mock.calls[0]?.[1]).toMatchObject({membersMissingInGeoDb: 1, membersExtraInGeoDb: 0})
+	})
+	it("samples up to three differing ids per role and side, sorted, and nothing else", async () => {
+		const pgOnly = [0, 1, 2, 3, 4].map((i) =>
+			`${"0".repeat(11)}${i}4000800000000000000${"0".repeat(0)}`.slice(0, 32),
+		)
+		const geoOnly = [5, 6, 7, 8, 9].map((i) =>
+			`${"1".repeat(11)}${i}4111811111111111111${"1".repeat(0)}`.slice(0, 32),
+		)
+		const all = [...pgOnly, ...geoOnly]
+		const d = make({
+			roles: [
+				...geoOnly.map((g): [string, string] => [MEMBER, g]),
+				...geoOnly.map((g): [string, string] => [EDITOR, g]),
+			],
+			voting: votingRows(),
+		})
+		d.gaiaIdsOf.mockImplementation(async (ids: readonly string[]) => {
+			const out = new Map<string, string>()
+			for (const i of ids) for (const g of all) if (geoOf(g) === i) out.set(i, g)
+			return out
+		})
+		await run(
+			d,
+			served({
+				members: {totalCount: 5},
+				editors: {totalCount: 5},
+				membersList: pgOnly.map((g) => ({memberSpaceId: g})),
+				editorsList: pgOnly.map((g) => ({memberSpaceId: g})),
+			}),
+		)
+		const detail = d.log.warn.mock.calls[0]?.[1] as Record<string, unknown>
+		const first3 = (xs: string[]) => [...xs].sort().slice(0, 3)
+		expect(detail).toMatchObject({
+			membersMissingInGeoDb: 5,
+			membersExtraInGeoDb: 5,
+			membersSampleMissingInGeoDb: first3(pgOnly),
+			membersSampleExtraInGeoDb: first3(geoOnly),
+			editorsSampleMissingInGeoDb: first3(pgOnly),
+			editorsSampleExtraInGeoDb: first3(geoOnly),
+		})
+		const logged = JSON.stringify(d.log.warn.mock.calls)
+		for (const id of [...pgOnly.slice(3), ...geoOnly.slice(3)]) expect(logged).not.toContain(id)
 	})
 	it("reads members and editors from the governance Space when the keyed records hold them (the Space's own card is frozen)", async () => {
 		// The Space's own card still lists M3 as a member (revoked since the switch) and lacks M2 (granted since).
@@ -740,6 +796,96 @@ describe("space / spaces members, editors and voting settings", () => {
 		await run(d, served())
 		expect(unc("space_members")).toBe(1)
 		expect(m('part="space_members"')).toBe(0)
+	})
+	describe("feeder lag guard (observe-only)", () => {
+		// geo-db holds member M1 and editor M3; PostgreSQL also lists M2 as a member (a grant the feeder has not applied).
+		const geoRoles: [string, string][] = [
+			[MEMBER, M1],
+			[EDITOR, M3],
+		]
+		const lagging = async (lag: () => Promise<number | null>, rolesHeld = geoRoles, body = served()) => {
+			const d = {...make({roles: rolesHeld, voting: votingRows()}), feederLagSeconds: vi.fn(lag)}
+			await run(d, body)
+			return d
+		}
+		const verdict = (r: "match" | "mismatch") =>
+			metric("gaia_api_gateway_shadow_total", `field="space",result="${r}"`)
+		const would = () => metric("gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total", 'field="space"')
+		it("neutrality: members only Postgres holds, under lag, still count mismatch (old series) and move the new counter", async () => {
+			const d = await lagging(async () => 300)
+			expect(verdict("mismatch")).toBe(1)
+			expect(verdict("match")).toBe(0)
+			expect(m('part="space_members"')).toBe(1)
+			expect(unc("feeder_lag")).toBe(0)
+			expect(would()).toBe(1)
+			expect(d.feederLagSeconds).toHaveBeenCalledTimes(1)
+			// Same input with no dep (main today): identical old series, new counter at zero.
+			const old = {
+				mismatch: verdict("mismatch"),
+				match: verdict("match"),
+				members: m('part="space_members"'),
+				lag: unc("feeder_lag"),
+			}
+			__resetGatewayMetricsForTests()
+			await run(make({roles: geoRoles, voting: votingRows()}), served())
+			expect({
+				mismatch: verdict("mismatch"),
+				match: verdict("match"),
+				members: m('part="space_members"'),
+				lag: unc("feeder_lag"),
+			}).toEqual(old)
+			expect(would()).toBe(0)
+		})
+		it("covers a count-only difference the same way", async () => {
+			await lagging(async () => 300, geoRoles, served({membersList: [{memberSpaceId: M1}]}))
+			expect(verdict("mismatch")).toBe(1)
+			expect(unc("feeder_lag")).toBe(0)
+			expect(would()).toBe(1)
+		})
+		it("does not move the new counter when the lag is under the minimum, null or throwing", async () => {
+			for (const lag of [async () => 10, async () => null, async () => Promise.reject(new Error("down"))]) {
+				__resetGatewayMetricsForTests()
+				await lagging(lag)
+				expect(verdict("mismatch")).toBe(1)
+				expect(m('part="space_members"')).toBe(1)
+				expect(would()).toBe(0)
+			}
+		})
+		it("does not move the new counter with no dep at all", async () => {
+			await run(make({roles: geoRoles, voting: votingRows()}), served())
+			expect(verdict("mismatch")).toBe(1)
+			expect(would()).toBe(0)
+		})
+		it("does not move the new counter for a member geo-db holds that Postgres does not, under lag", async () => {
+			await lagging(
+				async () => 300,
+				[
+					[MEMBER, M1],
+					[MEMBER, M2],
+					[MEMBER, M3],
+					[EDITOR, M3],
+				],
+			)
+			expect(verdict("mismatch")).toBe(1)
+			expect(m('part="space_members"')).toBe(1)
+			expect(would()).toBe(0)
+		})
+		it("does not move the new counter when something the guard would not clear also differs (an extra editor in geo-db)", async () => {
+			const d = await lagging(
+				async () => 300,
+				[
+					[MEMBER, M1],
+					[EDITOR, M3],
+					[EDITOR, M2],
+				],
+			)
+			expect(verdict("mismatch")).toBe(1)
+			expect(m('part="space_editors"')).toBe(1)
+			expect(m('part="space_members"')).toBe(1)
+			expect(unc("feeder_lag")).toBe(0)
+			expect(would()).toBe(0)
+			expect(d.feederLagSeconds).toHaveBeenCalledTimes(1)
+		})
 	})
 	it("voting: null on both sides for a Personal Space with no record; a record PostgreSQL lacks is a mismatch", async () => {
 		const q = `query S($id: UUID!) { space(id: $id) { id spaceVotingSetting { flatSupportThreshold } } }`
@@ -2048,5 +2194,66 @@ describe("unsupported_selection reason table (spaces and space)", () => {
 		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="unsupported_selection"')).toBe(1)
 		expect(metric("gaia_api_gateway_shadow_unsupported_total", 'field="space",reason="unmapped_space"')).toBe(1)
 		expect(d.readCard).not.toHaveBeenCalled()
+	})
+})
+
+describe("shadow errored log fields", () => {
+	const HUGE = `secret-request-value-${"x".repeat(5000)}`
+	const warned = (log: {warn: ReturnType<typeof vi.fn>}) => {
+		expect(log.warn).toHaveBeenCalledTimes(1)
+		const [message, fields] = log.warn.mock.calls[0] as [string, Record<string, unknown>]
+		return {message, fields}
+	}
+
+	it.each([
+		["spaces", QUERY, "gateway spaces shadow errored"],
+		["space", `query S($id: UUID!) { space(id: $id) { id page { id name } } }`, "gateway space shadow errored"],
+	] as const)("%s: carries class, reason-free capped text and no raw error string", async (field, query, message) => {
+		const d = deps({fail: true})
+		d.readCard.mockImplementation(async () => {
+			throw new Error(HUGE)
+		})
+		const body = field === "spaces" ? {data: {spaces: [space(SPACE_A)]}} : {data: {space: space(SPACE_A)}}
+		const shadow = field === "spaces" ? createSpacesShadow(d) : createSpaceShadow(d)
+		await shadow({
+			classification: {operationName: null, operationType: "query", rootFields: [field]},
+			params: {query, operationName: null, variables: {id: SPACE_A}},
+			document: parse(query),
+			response: new Response(JSON.stringify(body)),
+		})
+		const w = warned(d.log)
+		expect(w.message).toBe(message)
+		expect(w.fields.errorClass).toBe("Error")
+		expect((w.fields.errorMessage as string).length).toBe(300)
+		expect(w.fields).not.toHaveProperty("error")
+		expect(JSON.stringify(w.fields).length).toBeLessThan(400)
+	})
+
+	it("metas: an outer failure is logged with the 200-char cap and counted failed", async () => {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const q = `{ metas { nodes { id blockNumber } } }`
+		const boom = {
+			get: vi.fn(async () => {
+				throw new Error(HUGE)
+			}),
+			close: vi.fn(),
+		}
+		await createMetasShadow({log, reader: boom})({
+			classification: {operationName: null, operationType: "query", rootFields: ["metas"]},
+			// Reading the variables throws, which only the outer catch sees.
+			params: {
+				query: q,
+				operationName: null,
+				get variables(): Record<string, unknown> {
+					throw new Error(HUGE)
+				},
+			},
+			document: parse(q),
+			response: new Response("{}"),
+		})
+		const w = warned(log)
+		expect(w.message).toBe("gateway metas shadow errored")
+		expect((w.fields.errorMessage as string).length).toBeLessThanOrEqual(200)
+		expect(metric("gaia_api_gateway_shadow_total", 'field="metas",result="failed"')).toBe(1)
 	})
 })

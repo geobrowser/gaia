@@ -5,6 +5,7 @@ import {
 	activateSearchMetrics,
 	OVERLAP_BUCKETS,
 	RESULT_COUNT_BUCKETS,
+	recordSearchBackpressure,
 	recordSearchComparison,
 	recordSearchFailure,
 	recordTop1Name,
@@ -102,6 +103,8 @@ describe("search shadow metric labels are bounded", () => {
 		for (const field of ["search", "searchConnection"]) {
 			for (const origin of SEARCH_ORIGINS) for (const r of TYPE_FILTER_RESULTS) recordTypeFilter(field, r, origin)
 			recordTop1Name(field, QUERY, QUERY)
+			recordSearchBackpressure("queue_full")
+			recordSearchBackpressure("queue_timeout")
 			recordTop1Name(field, QUERY, "other")
 			recordTop1Name(field, undefined, QUERY)
 		}
@@ -139,6 +142,7 @@ describe("search shadow metric labels are bounded", () => {
 			},
 			gaia_api_gateway_shadow_search_type_filter_total: {origin: SEARCH_ORIGINS, result: TYPE_FILTER_RESULTS},
 			gaia_api_gateway_shadow_search_failed_total: {origin: SEARCH_ORIGINS, reason: SEARCH_FAILURE_REASONS},
+			gaia_api_search_shadow_backpressure_total: {reason: ["queue_full", "queue_timeout"]},
 		}
 		expect([...all.keys()].sort()).toEqual(Object.keys(allowed).sort())
 		for (const [metric, labels] of all)

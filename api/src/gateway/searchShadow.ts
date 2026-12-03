@@ -40,7 +40,7 @@
 import {type FieldNode, Kind, type SelectionSetNode, valueFromASTUntyped} from "graphql"
 import {conformingId} from "../geodb/card"
 import {type GeoDbCardClient, GeoDbError} from "../geodb/client"
-import {noteReadFailure} from "../geodb/failReason"
+import {errorLogFields, noteReadFailure} from "../geodb/failReason"
 import {
 	type GeoDbSearchClient,
 	type GeoDbSearchMode,
@@ -49,6 +49,8 @@ import {
 	MAX_EVERY_SPACE_SEARCH,
 	MAX_LISTED_SPACES,
 	type SearchHit,
+	searchQueueFull,
+	searchQueueTimeout,
 } from "../geodb/search"
 import {DEFAULT_EXCLUDED_TYPE_IDS} from "../search"
 import {isValidUuid, normalizeUuid} from "../utils/uuid"
@@ -85,6 +87,7 @@ import {
 	compareRanked,
 	GEODB_LIMIT,
 	GEODB_OVERFETCH,
+	recordSearchBackpressure,
 	recordSearchComparison,
 	recordSearchFailure,
 	recordTop1Name,
@@ -972,7 +975,7 @@ function createSearchShadow(
 	activateGatewayShadowStages(field)
 	const label = `gateway ${field} shadow`
 	const mode = deps.mode ?? "serve"
-	return async ({params, document, classification, response, probe}) => {
+	return async ({params, document, classification, response, probe, caller}) => {
 		const origin: SearchOrigin = probe === true ? "probe" : "organic"
 		// Split the run's time: `read` is every wait on geo-db, `compare` is the api's own parsing and comparison.
 		let readMs = 0
@@ -994,7 +997,16 @@ function createSearchShadow(
 				recordGatewayShadow(field, "unsupported_selection")
 				recordGatewayUnsupported(field, analysis.reason)
 				// The argument shape (names and filter operators, no values) says which filters clients really send.
-				noteUnsupported(deps, field, analysis.reason, document, classification.operationName, params.variables)
+				noteUnsupported(
+					deps,
+					field,
+					analysis.reason,
+					document,
+					classification.operationName,
+					params.variables,
+					undefined,
+					caller,
+				)
 				return
 			}
 			const {plan} = analysis
@@ -1195,6 +1207,9 @@ function createSearchShadow(
 				noteReadFailure(error)
 				recordGatewayShadow(field, "failed")
 				recordSearchFailure(field, error instanceof GeoDbError ? error.reason : "error", origin)
+				// Still failed, as always; this pod's own queue refusals are also counted under their own observe-only name.
+				if (searchQueueFull(error)) recordSearchBackpressure("queue_full")
+				else if (searchQueueTimeout(error)) recordSearchBackpressure("queue_timeout")
 				deps.log.warn(`${label} read failed`, {
 					spaceId: plan.spaceId,
 					reason: error instanceof GeoDbError ? error.reason : "error",
@@ -1347,7 +1362,7 @@ function createSearchShadow(
 		} catch (error) {
 			try {
 				recordGatewayShadow(field, "failed")
-				deps.log.warn(`${label} errored`, {error: String(error)})
+				deps.log.warn(`${label} errored`, errorLogFields(error))
 			} catch {}
 		} finally {
 			try {
