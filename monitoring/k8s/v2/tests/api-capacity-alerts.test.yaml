@@ -238,8 +238,8 @@ tests:
                 monitoring/k8s/v2/gateway-metrics.yaml.
       - {eval_time: 17m, alertname: ApiGatewayMetricsMissing, exp_alerts: []}
 
-  # Handshake failures sustained for the 10m `for`: fires; none: silent.
-  - name: geodb worker handshake failures fire after 10m
+  # Exit and broken handshake failures sustained for the 10m `for`: fires; none: silent.
+  - name: geodb worker exit and broken handshake failures fire after 10m
     interval: 1m
     input_series:
       - series: 'gaia_api_geodb_worker_start_failed_total{namespace="gaia", job="api", reason="exit", pod="api-a"}'
@@ -260,7 +260,81 @@ tests:
                 API geodb-client workers ended before handshaking for 10 minutes. Break it down with
                 sum by (reason) (rate(gaia_api_geodb_worker_start_failed_total[10m])): exit means the process died,
                 broken means it printed something other than ready, timeout means a read's timer killed a worker still
-                starting. Pods stay out of the Service until the geo-db readiness wait passes.
+                starting (that reason has its own alert, ApiGeoDbWorkerHandshakeTimeouts). Pods stay out of the Service
+                until the geo-db readiness wait passes.
+
+  # A lone `broken` pages the same way (the exit-only case above does not prove the regex's second arm).
+  - name: a lone broken worker pages
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_worker_start_failed_total{namespace="gaia", job="api", reason="broken", pod="api-b"}'
+        values: '0+1x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ApiGeoDbWorkerHandshakeFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+            exp_annotations:
+              summary: geodb-client workers are failing their handshake
+              description: >-
+                API geodb-client workers ended before handshaking for 10 minutes. Break it down with
+                sum by (reason) (rate(gaia_api_geodb_worker_start_failed_total[10m])): exit means the process died,
+                broken means it printed something other than ready, timeout means a read's timer killed a worker still
+                starting (that reason has its own alert, ApiGeoDbWorkerHandshakeTimeouts). Pods stay out of the Service
+                until the geo-db readiness wait passes.
+
+  # The 12-03 HPA burst shape: timeouts only, rising for 10 minutes against a busy start rate, then flat.
+  # Neither handshake alert fires (the old rule paged here).
+  - name: an hpa burst of timeouts only does not page
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_worker_start_failed_total{namespace="gaia", job="api", reason="timeout", pod="api-n"}'
+        values: '0+3x10 30x40'
+      - series: 'gaia_api_geodb_worker_starts_total{namespace="gaia", job="api", reason="demand", pod="api-n"}'
+        values: '0+4x50'
+    alert_rule_test:
+      - {eval_time: 12m, alertname: ApiGeoDbWorkerHandshakeFailing, exp_alerts: []}
+      - {eval_time: 25m, alertname: ApiGeoDbWorkerHandshakeFailing, exp_alerts: []}
+      - {eval_time: 12m, alertname: ApiGeoDbWorkerHandshakeTimeouts, exp_alerts: []}
+      - {eval_time: 40m, alertname: ApiGeoDbWorkerHandshakeTimeouts, exp_alerts: []}
+
+  # Sustained: three of every four starts time out for 40 minutes, so the timeout alert fires after its 20m.
+  - name: sustained timeouts page the timeout alert only
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_worker_start_failed_total{namespace="gaia", job="api", reason="timeout", pod="api-n"}'
+        values: '0+3x40'
+      - series: 'gaia_api_geodb_worker_starts_total{namespace="gaia", job="api", reason="demand", pod="api-n"}'
+        values: '0+4x40'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: ApiGeoDbWorkerHandshakeTimeouts, exp_alerts: []}
+      - eval_time: 35m
+        alertname: ApiGeoDbWorkerHandshakeTimeouts
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+            exp_annotations:
+              summary: Most geodb-client worker starts are timing out
+              description: >-
+                More than half of API geodb-client worker starts have timed out before their handshake for 20 minutes.
+                A short burst after an HPA scale-up is expected and does not page; this is sustained, so geodb-0 is
+                not answering new workers. Check geodb-0 load (GeoDbWorkerPoolSaturated) and
+                sum by (reason) (rate(gaia_api_geodb_worker_start_failed_total[10m])).
+      - {eval_time: 35m, alertname: ApiGeoDbWorkerHandshakeFailing, exp_alerts: []}
+
+  # Timeouts at a low share of starts (1 in 8) stay under the 0.5 line however long they last.
+  - name: a low timeout share stays silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_worker_start_failed_total{namespace="gaia", job="api", reason="timeout", pod="api-n"}'
+        values: '0+1x40'
+      - series: 'gaia_api_geodb_worker_starts_total{namespace="gaia", job="api", reason="demand", pod="api-n"}'
+        values: '0+8x40'
+    alert_rule_test:
+      - {eval_time: 38m, alertname: ApiGeoDbWorkerHandshakeTimeouts, exp_alerts: []}
 
   - name: no handshake failures stays silent
     interval: 1m
@@ -269,6 +343,7 @@ tests:
         values: '0x30'
     alert_rule_test:
       - {eval_time: 25m, alertname: ApiGeoDbWorkerHandshakeFailing, exp_alerts: []}
+      - {eval_time: 25m, alertname: ApiGeoDbWorkerHandshakeTimeouts, exp_alerts: []}
 
   # A pod flipping ready/not-ready every few minutes fires; one clean roll (not ready, then ready) does not.
   - name: a flapping api pod fires, one roll does not
