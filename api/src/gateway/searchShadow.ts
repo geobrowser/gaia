@@ -71,7 +71,14 @@ import {
 	recordGatewayShadowSkipped,
 	recordGatewayUnsupported,
 } from "./metrics"
-import {recordCardExcludeHitIds, recordTypeaheadFallback, type SearchCall, timedSearchCall} from "./searchCallMetrics"
+import {
+	recordCardExcludeHitIds,
+	recordTieKeysTimeout,
+	recordTypeaheadFallback,
+	type SearchCall,
+	type TieKeysPath,
+	timedSearchCall,
+} from "./searchCallMetrics"
 import {
 	activateSearchMetrics,
 	compareRanked,
@@ -155,7 +162,12 @@ export type TieKey = {score: number; id: string}
  * Reads TieKeys for geo-db ids; an id left out has none (it counts as unscored and sorts after the keyed ones). With
  * `scopeSpace` (gaia Space id) the score is the entity's score in that Space, not its global score.
  */
-export type TieKeys = (geoIds: string[], scopeSpace?: string) => Promise<ReadonlyMap<string, TieKey>>
+export type TieKeys = (
+	geoIds: string[],
+	scopeSpace?: string,
+	/** Set once the caller stopped waiting: a reader should issue no further reads for this call. */
+	signal?: {readonly aborted: boolean},
+) => Promise<ReadonlyMap<string, TieKey>>
 
 /** Reads the first Name of each geo-db id; an id with no Name is left out. */
 export type NameReader = (geoIds: string[]) => Promise<ReadonlyMap<string, string>>
@@ -240,6 +252,34 @@ function textCoverage(queryTokens: string[], texts: string[]): {coverage: number
 const foldApostrophes = (text: string): string => text.replace(/[\u2018\u2019\u02bc]/g, "'")
 
 /**
+ * How long ranking waits for the tie keys, on serve and shadow alike (so the shadow's latency and output predict serve's).
+ * A late read (a cold derived worker, an id-map miss) was 5 to 10 s on p99. Past it the ranking keeps geo-db's order, as
+ * for a failed read (`orderLikePostgres` catches the rejection), and the shadow compares that ranking like any other:
+ * it is what serving returns. `gaia_api_search_tie_keys_timeout_total{path}` shows how many runs took it.
+ */
+export const TIE_KEYS_DEADLINE_MS = 400
+
+function withTieKeysDeadline<T>(
+	start: (signal: {aborted: boolean}) => Promise<T>,
+	ms: number,
+	path: TieKeysPath,
+): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined
+	const signal = {aborted: false}
+	const read = start(signal)
+	const late = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => {
+			signal.aborted = true
+			recordTieKeysTimeout(path)
+			reject(new Error(`tie keys took longer than ${ms} ms`))
+		}, ms)
+	})
+	// The read keeps running after the deadline; its late rejection must not go unhandled.
+	read.catch(() => {})
+	return Promise.race([read, late]).finally(() => clearTimeout(timer))
+}
+
+/**
  * Orders geo-db's bm25 hits the way Postgres's search orders them (opensearch.ts): an entity whose matched text is the
  * query itself, case-insensitively (the `name_raw` exact and case-insensitive clauses), first, and among those the ones
  * named exactly like the query, case included (the case-sensitive `name_raw` term, boost 10 x idf, about 80 on a rare
@@ -293,7 +333,7 @@ export async function orderLikePostgres(
 				keys = await tieKeys(
 					[...(reranked ? exactRun : []), ...(restReranked ? restRun : [])].map((r) => r.hit.entity),
 				)
-			} catch {
+			} catch (error) {
 				keys = null
 			}
 			// The Names of the hits being reranked, for their coverage; a failed read leaves them on their matched texts.
@@ -405,6 +445,10 @@ export async function rankAsServed(
 		aborted?: () => boolean
 		typeaheadLeg?: <T>(run: () => Promise<T>) => Promise<T>
 		tieKeys?: TieKeys
+		/** Test override of `TIE_KEYS_DEADLINE_MS`. */
+		tieKeysDeadlineMs?: number
+		/** Who is ranking, for the timeout counter's `path` label. Default serve. */
+		tieKeysPath?: TieKeysPath
 		/** Reads Names for the non-exact rerank's coverage; absent or failing, coverage comes from the matched texts. */
 		names?: NameReader
 	} = {},
@@ -418,7 +462,18 @@ export async function rankAsServed(
 		hooks.exclude ? timedSearchCall(call, () => exclude(hits, limit)) : exclude(hits, limit)
 	const tieKeys: TieKeys | undefined =
 		hooks.tieKeys &&
-		((ids) => timedSearchCall("tie_keys", () => hooks.tieKeys?.(ids, args.scopeSpaceId) as ReturnType<TieKeys>))
+		((ids) => {
+			const read = (signal?: {readonly aborted: boolean}) =>
+				timedSearchCall(
+					"tie_keys",
+					() => hooks.tieKeys?.(ids, args.scopeSpaceId, signal) as ReturnType<TieKeys>,
+				)
+			return withTieKeysDeadline(
+				read,
+				hooks.tieKeysDeadlineMs ?? TIE_KEYS_DEADLINE_MS,
+				hooks.tieKeysPath ?? "serve",
+			)
+		})
 	const names: NameReader | undefined =
 		hooks.names && ((ids) => timedSearchCall("names", () => hooks.names?.(ids) as ReturnType<NameReader>))
 	let bm25: string[]
@@ -1001,7 +1056,7 @@ function createSearchShadow(
 									...(plan.spaceId ? {scopeSpaceId: plan.spaceId} : {}),
 								},
 								{
-									...(deps.tieKeys ? {tieKeys: deps.tieKeys} : {}),
+									...(deps.tieKeys ? {tieKeys: deps.tieKeys, tieKeysPath: "shadow"} : {}),
 									...(deps.readCards
 										? {
 												names: (ids: string[]) =>

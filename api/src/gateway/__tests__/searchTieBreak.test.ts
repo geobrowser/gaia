@@ -1,7 +1,15 @@
 import {describe, expect, it} from "vitest"
 import type {GeoDbSearchClient, SearchHit} from "../../geodb/search"
 import {NAME_PROPERTY} from "../entityShadow"
-import {capBm25Text, exactLegApplies, MAX_BM25_WORDS, MAX_EXACT_LEG_WORDS, rankAsServed} from "../searchShadow"
+import {__resetSearchCallMetricsForTests, renderSearchCallMetrics} from "../searchCallMetrics"
+import {
+	capBm25Text,
+	exactLegApplies,
+	MAX_BM25_WORDS,
+	MAX_EXACT_LEG_WORDS,
+	rankAsServed,
+	TIE_KEYS_DEADLINE_MS,
+} from "../searchShadow"
 
 const id = (n: number) => `${String(n).padStart(8, "0")}00004000800000000000${String(n).padStart(4, "0")}`
 const A = id(1)
@@ -440,6 +448,58 @@ describe("capBm25Text boundaries and separators", () => {
 		expect(capBm25Text(tenComma)).toBe(tenComma)
 		expect(capBm25Text(twelveComma)).toBe(words(MAX_BM25_WORDS).join(" "))
 		expect(capBm25Text(twelveMixed)).toBe(words(MAX_BM25_WORDS).join(" "))
+	})
+})
+
+describe("rankAsServed tie-keys deadline", () => {
+	const slow = async (ids: string[]) => {
+		await new Promise((r) => setTimeout(r, 300))
+		// Would reorder to [B, C, A] if it arrived in time.
+		return new Map(ids.map((i, n) => [i, {score: n === 1 ? 0.9 : 0.1, id: `id${n}`}]))
+	}
+
+	it("keeps geo-db's order when the shadow's deadline passes, so the shadow scores what serving returns", async () => {
+		__resetSearchCallMetricsForTests()
+		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
+		const started = Date.now()
+		expect(await rankAsServed(search, args, {tieKeys: slow, tieKeysDeadlineMs: 30, tieKeysPath: "shadow"})).toEqual(
+			[A, B, C],
+		)
+		expect(Date.now() - started).toBeLessThan(250)
+		expect(renderSearchCallMetrics()).toContain('gaia_api_search_tie_keys_timeout_total{path="shadow"} 1')
+	})
+
+	it("serving has the same deadline and falls back to geo-db's order, counted under path=serve", async () => {
+		__resetSearchCallMetricsForTests()
+		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
+		const started = Date.now()
+		expect(await rankAsServed(search, args, {tieKeys: slow, tieKeysDeadlineMs: 30})).toEqual([A, B, C])
+		expect(Date.now() - started).toBeLessThan(250)
+		const out = renderSearchCallMetrics()
+		expect(out).toContain('gaia_api_search_tie_keys_timeout_total{path="serve"} 1')
+		expect(out).toContain('gaia_api_search_tie_keys_timeout_total{path="shadow"} 0')
+	})
+
+	it("defaults to the 400 ms deadline on both paths", async () => {
+		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
+		const tieKeys = async () => {
+			await new Promise((r) => setTimeout(r, TIE_KEYS_DEADLINE_MS + 150))
+			return new Map<string, {score: number; id: string}>()
+		}
+		expect(await rankAsServed(search, args, {tieKeys})).toEqual([A, B, C])
+		expect(await rankAsServed(search, args, {tieKeys, tieKeysPath: "shadow"})).toEqual([A, B, C])
+	})
+
+	it("a failed read still keeps geo-db's order", async () => {
+		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
+		const tieKeys = async () => Promise.reject(new Error("boom"))
+		expect(await rankAsServed(search, args, {tieKeys, tieKeysDeadlineMs: 500})).toEqual([A, B, C])
+	})
+
+	it("uses keys that arrive inside the deadline, and counts no timeout", async () => {
+		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
+		const tieKeys = keys({[A]: {score: 0.1, id: "a"}, [B]: {score: 0.9, id: "b"}, [C]: {score: 0.5, id: "c"}})
+		expect(await rankAsServed(search, args, {tieKeys, tieKeysDeadlineMs: 500})).toEqual([B, C, A])
 	})
 })
 

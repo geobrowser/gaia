@@ -1613,6 +1613,79 @@ describe("every_space typeahead concurrency cap", () => {
 		})
 	})
 
+	it("compares the geo-db-order fallback on a tie-keys deadline miss, as serving would return it", async () => {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const pg = ids(3)
+		const searchLexical = vi.fn(async () => pg.map(geo))
+		const searchLexicalScored = vi.fn(async () => pg.map((id) => ({entity: geo(id), score: 1, texts: ["ada"]})))
+		const tieKeys = vi.fn(() => new Promise<never>(() => {}))
+		const shadows = createSearchShadows({
+			search: {searchLexical, searchLexicalScored},
+			allGeoSpaces: async () => MANY_SPACES,
+			geoSpaceOf: async () => GEO_SPACE,
+			log,
+			tieKeys,
+		})
+		await run(shadows, "search", NO_SPACE_SEARCH, {data: {search: pg.map((id) => ({id}))}}, {q: "ada"})
+		expect(tieKeys).toHaveBeenCalled()
+		expect(metric("gaia_api_gateway_shadow_skipped_total")).toEqual({})
+		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({
+			"field=search,origin=organic,outcome=compared": 1,
+		})
+		expect(metric("gaia_api_gateway_shadow_failed_total")).toEqual({})
+		expect(metric("gaia_api_gateway_shadow_search_failed_total")).toEqual({})
+	})
+
+	it("observes a deadline-missed run in the latency histograms at its real elapsed time", async () => {
+		const pg = ids(3)
+		const shadows = createSearchShadows({
+			search: {
+				searchLexical: vi.fn(async () => pg.map(geo)),
+				searchLexicalScored: vi.fn(async () => pg.map((id) => ({entity: geo(id), score: 1, texts: ["ada"]}))),
+			},
+			allGeoSpaces: async () => [GEO_SPACE],
+			geoSpaceOf: async (space) => (space === SPACE.replaceAll("-", "") ? GEO_SPACE : null),
+			log: {info: vi.fn(), warn: vi.fn()},
+			tieKeys: () => new Promise<never>(() => {}),
+		})
+		const tracked: Promise<void>[] = []
+		const handler = createGateway({
+			config: readGatewayConfig({
+				GRAPHQL_GATEWAY: "on",
+				GRAPHQL_GATEWAY_FIELDS: "search=shadow",
+				GRAPHQL_GATEWAY_SHADOW_SAMPLE: "1",
+			}),
+			shadows,
+			delegate: async () => Response.json({data: {search: pg.map((id) => ({id, name: "ada"}))}}),
+			trackShadow: (p) => void tracked.push(p),
+		})
+		await handler(
+			new Request("http://x/graphql", {
+				method: "POST",
+				headers: {"content-type": "application/json"},
+				body: JSON.stringify({query: SEARCH, variables: {q: "ada", spaceId: SPACE}}),
+			}),
+			{} as never,
+		)
+		await Promise.all(tracked)
+		expect(metric("gaia_api_gateway_shadow_skipped_total")).toEqual({})
+		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({
+			"field=search,origin=organic,outcome=compared": 1,
+		})
+		const value = (name: string) => {
+			const line = renderGatewayMetrics()
+				.split("\n")
+				.find((l) => l.startsWith(`${name}{field="search"`) && !l.includes("le="))
+			return Number(line?.split(" ").pop())
+		}
+		expect(value("gaia_api_gateway_shadow_geodb_seconds_count")).toBe(1)
+		expect(value("gaia_api_gateway_shadow_geodb_seconds_sum")).toBeGreaterThanOrEqual(0.39)
+		const stage = renderGatewayMetrics()
+			.split("\n")
+			.find((l) => l.startsWith('gaia_api_gateway_shadow_stage_seconds_sum{field="search",stage="read"}'))
+		expect(Number(stage?.split(" ").pop())).toBeGreaterThanOrEqual(0.39)
+	})
+
 	it("counts a request shed on the serve-mode exact leg once, as skipped, not also compared", async () => {
 		const log = {info: vi.fn(), warn: vi.fn()}
 		const pg = ids(2)
