@@ -78,6 +78,7 @@ import {
 	uuidArg,
 	VALUE_COLUMNS,
 	VALUE_IGNORED,
+	type WideRead,
 	widenCrossSpace,
 } from "./entityShadow"
 import {
@@ -1825,6 +1826,66 @@ function onlyDerivedIn(light: LightCard, spaces: string[]): boolean {
 	return seen > 0
 }
 
+/** Most (Space, property) reads one narrowed light read makes. */
+const MAX_NARROWED_READS = 12
+
+/**
+ * The selected properties of a light answer, read alone in each Space (`.args.property`, one read each), for an entity whose
+ * whole card geo-db refused as too large. Null when the answer holds anything a narrowed read cannot judge (a filtered or
+ * unselected list, a target's values), selects no property, or needs more than `MAX_NARROWED_READS` reads; the caller then
+ * keeps the failure. Never throws.
+ */
+async function readNarrowed(
+	deps: EntityShadowDeps,
+	entityId: string,
+	spaces: string[],
+	light: LightCard,
+	label: string,
+): Promise<WideRead | null> {
+	if (!deps.geoDb.readCards) return null
+	if (
+		light.typeless.length + light.typeOnly.length + light.untypedValues.length + light.excludedValues.length > 0 ||
+		light.targetValues.length > 0
+	)
+		return null
+	const props = new Set<string>()
+	for (const row of light.card.values) props.add(conformingId("entity", row.property_id))
+	for (const row of light.card.relations) props.add(conformingId("entity", row.type_id))
+	for (const id of props) if (DERIVED_PROPERTIES.has(id)) props.delete(id)
+	if (props.size === 0 || props.size * spaces.length > MAX_NARROWED_READS) return null
+	if (deps.budget && !deps.budget.tryAcquire(props.size * spaces.length)) return null
+	const started = performance.now()
+	const card = conformingId("entity", entityId)
+	try {
+		const answers = await Promise.all(
+			spaces.map(async (spaceId) => {
+				const parts = await Promise.all(
+					[...props].map((property) =>
+						askGeoDbCards(deps, [card], [spaceId], {
+							names: true,
+							property,
+							...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
+						}).then((byEntity) => byEntity.get(card) ?? []),
+					),
+				)
+				return {spaceId, rows: parts.flat()}
+			}),
+		)
+		const bySpace = new Map(answers.map((a) => [a.spaceId, a.rows]))
+		const populated = spaces.filter((spaceId) => holdsStatement(bySpace.get(spaceId) ?? []))
+		return {
+			ok: true,
+			rows: answers.flatMap((a) => a.rows),
+			bySpace,
+			scope: {spaces, populated},
+			ms: Math.round(performance.now() - started),
+		}
+	} catch (error) {
+		deps.log.warn(`${label} narrowed read failed`, {entityId, spaces, error: String(error)})
+		return null
+	}
+}
+
 /**
  * Judges one entity's light answer against geo-db's cards of its spaces. `claims` are an `entities` filter's
  * promises about this entity, `spaceId` an `entities(spaceId:)` argument.
@@ -1840,7 +1901,17 @@ export async function checkLight(
 	const spaces = options.everySpace ? null : lightSpaces(light, options.spaceIds ?? null)
 	// An answer with no row and no Space says nowhere to look: it is read across every Space, as an `entity(id)` is.
 	const every = options.everySpace === true || spaces === null
-	const read = spaces ? await readWide(deps, entityId, spaces, label) : await readEverySpace(deps, entityId, label)
+	let read = spaces ? await readWide(deps, entityId, spaces, label) : await readEverySpace(deps, entityId, label)
+	// A hub entity's whole card can be past geo-db's read budget (`ResourceExhausted`). The answer's own properties are read
+	// one at a time instead, as serving reads a slice, and only they are judged.
+	let narrowed = false
+	if (!read.ok && read.result === "failed" && read.exhausted && spaces) {
+		const small = await readNarrowed(deps, entityId, spaces, light, label)
+		if (small) {
+			read = small
+			narrowed = true
+		}
+	}
 	if (!read.ok) return read.result === "failed" ? {result: "failed"} : {result: "unsupported", reason: read.reason}
 
 	// An every-Space read keys its rows by geo-db Space id, a read of named Spaces by the ids it was given. A row's own
@@ -1964,6 +2035,25 @@ export async function checkLight(
 		return {missing, skipped}
 	}
 	let {missing, skipped} = judgeContainment()
+	if (narrowed) {
+		// Only the selected properties were read: what they hold is judged, everything else stays uncompared.
+		const bad = missing.length > 0
+		return {
+			result: bad ? "mismatch" : "match",
+			uncompared: ["partial_values"],
+			settles: [],
+			detail: {
+				entityId,
+				spaces: read.scope.spaces.length,
+				missingInGeoDb: missing.length,
+				sampleMissing: missing.slice(0, 5),
+				skipped,
+				narrowedRead: true,
+				parts: bad ? mismatchPartsOf({missingInGeoDb: missing.length}) : undefined,
+				geoDbMs: read.ms,
+			},
+		}
+	}
 	// A row that names no Space (a list that does not select `spaceId`) comes from any Space the entity lives in. With no
 	// `spaceIds` in the answer the Spaces read are only the ones other rows or the root named, so a row missing from them
 	// is read again across every Space before it is called missing. When that read is not possible the row is left

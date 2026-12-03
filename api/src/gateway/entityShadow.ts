@@ -1691,8 +1691,13 @@ export function spacesToRead(
 /** What one wide read of an entity's cards found. */
 export type WideRead =
 	| {ok: true; rows: GeoRow[]; bySpace: Map<string, GeoRow[]>; scope: ReadScope; ms: number}
-	| {ok: false; result: "failed"}
+	| {ok: false; result: "failed"; exhausted?: true}
 	| {ok: false; result: "unsupported"; reason: UnsupportedReason}
+
+/** Whether geo-db refused a read for its read budget (`ResourceExhausted`): the card is too large for one read. */
+export function isReadExhausted(error: unknown): boolean {
+	return error instanceof GeoDbError && error.reason === "client_failed" && /ResourceExhausted/.test(error.message)
+}
 
 /**
  * Whether `rows` hold a statement of the card. The reserved createdAt/updatedAt cells are not statements:
@@ -1734,7 +1739,9 @@ export async function readWide(
 			const reason = error instanceof GeoDbError ? error.reason : "error"
 			if (reason === "unmapped_space") return {ok: false, result: "unsupported", reason: "unmapped_space"}
 			deps.log.warn(`${label} read failed`, {entityId, spaces, reason, error: String(error)})
-			return {ok: false, result: "failed"}
+			return isReadExhausted(error)
+				? {ok: false, result: "failed", exhausted: true}
+				: {ok: false, result: "failed"}
 		}
 	}
 	const answers = await Promise.all(
@@ -1765,7 +1772,9 @@ export async function readWide(
 				reason,
 				error: String(answer.error),
 			})
-			return {ok: false, result: "failed"}
+			return isReadExhausted(answer.error)
+				? {ok: false, result: "failed", exhausted: true}
+				: {ok: false, result: "failed"}
 		}
 		if (holdsStatement(answer.rows)) populated.push(answer.spaceId)
 		bySpace.set(answer.spaceId, answer.rows)
