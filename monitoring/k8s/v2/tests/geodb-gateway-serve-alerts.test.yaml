@@ -667,3 +667,267 @@ tests:
         values: '0+1x120'
     alert_rule_test:
       - {eval_time: 100m, alertname: GatewayShadowSlowerThanPostgres, exp_alerts: []}
+
+  # Every field in the geodb-read-source ConfigMap (api/k8s/v2/geodb-read-source-configmap.yaml, the 14 switchable
+  # fields) reaches GatewayServeFallbackHigh. The rule groups by (field) with no field allowlist, so a field name
+  # that the rule failed to carry through would be silent; this pins that for each name, including the camelCase
+  # and long ones. Each field: 10 operations a minute, 3 fall back on a geo-db timeout (30%, over the 10% bar).
+  - name: failure-class fallback fires for each of the 14 switchable fields
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="entity", source="geodb"}'
+        values: '0+7x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="entity", source="postgres"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", field="entity", reason="timeout"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="entities", source="geodb"}'
+        values: '0+7x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="entities", source="postgres"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", field="entities", reason="timeout"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="relation", source="geodb"}'
+        values: '0+7x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="relation", source="postgres"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", field="relation", reason="timeout"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="relations", source="geodb"}'
+        values: '0+7x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="relations", source="postgres"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", field="relations", reason="timeout"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="relationsConnection", source="geodb"}'
+        values: '0+7x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="relationsConnection", source="postgres"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", field="relationsConnection", reason="timeout"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="search", source="geodb"}'
+        values: '0+7x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="search", source="postgres"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", field="search", reason="timeout"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="searchConnection", source="geodb"}'
+        values: '0+7x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="searchConnection", source="postgres"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", field="searchConnection", reason="timeout"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="entitiesConnection", source="geodb"}'
+        values: '0+7x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="entitiesConnection", source="postgres"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", field="entitiesConnection", reason="timeout"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="entitiesOrderedByProperty", source="geodb"}'
+        values: '0+7x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="entitiesOrderedByProperty", source="postgres"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", field="entitiesOrderedByProperty", reason="timeout"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="entitiesOrderedByPropertyConnection", source="geodb"}'
+        values: '0+7x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="entitiesOrderedByPropertyConnection", source="postgres"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", field="entitiesOrderedByPropertyConnection", reason="timeout"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="spaces", source="geodb"}'
+        values: '0+7x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="spaces", source="postgres"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", field="spaces", reason="timeout"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="space", source="geodb"}'
+        values: '0+7x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="space", source="postgres"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", field="space", reason="timeout"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="metas", source="geodb"}'
+        values: '0+7x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="metas", source="postgres"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", field="metas", reason="timeout"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="entityCards", source="geodb"}'
+        values: '0+7x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="entityCards", source="postgres"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", field="entityCards", reason="timeout"}'
+        values: '0+3x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: GatewayServeFallbackHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              field: entity
+            exp_annotations:
+              summary: More than 10% of served entity operations are falling back to Postgres on a geo-db failure
+              description: >-
+                The field is in mode on but geo-db is failing queries it could have answered (timeout,
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entity"}[15m])).
+                RUNBOOK section 13.
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              field: entities
+            exp_annotations:
+              summary: More than 10% of served entities operations are falling back to Postgres on a geo-db failure
+              description: >-
+                The field is in mode on but geo-db is failing queries it could have answered (timeout,
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entities"}[15m])).
+                RUNBOOK section 13.
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              field: relation
+            exp_annotations:
+              summary: More than 10% of served relation operations are falling back to Postgres on a geo-db failure
+              description: >-
+                The field is in mode on but geo-db is failing queries it could have answered (timeout,
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="relation"}[15m])).
+                RUNBOOK section 13.
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              field: relations
+            exp_annotations:
+              summary: More than 10% of served relations operations are falling back to Postgres on a geo-db failure
+              description: >-
+                The field is in mode on but geo-db is failing queries it could have answered (timeout,
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="relations"}[15m])).
+                RUNBOOK section 13.
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              field: relationsConnection
+            exp_annotations:
+              summary: More than 10% of served relationsConnection operations are falling back to Postgres on a geo-db failure
+              description: >-
+                The field is in mode on but geo-db is failing queries it could have answered (timeout,
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="relationsConnection"}[15m])).
+                RUNBOOK section 13.
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              field: search
+            exp_annotations:
+              summary: More than 10% of served search operations are falling back to Postgres on a geo-db failure
+              description: >-
+                The field is in mode on but geo-db is failing queries it could have answered (timeout,
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="search"}[15m])).
+                RUNBOOK section 13.
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              field: searchConnection
+            exp_annotations:
+              summary: More than 10% of served searchConnection operations are falling back to Postgres on a geo-db failure
+              description: >-
+                The field is in mode on but geo-db is failing queries it could have answered (timeout,
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="searchConnection"}[15m])).
+                RUNBOOK section 13.
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              field: entitiesConnection
+            exp_annotations:
+              summary: More than 10% of served entitiesConnection operations are falling back to Postgres on a geo-db failure
+              description: >-
+                The field is in mode on but geo-db is failing queries it could have answered (timeout,
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entitiesConnection"}[15m])).
+                RUNBOOK section 13.
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              field: entitiesOrderedByProperty
+            exp_annotations:
+              summary: More than 10% of served entitiesOrderedByProperty operations are falling back to Postgres on a geo-db failure
+              description: >-
+                The field is in mode on but geo-db is failing queries it could have answered (timeout,
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entitiesOrderedByProperty"}[15m])).
+                RUNBOOK section 13.
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              field: entitiesOrderedByPropertyConnection
+            exp_annotations:
+              summary: More than 10% of served entitiesOrderedByPropertyConnection operations are falling back to Postgres on a geo-db failure
+              description: >-
+                The field is in mode on but geo-db is failing queries it could have answered (timeout,
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entitiesOrderedByPropertyConnection"}[15m])).
+                RUNBOOK section 13.
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              field: spaces
+            exp_annotations:
+              summary: More than 10% of served spaces operations are falling back to Postgres on a geo-db failure
+              description: >-
+                The field is in mode on but geo-db is failing queries it could have answered (timeout,
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="spaces"}[15m])).
+                RUNBOOK section 13.
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              field: space
+            exp_annotations:
+              summary: More than 10% of served space operations are falling back to Postgres on a geo-db failure
+              description: >-
+                The field is in mode on but geo-db is failing queries it could have answered (timeout,
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="space"}[15m])).
+                RUNBOOK section 13.
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              field: metas
+            exp_annotations:
+              summary: More than 10% of served metas operations are falling back to Postgres on a geo-db failure
+              description: >-
+                The field is in mode on but geo-db is failing queries it could have answered (timeout,
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="metas"}[15m])).
+                RUNBOOK section 13.
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              field: entityCards
+            exp_annotations:
+              summary: More than 10% of served entityCards operations are falling back to Postgres on a geo-db failure
+              description: >-
+                The field is in mode on but geo-db is failing queries it could have answered (timeout,
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entityCards"}[15m])).
+                RUNBOOK section 13.
