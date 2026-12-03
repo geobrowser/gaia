@@ -1956,10 +1956,17 @@ describe("relationsConnection shadow: every sampled exit is counted, never dropp
 			expect(skipped()).toEqual({})
 		})
 
-		it("a failed geo-db read is failed, never both_empty", async () => {
+		it("a failed geo-db read is skipped empty_probe_failed: never both_empty, never failed (alert input)", async () => {
 			await probe("throw")
-			expect(totals("relationsConnection")).toEqual({failed: 1})
-			expect(skipped()).toEqual({})
+			expect(totals("relationsConnection")).toEqual({})
+			expect(skipped()).toEqual({empty_probe_failed: 1})
+		})
+
+		it("first: 0 is not asked: an empty answer to it proves nothing", async () => {
+			const readCards = await probe([], two, NODES.replace("first: 100,", "first: 0,"))
+			expect(skipped()).toEqual({empty_answer: 1})
+			expect(totals("relationsConnection")).toEqual({})
+			expect(readCards).not.toHaveBeenCalled()
 		})
 
 		it("a shape geo-db cannot be asked about (no Space) stays skipped empty_answer", async () => {

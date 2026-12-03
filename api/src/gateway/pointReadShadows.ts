@@ -395,6 +395,8 @@ function planRelationList(args: Args, filter: RelationFilter, connection = false
 	const fromList = filter.fromEntityId ?? []
 	const probe =
 		!slice &&
+		// first: 0 asks for no rows, so an empty answer proves nothing about geo-db.
+		limit > 0 &&
 		fromList.length > 1 &&
 		fromList.length <= EMPTY_PROBE_MAX_ENTITIES &&
 		spaceId &&
@@ -916,7 +918,7 @@ async function judgeSlice(
 /**
  * Postgres answered a `relationsConnection` with no rows. When every root pins a small from-entity list, one Space and
  * its Types, geo-db is asked the same slices: `both_empty` if it holds none (agreement, match-equivalent),
- * `postgres_empty` if it holds some Postgres did not return (the disagreement), `failed` if a read failed. Null when
+ * `postgres_empty` if it holds some Postgres did not return (the disagreement), `failed` if a read failed (skipped). Null when
  * any root has another shape (a backlink page, no Space, a cursor page): nothing is asked and the caller skips it.
  * Search's `both_empty` / `postgres_empty` outcomes are the model.
  */
@@ -950,11 +952,9 @@ async function probeEmpty(
 			}),
 		)
 		return found.some(Boolean) ? "postgres_empty" : "both_empty"
-	} catch (error) {
-		deps.log.warn(`${label} empty-answer read failed`, {
-			reason: error instanceof GeoDbError ? error.reason : "error",
-			error: String(error),
-		})
+	} catch {
+		// Not counted as a failed shadow (that feeds GatewayShadowFailing) and not logged per probe: the caller counts it
+		// as skipped empty_probe_failed, so a slow geo-db cannot fire the alert from probe-only load.
 		return "failed"
 	}
 }
@@ -1462,7 +1462,8 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 							? [plan]
 							: null
 				const emptiness = roots ? await probeEmpty(deps, roots, label) : null
-				if (emptiness) recordGatewayShadow(field, emptiness)
+				if (emptiness === "failed") recordGatewayShadowSkipped(field, "empty_probe_failed")
+				else if (emptiness) recordGatewayShadow(field, emptiness)
 				else recordGatewayShadowSkipped(field, "empty_answer")
 				return
 			}
