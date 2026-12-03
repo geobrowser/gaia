@@ -266,6 +266,52 @@ describe("checkCountOnly", () => {
 		})
 	})
 
+	it("conforms and deduplicates ids in differing, and omits propertyId and targets for a type-only root", async () => {
+		const read = vi.fn(async () => ({members: 1, scanned: 10, complete: true}))
+		const dashed = (hex: string) =>
+			`${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+		const multi: CountOnlyPlan = {
+			roots: [
+				{
+					key: "a",
+					spaceIds: [SPACE],
+					typeId: dashed(TYPE),
+					edge: {typeId: dashed(EDGE), targets: [dashed(T1), T1, dashed(T2)]},
+				},
+				{key: "b", spaceIds: null, typeId: dashed(TYPE_B), edge: null},
+			],
+		}
+		const out = await checkCountOnly(deps(read), multi, {data: {a: {totalCount: 5}, b: {totalCount: 3}}}, "t")
+		expect(out).toEqual({
+			result: "mismatch",
+			uncompared: [],
+			detail: {
+				countOnly: true,
+				roots: 2,
+				differing: [
+					{
+						root: 0,
+						postgres: 5,
+						geoDb: 1,
+						scanned: 10,
+						scope: "spaces",
+						typeId: TYPE,
+						propertyId: EDGE,
+						targets: [T1, T2],
+					},
+					{
+						root: 1,
+						postgres: 3,
+						geoDb: 1,
+						scanned: 10,
+						scope: "every",
+						typeId: TYPE_B,
+					},
+				],
+			},
+		})
+	})
+
 	it("leaves an unfinished walk, a refusal, an unmapped Space and a throttle unsupported", async () => {
 		const unfinished = vi.fn(async () => ({members: 1, scanned: 1, complete: false}))
 		expect(await checkCountOnly(deps(unfinished), ONE, body(1), "t")).toEqual({
@@ -341,6 +387,95 @@ describe("the entitiesConnection shadow with the count-only shape", () => {
 		const read = vi.fn(async () => ({members: 2, scanned: 3, complete: true}))
 		await run(deps(read), body(3))
 		expect(series("gaia_api_gateway_shadow_total")).toEqual({mismatch: 1})
+	})
+
+	it("on mismatch logs scope and conformed ids only (no cursors, names or filter text) and records part count_total", async () => {
+		const read = vi.fn(async () => ({members: 2, scanned: 90, complete: true}))
+		const shadowDeps = deps(read)
+		const dashedType = `${TYPE.slice(0, 8)}-${TYPE.slice(8, 12)}-${TYPE.slice(12, 16)}-${TYPE.slice(16, 20)}-${TYPE.slice(20)}`
+		const query = `query ($cursor: Cursor, $unusedFilterText: String) {
+			secretTopicNameAlias: entitiesConnection(
+				after: $cursor,
+				spaceId: "${SPACE}",
+				filter: {and: [{relations: {some: {typeId: {is: "${EDGE}"}, toEntityId: {is: "${T1}"}}}}, {typeIds: {overlaps: ["${dashedType}"]}}]}
+			) { totalCount }
+			everyRoot: entitiesConnection(typeIds: {in: ["${TYPE_B}"]}) { totalCount }
+		}`
+		const payload = {
+			data: {
+				secretTopicNameAlias: {totalCount: 7, name: "SECRET_ENTITY_NAME"},
+				everyRoot: {totalCount: 4, name: "SECRET_OTHER_NAME"},
+			},
+		}
+		await createEntitiesConnectionShadow(shadowDeps)({
+			classification: {operationName: null, operationType: "query", rootFields: ["entitiesConnection"]},
+			params: {
+				query,
+				operationName: null,
+				variables: {cursor: "SECRET_CURSOR_TOKEN", unusedFilterText: "SECRET_FILTER_TEXT"},
+			},
+			document: parse(query),
+			response: Response.json(payload),
+		} as never)
+
+		// Part metric is strictly count_total, never statements_missing or other.
+		const mismatchParts = Object.fromEntries(
+			renderGatewayMetrics()
+				.split("\n")
+				.filter((l) => l.startsWith("gaia_api_gateway_shadow_mismatch_total{") && !l.endsWith(" 0"))
+				.map((l) => [
+					l.slice("gaia_api_gateway_shadow_mismatch_total{".length, l.lastIndexOf("}")),
+					Number(l.split(" ").pop()),
+				]),
+		)
+		expect(mismatchParts).toEqual({'field="entitiesConnection",part="count_total"': 1})
+
+		// Mismatch log line carries scope + conformed ids only, with no cursor, entity/alias names, or filter text.
+		const warnCalls = (shadowDeps.log.warn as ReturnType<typeof vi.fn>).mock.calls
+		expect(warnCalls).toHaveLength(1)
+		expect(warnCalls[0]?.[0]).toBe("gateway entitiesConnection shadow mismatch (light)")
+		const logged = warnCalls[0]?.[1] as Record<string, unknown>
+		expect(logged).toEqual({
+			operationName: null,
+			request: {
+				op: "query",
+				filterKeys: ["and"],
+				hasFirst: false,
+				hasAfter: true,
+				spaces: 0,
+				ids: 0,
+			},
+			countOnly: true,
+			roots: 2,
+			differing: [
+				{
+					root: 0,
+					postgres: 7,
+					geoDb: 2,
+					scanned: 90,
+					scope: "spaces",
+					typeId: TYPE,
+					propertyId: EDGE,
+					targets: [T1],
+				},
+				{
+					root: 1,
+					postgres: 4,
+					geoDb: 2,
+					scanned: 90,
+					scope: "every",
+					typeId: TYPE_B,
+				},
+			],
+		})
+		const serialized = JSON.stringify(warnCalls[0])
+		expect(serialized).not.toContain("SECRET_CURSOR_TOKEN")
+		expect(serialized).not.toContain("SECRET_ENTITY_NAME")
+		expect(serialized).not.toContain("SECRET_OTHER_NAME")
+		expect(serialized).not.toContain("secretTopicNameAlias")
+		expect(serialized).not.toContain("everyRoot")
+		expect(serialized).not.toContain("SECRET_FILTER_TEXT")
+		expect(serialized).not.toContain(SPACE)
 	})
 
 	it("with the flag off still counts it unsupported and reads nothing", async () => {
