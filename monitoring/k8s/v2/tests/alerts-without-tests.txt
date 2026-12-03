@@ -1,0 +1,1 @@
+# Alerts files exempt from needing tests/<name>.test.yaml. One basename (no .yaml) per line, reason above it.
