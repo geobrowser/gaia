@@ -1693,7 +1693,7 @@ export function spacesToRead(
 /** What one wide read of an entity's cards found. */
 export type WideRead =
 	| {ok: true; rows: GeoRow[]; bySpace: Map<string, GeoRow[]>; scope: ReadScope; ms: number}
-	| {ok: false; result: "failed"; exhausted?: true}
+	| {ok: false; result: "failed"; exhausted?: true; refused?: true}
 	| {ok: false; result: "unsupported"; reason: UnsupportedReason}
 
 const READ_BUDGET_REFUSAL = /\bResourceExhausted\b.*\brequested \d+ limit \d+\b/
@@ -1723,6 +1723,17 @@ export function isReadTooBig(error: unknown): boolean {
  */
 export function holdsStatement(rows: readonly GeoRow[]): boolean {
 	return rows.some((row) => !ENTITY_TIME_PROPERTIES.has(row.prop))
+}
+
+/**
+ * The outcome of a read that did not succeed: a read geo-db refused for its size (`ResourceExhausted requested N limit M`)
+ * is `unsupported{read_budget}`, as no card was returned to judge; any other failure stays `failed`.
+ */
+export function unreadOutcome(
+	read: Extract<WideRead, {ok: false}>,
+): {result: "failed"} | {result: "unsupported"; reason: UnsupportedReason} {
+	if (read.result === "unsupported") return {result: "unsupported", reason: read.reason}
+	return read.refused ? {result: "unsupported", reason: "read_budget"} : {result: "failed"}
 }
 
 /**
@@ -1757,7 +1768,14 @@ export async function readWide(
 			const reason = error instanceof GeoDbError ? error.reason : "error"
 			if (reason === "unmapped_space") return {ok: false, result: "unsupported", reason: "unmapped_space"}
 			deps.log.warn(`${label} read failed`, {entityId, spaces, reason, error: String(error)})
-			return isReadTooBig(error) ? {ok: false, result: "failed", exhausted: true} : {ok: false, result: "failed"}
+			return isReadTooBig(error)
+				? {
+						ok: false,
+						result: "failed",
+						exhausted: true,
+						...(isReadExhausted(error) ? {refused: true as const} : {}),
+					}
+				: {ok: false, result: "failed"}
 		}
 	}
 	const answers = await Promise.all(
@@ -1789,7 +1807,12 @@ export async function readWide(
 				error: String(answer.error),
 			})
 			return isReadTooBig(answer.error)
-				? {ok: false, result: "failed", exhausted: true}
+				? {
+						ok: false,
+						result: "failed",
+						exhausted: true,
+						...(isReadExhausted(answer.error) ? {refused: true as const} : {}),
+					}
 				: {ok: false, result: "failed"}
 		}
 		if (holdsStatement(answer.rows)) populated.push(answer.spaceId)
@@ -1935,6 +1958,8 @@ export async function readEverySpace(deps: EntityShadowDeps, entityId: string, l
 			reason,
 			error: String(error),
 		})
+		// A card past geo-db's read budget cannot be read whole here either: unsupported, not a failure of geo-db.
+		if (isReadExhausted(error)) return {ok: false, result: "unsupported", reason: "read_budget"}
 		return {ok: false, result: "failed"}
 	}
 	const asked = new Set(spaces)
@@ -2178,7 +2203,7 @@ export async function checkCard(
 		// every Space it has loaded (it prunes by presence) and must hold nothing either.
 		read = await readEverySpace(deps, entityId, label)
 	} else read = await readWide(deps, entityId, spaces, label)
-	if (!read.ok) return read.result === "failed" ? {result: "failed"} : {result: "unsupported", reason: read.reason}
+	if (!read.ok) return unreadOutcome(read)
 	const rows = read.rows
 	const diff = diffCards(statementsFromPostgres(postgres.values, postgres.relations), rows, {skipEmptyText: true})
 	// A comparison left `cross_space` by the Spaces it did not read is judged again against the card read across every
@@ -2211,25 +2236,25 @@ export async function checkCard(
 	if (datatypes?.mismatches.length) wrong.push("datatype")
 	if (facets?.uncompared && !uncompared.includes("relation_facets")) uncompared.push("relation_facets")
 	if (facets?.mismatches.length) wrong.push("relationFacets")
-	return {
-		result: isEmptyDiff(diff) && wrong.length === 0 ? "match" : "mismatch",
-		uncompared,
-		detail: {
-			entityId,
-			spaceId: plan.spaceId,
-			spaces: spaces.length,
-			...(datatypes?.mismatches.length ? {datatypeMismatches: datatypes.mismatches} : {}),
-			...(facets?.mismatches.length ? {relationFacets: facets.mismatches.slice(0, SAMPLE)} : {}),
-			onlyPostgres: diff.onlyPostgres.length,
-			onlyGeoDb: diff.onlyGeoDb.length,
-			skipped: diff.skipped,
-			derivedMismatches: wrong,
-			...(derived.typesDetail ? {typesDetail: derived.typesDetail} : {}),
-			samplePostgres: diff.onlyPostgres.slice(0, SAMPLE),
-			sampleGeoDb: diff.onlyGeoDb.slice(0, SAMPLE),
-			geoDbMs: read.ms,
-		},
+	const result = isEmptyDiff(diff) && wrong.length === 0 ? "match" : "mismatch"
+	const detail: Record<string, unknown> = {
+		entityId,
+		spaceId: plan.spaceId,
+		spaces: spaces.length,
+		...(datatypes?.mismatches.length ? {datatypeMismatches: datatypes.mismatches} : {}),
+		...(facets?.mismatches.length ? {relationFacets: facets.mismatches.slice(0, SAMPLE)} : {}),
+		onlyPostgres: diff.onlyPostgres.length,
+		onlyGeoDb: diff.onlyGeoDb.length,
+		skipped: diff.skipped,
+		derivedMismatches: wrong,
+		...(derived.typesDetail ? {typesDetail: derived.typesDetail} : {}),
+		samplePostgres: diff.onlyPostgres.slice(0, SAMPLE),
+		sampleGeoDb: diff.onlyGeoDb.slice(0, SAMPLE),
+		geoDbMs: read.ms,
 	}
+	// The mismatching parts, as the light path's detail lists them, so a breakdown query reads either path alike.
+	if (result === "mismatch") detail.parts = mismatchPartsOf(detail)
+	return {result, uncompared, detail}
 }
 
 /** Counts a light outcome under `field`, and logs a mismatch or failure. */

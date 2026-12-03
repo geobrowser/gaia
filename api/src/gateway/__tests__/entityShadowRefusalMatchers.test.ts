@@ -1,7 +1,7 @@
-import {describe, expect, it} from "vitest"
+import {describe, expect, it, vi} from "vitest"
 import {GeoDbError} from "../../geodb/client"
 import {lexicalDefiniteRefusal} from "../../geodb/search"
-import {isReadExhausted, isReadTooBig} from "../entityShadow"
+import {isReadExhausted, isReadTooBig, readEverySpace, readWide, unreadOutcome} from "../entityShadow"
 
 const failed = (message: string) => new GeoDbError("client_failed", message)
 
@@ -54,5 +54,48 @@ describe("lexicalDefiniteRefusal", () => {
 			false,
 		)
 		expect(lexicalDefiniteRefusal(new Error("refused: DefiniteRefusal DefiniteRefusal"))).toBe(false)
+	})
+})
+
+describe("a read geo-db refuses for its size is unsupported read_budget, not failed", () => {
+	const SIZE = "refused: ResourceExhausted ResourceExhausted requested 358768 limit 326176"
+	const SPACE = "22222222222242228222222222222222"
+	const ENTITY = "11111111-1111-4111-8111-111111111111"
+	const depsWith = (error: Error) =>
+		({
+			log: {info: vi.fn(), warn: vi.fn()},
+			multiSpace: true,
+			allGeoSpaces: async () => [SPACE],
+			geoSpaceOf: async (space: string) => space,
+			geoDb: {
+				readCard: async () => {
+					throw error
+				},
+				readCardSpaces: async () => {
+					throw error
+				},
+			},
+		}) as never
+
+	it("reads an every-Space size refusal as unsupported read_budget", async () => {
+		const read = await readEverySpace(depsWith(failed(SIZE)), ENTITY, "t")
+		expect(read).toEqual({ok: false, result: "unsupported", reason: "read_budget"})
+	})
+
+	it("keeps an every-Space timeout, and a load-shed ResourceExhausted with no size, failed", async () => {
+		for (const error of [
+			new GeoDbError("timeout", "geo-db read exceeded 1500 ms"),
+			failed("refused: ResourceExhausted ResourceExhausted"),
+		])
+			expect(await readEverySpace(depsWith(error), ENTITY, "t")).toEqual({ok: false, result: "failed"})
+	})
+
+	it("marks a Space-listed size refusal as refused (so it ends unsupported once no narrower read helps), a timeout not", async () => {
+		const refused = await readWide(depsWith(failed(SIZE)), ENTITY, [SPACE], "t")
+		expect(refused).toEqual({ok: false, result: "failed", exhausted: true, refused: true})
+		expect(unreadOutcome(refused as never)).toEqual({result: "unsupported", reason: "read_budget"})
+		const slow = await readWide(depsWith(new GeoDbError("timeout", "slow")), ENTITY, [SPACE], "t")
+		expect(slow).toEqual({ok: false, result: "failed", exhausted: true})
+		expect(unreadOutcome(slow as never)).toEqual({result: "failed"})
 	})
 })
