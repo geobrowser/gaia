@@ -195,7 +195,9 @@ export async function orderLikePostgres(
 		if (reranked || restReranked) {
 			let keys: ReadonlyMap<string, TieKey> | null = null
 			try {
-				keys = await tieKeys([...(reranked ? exactRun : []), ...(restReranked ? restRun : [])].map((r) => r.hit.entity))
+				keys = await tieKeys(
+					[...(reranked ? exactRun : []), ...(restReranked ? restRun : [])].map((r) => r.hit.entity),
+				)
 			} catch {
 				keys = null
 			}
