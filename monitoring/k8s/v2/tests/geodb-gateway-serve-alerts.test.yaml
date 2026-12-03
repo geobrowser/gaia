@@ -504,6 +504,43 @@ tests:
                 RUNBOOK section 13.
       - {eval_time: 26m, alertname: GatewayOnWithoutResolver, exp_alerts: []}
 
+  # GatewayShadowComparedStalled: >= 200 shadow requests in 1h and nothing compared in that hour, sustained 15m.
+  # search: 10 requests/min all shed (refused_busy), compared flat -> 200 requests reached after 20m, fires after the 15m hold (silent at 10m).
+  # entity: 10 requests/min, 2 compared/min -> healthy. space: 1 request/min (60 in 1h) with nothing compared -> low traffic, silent.
+  # metas: compared counter exists but requests stopped climbing (flat) -> silent.
+  - name: shadow compared stall fires for a busy field that compares nothing and ignores healthy and low traffic fields
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api", field="search", pod="api-0"}'
+        values: '0+10x180'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="search", result="refused_busy", pod="api-0"}'
+        values: '0+10x180'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="search", result="match", pod="api-0"}'
+        values: '5x180'
+      - series: 'gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api", field="entity", pod="api-0"}'
+        values: '0+10x180'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="match", pod="api-0"}'
+        values: '0+2x180'
+      - series: 'gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api", field="space", pod="api-0"}'
+        values: '0+1x180'
+      - series: 'gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api", field="metas", pod="api-0"}'
+        values: '500x180'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: GatewayShadowComparedStalled, exp_alerts: []}
+      - eval_time: 90m
+        alertname: GatewayShadowComparedStalled
+        exp_alerts:
+          - exp_labels: {severity: warning, service: api, namespace: gaia, field: search}
+            exp_annotations:
+              summary: Shadow reads for search keep arriving but none were compared in the last hour
+              description: >-
+                At least 200 operations of search reached its shadow in the last hour and not one
+                was compared (no match, mismatch, both_empty or postgres_empty). Every sample was skipped, shed,
+                failed or unsupported, so the compared count the Friday 10k bar needs has stopped growing. Break
+                it down with sum by (result) (increase(gaia_api_gateway_shadow_total{field="search"}[1h])).
+                gaia_api_gateway_shadow_requests_total counts only fields with a shadow mounted, so a field in
+                mode off or on does not alert. RUNBOOK section 7.
+
   # GatewayShadowMismatchRateHigh: per-field mismatch share > 0.1% of compared (match|mismatch|failed) over 6h,
   # with >= 1000 compared, sustained 30m, annotated with the top mismatch part via a second annotation query.
   # entity: 5 compared/m across two pods, 0.01 mismatch/m (0.2% > 0.1%), 1800 compared in 6h -> fires with top_part statements_missing.
