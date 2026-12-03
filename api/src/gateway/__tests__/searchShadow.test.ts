@@ -840,6 +840,20 @@ describe("type exclusion", () => {
 		expect(await withoutExcludedTypes(readCards, [GEO_SPACE], hits, 3)).toEqual([hits[1], hits[2], hits[4]])
 	})
 
+	it("reads only the head of a long hit list when nothing is filtered, and the rest only if too few survive", async () => {
+		const hits = ids(100).map(geo)
+		const readCards = vi.fn(async (_: {entityIds: string[]}) => [] as {prop: string; raw: string; entity: string}[])
+		expect(await withoutExcludedTypes(readCards, [GEO_SPACE], hits, 20)).toEqual(hits.slice(0, 20))
+		expect(readCards).toHaveBeenCalledTimes(1)
+		expect((readCards.mock.calls[0]?.[0].entityIds ?? []).length).toBeLessThan(40)
+
+		// Excluded entities in the head force a second read, and the answer equals a one-shot read's.
+		const rows = hits.slice(0, 15).map((h) => ({prop: TYPES_PROPERTY, raw: excludedType, entity: h}))
+		const all = vi.fn(async (a: {entityIds: string[]}) => rows.filter((r) => a.entityIds.includes(r.entity)))
+		expect(await withoutExcludedTypes(all, [GEO_SPACE], hits, 20)).toEqual(hits.slice(15, 35))
+		expect(all).toHaveBeenCalledTimes(2)
+	})
+
 	it("reads no cards for an empty answer (readCards refuses an empty id list)", async () => {
 		const readCards = vi.fn(async () => {
 			throw new GeoDbError("bad_request", "entity ids and 1 to 1024 space ids")
