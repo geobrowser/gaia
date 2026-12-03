@@ -4,6 +4,7 @@ import {beforeEach, describe, expect, it} from "vitest"
 import {
 	__resetGatewayMetricsForTests,
 	activateGatewayMetrics,
+	EMPTY_SHAPES,
 	recordGatewayShadowSkipped,
 	renderGatewayMetrics,
 	SKIPPED_REASONS,
@@ -52,12 +53,22 @@ describe("gaia_api_gateway_shadow_skipped_total reason labels", () => {
 		recordGatewayShadowSkipped("entities", "made_up_reason" as unknown as SkippedReason)
 		const rendered = renderGatewayMetrics()
 		const labels = new Set<string>()
+		const shapes = new Set<string>()
 		for (const m of rendered.matchAll(
-			/^gaia_api_gateway_shadow_skipped_total\{field="([^"]+)",reason="([^"]+)"\}/gm,
-		))
+			/^gaia_api_gateway_shadow_skipped_total\{field="([^"]+)",reason="([^"]+)"(?:,shape="([^"]+)")?\}/gm,
+		)) {
 			labels.add(m[2] as string)
+			// Only empty_answer carries a shape, and only from the fixed set.
+			if (m[3]) {
+				expect(m[2]).toBe("empty_answer")
+				shapes.add(m[3])
+			}
+		}
 		expect([...labels].sort()).toEqual([...SKIPPED_REASONS].sort())
-		expect(rendered).toContain('gaia_api_gateway_shadow_skipped_total{field="entities",reason="empty_answer"} 1')
+		expect([...shapes].sort()).toEqual([...EMPTY_SHAPES].sort())
+		expect(rendered).toContain(
+			'gaia_api_gateway_shadow_skipped_total{field="entities",reason="empty_answer",shape="other"} 1',
+		)
 	})
 
 	it("the metric's HELP text names every registered reason", () => {
