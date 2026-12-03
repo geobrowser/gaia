@@ -119,8 +119,11 @@ export const finalToken = (text: string): string | null => {
 
 /** What Postgres's search knows of an entity beyond its text score: the global score and the id it breaks the last tie by. */
 export type TieKey = {score: number; id: string}
-/** Reads TieKeys for geo-db ids; an id left out has none (it counts as unscored and sorts after the keyed ones). */
-export type TieKeys = (geoIds: string[]) => Promise<ReadonlyMap<string, TieKey>>
+/**
+ * Reads TieKeys for geo-db ids; an id left out has none (it counts as unscored and sorts after the keyed ones). With
+ * `scopeSpace` (gaia Space id) the score is the entity's score in that Space, not its global score.
+ */
+export type TieKeys = (geoIds: string[], scopeSpace?: string) => Promise<ReadonlyMap<string, TieKey>>
 
 /** Postgres's default for an entity with no global score, and its clamp (opensearch.ts DEFAULT_AVERAGE_SCORE, MAX_SCORE_THRESHOLD). */
 const UNSCORED = 0.08
@@ -275,7 +278,15 @@ export function mergeExact(bm25: SearchHit[], exact: SearchHit[]): SearchHit[] {
  */
 export async function rankAsServed(
 	search: GeoDbSearchClient,
-	args: {geoSpaceIds: string[]; text: string; first: number; everySpace?: boolean; filtered?: boolean},
+	args: {
+		geoSpaceIds: string[]
+		text: string
+		first: number
+		everySpace?: boolean
+		filtered?: boolean
+		/** Gaia id of the one Space the search is scoped to: ties break by the Space-local score, as Postgres's SPACE_SINGLE does. */
+		scopeSpaceId?: string
+	},
 	hooks: {
 		exclude?: (hits: string[], limit: number) => Promise<string[]>
 		aborted?: () => boolean
@@ -291,7 +302,8 @@ export async function rankAsServed(
 	const keep = (hits: string[], limit: number, call: SearchCall = "card_exclude") =>
 		hooks.exclude ? timedSearchCall(call, () => exclude(hits, limit)) : exclude(hits, limit)
 	const tieKeys: TieKeys | undefined =
-		hooks.tieKeys && ((ids) => timedSearchCall("tie_keys", () => hooks.tieKeys?.(ids) as ReturnType<TieKeys>))
+		hooks.tieKeys &&
+		((ids) => timedSearchCall("tie_keys", () => hooks.tieKeys?.(ids, args.scopeSpaceId) as ReturnType<TieKeys>))
 	let bm25: string[]
 	if (search.searchLexicalScored) {
 		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())
@@ -814,6 +826,7 @@ function createSearchShadow(
 									first: GEODB_LIMIT,
 									everySpace,
 									...(plan.typeFilter ? {filtered: true} : {}),
+									...(plan.spaceId ? {scopeSpaceId: plan.spaceId} : {}),
 								},
 								{
 									...(deps.tieKeys ? {tieKeys: deps.tieKeys} : {}),

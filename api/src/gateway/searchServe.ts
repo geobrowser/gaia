@@ -211,6 +211,7 @@ export function createSearchResolver(field: SearchField, deps: SearchServeDeps):
 					first: plan.first,
 					everySpace,
 					...(plan.typeFilter ? {filtered: true} : {}),
+					...(plan.spaceId ? {scopeSpaceId: plan.spaceId} : {}),
 				},
 				{
 					exclude: (found, limit) =>
