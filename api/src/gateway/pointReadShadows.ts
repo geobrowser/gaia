@@ -73,6 +73,7 @@ import {
 	activateGatewayMetrics,
 	recordGatewayMismatchParts,
 	recordGatewayShadow,
+	recordGatewayShadowSkipped,
 	recordGatewayUncompared,
 	recordGatewayUnsupported,
 	type UncomparedReason,
@@ -1271,6 +1272,7 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 					try {
 						facetBody = await response.json()
 					} catch {
+						recordGatewayShadowSkipped(field, "response_unreadable")
 						return
 					}
 					countLight(deps, field, await checkRelationFacets(deps, faceted.plan, facetBody, label), {
@@ -1288,6 +1290,7 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 					try {
 						countBody = await response.json()
 					} catch {
+						recordGatewayShadowSkipped(field, "response_unreadable")
 						return
 					}
 					countLight(deps, field, await checkRelationsCount(deps, counted.plan, countBody, label), {
@@ -1305,6 +1308,7 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 					try {
 						distinctBody = await response.json()
 					} catch {
+						recordGatewayShadowSkipped(field, "response_unreadable")
 						return
 					}
 					countLight(
@@ -1343,6 +1347,7 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 					try {
 						lightBody = await response.json()
 					} catch {
+						recordGatewayShadowSkipped(field, "response_unreadable")
 						return
 					}
 					countLight(deps, field, await runLight(deps, light.plan, lightBody, label), {
@@ -1363,11 +1368,15 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 			try {
 				body = await response.json()
 			} catch {
+				recordGatewayShadowSkipped(field, "response_unreadable")
 				return
 			}
 			const collected = collectItems(plan, body, deps.relationFacets === true)
 			if (!collected) {
 				deps.log.info(`${label} skipped: PostGraphile answer not comparable`, {})
+				const root = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : null
+				const noData = !root || root.errors !== undefined || !root.data || typeof root.data !== "object"
+				recordGatewayShadowSkipped(field, noData ? "answer_errors" : "unreadable_row")
 				return
 			}
 			if (collected.truncated) {
@@ -1375,7 +1384,10 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 				recordGatewayUnsupported(field, "truncated")
 				return
 			}
-			if (collected.items.length === 0) return
+			if (collected.items.length === 0) {
+				recordGatewayShadowSkipped(field, "empty_answer")
+				return
+			}
 			const {reads, cardReads} = prefetchSpaceCards(deps, collected.items)
 			const judging = collected.items.map((item) => judge(deps, item, label, reads, cardReads, timing))
 			// Bar L times the read serving makes: one every-Space `readRelationEntity` by statement id. A selection that
