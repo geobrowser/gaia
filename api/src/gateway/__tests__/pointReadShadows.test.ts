@@ -1862,3 +1862,93 @@ describe("batched per-space card reads in relation, relations, and relationsConn
 		expect(totals("relation")).toEqual({failed: 1})
 	})
 })
+
+describe("relationsConnection shadow: every sampled exit is counted, never dropped", () => {
+	const FROM = "44444444-4444-4444-8444-444444444444"
+	const TYPE = "8f151ba4de204e3c9cb499ddf96f48f1"
+	const T1 = "11111111111141118111111111111111"
+	const NODES = `query Q($from: [UUID!], $types: [UUID!], $spaceId: UUID!) {
+  relationsConnection(first: 100, filter: {fromEntityId: {in: $from}, typeId: {in: $types}, spaceId: {is: $spaceId}}) {
+    nodes { fromEntityId typeId toEntityId }
+  }
+}`
+	const FACETS = `query { facets: relationsConnection(filter: {typeId: {is: "${TYPE}"}, fromEntityId: {in: ["${FROM}"]}, spaceId: {is: "${SPACE}"}}) { groupedAggregates(groupBy: [TO_ENTITY_ID]) { keys distinctCount { fromEntityId } } } }`
+	const COUNT = `query { n: relationsConnection(filter: {typeId: {is: "${TYPE}"}, toEntityId: {in: ["${T1}"]}, spaceId: {is: "${SPACE}"}}) { totalCount } }`
+	// Rows of one type pointing at one entity: not a slice, so an empty page leaves nothing to judge.
+	const RANKERS = `query R($typeId: UUID!, $blockId: UUID!) {
+  relationsConnection(first: 100, filter: {typeId: {is: $typeId}, toEntityId: {is: $blockId}}) {
+    nodes { fromEntityId spaceId fromEntity { typeIds createdAt } }
+  }
+}`
+	const rankerVars = {typeId: TYPE, blockId: T1}
+	const SKIPPED_ROOT = `query S($typeId: UUID!, $blockId: UUID!) {
+  relationsConnection(first: 100, filter: {typeId: {is: $typeId}, toEntityId: {is: $blockId}}) @skip(if: true) {
+    nodes { fromEntityId spaceId }
+  }
+}`
+	const vars = {from: [FROM], types: [TYPE], spaceId: SPACE}
+	const skipped = () => totals("relationsConnection", "gaia_api_gateway_shadow_skipped_total")
+	const fire = async (query: string, response: Response, v: Record<string, unknown> = vars) => {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const shadows = createPointReadShadows({
+			geoDb: {readCard: vi.fn(async () => [])},
+			geoSpaceOf: async () => GEO_SPACE,
+			log,
+			relationGroupedFacets: true,
+			relationsCount: true,
+		} as never)
+		await shadows.get("relationsConnection")?.({
+			classification: {operationName: null, operationType: "query", rootFields: ["relationsConnection"]},
+			params: {query, operationName: null, variables: v},
+			document: parse(query),
+			response,
+		})
+	}
+	const notJson = () => new Response("<html>bad gateway</html>", {status: 502})
+
+	it("an empty page is skipped empty_answer", async () => {
+		await fire(RANKERS, Response.json({data: {relationsConnection: {nodes: []}}}), rankerVars)
+		expect(skipped()).toEqual({empty_answer: 1})
+		expect(totals("relationsConnection")).toEqual({})
+	})
+
+	it("a document whose only relationsConnection root is @skip-ped is skipped empty_answer", async () => {
+		await fire(SKIPPED_ROOT, Response.json({data: {}}), rankerVars)
+		expect(skipped()).toEqual({empty_answer: 1})
+		expect(totals("relationsConnection")).toEqual({})
+	})
+
+	it("GraphQL errors are skipped answer_errors", async () => {
+		await fire(NODES, Response.json({errors: [{message: "boom"}], data: null}))
+		expect(skipped()).toEqual({answer_errors: 1})
+	})
+
+	it("a body with no data for the root is skipped answer_errors", async () => {
+		await fire(NODES, Response.json({}))
+		expect(skipped()).toEqual({answer_errors: 1})
+	})
+
+	it("a body that is not JSON is skipped response_unreadable", async () => {
+		await fire(NODES, notJson())
+		expect(skipped()).toEqual({response_unreadable: 1})
+	})
+
+	it("an unreadable row is skipped unreadable_row", async () => {
+		await fire(
+			RANKERS,
+			Response.json({data: {relationsConnection: {nodes: [{spaceId: SPACE, fromEntity: null}]}}}),
+			rankerVars,
+		)
+		expect(skipped()).toEqual({unreadable_row: 1})
+	})
+
+	it("an unreadable body on the grouped facet branch is skipped response_unreadable", async () => {
+		await fire(FACETS, notJson(), {})
+		expect(skipped()).toEqual({response_unreadable: 1})
+	})
+
+	it("an unreadable body on the count branch is skipped response_unreadable", async () => {
+		await fire(COUNT, notJson(), {})
+		expect(skipped()).toEqual({response_unreadable: 1})
+	})
+})
