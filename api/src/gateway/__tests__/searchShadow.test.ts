@@ -237,12 +237,12 @@ describe("origin label (probe or organic)", () => {
 			"field=searchConnection,origin=organic,outcome=geodb_empty": 1,
 		})
 		expect(metric("gaia_api_gateway_shadow_search_top1_total")).toEqual({
-			"field=searchConnection,origin=probe,result=same": 1,
-			"field=searchConnection,origin=probe,result=different": 1,
+			"field=searchConnection,origin=probe,scope=one,result=same": 1,
+			"field=searchConnection,origin=probe,scope=one,result=different": 1,
 		})
 		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
-			"field=searchConnection,origin=probe,verdict=ok,class=none": 1,
-			"field=searchConnection,origin=probe,verdict=degraded,class=other": 1,
+			"field=searchConnection,origin=probe,scope=one,verdict=ok,class=none": 1,
+			"field=searchConnection,origin=probe,scope=one,verdict=degraded,class=other": 1,
 		})
 	})
 
