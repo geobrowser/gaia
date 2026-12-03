@@ -65,8 +65,8 @@ import {
 	type ReadShape,
 	recordReadByCaller,
 	recordWorkerEnd,
-	recordWorkerStartFailed,
 	recordWorkerStart,
+	recordWorkerStartFailed,
 	type WorkerEndReason,
 } from "./metrics"
 
