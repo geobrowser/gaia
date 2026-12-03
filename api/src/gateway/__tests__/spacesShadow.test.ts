@@ -1424,6 +1424,68 @@ describe("page / topic selected without id", () => {
 	})
 })
 
+describe("page name without id when two Spaces share a name", () => {
+	const PAGE_GEO_A = "1c2d3e4f5a6b4c7d8e9f0a1b2c3d4e5f"
+	const PAGE_GEO_B = "2c2d3e4f5a6b4c7d8e9f0a1b2c3d4e5f"
+	const PAGE_GAIA_B = "9d81cb691cb349ee826870d56f8765ef"
+	const Q = `query S($ids: [UUID!]!) { spaces(filter: {id: {in: $ids}}) { id page { name } } }`
+	const plan = () => {
+		const a = analyze(Q)
+		if (!a.ok) throw new Error("no plan")
+		return a.plan
+	}
+	/** geo-db's page name per Space; each Space has exactly one Space-typed entity. */
+	const make = (names: {a: string; b: string}) => {
+		const readCard = vi.fn(async ({entityId}: {entityId: string}) =>
+			cardRows(entityId === conformingId("entity", PAGE_GAIA_B) ? names.b : names.a),
+		)
+		return {
+			geoDb: {
+				readCard,
+				readTypeScan: vi.fn(async ({geoSpaceIds}: {geoSpaceIds: string[]}) => [
+					geoSpaceIds[0] === `geo-${SPACE_A}` ? PAGE_GEO_A : PAGE_GEO_B,
+				]),
+			} as never,
+			geoSpaceOf: vi.fn(async (id: string) => `geo-${id}`),
+			systemSpaceOf: vi.fn(async () => null),
+			gaiaIdsOf: vi.fn(
+				async (ids: readonly string[]) => new Map(ids.map((i) => [i, i === PAGE_GEO_B ? PAGE_GAIA_B : PAGE_A])),
+			),
+			log: {info: vi.fn(), warn: vi.fn()},
+		}
+	}
+	const rows = (order: string[]) => answer(order.map((id) => ({id, page: {name: "Alpha"}})))
+
+	it("matches whichever order the answer lists the Spaces in, with no mismatch on tie order alone", async () => {
+		for (const order of [
+			[SPACE_A, SPACE_B],
+			[SPACE_B, SPACE_A],
+		]) {
+			const out = await runSpaces(make({a: "Alpha", b: "Alpha"}), plan(), rows(order))
+			expect(out).toMatchObject({result: "match", detail: {namesCompared: 2, nameMismatch: 0}})
+		}
+	})
+
+	it("pairs each Space with its own page: a null name on one is one mismatch, a different name only inconclusive, in either order", async () => {
+		for (const order of [
+			[SPACE_A, SPACE_B],
+			[SPACE_B, SPACE_A],
+		]) {
+			const nullOnB = answer(order.map((id) => ({id, page: {name: id === SPACE_B ? null : "Alpha"}})))
+			expect(await runSpaces(make({a: "Alpha", b: "Alpha"}), plan(), nullOnB)).toMatchObject({
+				result: "mismatch",
+				spaceIds: [SPACE_B],
+				detail: {namesCompared: 2, nameMismatch: 1, nameInconclusive: 0},
+			})
+			const other = await runSpaces(make({a: "Alpha", b: "Beta"}), plan(), rows(order))
+			expect(other).toMatchObject({
+				result: "match",
+				detail: {namesCompared: 2, nameMismatch: 0, nameInconclusive: 1},
+			})
+		}
+	})
+})
+
 describe("unsupported_selection reason table (spaces and space)", () => {
 	// Fragment chain of depth 10 (> MAX_FRAGMENT_DEPTH = 8) to exercise fieldsOf's depth guard.
 	const DEEP_FRAGMENTS = [
