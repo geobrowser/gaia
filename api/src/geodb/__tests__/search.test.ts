@@ -1,3 +1,6 @@
+import {chmodSync, mkdtempSync, rmSync, writeFileSync} from "node:fs"
+import {tmpdir} from "node:os"
+import {join} from "node:path"
 import {describe, expect, it, vi} from "vitest"
 import type {GeoDbCardConfig} from "../config"
 import {
@@ -227,4 +230,27 @@ describe("createCliGeoDbSearchClient prop filter", () => {
 		expect(named?.[(named?.indexOf("--prop") ?? 0) + 1]).toBe(prop)
 		expect(plain).not.toContain("--prop")
 	})
+})
+
+describe("createCliGeoDbSearchClient default runner output overflow", () => {
+	it("reports a tool that prints more than the output cap as client_failed, not timeout", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "geodb-search-overflow-"))
+		try {
+			const bin = join(dir, "client.sh")
+			// 5 MiB of output, past the 4 MiB cap, then a long sleep so only the cap can end it quickly.
+			writeFileSync(bin, "#!/bin/sh\nhead -c 5242880 /dev/zero | tr '\\0' 'a'\nsleep 30\n")
+			chmodSync(bin, 0o755)
+			const client = createCliGeoDbSearchClient({...config, clientBin: bin}, {timeoutMs: 20_000})
+			const error = await client
+				.searchLexical({geoSpaceIds: [GEO_SPACE], text: "apple", mode: "typeahead", limit: 5})
+				.then(
+					() => undefined,
+					(e: unknown) => e,
+				)
+			expect(error).toMatchObject({name: "GeoDbError", reason: "client_failed"})
+			expect((error as Error).message).toBe("geo-db search output exceeded 4194304 bytes")
+		} finally {
+			rmSync(dir, {recursive: true, force: true})
+		}
+	}, 30_000)
 })
