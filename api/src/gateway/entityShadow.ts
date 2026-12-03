@@ -2308,6 +2308,7 @@ export function countLight(
 	field: string,
 	outcome: LightOutcome,
 	context: Record<string, unknown>,
+	mismatchLogGate?: () => {log: boolean; suppressed: number},
 ): void {
 	if (outcome.result === "skip") {
 		recordGatewayShadowSkipped(field, outcome.reason ?? "answer_errors")
@@ -2330,9 +2331,16 @@ export function countLight(
 	for (const reason of new Set(outcome.uncompared)) recordGatewayUncompared(field, reason)
 	if (outcome.orderSkip) recordGatewayOrderCheckSkipped(field, outcome.orderSkip)
 	recordGatewayShadow(field, outcome.result)
-	if (outcome.result === "mismatch") recordGatewayMismatchParts(field, mismatchPartsOf(outcome.detail))
-	if (outcome.result === "mismatch")
-		deps.log.warn(`gateway ${field} shadow mismatch (light)`, {...context, ...outcome.detail})
+	if (outcome.result === "mismatch") {
+		recordGatewayMismatchParts(field, mismatchPartsOf(outcome.detail))
+		const gate = mismatchLogGate ? mismatchLogGate() : {log: true, suppressed: 0}
+		if (gate.log)
+			deps.log.warn(`gateway ${field} shadow mismatch (light)`, {
+				...context,
+				...outcome.detail,
+				...(gate.suppressed > 0 ? {suppressed: gate.suppressed} : {}),
+			})
+	}
 }
 
 /** The `entity` shadow for the gateway. Registers its metric series; never throws. */

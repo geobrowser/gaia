@@ -39,6 +39,7 @@ const DESCRIPTIVE = new Set([
 	"unscored",
 	// Samples, ids and timings carried by a mismatch's log line.
 	"spaceId",
+	"sampledIds",
 	"skipped",
 	"samplePostgres",
 	"sampleGeoDb",
