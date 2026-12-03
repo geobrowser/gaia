@@ -1,0 +1,295 @@
+rule_files:
+  - __RULES__
+evaluation_interval: 1m
+tests:
+  # Three fields with distinct profiles:
+  #   - entity (2 pods, mixed scopes): 98 match + 2 mismatch + 2 failed / min (unsupported_selection & refused_busy
+  #     excluded). compared = 100/min (1.6667/s), failed_ratio = 2/102 = 0.0196, mismatch_ratio = 2/100 = 0.02,
+  #     failed_by_reason timeout = 2/min (0.0333/s), geo p99 = 0.075 s, pg p99 = 0.035 s, ratio = 2.1429.
+  #   - relationsConnection (1 pod, both_empty & postgres_empty excluded, two fail reasons, two latency scopes):
+  #     76 match + 4 mismatch + 20 failed / min. compared = 80/min (1.3333/s), failed_ratio = 20/100 = 0.2,
+  #     mismatch_ratio = 4/80 = 0.05, timeout = 15/min (0.25/s), client_failed = 5/min (0.0833/s),
+  #     geo p99 = 0.3 s, pg p99 = 0.15 s, ratio = 2.
+  #   - spaces (clean field, 0 mismatches, 0 failures): 60 match / min. compared = 1/s, failed_ratio = 0,
+  #     mismatch_ratio = 0, timeout = 0/s, geo p99 = 0.03 s, pg p99 = 0.06 s, ratio = 0.5.
+  # A series in another namespace must not leak into any field.
+  - name: per-field scorecard rules compute ratios, failure breakdown and p99 across 3 fields
+    interval: 1m
+    input_series:
+      # --- entity (2 pods) ---
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-0", field="entity", result="match", geodb_build="abc"}'
+        values: '0+50x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-0", field="entity", result="mismatch", geodb_build="abc"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-0", field="entity", result="failed", geodb_build="abc"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-0", field="entity", result="unsupported_selection", geodb_build="abc"}'
+        values: '0+10x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-1", field="entity", result="match", geodb_build="abc"}'
+        values: '0+48x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-1", field="entity", result="mismatch", geodb_build="abc"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-1", field="entity", result="failed", geodb_build="abc"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-1", field="entity", result="refused_busy", geodb_build="abc"}'
+        values: '0+5x120'
+      - series: 'gaia_api_gateway_shadow_failed_total{namespace="gaia", job="api", pod="api-0", field="entity", reason="timeout", scope="one", error_code="none"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_failed_total{namespace="gaia", job="api", pod="api-1", field="entity", reason="timeout", scope="every", error_code="deadline"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", pod="api-0", field="entity", scope="one", le="0.05"}'
+        values: '0+98x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", pod="api-0", field="entity", scope="one", le="0.1"}'
+        values: '0+100x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", pod="api-0", field="entity", scope="one", le="+Inf"}'
+        values: '0+100x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_count{namespace="gaia", job="api", pod="api-0", field="entity", scope="one"}'
+        values: '0+100x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", pod="api-1", field="entity", scope="one", le="0.05"}'
+        values: '0+98x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", pod="api-1", field="entity", scope="one", le="0.1"}'
+        values: '0+100x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", pod="api-1", field="entity", scope="one", le="+Inf"}'
+        values: '0+100x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_count{namespace="gaia", job="api", pod="api-1", field="entity", scope="one"}'
+        values: '0+100x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", pod="api-0", field="entity", le="0.02"}'
+        values: '0+98x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", pod="api-0", field="entity", le="0.05"}'
+        values: '0+100x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", pod="api-0", field="entity", le="+Inf"}'
+        values: '0+100x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_count{namespace="gaia", job="api", pod="api-0", field="entity"}'
+        values: '0+100x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", pod="api-1", field="entity", le="0.02"}'
+        values: '0+98x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", pod="api-1", field="entity", le="0.05"}'
+        values: '0+100x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", pod="api-1", field="entity", le="+Inf"}'
+        values: '0+100x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_count{namespace="gaia", job="api", pod="api-1", field="entity"}'
+        values: '0+100x120'
+
+      # --- relationsConnection ---
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-0", field="relationsConnection", result="match"}'
+        values: '0+76x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-0", field="relationsConnection", result="mismatch"}'
+        values: '0+4x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-0", field="relationsConnection", result="failed"}'
+        values: '0+20x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-0", field="relationsConnection", result="both_empty"}'
+        values: '0+30x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-0", field="relationsConnection", result="postgres_empty"}'
+        values: '0+10x120'
+      - series: 'gaia_api_gateway_shadow_failed_total{namespace="gaia", job="api", pod="api-0", field="relationsConnection", reason="timeout", scope="one", error_code="none"}'
+        values: '0+15x120'
+      - series: 'gaia_api_gateway_shadow_failed_total{namespace="gaia", job="api", pod="api-0", field="relationsConnection", reason="client_failed", scope="every", error_code="broken_pipe"}'
+        values: '0+5x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", pod="api-0", field="relationsConnection", scope="one", le="0.1"}'
+        values: '0+49x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", pod="api-0", field="relationsConnection", scope="one", le="0.5"}'
+        values: '0+50x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", pod="api-0", field="relationsConnection", scope="one", le="+Inf"}'
+        values: '0+50x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_count{namespace="gaia", job="api", pod="api-0", field="relationsConnection", scope="one"}'
+        values: '0+50x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", pod="api-0", field="relationsConnection", scope="every", le="0.1"}'
+        values: '0+49x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", pod="api-0", field="relationsConnection", scope="every", le="0.5"}'
+        values: '0+50x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", pod="api-0", field="relationsConnection", scope="every", le="+Inf"}'
+        values: '0+50x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_count{namespace="gaia", job="api", pod="api-0", field="relationsConnection", scope="every"}'
+        values: '0+50x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", pod="api-0", field="relationsConnection", le="0.05"}'
+        values: '0+98x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", pod="api-0", field="relationsConnection", le="0.25"}'
+        values: '0+100x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", pod="api-0", field="relationsConnection", le="+Inf"}'
+        values: '0+100x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_count{namespace="gaia", job="api", pod="api-0", field="relationsConnection"}'
+        values: '0+100x120'
+
+      # --- spaces (clean) ---
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-0", field="spaces", result="match"}'
+        values: '0+60x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-0", field="spaces", result="mismatch"}'
+        values: '0x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-0", field="spaces", result="failed"}'
+        values: '0x120'
+      - series: 'gaia_api_gateway_shadow_failed_total{namespace="gaia", job="api", pod="api-0", field="spaces", reason="timeout", scope="one", error_code="none"}'
+        values: '0x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", pod="api-0", field="spaces", scope="one", le="0.01"}'
+        values: '0+98x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", pod="api-0", field="spaces", scope="one", le="0.05"}'
+        values: '0+100x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", pod="api-0", field="spaces", scope="one", le="+Inf"}'
+        values: '0+100x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_count{namespace="gaia", job="api", pod="api-0", field="spaces", scope="one"}'
+        values: '0+100x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", pod="api-0", field="spaces", le="0.02"}'
+        values: '0+98x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", pod="api-0", field="spaces", le="0.1"}'
+        values: '0+100x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", pod="api-0", field="spaces", le="+Inf"}'
+        values: '0+100x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_count{namespace="gaia", job="api", pod="api-0", field="spaces"}'
+        values: '0+100x120'
+
+      # --- noise in another namespace (must be excluded) ---
+      - series: 'gaia_api_gateway_shadow_total{namespace="other", job="api", pod="api-0", field="spaces", result="failed"}'
+        values: '0+500x120'
+
+    promql_expr_test:
+      - expr: round(gaia:gateway_shadow_compared:rate1h, 0.0001)
+        eval_time: 90m
+        exp_samples:
+          - labels: '{field="entity"}'
+            value: 1.6667
+          - labels: '{field="relationsConnection"}'
+            value: 1.3333
+          - labels: '{field="spaces"}'
+            value: 1
+      - expr: round(gaia:gateway_shadow_failed_ratio:rate1h, 0.0001)
+        eval_time: 90m
+        exp_samples:
+          - labels: '{field="entity"}'
+            value: 0.0196
+          - labels: '{field="relationsConnection"}'
+            value: 0.2
+          - labels: '{field="spaces"}'
+            value: 0
+      - expr: round(gaia:gateway_shadow_mismatch_ratio:rate1h, 0.0001)
+        eval_time: 90m
+        exp_samples:
+          - labels: '{field="entity"}'
+            value: 0.02
+          - labels: '{field="relationsConnection"}'
+            value: 0.05
+          - labels: '{field="spaces"}'
+            value: 0
+      - expr: round(gaia:gateway_shadow_failed_by_reason:rate1h, 0.0001)
+        eval_time: 90m
+        exp_samples:
+          - labels: '{field="entity", reason="timeout"}'
+            value: 0.0333
+          - labels: '{field="relationsConnection", reason="timeout"}'
+            value: 0.25
+          - labels: '{field="relationsConnection", reason="client_failed"}'
+            value: 0.0833
+          - labels: '{field="spaces", reason="timeout"}'
+            value: 0
+      - expr: round(gaia:gateway_shadow_geodb_p99_seconds:1h, 0.0001)
+        eval_time: 90m
+        exp_samples:
+          - labels: '{field="entity"}'
+            value: 0.075
+          - labels: '{field="relationsConnection"}'
+            value: 0.3
+          - labels: '{field="spaces"}'
+            value: 0.03
+      - expr: round(gaia:gateway_shadow_postgres_p99_seconds:1h, 0.0001)
+        eval_time: 90m
+        exp_samples:
+          - labels: '{field="entity"}'
+            value: 0.035
+          - labels: '{field="relationsConnection"}'
+            value: 0.15
+          - labels: '{field="spaces"}'
+            value: 0.06
+      - expr: round(gaia:gateway_shadow_p99_ratio:1h, 0.0001)
+        eval_time: 90m
+        exp_samples:
+          - labels: '{field="entity"}'
+            value: 2.1429
+          - labels: '{field="relationsConnection"}'
+            value: 2
+          - labels: '{field="spaces"}'
+            value: 0.5
+
+  # Zero-initialized quiet field: ratios and quantiles must stay empty rather than recording NaN.
+  - name: quiet zero-initialized field emits empty ratios and quantiles instead of NaN
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="metas", result="match"}'
+        values: '0x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="metas", result="mismatch"}'
+        values: '0x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="metas", result="failed"}'
+        values: '0x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", field="metas", scope="one", le="0.1"}'
+        values: '0x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", field="metas", scope="one", le="+Inf"}'
+        values: '0x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_count{namespace="gaia", job="api", field="metas", scope="one"}'
+        values: '0x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", field="metas", le="0.1"}'
+        values: '0x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", field="metas", le="+Inf"}'
+        values: '0x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_count{namespace="gaia", job="api", field="metas"}'
+        values: '0x120'
+    promql_expr_test:
+      - expr: gaia:gateway_shadow_compared:rate1h
+        eval_time: 90m
+        exp_samples:
+          - labels: 'gaia:gateway_shadow_compared:rate1h{field="metas"}'
+            value: 0
+      - expr: gaia:gateway_shadow_failed_ratio:rate1h
+        eval_time: 90m
+        exp_samples: []
+      - expr: gaia:gateway_shadow_mismatch_ratio:rate1h
+        eval_time: 90m
+        exp_samples: []
+      - expr: gaia:gateway_shadow_geodb_p99_seconds:1h
+        eval_time: 90m
+        exp_samples: []
+      - expr: gaia:gateway_shadow_postgres_p99_seconds:1h
+        eval_time: 90m
+        exp_samples: []
+      - expr: gaia:gateway_shadow_p99_ratio:1h
+        eval_time: 90m
+        exp_samples: []
+
+  # All-failed field (zero compared, non-zero failed): failed_ratio is 1 and mismatch_ratio stays empty.
+  - name: all-failed field reports failed ratio 1 and empty mismatch ratio
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="relation", result="match"}'
+        values: '0x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="relation", result="mismatch"}'
+        values: '0x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="relation", result="failed"}'
+        values: '0+10x120'
+    promql_expr_test:
+      - expr: gaia:gateway_shadow_failed_ratio:rate1h
+        eval_time: 90m
+        exp_samples:
+          - labels: 'gaia:gateway_shadow_failed_ratio:rate1h{field="relation"}'
+            value: 1
+      - expr: gaia:gateway_shadow_mismatch_ratio:rate1h
+        eval_time: 90m
+        exp_samples: []
+
+  # Read seconds by caller: the recording rule sums over pods and shapes per caller and ignores another
+  # namespace. search = 60 s/min on one pod (shape one) + 120 s/min on another (shape many) = 3 s/s,
+  # entity = 30 s/min = 0.5 s/s. A series in another namespace (600 s/min) must not leak in.
+  - name: caller read seconds rate sums pods and shapes per caller and ignores other namespaces
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_reads_by_caller_seconds_total{namespace="gaia", job="api", pod="api-0", caller="search", shape="one"}'
+        values: '0+60x30'
+      - series: 'gaia_api_geodb_reads_by_caller_seconds_total{namespace="gaia", job="api", pod="api-1", caller="search", shape="many"}'
+        values: '0+120x30'
+      - series: 'gaia_api_geodb_reads_by_caller_seconds_total{namespace="gaia", job="api", pod="api-0", caller="entity", shape="one"}'
+        values: '0+30x30'
+      - series: 'gaia_api_geodb_reads_by_caller_seconds_total{namespace="other", job="api", pod="api-0", caller="entity", shape="one"}'
+        values: '0+600x30'
+    promql_expr_test:
+      - expr: caller:geodb_reads_seconds:rate5m
+        eval_time: 20m
+        exp_samples:
+          - labels: 'caller:geodb_reads_seconds:rate5m{caller="search"}'
+            value: 3
+          - labels: 'caller:geodb_reads_seconds:rate5m{caller="entity"}'
+            value: 0.5

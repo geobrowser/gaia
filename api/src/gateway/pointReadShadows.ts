@@ -52,6 +52,7 @@ import {
 	statementsFromPostgres,
 } from "../geodb/card"
 import {GeoDbError} from "../geodb/client"
+import {errorLogFields} from "../geodb/failReason"
 import {readRelationEntityScoped} from "../geodb/relationScope"
 import {askGeoDb, askGeoDbCards, askGeoDbRelationClaims, askGeoDbSlice} from "../geodb/service"
 import {defaultLimitForDepth} from "../kg/paginationCapPlugin"
@@ -74,6 +75,7 @@ import {analyzeLightEntities, noteUnsupported, runLight} from "./lightShadow"
 import {
 	activateGatewayMetrics,
 	type EmptyShape,
+	recordGatewayFeederLagWouldUncompare,
 	recordGatewayMismatchParts,
 	recordGatewayShadow,
 	recordGatewayShadowSkipped,
@@ -770,6 +772,8 @@ type Judged = {
 	result: "match" | "mismatch" | "failed" | "unsupported"
 	uncompared: UncomparedReason[]
 	detail?: Record<string, unknown>
+	/** Observe-only feeder-lag guard would have cleared this item's mismatch (see `CardCheck.feederLagWouldUncompare`). */
+	feederLagWouldUncompare?: true
 	/** Why geo-db was not asked, for `unsupported`. */
 	reason?: UnsupportedReason
 }
@@ -1079,7 +1083,12 @@ async function judge(
 		const check: CardCheck = await checkCard(deps, item.plan, item.card, item.entityId, label, prefetched)
 		if (check.result === "failed") return {result: "failed", uncompared: []}
 		if (check.result === "unsupported") return {result: "unsupported", uncompared: [], reason: check.reason}
-		return {result: check.result, uncompared: check.uncompared, detail: check.detail}
+		return {
+			result: check.result,
+			uncompared: check.uncompared,
+			detail: check.detail,
+			...(check.feederLagWouldUncompare ? {feederLagWouldUncompare: true as const} : {}),
+		}
 	}
 	if (item.kind === "slice") {
 		try {
@@ -1385,6 +1394,8 @@ export type RootRelationsCheck =
 			result: "match" | "mismatch"
 			uncompared: UncomparedReason[]
 			detail?: Record<string, unknown>
+			/** Every mismatched item is one the observe-only feeder-lag guard would have cleared. */
+			feederLagWouldUncompare?: true
 	  }
 
 /**
@@ -1436,6 +1447,7 @@ export async function checkRelationsRoots(
 		return {
 			checked: true,
 			result: "mismatch",
+			...(mismatched.every((j) => j.feederLagWouldUncompare) ? {feederLagWouldUncompare: true as const} : {}),
 			uncompared: [...uncompared],
 			detail: {
 				items: judged.length,
@@ -1455,7 +1467,7 @@ export async function checkRelationsRoots(
 function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ_FIELDS)[number]): FieldShadow {
 	activateGatewayMetrics(field)
 	const label = `gateway ${field} shadow`
-	const shadow: FieldShadow = async ({params, document, classification, response, timing}) => {
+	const shadow: FieldShadow = async ({params, document, classification, response, timing, caller}) => {
 		try {
 			const analysis = analyzePointRead(field, document, classification.operationName, params.variables)
 			if (!analysis.ok && analysis.reason === "count_only" && field === RELATIONS_CONNECTION_FIELD) {
@@ -1526,7 +1538,16 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 							: analysis.reason
 				recordGatewayShadow(field, "unsupported_selection")
 				recordGatewayUnsupported(field, reason)
-				noteUnsupported(deps, field, reason, document, classification.operationName, params.variables)
+				noteUnsupported(
+					deps,
+					field,
+					reason,
+					document,
+					classification.operationName,
+					params.variables,
+					undefined,
+					caller,
+				)
 				return
 			}
 			if (!analysis.ok) {
@@ -1557,7 +1578,16 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 				const reason = generic && light && !light.ok ? light.reason : analysis.reason
 				recordGatewayShadow(field, "unsupported_selection")
 				recordGatewayUnsupported(field, reason)
-				noteUnsupported(deps, field, reason, document, classification.operationName, params.variables)
+				noteUnsupported(
+					deps,
+					field,
+					reason,
+					document,
+					classification.operationName,
+					params.variables,
+					undefined,
+					caller,
+				)
 				return
 			}
 			const {plan} = analysis
@@ -1625,6 +1655,8 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 					...judged.flatMap((j) => j.uncompared),
 				]))
 					recordGatewayUncompared(field, reason)
+			if (mismatched.length > 0 && mismatched.every((j) => j.feederLagWouldUncompare))
+				recordGatewayFeederLagWouldUncompare(field)
 			recordGatewayShadow(field, result)
 			if (result === "mismatch")
 				recordGatewayMismatchParts(field, new Set(mismatched.flatMap((j) => mismatchPartsOf(j.detail))))
@@ -1639,7 +1671,7 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 			// The response is already gone; count it and move on.
 			try {
 				recordGatewayShadow(field, "failed")
-				deps.log.warn(`${label} errored`, {error: String(error)})
+				deps.log.warn(`${label} errored`, errorLogFields(error))
 			} catch {}
 		}
 	}

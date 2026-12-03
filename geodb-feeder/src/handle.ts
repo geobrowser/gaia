@@ -1,12 +1,13 @@
-import {type ApplyDeps, applyIntents} from "./apply.js"
-import {noteAppliedEdit} from "./appliedEdits.js"
-import type {AppliedBlockWriter} from "./appliedBlock.js"
-import {parseHermesEdit} from "./hermes.js"
-import {log} from "./log.js"
-import {deadLetterSpaceCap, ensureSpace, SpaceCapError, type SpaceDeps} from "./spaces.js"
-import {recordLiveEntities} from "./liveLoad.js"
-import {Overlay} from "./state.js"
 import {createHash} from "node:crypto"
+import type {AppliedBlockWriter} from "./appliedBlock.js"
+import {noteAppliedEdit} from "./appliedEdits.js"
+import {type ApplyDeps, applyIntents} from "./apply.js"
+import {parseHermesEdit} from "./hermes.js"
+import {recordLiveEntities} from "./liveLoad.js"
+import {errorFields, log} from "./log.js"
+import {observeFreshness} from "./metrics.js"
+import {deadLetterSpaceCap, ensureSpace, SpaceCapError, type SpaceDeps} from "./spaces.js"
+import {Overlay} from "./state.js"
 import {type GrcOp, translateOps} from "./translate.js"
 
 export type Decode = (payload: Uint8Array) => Promise<{ops: GrcOp[]}>
@@ -81,24 +82,33 @@ export async function handleMessage(
 	// journals it as held.
 	const sig = createHash("sha256").update(intents.join("\0")).digest("hex").slice(0, 16)
 	const from = Math.min(deps.store.progress(partition, offset, sig), intents.length)
-	const {deadLettered} = await applyIntents(
+	// Dead letters of earlier, interrupted attempts at this same message and list: they are in errors.jsonl but not in
+	// this attempt's count, so they ride along with the saved progress.
+	const priorDead = deps.store.deadLettered(partition, offset, sig)
+	if (priorDead > 0) deps.appliedBlock?.hold(partition, blockNumber)
+	let attemptDead = 0
+	const {deadLettered: thisAttempt} = await applyIntents(
 		deps,
 		space,
 		{...meta, space: spaceId, edit: editId, idempotent: true},
 		intents,
 		deps.chunk,
 		from,
-		(done) => deps.store.saveProgress(partition, offset, done, sig),
+		(done) => deps.store.saveProgress(partition, offset, done, sig, priorDead + attemptDead),
 		// A refused intent is skipped, so the edit is not wholly in the store: hold the row below its block. The
 		// `note` below still records the partition's position; the hold caps what the row claims.
-		() => deps.appliedBlock?.hold(partition, blockNumber),
+		() => {
+			attemptDead += 1
+			deps.appliedBlock?.hold(partition, blockNumber)
+		},
 	)
+	const deadLettered = priorDead + thisAttempt
 	// The overlay's journals say "geo-db holds this". An intent that was dead-lettered never reached geo-db, and the marks
 	// are not tied to intents, so an edit with any dead letter commits none: a later translation (a replay, or the next
 	// edit touching these entities) then emits what is missing instead of skipping it as known (742e60d9: all 140
 	// intents dead-lettered, `connect: Refused`, yet committed). The offset still advances and errors.jsonl is as written.
 	// The cost is that an edit's applied entities stay unjournalled: re-emitting a create or add is idempotent per intent.
-	// (`deadLettered` counts this attempt only; a crash-resumed message loses earlier attempts' dead letters.)
+	// (`deadLettered` includes the dead letters of earlier attempts, persisted with the progress; see Store.deadLettered.)
 	if (deadLettered === 0) {
 		// Before the commit: a crash between the two replays the edit, and the list already holds its entities.
 		recordLiveEntities(deps.store, spaceId, overlay.added())
@@ -124,4 +134,76 @@ export async function handleMessage(
 	// its block, up to any hold (appliedBlock.ts; best effort).
 	await deps.appliedBlock?.note(partition, blockNumber)
 	return intents.length === 0 ? "empty" : "applied"
+}
+
+type EditsBatchMessage = {offset: string; value: Uint8Array | null; timestamp?: string}
+export type EditsBatch = {
+	batch: {partition: number; messages: EditsBatchMessage[]}
+	resolveOffset: (offset: string) => void
+	heartbeat: () => Promise<void>
+}
+
+/**
+ * The edits consumer's eachBatch body: retries a throwing `handleMessage` in place until it returns an
+ * `Outcome` (or shuts down), then marks the offset done and increments `geodb_feeder_edits_total{outcome}` once.
+ */
+export function editsBatchHandler(opts: {
+	deps: Omit<HandleDeps, "beat" | "signal">
+	abort: AbortController
+	commits: {done: (partition: number, offset: number) => Promise<void>; flush: () => Promise<void>}
+	appliedBlock?: Pick<AppliedBlockWriter, "note" | "hold" | "flush">
+	sleep: (ms: number) => Promise<void>
+	retryMs?: number
+}): (b: EditsBatch) => Promise<void> {
+	const {deps, abort, commits, appliedBlock} = opts
+	const {store, metrics} = deps
+	const retryMs = opts.retryMs ?? 5000
+	return async ({batch, resolveOffset, heartbeat}) => {
+		for (const m of batch.messages) {
+			if (abort.signal.aborted) return
+			const offset = Number(m.offset)
+			const last = store.lastDone(batch.partition)
+			if (last !== null && offset <= last) {
+				resolveOffset(m.offset)
+				await commits.done(batch.partition, offset)
+				continue
+			}
+			if (last !== null && offset > last + 1) metrics.offsetGaps.inc({}, offset - last - 1)
+			const callDeps: HandleDeps = {
+				...deps,
+				beat: heartbeat,
+				signal: abort.signal,
+				appliedBlock: appliedBlock ?? deps.appliedBlock,
+			}
+			let outcome: Outcome
+			for (;;) {
+				try {
+					outcome = await handleMessage(callDeps, batch.partition, m)
+					break
+				} catch (e) {
+					if (abort.signal.aborted) return
+					log("error", "message failed, retrying (never skipped)", {
+						partition: batch.partition,
+						offset,
+						...errorFields(e),
+					})
+					await opts.sleep(retryMs)
+					await heartbeat()
+				}
+			}
+			store.markDone(batch.partition, offset)
+			metrics.edits.inc({outcome})
+			observeFreshness(metrics.freshness, m.timestamp)
+			metrics.lastApplied.set({}, Date.now() / 1000)
+			metrics.lastOffset.set({partition: String(batch.partition)}, offset)
+			const sentMs = Number(m.timestamp)
+			if (Number.isFinite(sentMs) && sentMs > 0)
+				metrics.appliedMessageTimestamp.set({partition: String(batch.partition)}, sentMs / 1000)
+			resolveOffset(m.offset)
+			await heartbeat()
+			await commits.done(batch.partition, offset)
+		}
+		await commits.flush()
+		await appliedBlock?.flush()
+	}
 }

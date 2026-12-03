@@ -1,4 +1,4 @@
-import {describe, expect, it} from "vitest"
+import {describe, expect, it, vi} from "vitest"
 import type {GeoDbCardConfig} from "../../geodb/config"
 import {createCliGeoDbSearchClient, type GeoDbSearchClient, type SearchHit} from "../../geodb/search"
 import {NAME_PROPERTY} from "../entityShadow"
@@ -751,6 +751,40 @@ describe("rankAsServed tie-keys deadline", () => {
 		}
 		expect(await rankAsServed(search, args, {tieKeys})).toEqual([A, B, C])
 		expect(await rankAsServed(search, args, {tieKeys, tieKeysPath: "shadow"})).toEqual([A, B, C])
+	})
+
+	it("the default bound is exactly TIE_KEYS_DEADLINE_MS: keys at the bound minus 1 ms rerank, at the bound plus 1 ms they are dropped", async () => {
+		expect(TIE_KEYS_DEADLINE_MS).toBe(400)
+		vi.useFakeTimers()
+		try {
+			const lateBy = async (ms: number, path?: "shadow") => {
+				__resetSearchCallMetricsForTests()
+				const tieKeys = async () => {
+					await new Promise((r) => setTimeout(r, ms))
+					return new Map([
+						[A, {score: 0.1, id: "a"}],
+						[B, {score: 0.9, id: "b"}],
+						[C, {score: 0.5, id: "c"}],
+					])
+				}
+				const run = rankAsServed(scored([hit(A, 42), hit(B, 42), hit(C, 42)]), args, {
+					tieKeys,
+					...(path ? {tieKeysPath: path} : {}),
+				})
+				await vi.advanceTimersByTimeAsync(TIE_KEYS_DEADLINE_MS + 5)
+				return run
+			}
+			for (const path of [undefined, "shadow"] as const) {
+				expect(await lateBy(TIE_KEYS_DEADLINE_MS - 1, path)).toEqual([B, C, A])
+				expect(renderSearchCallMetrics()).not.toMatch(/tie_keys_timeout_total\{path="\w+"\} [1-9]/)
+				expect(await lateBy(TIE_KEYS_DEADLINE_MS + 1, path)).toEqual([A, B, C])
+				expect(renderSearchCallMetrics()).toContain(
+					`gaia_api_search_tie_keys_timeout_total{path="${path ?? "serve"}"} 1`,
+				)
+			}
+		} finally {
+			vi.useRealTimers()
+		}
 	})
 
 	it("a failed read still keeps geo-db's order", async () => {

@@ -1,6 +1,8 @@
+import {readFileSync} from "node:fs"
 import {parse} from "graphql"
 import {beforeEach, describe, expect, it, vi} from "vitest"
 import {rowsFromGeoDbOutput} from "../../geodb/card"
+import {APPLIED_BLOCK_KEY, CURSORS_COLLECTION, createAppliedBlockLagSeconds} from "../../geodb/rankedReadsServe"
 import {createEntityShadow, type EntityShadowDeps} from "../entityShadow"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
 
@@ -21,6 +23,12 @@ function metricMap(prefix: string, field: string, label: string): Record<string,
 	return out
 }
 const results = () => metricMap("gaia_api_gateway_shadow_total", "entity", "result")
+const wouldUncompare = () => {
+	const m = renderGatewayMetrics().match(
+		/^gaia_api_gateway_shadow_feeder_lag_would_uncompare_total\{field="entity"\} (\d+)$/m,
+	)
+	return m ? Number(m[1]) : null
+}
 const uncompared = () => metricMap("gaia_api_gateway_shadow_uncompared_total", "entity", "reason")
 
 const QUERY = `query EntityRows($id: UUID!, $spaceId: UUID!) {
@@ -63,6 +71,7 @@ const geoCard = (entityId: string, names: boolean | undefined, extra = false) =>
 
 async function run(opts: {
 	feederLagSeconds?: EntityShadowDeps["feederLagSeconds"]
+	feederLagObserve?: EntityShadowDeps["feederLagObserve"]
 	/** Postgres's values: Ada and a second one geo-db lacks. */
 	postgresExtra?: boolean
 	geoExtra?: boolean
@@ -76,6 +85,7 @@ async function run(opts: {
 		geoSpaceOf: async (s) => (compact(s) === compact(SPACE_A) ? GEO_SPACE_A : null),
 		log: {info: vi.fn(), warn: vi.fn()},
 		...(opts.feederLagSeconds ? {feederLagSeconds: opts.feederLagSeconds} : {}),
+		...(opts.feederLagObserve ? {feederLagObserve: opts.feederLagObserve} : {}),
 	})
 	const query = opts.updatedAt === undefined ? QUERY_NO_TIME : QUERY
 	await shadow({
@@ -154,5 +164,176 @@ describe("entity shadow: feeder lag guard", () => {
 		await run({feederLagSeconds: async () => 600, updatedAt: nowSeconds() - 86400})
 		expect(results()).toEqual({mismatch: 1})
 		expect(uncompared().feeder_lag).toBeUndefined()
+	})
+})
+
+describe("entity shadow: observe-only feeder lag guard (neutrality)", () => {
+	beforeEach(() => {
+		__resetGatewayMetricsForTests()
+	})
+
+	it("neutrality: a Postgres-only diff under lag still counts mismatch, no uncompared{feeder_lag}, and moves the new counter", async () => {
+		await run({feederLagObserve: async () => 600})
+		const observed = {results: results(), uncompared: uncompared()}
+		expect(observed.results).toEqual({mismatch: 1})
+		expect(observed.uncompared.feeder_lag).toBeUndefined()
+		expect(wouldUncompare()).toBe(1)
+		// The same read on a build with no lag source (what main does today): identical old series.
+		__resetGatewayMetricsForTests()
+		await run({})
+		expect({results: results(), uncompared: uncompared()}).toEqual(observed)
+		expect(wouldUncompare()).toBe(0)
+	})
+
+	it("does not move the new counter without lag, with an unknown lag, or for a geo-db-only statement", async () => {
+		await run({feederLagObserve: async () => 30})
+		await run({feederLagObserve: async () => null})
+		await run({feederLagObserve: async () => 600, postgresExtra: false, geoExtra: true})
+		expect(results()).toEqual({mismatch: 3})
+		expect(wouldUncompare()).toBe(0)
+	})
+
+	it("an entity Postgres last updated before the lag began does not move the new counter", async () => {
+		await run({feederLagObserve: async () => 600, updatedAt: nowSeconds() - 86400})
+		expect(results()).toEqual({mismatch: 1})
+		expect(wouldUncompare()).toBe(0)
+	})
+})
+
+describe("applied-block feeder lag source", () => {
+	const row = (value: string) => ({group: "0".repeat(32), score: 0, value: Buffer.from(value)})
+	const keyHex = Buffer.from(APPLIED_BLOCK_KEY, "utf8").toString("hex")
+
+	beforeEach(() => {
+		__resetGatewayMetricsForTests()
+	})
+
+	it("returns 0 when Postgres has no edit above the applied block", async () => {
+		const get = vi.fn(async () => row('100:{"0":100}'))
+		const oldest = vi.fn(async () => null)
+		const lag = createAppliedBlockLagSeconds({
+			reader: {get},
+			oldestUnappliedSeconds: oldest,
+			cacheMs: 0,
+			now: () => 1_700_000_600_000,
+		})
+		expect(await lag()).toBe(0)
+		expect(get).toHaveBeenCalledWith(CURSORS_COLLECTION, keyHex)
+		expect(oldest).toHaveBeenCalledWith(100)
+	})
+
+	it("returns seconds since the oldest unapplied edit, clamped at 0", async () => {
+		const lag = createAppliedBlockLagSeconds({
+			reader: {get: async () => row('100:{"0":100}')},
+			oldestUnappliedSeconds: async () => 1_700_000_000,
+			cacheMs: 0,
+			now: () => 1_700_000_120_000,
+		})
+		expect(await lag()).toBe(120)
+
+		const ahead = createAppliedBlockLagSeconds({
+			reader: {get: async () => row('100:{"0":100}')},
+			oldestUnappliedSeconds: async () => 1_700_000_500,
+			cacheMs: 0,
+			now: () => 1_700_000_120_000,
+		})
+		expect(await ahead()).toBe(0)
+	})
+
+	it("returns null on a missing row, malformed row, or read error", async () => {
+		const missing = createAppliedBlockLagSeconds({
+			reader: {get: async () => null},
+			oldestUnappliedSeconds: async () => 1_700_000_000,
+			cacheMs: 0,
+		})
+		expect(await missing()).toBeNull()
+
+		const malformed = createAppliedBlockLagSeconds({
+			reader: {get: async () => row("not-a-block")},
+			oldestUnappliedSeconds: async () => 1_700_000_000,
+			cacheMs: 0,
+		})
+		expect(await malformed()).toBeNull()
+
+		const geoDown = createAppliedBlockLagSeconds({
+			reader: {
+				get: async () => {
+					throw new Error("pipe")
+				},
+			},
+			oldestUnappliedSeconds: async () => 1_700_000_000,
+			cacheMs: 0,
+		})
+		expect(await geoDown()).toBeNull()
+
+		const pgDown = createAppliedBlockLagSeconds({
+			reader: {get: async () => row('100:{"0":100}')},
+			oldestUnappliedSeconds: async () => {
+				throw new Error("pg")
+			},
+			cacheMs: 0,
+		})
+		expect(await pgDown()).toBeNull()
+	})
+
+	it("caches for cacheMs and deduplicates concurrent reads", async () => {
+		let t = 1_700_000_120_000
+		const get = vi.fn(async () => row('100:{"0":100}'))
+		const oldest = vi.fn(async () => 1_700_000_000)
+		const lag = createAppliedBlockLagSeconds({
+			reader: {get},
+			oldestUnappliedSeconds: oldest,
+			cacheMs: 15_000,
+			now: () => t,
+		})
+		expect(await Promise.all([lag(), lag()])).toEqual([120, 120])
+		expect(get).toHaveBeenCalledTimes(1)
+		expect(oldest).toHaveBeenCalledTimes(1)
+		t += 14_999
+		expect(await lag()).toBe(120)
+		expect(get).toHaveBeenCalledTimes(1)
+		t += 1
+		expect(await lag()).toBe(135)
+		expect(get).toHaveBeenCalledTimes(2)
+	})
+
+	it("wiring: lag >= 60 s keeps mismatch and moves would-uncompare; null row moves nothing", async () => {
+		const nowMs = Date.now()
+		const lagging = createAppliedBlockLagSeconds({
+			reader: {get: async () => row('100:{"0":100}')},
+			oldestUnappliedSeconds: async () => Math.floor(nowMs / 1000) - 90,
+			cacheMs: 0,
+			now: () => nowMs,
+		})
+		await run({feederLagObserve: lagging})
+		expect(results()).toEqual({mismatch: 1})
+		expect(uncompared().feeder_lag).toBeUndefined()
+		expect(wouldUncompare()).toBe(1)
+
+		__resetGatewayMetricsForTests()
+		const unknown = createAppliedBlockLagSeconds({
+			reader: {get: async () => null},
+			oldestUnappliedSeconds: async () => Math.floor(nowMs / 1000) - 90,
+			cacheMs: 0,
+			now: () => nowMs,
+		})
+		await run({feederLagObserve: unknown})
+		expect(results()).toEqual({mismatch: 1})
+		expect(uncompared().feeder_lag).toBeUndefined()
+		expect(wouldUncompare()).toBe(0)
+	})
+
+	it("main.ts wires createAppliedBlockLagSeconds into createEntityShadow and createPointReadShadows", () => {
+		const strip = (s: string) => s.replace(/\s+/g, "")
+		const main = strip(readFileSync(new URL("../../../main.ts", import.meta.url), "utf8"))
+		expect(main).toContain(strip("createAppliedBlockLagSeconds({"))
+		const entityStart = main.indexOf(strip("createEntityShadow({"))
+		const pointStart = main.indexOf(strip("createPointReadShadows("), entityStart)
+		expect(entityStart).toBeGreaterThan(0)
+		expect(pointStart).toBeGreaterThan(entityStart)
+		expect(main).not.toContain(strip("feederLagSeconds: entityShadowFeederLag"))
+		expect(main.slice(entityStart, pointStart)).toContain(strip("feederLagObserve: entityShadowFeederLag"))
+		const pointEnd = main.indexOf(strip("POINT_READ_FIELDS"), pointStart)
+		expect(main.slice(pointStart, pointEnd)).toContain(strip("feederLagObserve: entityShadowFeederLag"))
 	})
 })

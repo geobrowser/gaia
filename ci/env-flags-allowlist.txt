@@ -46,7 +46,6 @@ GEODB_JOB_LEASE_TTL_SECS  tuning knob (interval, sample, cap, timeout or budget)
 GEODB_JOB_LEASE_WAIT_SECS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_KEYED_RECORDS_SHADOW_INTERVAL_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_KEYED_RECORDS_SHADOW_SAMPLE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
-GEODB_LEGACY_ID_MAP  shadow or mirror switch, off when unset by design
 GEODB_MEMBERSHIP_COMPARE_INTERVAL_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_OUTBOX_MIRROR_BACKLOG_EXPIRE_ATTEMPTS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_OUTBOX_MIRROR_BACKLOG_EXPIRE_SECS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
