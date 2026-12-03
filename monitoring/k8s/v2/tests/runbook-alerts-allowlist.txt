@@ -43,4 +43,3 @@ GeoDbStoreFoldRefused # geodb-serve-alerts: baseline undocumented alert pending 
 GeoDbWorkOpenRowsHigh # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GovernanceQueriesShadowShedGrowing # governance-shadow-alerts: baseline undocumented alert pending RUNBOOK row
 GovernanceShadowShedGrowing # governance-shadow-alerts: baseline undocumented alert pending RUNBOOK row
-GeoDbFeederOffsetGaps # geodb-feeder-alerts: undocumented alert pending RUNBOOK row
