@@ -128,9 +128,10 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
+          # `cargo build --package search-indexer` runs from the repo root, so the
+          # shared target dir is ./target. The load-test crate is its own workspace.
           workspaces: |
-            ./search-indexer
-            ./search-indexer-repository
+            .
             ./search-indexer/tests/load-test
 
       - name: Setup Bun
