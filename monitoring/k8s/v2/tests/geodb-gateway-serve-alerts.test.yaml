@@ -931,3 +931,54 @@ tests:
                 overloaded, client_failed, bad_request, error, id_map). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entityCards"}[15m])).
                 RUNBOOK section 13.
+
+  # Recording rules for lastFlipAt and the 24 h geodb roll-freeze window:
+  # - t=0..9m: no flip recorded (0) -> last_flip=0, roll_freeze_active=0
+  # - t=10m (600 s): flip stamped on api-0 while api-1 still sees 0 -> max=600, roll_freeze_active=1, changes()>0
+  # - t=11m..1455m: both pods report 600 -> roll_freeze_active=1 through t=1449m (23h59m), 0 at t=1450m (24h00m)
+  - name: read-source lastFlipAt recording tracks flips and the 24h roll-freeze window
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_read_source_last_flip_timestamp_seconds{namespace="gaia", job="api", pod="api-0"}'
+        values: '0x9 600x1450'
+      - series: 'gaia_api_gateway_read_source_last_flip_timestamp_seconds{namespace="gaia", job="api", pod="api-1"}'
+        values: '0x10 600x1449'
+    promql_expr_test:
+      - expr: geodb:read_source_last_flip_timestamp_seconds
+        eval_time: 5m
+        exp_samples:
+          - labels: 'geodb:read_source_last_flip_timestamp_seconds{}'
+            value: 0
+      - expr: geodb:read_source_roll_freeze_active
+        eval_time: 5m
+        exp_samples:
+          - labels: 'geodb:read_source_roll_freeze_active{}'
+            value: 0
+      - expr: geodb:read_source_last_flip_timestamp_seconds
+        eval_time: 10m
+        exp_samples:
+          - labels: 'geodb:read_source_last_flip_timestamp_seconds{}'
+            value: 600
+      - expr: geodb:read_source_roll_freeze_active
+        eval_time: 10m
+        exp_samples:
+          - labels: 'geodb:read_source_roll_freeze_active{}'
+            value: 1
+      - expr: changes(geodb:read_source_last_flip_timestamp_seconds[2m]) > 0
+        eval_time: 10m
+        exp_samples:
+          - labels: '{}'
+            value: 1
+      - expr: changes(geodb:read_source_last_flip_timestamp_seconds[2m]) > 0
+        eval_time: 15m
+        exp_samples: []
+      - expr: geodb:read_source_roll_freeze_active
+        eval_time: 1449m
+        exp_samples:
+          - labels: 'geodb:read_source_roll_freeze_active{}'
+            value: 1
+      - expr: geodb:read_source_roll_freeze_active
+        eval_time: 1450m
+        exp_samples:
+          - labels: 'geodb:read_source_roll_freeze_active{}'
+            value: 0
