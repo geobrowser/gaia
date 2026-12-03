@@ -1,0 +1,24 @@
+rule_files:
+  - __RULES__
+evaluation_interval: 1m
+tests:
+  # Seed case proving run.sh reaches monitoring/k8s/tests: 10 blocks behind for 5m fires with the service label.
+  - name: HermesBehindChainTip fires when atlas is 10 blocks behind for 5m
+    interval: 1m
+    input_series:
+      - series: 'chain_tip_block_number{gaia_namespace="gaia"}'
+        values: '110x15'
+      - series: 'hermes_latest_processed_block{namespace="gaia", service="atlas"}'
+        values: '100x15'
+    alert_rule_test:
+      - {eval_time: 3m, alertname: HermesBehindChainTip, exp_alerts: []}
+      - eval_time: 8m
+        alertname: HermesBehindChainTip
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: gaia
+              service: atlas
+            exp_annotations:
+              summary: hermes atlas is behind chain tip
+              description: hermes atlas in gaia is 10 blocks behind chain tip for over 5 minutes.

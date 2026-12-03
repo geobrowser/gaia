@@ -7,6 +7,7 @@ import {
 	createRelationLookupShadow,
 	MAX_RELATION_IDS,
 } from "../relationLookupShadow"
+import {__resetRelationReadScopeMetricsForTests, renderRelationReadScopeMetrics} from "../relationScope"
 import {__resetServeGateForTests, renderServeGateMetrics} from "../serveGate"
 
 const REL_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -48,6 +49,7 @@ const table = {[compact(REL_A)]: FROM_A, [compact(REL_B)]: FROM_B}
 
 beforeEach(() => {
 	__resetRelationLookupShadowMetricsForTests()
+	__resetRelationReadScopeMetricsForTests()
 	__resetServeGateForTests()
 })
 
@@ -156,5 +158,106 @@ describe("relation lookup serve", () => {
 		const serve = createRelationLookupServeWithoutShadow()
 		expect(await serve([REL_A])).toBeNull()
 		expect(fallback("shadow_off")).toBe(1)
+	})
+
+	it("never returns a stale Space's row when the ledger's Space misses on serve", async () => {
+		const GAIA_SPACE_A = "99999999-9999-4999-8999-999999999999"
+		const GEO_SPACE_A = "5".repeat(32)
+		const GEO_SPACE_B = "6".repeat(32)
+		const store: Record<string, Record<string, string>> = {
+			[GEO_SPACE_A]: {[compact(REL_A)]: FROM_A},
+			[GEO_SPACE_B]: {},
+		}
+		const read = vi.fn(async ({relationId, geoSpaceId}: {relationId: string; geoSpaceId?: string}) => {
+			if (geoSpaceId) {
+				const from = store[geoSpaceId]?.[relationId]
+				return from ? fromRow(from) : []
+			}
+			const rows: GeoCardRow[] = []
+			for (const space of Object.values(store)) {
+				const from = space[relationId]
+				if (from) rows.push(...fromRow(from))
+			}
+			return rows
+		})
+		const shadow = createRelationLookupShadow({
+			config: {enabled: true, sampleEvery: 1, maxPerMinute: 1000, maxInFlight: 4, concurrency: 8},
+			geoDb: {readRelationEntity: read} as unknown as GeoDbCardClient,
+			geoSpaceOf: async (id) => (id === compact(GAIA_SPACE_A) ? GEO_SPACE_A : null),
+			log: {warn: vi.fn()},
+			serve: {enabled: true, matchTtlMs: 60_000, timeoutMs: 500},
+		})
+
+		// First comparison matches in GEO_SPACE_A and records GEO_SPACE_A in the ledger.
+		shadow.lookup([REL_A], new Map([[REL_A, FROM_A]]), new Map([[REL_A, GAIA_SPACE_A]]))
+		await settle()
+		read.mockClear()
+
+		// Relation is closed in GEO_SPACE_A and now lives in GEO_SPACE_B with FROM_B.
+		delete store[GEO_SPACE_A]?.[compact(REL_A)]
+		store[GEO_SPACE_B] = {[compact(REL_A)]: FROM_B}
+		const moved = await shadow.serve([REL_A])
+		expect(read.mock.calls.map(([a]) => a.geoSpaceId)).toEqual([GEO_SPACE_A, undefined])
+		expect(moved?.get(REL_A)).toBe(conformingId("entity", FROM_B))
+		expect(moved?.get(REL_A)).not.toBe(conformingId("entity", FROM_A))
+
+		// Relation is closed everywhere: scoped miss falls back to `*` and returns empty, never stale FROM_A.
+		read.mockClear()
+		delete store[GEO_SPACE_B]?.[compact(REL_A)]
+		const closed = await shadow.serve([REL_A])
+		expect(read.mock.calls.map(([a]) => a.geoSpaceId)).toEqual([GEO_SPACE_A, undefined])
+		expect(closed?.size).toBe(0)
+	})
+
+	it("issues only one scoped read per relation and never an every-Space read on a serve hit", async () => {
+		const GAIA_SPACE_A = "99999999-9999-4999-8999-999999999999"
+		const GAIA_SPACE_B = "77777777-7777-4777-8777-777777777777"
+		const GEO_SPACE_A = "5".repeat(32)
+		const GEO_SPACE_B = "6".repeat(32)
+		const scopeCount = (s: string) =>
+			Number(renderRelationReadScopeMetrics().match(new RegExp(`scope="${s}"\\} (\\d+)`))?.[1] ?? 0)
+		const store: Record<string, Record<string, string>> = {
+			[GEO_SPACE_A]: {[compact(REL_A)]: FROM_A},
+			[GEO_SPACE_B]: {[compact(REL_B)]: FROM_B},
+		}
+		const read = vi.fn(async ({relationId, geoSpaceId}: {relationId: string; geoSpaceId?: string}) => {
+			if (!geoSpaceId) throw new Error("unexpected every-Space read")
+			const from = store[geoSpaceId]?.[relationId]
+			return from ? fromRow(from) : []
+		})
+		const shadow = createRelationLookupShadow({
+			config: {enabled: true, sampleEvery: 1, maxPerMinute: 1000, maxInFlight: 4, concurrency: 8},
+			geoDb: {readRelationEntity: read} as unknown as GeoDbCardClient,
+			geoSpaceOf: async (id) =>
+				id === compact(GAIA_SPACE_A) ? GEO_SPACE_A : id === compact(GAIA_SPACE_B) ? GEO_SPACE_B : null,
+			log: {warn: vi.fn()},
+			serve: {enabled: true, matchTtlMs: 60_000, timeoutMs: 500},
+		})
+
+		shadow.lookup(
+			[REL_A, REL_B],
+			pg,
+			new Map([
+				[REL_A, GAIA_SPACE_A],
+				[REL_B, GAIA_SPACE_B],
+			]),
+		)
+		await settle()
+		read.mockClear()
+		__resetRelationReadScopeMetricsForTests()
+
+		const got = await shadow.serve([REL_A, REL_B])
+		expect(read).toHaveBeenCalledTimes(2)
+		expect(read.mock.calls.map(([a]) => a)).toEqual(
+			expect.arrayContaining([
+				{relationId: conformingId("entity", REL_A), geoSpaceId: GEO_SPACE_A},
+				{relationId: conformingId("entity", REL_B), geoSpaceId: GEO_SPACE_B},
+			]),
+		)
+		expect(read.mock.calls.every(([a]) => a.geoSpaceId !== undefined)).toBe(true)
+		expect([scopeCount("one"), scopeCount("star"), scopeCount("fallback")]).toEqual([2, 0, 0])
+		expect(got?.get(REL_A)).toBe(conformingId("entity", FROM_A))
+		expect(got?.get(REL_B)).toBe(conformingId("entity", FROM_B))
+		expect(served()).toBe(1)
 	})
 })

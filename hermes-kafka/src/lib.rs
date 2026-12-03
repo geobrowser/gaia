@@ -322,4 +322,114 @@ mod tests {
         // Should NOT strip if "staging" is not a prefix
         assert_eq!(strip_topic_prefix("my.staging.topic"), "my.staging.topic");
     }
+
+    // Env vars are process-global; serialise the tests that touch the timeout vars.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    const MSG: &str = "KAFKA_MESSAGE_TIMEOUT_MS";
+    const SEND: &str = "KAFKA_SEND_TIMEOUT_MS";
+
+    /// Run `f` with the two timeout vars set to the given values (None = unset),
+    /// restoring the previous values afterwards.
+    fn with_timeouts<R>(msg: Option<&str>, send: Option<&str>, f: impl FnOnce() -> R) -> R {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = (env::var(MSG).ok(), env::var(SEND).ok());
+        let apply = |key: &str, val: Option<&str>| {
+            // SAFETY: every test touching these vars holds ENV_LOCK.
+            unsafe {
+                match val {
+                    Some(v) => env::set_var(key, v),
+                    None => env::remove_var(key),
+                }
+            }
+        };
+        apply(MSG, msg);
+        apply(SEND, send);
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        apply(MSG, saved.0.as_deref());
+        apply(SEND, saved.1.as_deref());
+        match out {
+            Ok(r) => r,
+            Err(e) => std::panic::resume_unwind(e),
+        }
+    }
+
+    #[test]
+    fn message_timeout_defaults_when_unset() {
+        with_timeouts(None, None, || {
+            assert_eq!(kafka_message_timeout_ms(), DEFAULT_KAFKA_TIMEOUT_MS);
+        });
+    }
+
+    #[test]
+    fn message_timeout_reads_a_valid_value() {
+        with_timeouts(Some("12345"), None, || {
+            assert_eq!(kafka_message_timeout_ms(), 12_345);
+        });
+    }
+
+    #[test]
+    fn message_timeout_falls_back_on_unparsable_values() {
+        for bad in ["abc", "", "-5", " 7", "1.5", "99999999999999999999999"] {
+            with_timeouts(Some(bad), None, || {
+                assert_eq!(
+                    kafka_message_timeout_ms(),
+                    DEFAULT_KAFKA_TIMEOUT_MS,
+                    "{bad:?}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn message_timeout_accepts_a_very_large_u64() {
+        with_timeouts(Some("18446744073709551615"), None, || {
+            assert_eq!(kafka_message_timeout_ms(), u64::MAX);
+        });
+    }
+
+    #[test]
+    fn message_timeout_zero_is_passed_through_not_defaulted() {
+        // Pinned behaviour: "0" parses, so it yields 0, not the default.
+        with_timeouts(Some("0"), None, || {
+            assert_eq!(kafka_message_timeout_ms(), 0);
+            assert_eq!(kafka_send_timeout(), Duration::ZERO);
+        });
+    }
+
+    #[test]
+    fn send_timeout_follows_message_timeout_when_unset() {
+        with_timeouts(None, None, || {
+            assert_eq!(
+                kafka_send_timeout(),
+                Duration::from_millis(DEFAULT_KAFKA_TIMEOUT_MS)
+            );
+        });
+        with_timeouts(Some("4000"), None, || {
+            assert_eq!(kafka_send_timeout(), Duration::from_millis(4_000));
+        });
+    }
+
+    #[test]
+    fn send_timeout_override_wins() {
+        with_timeouts(Some("4000"), Some("250"), || {
+            assert_eq!(kafka_send_timeout(), Duration::from_millis(250));
+        });
+        with_timeouts(None, Some("0"), || {
+            assert_eq!(kafka_send_timeout(), Duration::ZERO);
+        });
+    }
+
+    #[test]
+    fn send_timeout_unparsable_falls_back_to_the_message_timeout() {
+        with_timeouts(Some("4000"), Some("abc"), || {
+            assert_eq!(kafka_send_timeout(), Duration::from_millis(4_000));
+        });
+        with_timeouts(None, Some("-1"), || {
+            assert_eq!(
+                kafka_send_timeout(),
+                Duration::from_millis(DEFAULT_KAFKA_TIMEOUT_MS)
+            );
+        });
+    }
 }

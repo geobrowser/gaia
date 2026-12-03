@@ -42,7 +42,7 @@ import {
 	TOPIC_FEED_TYPE_COUNTS_FIELD,
 } from "./src/gateway/rankedReadsServe"
 import {createRankTypedObserver, readRankTypedConfig} from "./src/gateway/rankTypedShadow"
-import {createReadBudget} from "./src/gateway/readBudget"
+import {budgetNumber, createReadBudget} from "./src/gateway/readBudget"
 import {
 	createReadSourceSwitch,
 	ENTITY_CARDS_FIELD,
@@ -115,6 +115,7 @@ import {
 	readRankedReadsShadowConfig,
 } from "./src/geodb/rankedReadsShadow"
 import {createRankingScoresShadow, readRankingScoresShadowConfig} from "./src/geodb/rankingScoresShadow"
+import {createReadinessGate, installGeoDbReadinessGate, readGeoDbReadyWaitMs} from "./src/geodb/readinessGate"
 import {
 	createRelationLookupServeWithoutShadow,
 	createRelationLookupShadow,
@@ -433,6 +434,7 @@ const serveBreakers = createServeBreakers({
 const sharedGeoDb =
 	geoDbCardConfig.mode !== "off" ||
 	gatewayShadowsAny ||
+	(hasRuntimeReadSwitch && gatewayConfig.mode === "on") ||
 	gatewayServeEntity ||
 	gatewayServeEntities ||
 	gatewayServeEntitiesOrderedByProperty ||
@@ -444,10 +446,22 @@ const sharedGeoDb =
 	gatewayServeSearchFields.length > 0 ||
 	gatewayServeSpace ||
 	gatewayServeSpaces ||
+	gatewayServeMetas ||
 	gatewayServeBestOrder ||
 	gatewayServeTypeCounts
 		? {geoDb: createPipeGeoDbClient(geoDbCardConfig), geoSpaceOf: createSpaceMap(geoDbCardConfig.spaceMapPath)}
 		: null
+// Start the pool's workers now and hold readiness until one has handshaken (GEODB_READY_WAIT_MS, default 30 s, 0 = off),
+// so a rolled pod does not take its first reads with a cold pool.
+if (sharedGeoDb) {
+	const readyWaitMs = readGeoDbReadyWaitMs(process.env)
+	if (readyWaitMs > 0) {
+		sharedGeoDb.geoDb.warmUp()
+		installGeoDbReadinessGate(
+			createReadinessGate({isReady: () => sharedGeoDb.geoDb.isReady(), waitMs: readyWaitMs}),
+		)
+	}
+}
 if (geoDbCardConfig.mode !== "off") {
 	app.route(
 		"/geodb",
@@ -872,10 +886,6 @@ app.get("/", swaggerUI({url: "/openapi"}))
 // Wide reads (an entity read in every one of its spaces) share one budget of about one geo-db card read a second.
 // The rates are per api pod and tunable (GATEWAY_SHADOW_READS_PER_SECOND, _BURST; every-Space: GATEWAY_SHADOW_EVERY_SPACE_PER_SECOND,
 // _BURST): 11-06 the entity shadow's throttled refusals were 75 of its 85 unsupported_selection (88%).
-const budgetNumber = (raw: string | undefined, fallback: number, max: number) => {
-	const n = Number(raw)
-	return Number.isFinite(n) && n > 0 ? Math.min(n, max) : fallback
-}
 const wideReadBudget = createReadBudget({
 	perSecond: budgetNumber(process.env.GATEWAY_SHADOW_READS_PER_SECOND, 1, 20),
 	burst: budgetNumber(process.env.GATEWAY_SHADOW_READS_BURST, 5, 100),
@@ -1043,7 +1053,11 @@ if (sharedGeoDb) {
 				search: searchClient,
 				readCards: sharedGeoDb.geoDb.readCards?.bind(sharedGeoDb.geoDb),
 				gaiaIdsOf: searchGaiaIdsOf,
-				tieKeys: createTieKeys({gaiaIdsOf: searchGaiaIdsOf, reader: createDerivedReader(geoDbCardConfig)}),
+				tieKeys: createTieKeys({
+					gaiaIdsOf: searchGaiaIdsOf,
+					// Kept warm like the shadow's: the serve's tie_keys is under the same deadline, so a cold worker would cost it the keys.
+					reader: createDerivedReader(geoDbCardConfig, {keepWarmMs: 30_000}),
+				}),
 				enabled: wireForRuntime
 					? () => searchServeEnvOn || readSourceSwitch.effectiveMode(field) === "on"
 					: searchServeEnvOn,
@@ -1220,6 +1234,7 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										relationFacets: geoDbCardConfig.relationFacets === true,
 										countOnly: geoDbCardConfig.countOnly === true,
 										createdAtPage: geoDbCardConfig.createdAtPage === true,
+										spacesOf: createSpacesOf(sharedGeoDb.geoSpaceOf.reverse, spaceTypeQuery(db)),
 										datatypes: geoDbCardConfig.datatypes === true,
 										gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
 										...(geoDbCardConfig.shadowPointReadTimeoutMs
@@ -1309,7 +1324,8 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							readCards: sharedGeoDb.geoDb.readCards?.bind(sharedGeoDb.geoDb),
 							tieKeys: createTieKeys({
 								gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
-								reader: createDerivedReader(geoDbCardConfig),
+								// Warm and kept connected: tie_keys arrives about once a minute per pod, so an idle-recycled worker was cold on ~40% of calls.
+								reader: createDerivedReader(geoDbCardConfig, {keepWarmMs: 30_000}),
 							}),
 							...(geoDbCardConfig.everySpaceTimeoutMs
 								? {everySpaceTimeoutMs: geoDbCardConfig.everySpaceTimeoutMs}

@@ -851,6 +851,32 @@ describe("governance membership read edge cases (membershipRowsOf, rolesOf, spac
 		})
 	})
 
+	it("governance holds only editor rows: governance wins for both roles, so the own card's members are not read (pins pickMembershipRows)", async () => {
+		// The keyed backfill writes every Postgres members and editors row as a grant, so a Space whose governance entity
+		// holds editors alone has no member row in Postgres either; the own card's members are stale, never missing data.
+		const store = govStore()
+		store.grant(EDITOR, M3)
+
+		const staleOwn = ownCard("DAO", [role(MEMBER, M1), role(MEMBER, M2), role(EDITOR, M3)])
+		const m = makeDeps(staleOwn, store.rows())
+
+		const rows = await membershipRowsOf(m.deps, GOV, A, staleOwn)
+		expect(rows).toEqual(store.rows())
+		expect(await rolesOf(m.deps, rows)).toEqual({member: [], editor: [M3]})
+		expect(await serve(m.deps)).toEqual({
+			ok: true,
+			data: {
+				space: {
+					id: A,
+					members: {totalCount: 0},
+					editors: {totalCount: 1},
+					membersList: [],
+					editorsList: [{memberSpaceId: M3}],
+				},
+			},
+		})
+	})
+
 	it("Space whose governance rows exist but all role rows are revoked must NOT fall back to the stale own card", async () => {
 		// Governance entity exists (holds non-role governance row), and all membership roles were revoked.
 		const store = govStore([{prop: NON_ROLE_GOV_PROP, raw: geoOf(M3)}])
@@ -936,6 +962,131 @@ describe("governance membership read edge cases (membershipRowsOf, rolesOf, spac
 					// No `first`: PostGraphile's default page for space(id) is 100; totalCount stays whole.
 					membersList: sortedMembers.slice(0, 100).map((memberSpaceId) => ({memberSpaceId})),
 					editorsList: sortedEditors.map((memberSpaceId) => ({memberSpaceId})),
+				},
+			},
+		})
+	})
+
+	it("serves a cross-Space role holder whose own Space card holds different references, and a Space with zero editors", async () => {
+		const entityB = conformingId("entity", B)
+		const votingA = recordEntityId(SPACE_VOTING_KIND, [idPart(A)])
+		const votingRowsA: GeoCardRow[] = [
+			{prop: SPACE_VOTING_COLUMNS.space, raw: entityRef(A)},
+			{prop: SPACE_VOTING_COLUMNS.partial, raw: "50"},
+			{prop: SPACE_VOTING_COLUMNS.universal, raw: "60"},
+			{prop: SPACE_VOTING_COLUMNS.flat, raw: "3"},
+			{prop: SPACE_VOTING_COLUMNS.quorum, raw: "2"},
+			{prop: SPACE_VOTING_COLUMNS.duration, raw: "86400"},
+			{prop: SPACE_VOTING_COLUMNS.disableFastPath, raw: "false"},
+			{prop: SPACE_VOTING_COLUMNS.grace, raw: "7"},
+		]
+		// Space A's own card is frozen pre-switch (still lists revoked M3 as member/editor, lacks role holder B).
+		// Role holder Space B lives in its own Space whose own card holds references back to A.
+		const ownBySpace: Record<string, GeoCardRow[]> = {
+			[`geo-${A}`]: ownCard("DAO", [role(MEMBER, M3), role(EDITOR, M3)]),
+			[`geo-${B}`]: ownCard("PERSONAL", [role(MEMBER, A), role(EDITOR, A)]),
+		}
+		// Governance holds the authoritative keyed rows: A has B as member and zero editors; B has M1/M2.
+		const govByEntity: Record<string, GeoCardRow[]> = {
+			[entityA]: [role(MEMBER, B)],
+			[entityB]: [role(MEMBER, M1), role(EDITOR, M2)],
+			[votingA]: votingRowsA,
+		}
+		const known = [A, B, M1, M2, M3]
+		const byGeo = new Map(known.map((g) => [geoOf(g), g]))
+		const readCard = vi.fn(async ({geoSpaceId, entityId}: {geoSpaceId: string; entityId: string}) =>
+			geoSpaceId === GOV ? (govByEntity[entityId] ?? []) : (ownBySpace[geoSpaceId] ?? []),
+		)
+		const deps = {
+			geoDb: {readCard},
+			geoSpaceOf: async (s: string) => (s === A || s === B ? `geo-${s}` : null),
+			systemSpaceOf: async () => GOV,
+			gaiaIdsOf: async (ids: readonly string[]) => {
+				const out = new Map<string, string>()
+				for (const id of ids) {
+					const gaia = byGeo.get(id)
+					if (gaia) out.set(id, gaia)
+				}
+				return out
+			},
+		}
+
+		// Single-Space read of A: role holder B is resolved from governance without reading B's own Space card,
+		// and zero editors is answered as 0 / [] (not declined as empty and not leaking stale M3).
+		const single = await createSpaceResolver(
+			deps,
+			"space",
+		)(
+			context(
+				`{ space(id: "${A}") { id type members { totalCount } editors { totalCount } membersList { memberSpaceId spaceId } editorsList { memberSpaceId spaceId } spaceVotingSetting { flatSupportThreshold } } }`,
+			),
+		)
+		expect(single).toEqual({
+			ok: true,
+			data: {
+				space: {
+					id: A,
+					type: "DAO",
+					members: {totalCount: 1},
+					editors: {totalCount: 0},
+					membersList: [{memberSpaceId: B, spaceId: A}],
+					editorsList: [],
+					spaceVotingSetting: {flatSupportThreshold: "3"},
+				},
+			},
+		})
+		expect(readCard).toHaveBeenCalledWith({geoSpaceId: GOV, entityId: entityA})
+		expect(readCard).not.toHaveBeenCalledWith(expect.objectContaining({geoSpaceId: `geo-${B}`}))
+
+		// Multi-Space page [A, B]: each Space resolves its own governance membership and voting independently.
+		const page = await createSpaceResolver(
+			deps,
+			"spaces",
+		)(
+			context(
+				`{ spaces(filter: {id: {in: ["${A}", "${B}"]}}) { id type members { totalCount } editors { totalCount } membersList { memberSpaceId spaceId } editorsList { memberSpaceId spaceId } spaceVotingSetting { flatSupportThreshold } } }`,
+			),
+		)
+		expect(page).toEqual({
+			ok: true,
+			data: {
+				spaces: [
+					{
+						id: B,
+						type: "PERSONAL",
+						members: {totalCount: 1},
+						editors: {totalCount: 1},
+						membersList: [{memberSpaceId: M1, spaceId: B}],
+						editorsList: [{memberSpaceId: M2, spaceId: B}],
+						spaceVotingSetting: null,
+					},
+					{
+						id: A,
+						type: "DAO",
+						members: {totalCount: 1},
+						editors: {totalCount: 0},
+						membersList: [{memberSpaceId: B, spaceId: A}],
+						editorsList: [],
+						spaceVotingSetting: {flatSupportThreshold: "3"},
+					},
+				],
+			},
+		})
+	})
+
+	it("serves a cross-Space role holder even when the holder Space is not mapped in geoSpaceOf", async () => {
+		const staleOwn = ownCard("DAO", [role(EDITOR, M3)])
+		const m = makeDeps(staleOwn, [role(MEMBER, B)], {knownGaia: [B, M3]})
+		const d = {...m.deps, geoSpaceOf: async (s: string) => (s === A ? `geo-${A}` : null)}
+		expect(await createSpaceResolver(d, "space")(context(ROLES_Q))).toEqual({
+			ok: true,
+			data: {
+				space: {
+					id: A,
+					members: {totalCount: 1},
+					editors: {totalCount: 0},
+					membersList: [{memberSpaceId: B}],
+					editorsList: [],
 				},
 			},
 		})

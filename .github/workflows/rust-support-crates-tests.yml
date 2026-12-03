@@ -1,0 +1,77 @@
+name: Rust Support Crates Tests
+
+# These crates have unit tests but no per-crate workflow of their own. The Kafka
+# cursor (geodb-cursor) and the outbox (geodb-outbox) are what the geo-db mirrors
+# depend on, so a regression there must not merge untested.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'blob-store/**'
+      - 'geodb-cursor/**'
+      - 'geodb-outbox/**'
+      - 'hermes-kafka/**'
+      - 'hermes-schema/**'
+      - 'sdk/**'
+      - 'indexer_utils/**'
+      - 'hermes-instrumentation/**'
+      - 'hermes-substream/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/rust-support-crates-tests.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'blob-store/**'
+      - 'geodb-cursor/**'
+      - 'geodb-outbox/**'
+      - 'hermes-kafka/**'
+      - 'hermes-schema/**'
+      - 'sdk/**'
+      - 'indexer_utils/**'
+      - 'hermes-instrumentation/**'
+      - 'hermes-substream/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/rust-support-crates-tests.yml'
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.94.0"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler cmake libclang-dev libssl-dev \
+            libcurl4-openssl-dev libsasl2-dev pkg-config
+
+      - name: Cache Dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: |
+          cargo test \
+            -p blob-store \
+            -p geodb-cursor \
+            -p geodb-outbox \
+            -p hermes-kafka \
+            -p hermes-schema \
+            -p sdk \
+            -p indexer_utils \
+            -p hermes-instrumentation \
+            -p hermes-substream

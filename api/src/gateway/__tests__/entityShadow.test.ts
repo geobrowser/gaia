@@ -4,6 +4,7 @@ import {beforeEach, describe, expect, it, vi} from "vitest"
 import {RELATION_FACET_PROPERTIES, rowsFromGeoDbOutput} from "../../geodb/card"
 import {GeoDbError} from "../../geodb/client"
 import {noteReadFailure, withFailureScope} from "../../geodb/failReason"
+import {stripWhitespace} from "../../test-support/stripWhitespace"
 import {readGatewayConfig} from "../config"
 import {analyzeEntityOperation, countLight, createEntityShadow, extractPostgresCard} from "../entityShadow"
 import {createGateway} from "../gateway"
@@ -171,6 +172,40 @@ describe("analyzeEntityOperation: unsupported selections", () => {
 		expect(analyze(query, {})).toEqual({ok: false, reason})
 	})
 
+	// planList (filtered list) and planAllList each throw Unsupported("args") for a `first` that
+	// is not a positive integer; the analysis runs before any geo-db read, so a refusal means no read.
+	describe("first must be a positive integer", () => {
+		const filtered = (first: string) =>
+			`{ entity(id: "${ENTITY}") { id valuesList(first: ${first}, filter: {spaceId: {is: "${SPACE}"}}) { propertyId text integer float boolean datetime date decimal } relationsList(first: 10, filter: {spaceId: {is: "${SPACE}"}}) { typeId toEntityId } } }`
+		const unfiltered = (first: string) => lists(`allValues: valuesList(first: ${first}) { spaceId }`)
+		const forms = {filtered, unfiltered}
+		const bad: [string, string, Record<string, unknown>][] = [
+			["zero", "0", {}],
+			["negative", "-1", {}],
+			["fractional", "1.5", {}],
+			["a string", '"10"', {}],
+			["null", "null", {}],
+			["a zero variable", "$f", {f: 0}],
+			["a negative variable", "$f", {f: -1}],
+			["a fractional variable", "$f", {f: 1.5}],
+			["a string variable", "$f", {f: "10"}],
+			["a null variable", "$f", {f: null}],
+			["a missing variable", "$f", {}],
+		]
+		for (const [form, build] of Object.entries(forms)) {
+			it.each(bad)(`${form} list: first as %s is refused with args`, (_, literal, vars) => {
+				const result = analyze(`query Q($f: Int) ${build(literal)}`, {...vars})
+				expect(result).toEqual({ok: false, reason: "args"})
+			})
+		}
+
+		it("accepts first at 1 and at a large value for the filtered list", () => {
+			expect(analyze(filtered("1"), {}).ok).toBe(true)
+			expect(analyze(filtered("1000"), {}).ok).toBe(true)
+			expect(analyze(filtered("100000"), {}).ok).toBe(true)
+		})
+	})
+
 	it("refuses a missing space variable", () => {
 		expect(analyze(QUERY, {id: ENTITY})).toEqual({ok: false, reason: "no_space"})
 	})
@@ -260,6 +295,36 @@ describe("entity shadow", () => {
 			"gateway entity shadow mismatch",
 			expect.objectContaining({entityId: ENTITY_HEX, onlyPostgres: 1, onlyGeoDb: 1}),
 		)
+	})
+
+	it("bounds the logged only-in-one-side lists to five rows, counts the rest, and names each part once", async () => {
+		// 12 Postgres values geo-db lacks and 9 geo-db rows Postgres lacks: the totals are counted, the lists are cut.
+		const prop = (i: number) => (0x1000 + i).toString(16).padStart(32, "0")
+		const pgValues = Array.from({length: 12}, (_, i) => ({
+			spaceId: SPACE,
+			propertyId: prop(i),
+			text: `pg-only-${i}`,
+			...nullValues,
+		}))
+		const geoRows = Array.from({length: 9}, (_, i) => `${prop(100 + i)}\tgeo-only-${i}\tg${i}\t${ENTITY_HEX}\t1`)
+		const body = {data: {entity: {id: ENTITY, valuesList: pgValues, relationsList: []}}}
+		const {shadow, log} = setup([...geoRows, ""].join("\n"))
+		await run(shadow, QUERY, body)
+		expect(counts()).toEqual({mismatch: 1})
+		expect(log.warn).toHaveBeenCalledTimes(1)
+		const detail = log.warn.mock.calls[0]![1] as Record<string, unknown>
+		expect(detail.onlyPostgres).toBe(12)
+		expect(detail.onlyGeoDb).toBe(9)
+		expect(detail.samplePostgres).toHaveLength(5)
+		expect(detail.sampleGeoDb).toHaveLength(5)
+		// Nothing past the fifth row reaches the log.
+		const logged = JSON.stringify(detail)
+		expect(logged).toContain("pg-only-4")
+		expect(logged).not.toContain("pg-only-5")
+		expect(logged).toContain("geo-only-4")
+		expect(logged).not.toContain("geo-only-5")
+		// Each mismatching part is named once, however many rows differ.
+		expect(detail.parts).toEqual(["statements_missing", "statements_extra"])
 	})
 
 	it("counts an entity geo-db has no statements for as a mismatch, not a failure", async () => {
@@ -572,11 +637,11 @@ describe("entity shadow: live relationsList, selection, and multi-root shapes", 
 		})
 
 	it("main.ts wires GEODB_RELATIONS_TYPE_FILTER_SHADOW into createEntityShadow", () => {
-		const main = readFileSync(new URL("../../../main.ts", import.meta.url), "utf8")
-		const start = main.indexOf("createEntityShadow({")
+		const main = stripWhitespace(readFileSync(new URL("../../../main.ts", import.meta.url), "utf8"))
+		const start = main.indexOf(stripWhitespace("createEntityShadow({"))
 		expect(start).toBeGreaterThan(0)
-		const block = main.slice(start, main.indexOf("createPointReadShadows(", start))
-		expect(block).toContain("relationsTypeFilter: geoDbCardConfig.relationsTypeFilter === true")
+		const block = main.slice(start, main.indexOf(stripWhitespace("createPointReadShadows("), start))
+		expect(block).toContain(stripWhitespace("relationsTypeFilter: geoDbCardConfig.relationsTypeFilter === true"))
 	})
 
 	it("shadows the live DebateTranscriptClaims shape (args=id;sel=relationsList with typeId + spaceId filter)", async () => {

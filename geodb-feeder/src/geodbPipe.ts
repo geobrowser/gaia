@@ -173,6 +173,10 @@ export class PipeReader implements EntityReader, RelationReader, ValueClaimReade
 		} else p.resolve(payload)
 	}
 
+	/**
+	 * A plain card read (`cardDocument`): five cells a row, with no claim cells. A row's claim is not read here; use
+	 * `entityValueClaimRows` (or `entityClaimRows` for relations alone) for that.
+	 */
 	async entityRows(geoSpace: string, entity: string): Promise<GeoDbRow[]> {
 		return parseRows(await this.ask(geoSpace, cardDocument(entity))).filter((r) => r.entity === entity)
 	}
@@ -187,6 +191,11 @@ export class PipeReader implements EntityReader, RelationReader, ValueClaimReade
 		return parseClaimRows(await this.ask(geoSpace, claimsDocument(entity))).filter((r) => r.entity === entity)
 	}
 
+	/**
+	 * The same entity's card read with `.claims = true` (`valueClaimsDocument`): value and relation rows, each with its
+	 * claim (`claimProp`/`claimRaw`, null where it has none). The answer's weight cell gives way to the two claim cells,
+	 * so these rows are not a superset of `entityRows`' shape; the statements are the same.
+	 */
 	async entityValueClaimRows(geoSpace: string, entity: string): Promise<GeoDbClaimRow[]> {
 		return parseClaimRows(await this.ask(geoSpace, valueClaimsDocument(entity))).filter((r) => r.entity === entity)
 	}

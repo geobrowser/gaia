@@ -130,6 +130,135 @@ describe("readSourceSwitch", () => {
 		expect(sw.effectiveMode("entity")).toBe("on")
 	})
 
+	it("warns once and counts reload failures for a malformed file without changing resolved modes", async () => {
+		let now = 1_000
+		const warn = vi.fn()
+		const secret = "SECRET-CONTENT-MARKER"
+		writeConfig({fields: {entity: "on", entities: "shadow"}})
+		const sw = createReadSourceSwitch({
+			path: filePath,
+			defaults: new Map([["entity", "shadow"]]),
+			refreshMs: 1_000,
+			now: () => now,
+			log: {info: vi.fn(), warn},
+		})
+		await sw.refreshIfDue()
+		expect(sw.effectiveMode("entity")).toBe("on")
+		expect(sw.effectiveMode("entities")).toBe("shadow")
+		expect(metric("gaia_api_gateway_read_source_reload_failed_total", 'reason="malformed"')).toBe(0)
+
+		// Two different malformed edits in a row: one warning, counter per failed reload.
+		writeConfig(`{"fields": {"entity": "off"}, ${secret}`, 2_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		writeConfig(`{"fields": {"entity": "off"}, ${secret}, `, 4_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(sw.effectiveMode("entity")).toBe("on")
+		expect(sw.effectiveMode("entities")).toBe("shadow")
+		expect(warn).toHaveBeenCalledTimes(1)
+		expect(JSON.stringify(warn.mock.calls)).not.toContain(secret)
+		expect(warn.mock.calls[0]?.[1]).toMatchObject({path: filePath, reason: "malformed"})
+		expect(metric("gaia_api_gateway_read_source_reload_failed_total", 'reason="malformed"')).toBe(2)
+
+		// A non-object JSON document is malformed too and does not warn again.
+		writeConfig("[1,2]", 6_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(sw.effectiveMode("entity")).toBe("on")
+		expect(warn).toHaveBeenCalledTimes(1)
+		expect(metric("gaia_api_gateway_read_source_reload_failed_total", 'reason="malformed"')).toBe(3)
+
+		// Recovery applies the new file and re-arms the warning.
+		writeConfig({fields: {entity: "off"}}, 8_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(sw.effectiveMode("entity")).toBe("off")
+		writeConfig("{broken", 10_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(sw.effectiveMode("entity")).toBe("off")
+		expect(warn).toHaveBeenCalledTimes(2)
+	})
+
+	it("warns once per outage: three failed reloads of an unchanged bad file count 3, a success re-arms the warning", async () => {
+		let now = 1_000
+		const warn = vi.fn()
+		writeConfig({fields: {entity: "on"}})
+		const sw = createReadSourceSwitch({
+			path: filePath,
+			defaults: new Map([["entity", "shadow"]]),
+			refreshMs: 1_000,
+			now: () => now,
+			log: {info: vi.fn(), warn},
+		})
+		await sw.refreshIfDue()
+		writeConfig("{broken", 2_000)
+		// The file is not edited between refreshes: a failed reload never records the stamp, so each refresh fails again.
+		for (let i = 0; i < 3; i++) {
+			now += 2_000
+			await sw.refreshIfDue()
+		}
+		expect(warn).toHaveBeenCalledTimes(1)
+		expect(metric("gaia_api_gateway_read_source_reload_failed_total", 'reason="malformed"')).toBe(3)
+		expect(sw.effectiveMode("entity")).toBe("on")
+
+		writeConfig({fields: {entity: "off"}}, 4_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(sw.effectiveMode("entity")).toBe("off")
+		expect(warn).toHaveBeenCalledTimes(1)
+
+		writeConfig("{broken again", 6_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(warn).toHaveBeenCalledTimes(2)
+		expect(metric("gaia_api_gateway_read_source_reload_failed_total", 'reason="malformed"')).toBe(4)
+	})
+
+	it("a different failure reason inside one outage warns again, once per reason change", async () => {
+		let now = 1_000
+		const warn = vi.fn()
+		writeConfig({fields: {entity: "on"}})
+		const sw = createReadSourceSwitch({
+			path: filePath,
+			defaults: new Map([["entity", "shadow"]]),
+			refreshMs: 1_000,
+			now: () => now,
+			log: {info: vi.fn(), warn},
+		})
+		await sw.refreshIfDue()
+		writeConfig("{broken", 2_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		rmSync(filePath)
+		now += 2_000
+		await sw.refreshIfDue()
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(warn.mock.calls.map((c) => (c[1] as {reason: string}).reason)).toEqual(["malformed", "missing"])
+		expect(metric("gaia_api_gateway_read_source_reload_failed_total", 'reason="malformed"')).toBe(1)
+		expect(metric("gaia_api_gateway_read_source_reload_failed_total", 'reason="missing"')).toBe(2)
+		expect(sw.effectiveMode("entity")).toBe("on")
+	})
+
+	it("counts a missing file under a separate bounded reason", async () => {
+		const warn = vi.fn()
+		const sw = createReadSourceSwitch({
+			path: filePath,
+			defaults: new Map([["entity", "shadow"]]),
+			refreshMs: 1_000,
+			now: () => 1_000,
+			log: {info: vi.fn(), warn},
+		})
+		await sw.refreshIfDue()
+		expect(sw.effectiveMode("entity")).toBe("shadow")
+		expect(warn).toHaveBeenCalledTimes(1)
+		expect(warn.mock.calls[0]?.[1]).toMatchObject({reason: "missing"})
+		expect(metric("gaia_api_gateway_read_source_reload_failed_total", 'reason="missing"')).toBe(1)
+		expect(metric("gaia_api_gateway_read_source_reload_failed_total", 'reason="malformed"')).toBe(0)
+	})
+
 	it("auto-reverts a field when geo-db error rate crosses the threshold over a sliding window, logs once, bumps counter once, and stays reverted until reset", async () => {
 		let now = 10_000
 		const warn = vi.fn()
@@ -377,7 +506,7 @@ describe("readSourceSwitch", () => {
 	it("default minSamples is 100: 99 failures cannot trip auto-revert, the 100th can", async () => {
 		expect(readAutoRevertConfig({}).minSamples).toBe(100)
 		expect(readAutoRevertConfig({GEODB_READ_SOURCE_MIN_SAMPLES: "100"}).minSamples).toBe(100)
-		let now = 10_000
+		const now = 10_000
 		const warn = vi.fn()
 		writeConfig({fields: {entity: "on"}})
 		const sw = createReadSourceSwitch({
@@ -426,7 +555,7 @@ describe("readSourceSwitch", () => {
 	})
 
 	it("does not trip auto-revert or count client_failed on search lexicalBusyRefusal or lexicalDefiniteRefusal", async () => {
-		let now = 1_000
+		const now = 1_000
 		const warn = vi.fn()
 		writeConfig({fields: {search: "on"}})
 		const sw = createReadSourceSwitch({
@@ -557,6 +686,93 @@ describe("readSourceSwitch", () => {
 		expect(pod2.effectiveMode("entity")).toBe("on")
 	})
 
+	it("reverts only the tripped field: a sibling field stays on, its window and gauge untouched, and a later reload keeps it that way", async () => {
+		const now = 10_000
+		writeConfig({fields: {entity: "on", entityCards: "on"}})
+		const sw = createReadSourceSwitch({
+			path: filePath,
+			defaults: new Map([
+				["entity", "shadow"],
+				["entityCards", "shadow"],
+			]),
+			refreshMs: 1_000,
+			now: () => now,
+			autoRevert: {windowMs: 60_000, minSamples: 3, maxErrorRate: 0.25, maxLatencyMs: 250},
+		})
+		await sw.refreshIfDue()
+
+		sw.recordOutcome("entityCards", {kind: "served", latencyMs: 10})
+		for (let i = 0; i < 3; i++) sw.recordOutcome("entity", {kind: "failure", latencyMs: 10})
+
+		expect(sw.isReverted("entity")).toBe(true)
+		expect(sw.effectiveMode("entity")).toBe("off")
+		expect(sw.isReverted("entityCards")).toBe(false)
+		expect(sw.effectiveMode("entityCards")).toBe("on")
+		expect(metric("gaia_api_gateway_read_source_reverted", 'field="entity"')).toBe(1)
+		expect(metric("gaia_api_gateway_read_source_reverted", 'field="entityCards"')).toBe(0)
+		expect(
+			metric("gaia_api_gateway_read_source_auto_revert_total", 'field="entityCards",reason="error_rate"'),
+		).toBe(0)
+
+		// Outcomes for the reverted field are ignored, the sibling keeps its own window and can still trip alone.
+		sw.recordOutcome("entityCards", {kind: "failure", latencyMs: 10})
+		sw.recordOutcome("entityCards", {kind: "failure", latencyMs: 10})
+		expect(sw.isReverted("entityCards")).toBe(true)
+		expect(metric("gaia_api_gateway_read_source_auto_revert_total", 'field="entity",reason="error_rate"')).toBe(1)
+		expect(
+			metric("gaia_api_gateway_read_source_auto_revert_total", 'field="entityCards",reason="error_rate"'),
+		).toBe(1)
+
+		// Resetting one field leaves the other latched.
+		sw.reset("entity")
+		expect(sw.effectiveMode("entity")).toBe("on")
+		expect(sw.effectiveMode("entityCards")).toBe("off")
+	})
+
+	it("keeps a latch whose ConfigMap persist failed across a reload that changes another field, until a reset token or an observed key deletion", async () => {
+		let now = 10_000
+		writeConfig({fields: {entity: "on", entityCards: "shadow"}})
+		const sw = createReadSourceSwitch({
+			path: filePath,
+			defaults: new Map([
+				["entity", "shadow"],
+				["entityCards", "shadow"],
+			]),
+			refreshMs: 1_000,
+			now: () => now,
+			autoRevert: {windowMs: 60_000, minSamples: 3, maxErrorRate: 0.25, maxLatencyMs: 250},
+			persistRevert: async () => {
+				throw new Error("kube api unavailable")
+			},
+			log: {info: vi.fn(), warn: vi.fn()},
+		})
+		await sw.refreshIfDue()
+		for (let i = 0; i < 3; i++) sw.recordOutcome("entity", {kind: "failure", latencyMs: 10})
+		await new Promise((r) => setTimeout(r, 10))
+		expect(sw.effectiveMode("entity")).toBe("off")
+
+		// An operator flips a different field: the file changes, entity is still "on" in it, and the latch holds.
+		writeConfig({fields: {entity: "on", entityCards: "on"}}, 5_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(sw.configuredMode("entityCards")).toBe("on")
+		expect(sw.configuredMode("entity")).toBe("on")
+		expect(sw.isReverted("entity")).toBe(true)
+		expect(sw.effectiveMode("entity")).toBe("off")
+
+		// Even after the sliding window has long expired.
+		now += 600_000
+		writeConfig({fields: {entity: "on", entityCards: "on"}, unrelated: 1}, 10_000)
+		await sw.refreshIfDue()
+		expect(sw.effectiveMode("entity")).toBe("off")
+
+		// The documented reset (a new token for that field) clears it.
+		writeConfig({fields: {entity: "on", entityCards: "on"}, reset: {entity: "2026-12-03T05:00:00Z"}}, 15_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(sw.effectiveMode("entity")).toBe("on")
+	})
+
 	it("preserves no_resolver delegate reason for runtimeResolvers until a field flips to on, and enables searchServe via switch", async () => {
 		let now = 1_000
 		writeConfig({fields: {search: "shadow"}})
@@ -611,6 +827,67 @@ describe("readSourceSwitch", () => {
 		)
 		expect(res.headers.get("x-gaia-source")).toBe("geodb")
 		expect(await res.json()).toEqual({data: {search: [{id: "11111111111141118111111111111111"}]}})
+	})
+
+	it("serves a scoped search and declines an unscoped one after a runtime ConfigMap flip, with GEODB_SEARCH_SERVE off and every-Space serve unset", async () => {
+		let now = 1_000
+		writeConfig({fields: {search: "shadow"}})
+		const sw = createReadSourceSwitch({
+			path: filePath,
+			defaults: new Map([["search", "shadow"]]),
+			refreshMs: 1_000,
+			now: () => now,
+		})
+		await sw.refreshIfDue()
+		const SPACE = "11111111-1111-4111-8111-111111111111"
+		const GEO_SPACE = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		const HIT = "11111111111141118111111111111111"
+		const searchLexical = vi.fn(async () => [HIT])
+		// Wired as main.ts does: env switch off, GEODB_SEARCH_SERVE_EVERY_SPACE unset (false), enabled by the runtime mode.
+		const searchServeEnvOn = false
+		const searchResolver = createSearchResolver("search", {
+			everySpaceServe: false,
+			geoSpaceOf: Object.assign(async (s: string) => (s === SPACE.replaceAll("-", "") ? GEO_SPACE : null), {
+				all: async () => [GEO_SPACE],
+			}),
+			search: {searchLexical},
+			readCards: async () => [],
+			gaiaIdsOf: async (ids) => new Map(ids.map((id) => [id, id])),
+			enabled: () => searchServeEnvOn || sw.effectiveMode("search") === "on",
+		})
+		const delegate = vi.fn(async () => new Response("pg"))
+		const gateway = createGateway({
+			config: readGatewayConfig({GRAPHQL_GATEWAY: "on", GRAPHQL_GATEWAY_FIELDS: "search=shadow"}),
+			delegate,
+			runtimeResolvers: new Map<string, FieldResolver>([["search", searchResolver]]),
+			readSourceSwitch: sw,
+		})
+		const scoped = json({query: `{ search(query: "earth", spaceId: "${SPACE}", first: 5) { id } }`})
+		const unscoped = json({query: `{ search(query: "earth", first: 5) { id } }`})
+
+		// Before the flip nothing is served from geo-db.
+		expect(await (await gateway(scoped, {})).text()).toBe("pg")
+		expect(searchLexical).not.toHaveBeenCalled()
+
+		writeConfig({fields: {search: "on"}}, 3_000)
+		now += 2_000
+		await sw.refreshIfDue()
+
+		const served = await gateway(scoped, {})
+		expect(served.headers.get("x-gaia-source")).toBe("geodb")
+		expect(await served.json()).toEqual({data: {search: [{id: HIT}]}})
+		const calls = searchLexical.mock.calls.length
+		expect(calls).toBeGreaterThan(0)
+
+		delegate.mockClear()
+		const declined = await gateway(unscoped, {})
+		expect(await declined.text()).toBe("pg")
+		expect(delegate).toHaveBeenCalledTimes(1)
+		// The decline happens before any geo-db call.
+		expect(searchLexical.mock.calls.length).toBe(calls)
+		const metrics = renderServeMetrics()
+		expect(metrics).toContain('gaia_api_gateway_serve_fallback_total{field="search",reason="every_space"} 1')
+		expect(metrics).toContain('gaia_api_gateway_served_total{field="search",source="geodb"} 1')
 	})
 
 	it("retries on 409 resourceVersion conflict so two concurrent reverts on different fields both land in reverted", async () => {

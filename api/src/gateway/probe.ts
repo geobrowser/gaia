@@ -79,25 +79,30 @@ export function createGatewayProbe(deps: {
 	const pivotOf = deps.random ?? (() => crypto.randomUUID())
 	let running = false
 
-	const ask = async (request: Request) => {
-		try {
-			// Drain the body: the shadow compares a clone, and an unread response would hold its stream.
-			await (await send(request)).text()
-		} catch (error) {
-			log.warn("gateway probe request failed", {error: String(error)})
-		}
-	}
-
 	async function runOnce(): Promise<void> {
 		if (running) return
 		running = true
+		let warned = false
+		const warnOnce = (message: string, error: unknown) => {
+			if (warned) return
+			warned = true
+			log.warn(message, {error: String(error)})
+		}
+		const ask = async (request: Request) => {
+			try {
+				// Drain the body: the shadow compares a clone, and an unread response would hold its stream.
+				await (await send(request)).text()
+			} catch (error) {
+				warnOnce("gateway probe request failed", error)
+			}
+		}
 		try {
 			await ask(post(METAS_QUERY))
 			let ids: string[] = []
 			try {
 				ids = await sampleRelationIds(db, pivotOf(), config.relations)
 			} catch (error) {
-				log.warn("gateway probe sample failed", {error: String(error)})
+				warnOnce("gateway probe sample failed", error)
 			}
 			for (const id of ids) await ask(post(RELATION_QUERY, {id}))
 		} finally {

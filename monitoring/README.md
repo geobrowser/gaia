@@ -114,7 +114,7 @@ Pre-built Grafana dashboards are included for all of the above.
 ## Search shadow latency: read vs compare
 
 `gaia_api_gateway_shadow_geodb_seconds{field="search"}` is the whole sampled shadow run: the geo-db read plus the
-api's own comparison. It cannot say which side got slower. `gaia_api_gateway_shadow_stage_seconds{field,stage}`
+api's own comparison. It cannot say which side got slower. `gaia_api_gateway_shadow_stage_seconds{field,stage,scope}`
 (histogram, same buckets, `field` is `search` or `searchConnection`) splits it:
 
 - `stage="read"`: every wait on geo-db in the run (Space lookup, lexical search, card read), a failed or timed-out read included.
@@ -125,6 +125,11 @@ Both stages stretch when the api is CPU saturated (the read includes event-loop 
 geo-db's own server-side latency. The existing `shadow_geodb_seconds` series keeps its buckets.
 
 ## Shadow read scope: one vs every
+
+`gaia_api_gateway_shadow_failed_total` also carries `error_code`, a closed set naming the kind of GeoDbError behind a
+failed shadow (`none`, `poison_request`, `refused`, `start_failed`, `framing`, `malformed`, `closed`, `worker_exit`,
+`circuit_open`, `space_map`, `other_client`; `backing_off` is never counted failed). Never message text. `none` is always
+rendered; other codes appear once seen. Always `sum by (field, reason)`.
 
 `gaia_api_gateway_shadow_geodb_seconds` and `gaia_api_gateway_shadow_failed_total` carry `scope="one"|"every"`. `every`
 means some geo-db read of that shadow named no Space and covered every loaded Space (entity with no row Space, an

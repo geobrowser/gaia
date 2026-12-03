@@ -18,13 +18,16 @@ import {
 	ENTITIES_CONNECTION_FIELD,
 	ENTITIES_ORDERED_CONNECTION_FIELD,
 } from "../entitiesConnectionShadow"
-import {createEntityShadow, createHoldersGate, type HoldersGate, isEmptyFilter} from "../entityShadow"
+import {compareDerived, createEntityShadow, createHoldersGate, type HoldersGate, isEmptyFilter} from "../entityShadow"
 import {createGateway, createShadowTracker} from "../gateway"
 import {
 	analyzeLightEntities,
 	analyzeLightEntitiesConnection,
 	analyzeLightEntity,
+	MAX_EVERY_SPACE_SAMPLED,
+	MAX_SAMPLED_ENTITIES,
 	reverseCheck,
+	sampleNodes,
 	shapeOfRoot,
 } from "../lightShadow"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
@@ -237,6 +240,250 @@ describe("the light entity selection (news app)", () => {
 		await call(s.entity as never, query, {}, {data: {entity: cut}})
 		expect(results()).toEqual({match: 1})
 		expect(uncompared()).toMatchObject({partial_values: 1})
+	})
+
+	describe("a hub entity whose whole card is too large for one read", () => {
+		let refused = () =>
+			new GeoDbError(
+				"client_failed",
+				"derived read refused: refused: ResourceExhausted ResourceExhausted requested 70000 limit 4096",
+			)
+		// The whole-card read is refused; a read of one property returns that property's rows alone.
+		const hub = (
+			outputs: Record<string, string>,
+			options: {budget?: ReturnType<typeof createReadBudget>; relationsTypeFilter?: boolean} = {},
+		) => {
+			const s = setup(outputs, options.budget)
+			if (options.relationsTypeFilter) (s.deps as Record<string, unknown>).relationsTypeFilter = true
+			s.deps.geoDb.readCard = vi.fn(async () => {
+				throw refused()
+			}) as never
+			const readCards = vi.fn(
+				async ({
+					geoSpaceIds,
+					entityIds,
+					property,
+				}: {
+					geoSpaceIds: string[]
+					entityIds: string[]
+					property?: string
+				}) =>
+					geoSpaceIds.flatMap((geo) =>
+						rowsFromGeoDbOutput(outputs[geo] ?? "", entityIds[0] as string, {names: true})
+							.filter((row) => row.prop === property)
+							.map((row) => ({...row, entity: entityIds[0] as string, space: geo})),
+					),
+			)
+			;(s.deps.geoDb as Record<string, unknown>).readCards = readCards
+			return {s, readCards, entity: createEntityShadow(s.deps as never)}
+		}
+		const propUuid = (n: number) => `11111111-1111-4111-8111-${String(n).padStart(12, "0")}`
+		const withProps = (count: number, spaceIds = [SPACE_A]): Entity => {
+			const e = clone(ENTITY)
+			e.spaceIds = spaceIds
+			e.lightRels.nodes = []
+			e.heavyRels.nodes = []
+			e.values.nodes = Array.from({length: count}, (_, i) => ({
+				property: {id: propUuid(i + 1), name: `Prop ${i + 1}`},
+				text: `val-${i + 1}`,
+				datetime: null,
+			}))
+			return e
+		}
+
+		it("reads the selected properties alone and compares them, leaving the rest uncompared", async () => {
+			const w = hub({[geoSpace(SPACE_A)]: geoOutput(ENTITY)})
+			await call(w.entity as never, FIXTURE.request.query, {}, {data: {entity: ENTITY}})
+			expect(w.readCards).toHaveBeenCalled()
+			expect(results()).toEqual({match: 1})
+			expect(uncompared()).toMatchObject({partial_values: 1})
+			expect(w.s.log.warn.mock.calls.map(([m]) => String(m)).join()).not.toContain("narrowed read failed")
+		})
+
+		it("does the same when the whole-card read exceeds its timeout", async () => {
+			refused = () => new GeoDbError("timeout", "geo-db read exceeded 1500 ms")
+			try {
+				const w = hub({[geoSpace(SPACE_A)]: geoOutput(ENTITY)})
+				await call(w.entity as never, FIXTURE.request.query, {}, {data: {entity: ENTITY}})
+				expect(w.readCards).toHaveBeenCalled()
+				expect(results()).toEqual({match: 1})
+			} finally {
+				refused = () =>
+					new GeoDbError(
+						"client_failed",
+						"derived read refused: refused: ResourceExhausted ResourceExhausted requested 70000 limit 4096",
+					)
+			}
+		})
+
+		it("stays failed when the narrowed reads time out too", async () => {
+			refused = () => new GeoDbError("timeout", "geo-db read exceeded 1500 ms")
+			try {
+				const w = hub({[geoSpace(SPACE_A)]: geoOutput(ENTITY)})
+				w.readCards.mockRejectedValue(new GeoDbError("timeout", "geo-db read exceeded 1500 ms"))
+				await call(w.entity as never, FIXTURE.request.query, {}, {data: {entity: ENTITY}})
+				expect(results()).toEqual({failed: 1})
+			} finally {
+				refused = () =>
+					new GeoDbError(
+						"client_failed",
+						"derived read refused: refused: ResourceExhausted ResourceExhausted requested 70000 limit 4096",
+					)
+			}
+		})
+
+		it("still flags a selected row geo-db lacks", async () => {
+			const drop = clone(ENTITY)
+			const type = (ENTITY.lightRels.nodes[0] as Rel).type.id
+			const outputs = {
+				[geoSpace(SPACE_A)]: geoOutput(ENTITY)
+					.split("\n")
+					.filter((line) => !line.startsWith(`${conformingId("entity", type)}\t`))
+					.join("\n"),
+			}
+			const w = hub(outputs)
+			await call(w.entity as never, FIXTURE.request.query, {}, {data: {entity: drop}})
+			expect(results()).toEqual({mismatch: 1})
+		})
+
+		it("is unsupported read_budget, not failed, when the client cannot read one property", async () => {
+			const w = hub({[geoSpace(SPACE_A)]: geoOutput(ENTITY)})
+			delete (w.s.deps.geoDb as Record<string, unknown>).readCards
+			await call(w.entity as never, FIXTURE.request.query, {}, {data: {entity: ENTITY}})
+			expect(results()).toEqual({unsupported_selection: 1})
+			expect(unsupported()).toEqual({read_budget: 1})
+		})
+
+		it("narrows up to 12 selected properties and leaves a 13-property selection unsupported read_budget", async () => {
+			const twelve = withProps(12)
+			const ok = hub({[geoSpace(SPACE_A)]: geoOutput(twelve)})
+			await call(ok.entity as never, FIXTURE.request.query, {}, {data: {entity: twelve}})
+			expect(ok.readCards).toHaveBeenCalledTimes(12)
+			expect(results()).toEqual({match: 1})
+			expect(uncompared()).toMatchObject({partial_values: 1})
+
+			__resetGatewayMetricsForTests()
+			const thirteen = withProps(13)
+			const over = hub({[geoSpace(SPACE_A)]: geoOutput(thirteen)})
+			await call(over.entity as never, FIXTURE.request.query, {}, {data: {entity: thirteen}})
+			expect(over.readCards).not.toHaveBeenCalled()
+			expect(results()).toEqual({unsupported_selection: 1})
+			expect(unsupported()).toEqual({read_budget: 1})
+		})
+
+		it("counts (Space, property) reads against the 12-read cap and the read budget", async () => {
+			const wide = withProps(7, [SPACE_A, SPACE_B])
+			const over = hub({[geoSpace(SPACE_A)]: geoOutput(wide), [geoSpace(SPACE_B)]: geoOutput(wide)})
+			await call(over.entity as never, FIXTURE.request.query, {}, {data: {entity: wide}})
+			expect(over.readCards).not.toHaveBeenCalled()
+			expect(results()).toEqual({unsupported_selection: 1})
+			expect(unsupported()).toEqual({read_budget: 1})
+
+			__resetGatewayMetricsForTests()
+			const small = withProps(3)
+			// 2 units left: readWide takes 1, leaving 1, which is short of the 3 narrowed reads.
+			const budget = createReadBudget({perSecond: 1, burst: 2, now: () => 0})
+			const tight = hub({[geoSpace(SPACE_A)]: geoOutput(small)}, {budget})
+			await call(tight.entity as never, FIXTURE.request.query, {}, {data: {entity: small}})
+			expect(tight.readCards).not.toHaveBeenCalled()
+			expect(results()).toEqual({unsupported_selection: 1})
+			expect(unsupported()).toEqual({read_budget: 1})
+		})
+
+		it("never narrows when the answer holds a filtered/unselected list or target values", async () => {
+			const p1 = propUuid(1)
+			const p2 = propUuid(2)
+			const t1 = "7ed45f2b-c48b-419e-8e46-64d5ff680b0d"
+			const outputs = {
+				[geoSpace(SPACE_A)]:
+					`${conformingId("entity", p1)}\tv1\ts1\t${HEX}\t-\t-\t1\n` +
+					`${conformingId("entity", p2)}\tv2\ts2\t${HEX}\t-\t-\t1\n` +
+					`${conformingId("entity", p2)}\t${conformingId("entity", t1)}\ts3\t${HEX}\t-\t-\t1\n`,
+			}
+			const cases: {name: string; extraField: string; extraData: Record<string, unknown>}[] = [
+				{
+					name: "propertyId-filtered values list without propertyId",
+					extraField: `filtered: valuesList(first: 10, filter: {propertyId: {in: ["${p2}"]}}) { spaceId text }`,
+					extraData: {filtered: [{spaceId: SPACE_A, text: "v2"}]},
+				},
+				{
+					name: "propertyId-notIn values list without propertyId",
+					extraField: `placed: valuesList(first: 10, filter: {propertyId: {notIn: ["${p2}"]}}) { spaceId }`,
+					extraData: {placed: [{spaceId: SPACE_A}]},
+				},
+				{
+					name: "typeId-filtered relations list without typeId",
+					extraField: `rels: relationsList(first: 10, filter: {typeId: {in: ["${p2}"]}}) { spaceId toEntityId }`,
+					extraData: {rels: [{spaceId: SPACE_A, toEntityId: t1}]},
+				},
+				{
+					name: "type-only relations list without toEntityId",
+					extraField: `rels: relationsList(first: 10) { spaceId typeId toEntity { name } }`,
+					extraData: {rels: [{spaceId: SPACE_A, typeId: p2, toEntity: {name: "T"}}]},
+				},
+				{
+					name: "relations list selecting target values",
+					extraField: `rels: relationsList(first: 10) { spaceId typeId toEntityId toEntity { id valuesList(first: 5) { propertyId text } } }`,
+					extraData: {
+						rels: [
+							{
+								spaceId: SPACE_A,
+								typeId: p2,
+								toEntityId: t1,
+								toEntity: {id: t1, valuesList: [{propertyId: p1, text: "tv"}]},
+							},
+						],
+					},
+				},
+			]
+			for (const c of cases) {
+				__resetGatewayMetricsForTests()
+				const query = `{
+					entity(id: "${HEX}") {
+						id
+						spaceIds
+						values(first: 10) { nodes { property { id } text } }
+						${c.extraField}
+					}
+				}`
+				const body = {
+					data: {
+						entity: {
+							id: HEX,
+							spaceIds: [SPACE_A],
+							values: {nodes: [{property: {id: p1}, text: "v1"}]},
+							...c.extraData,
+						},
+					},
+				}
+				const w = hub(outputs, {relationsTypeFilter: true})
+				await call(w.entity as never, query, {}, body)
+				expect(w.readCards, c.name).not.toHaveBeenCalled()
+				expect(results(), c.name).toEqual({unsupported_selection: 1})
+			}
+		})
+
+		it("does not fall back on non-ResourceExhausted errors", async () => {
+			const errors = [
+				() => new GeoDbError("client_failed", "derived read refused: invalid request"),
+				() => new GeoDbError("bad_request", "invalid property"),
+				() => new GeoDbError("overloaded", "queue full"),
+				() => new Error("unexpected failure"),
+			]
+			const original = refused
+			try {
+				for (const makeError of errors) {
+					__resetGatewayMetricsForTests()
+					refused = makeError as typeof refused
+					const w = hub({[geoSpace(SPACE_A)]: geoOutput(ENTITY)})
+					await call(w.entity as never, FIXTURE.request.query, {}, {data: {entity: ENTITY}})
+					expect(w.readCards).not.toHaveBeenCalled()
+					expect(results()).toEqual({failed: 1})
+				}
+			} finally {
+				refused = original
+			}
+		})
 	})
 
 	describe("a nested name geo-db prints as none (the target is named in a Space outside the read)", () => {
@@ -671,7 +918,10 @@ describe("entities with the light selection", () => {
 		expect(viaVariable.ok).toBe(true)
 		const plain = analyzeLightEntities(parse(withArgs(base)), null, {})
 		expect(plain.ok && plain.plan.uncompared).not.toContain("order_completeness")
-		for (const order of ["BACKLINKS_COUNT_DESC", "[]", "[ID_ASC, ID_ASC, ID_ASC, ID_ASC, ID_ASC]"])
+		// An empty list orders nothing, like null (serving accepts it too): planned, no order claim.
+		const empty = analyzeLightEntities(parse(withArgs(`${base}, orderBy: []`)), null, {})
+		expect(empty.ok && empty.plan.uncompared).not.toContain("order_completeness")
+		for (const order of ["BACKLINKS_COUNT_DESC", "[ID_ASC, ID_ASC, ID_ASC, ID_ASC, ID_ASC]"])
 			expect(analyzeLightEntities(parse(withArgs(`${base}, orderBy: ${order}`)), null, {})).toEqual({
 				ok: false,
 				reason: "args",
@@ -711,6 +961,56 @@ describe("entities with the light selection", () => {
 			{data: {entities}},
 		)
 		expect(results()).toEqual({mismatch: 1})
+	})
+
+	describe("an entity geo-db holds no statement about in the filter Space", () => {
+		const bareWith = (text: string | null) => {
+			const bare = clone(ENTITY)
+			bare.name = null as never
+			bare.description = null as never
+			bare.values.nodes =
+				text === null
+					? []
+					: [{spaceId: SPACE_B, property: {id: NAME, name: "Name"}, text, datetime: null} as never]
+			bare.lightRels.nodes = []
+			bare.heavyRels.nodes = []
+			return bare
+		}
+		const run = (entities: Entity[]) =>
+			call(
+				setup({}).points.get("entities") as never,
+				// The values carry their Space, as the frontend's queries select it.
+				withArgs(`spaceIds: {in: ["${SPACE_B}"]}`).replace(
+					"values(first: 50) {\n      nodes {",
+					"values(first: 50) {\n      nodes {\n        spaceId",
+				),
+				{},
+				{data: {entities}},
+			)
+
+		it("is uncompared, not a mismatch, when geo-db skipped rows for the card (an empty-text value)", async () => {
+			await run([bareWith("")])
+			expect(results()).toEqual({match: 1})
+			expect(uncompared()).toMatchObject({skipped_rows_only: 1})
+		})
+
+		it("stays a mismatch when geo-db skipped nothing", async () => {
+			await run([bareWith(null)])
+			expect(results()).toEqual({mismatch: 1})
+			expect(uncompared().skipped_rows_only).toBeUndefined()
+		})
+
+		it("stays a mismatch when a real value sits beside the empty-text one", async () => {
+			const both = bareWith("")
+			both.values.nodes.push({
+				spaceId: SPACE_B,
+				property: {id: NAME, name: "Name"},
+				text: "real",
+				datetime: null,
+			} as never)
+			await run([both])
+			expect(results()).toEqual({mismatch: 1})
+		})
 	})
 
 	describe("widening a cross_space comparison (GEODB_CROSS_SPACE_HOLDERS_SHADOW)", () => {
@@ -1362,6 +1662,207 @@ describe("entity answers with no Space (every-Space reads)", () => {
 			const s = everySetup(threeSpaces())
 			await run(s, typeIdsOnly([]))
 			expect(results()).toEqual({mismatch: 1})
+		})
+
+		it("matches a legacy-id Type that conformingId maps when held in three Spaces", async () => {
+			const LEGACY_TYPE = "11111111111111111111111111111111"
+			expect(conformingId("entity", LEGACY_TYPE)).not.toBe(LEGACY_TYPE)
+			const s = everySetup({
+				[geoSpace(SPACE_A)]: typeRow(HEX, LEGACY_TYPE, "Legacy", 90),
+				[geoSpace(SPACE_B)]: typeRow(HEX, LEGACY_TYPE, "Legacy", 91),
+				[geoSpace(SPACE_C)]: typeRow(HEX, LEGACY_TYPE, "Legacy", 92),
+			})
+			await run(s, typeIdsOnly([LEGACY_TYPE]))
+			expect(results()).toEqual({match: 1})
+		})
+
+		it("flags a legacy-id Type geo-db holds under its mapped id when Postgres lacks it", async () => {
+			const LEGACY_TYPE = "11111111111111111111111111111111"
+			const s = everySetup({
+				[geoSpace(SPACE_A)]: typeRow(HEX, LEGACY_TYPE, "Legacy", 90),
+			})
+			await run(s, typeIdsOnly([]))
+			expect(results()).toEqual({mismatch: 1})
+		})
+
+		it("leaves a PG-only Type inconclusive when spaceIds is not selected (could live in an unloaded Space)", async () => {
+			const OTHER_TYPE = "b1c2d3e4f5a64b7c8d9e0f1a2b3c4d5e"
+			const s = everySetup(threeSpaces())
+			await run(s, typeIdsOnly([NEWS_STORY, OTHER_TYPE]))
+			expect(results()).toEqual({match: 1})
+			expect(uncompared()).toMatchObject({cross_space: 1})
+		})
+
+		it("flags a PG-only Type when spaceIds is selected and every Space of the entity was read", async () => {
+			const OTHER_TYPE = "b1c2d3e4f5a64b7c8d9e0f1a2b3c4d5e"
+			const s = everySetup({[geoSpace(SPACE_A)]: typeRow(HEX, NEWS_STORY, "News story", 90)})
+			const withSpaces: Captured = {
+				request: {
+					query: "query T($id: UUID!) { entity(id: $id) { spaceIds typeIds } }",
+					variables: {id: EVERY.entityTypes.request.variables.id},
+				},
+				response: {data: {entity: {spaceIds: [SPACE_A], typeIds: [NEWS_STORY, OTHER_TYPE]}}},
+			}
+			await run(s, withSpaces)
+			expect(results()).toEqual({mismatch: 1})
+		})
+
+		it("mismatches and names the direction when geo-db holds a strict subset of Postgres types", async () => {
+			const OTHER_TYPE = "b1c2d3e4f5a64b7c8d9e0f1a2b3c4d5e"
+			const s = everySetup({
+				[geoSpace(SPACE_A)]: typeRow(HEX, NEWS_STORY, "News story", 90),
+				[geoSpace(SPACE_B)]: typeRow(HEX, NEWS_STORY, "News story", 91),
+			})
+			const withSpaces: Captured = {
+				request: {
+					query: "query T($id: UUID!) { entity(id: $id) { spaceIds typeIds } }",
+					variables: {id: EVERY.entityTypes.request.variables.id},
+				},
+				response: {data: {entity: {spaceIds: [SPACE_A, SPACE_B], typeIds: [NEWS_STORY, OTHER_TYPE]}}},
+			}
+			await run(s, withSpaces)
+			expect(results()).toEqual({mismatch: 1})
+			expect(s.log.warn).toHaveBeenCalledWith(
+				"gateway entity shadow mismatch (light)",
+				expect.objectContaining({
+					parts: ["types"],
+					first: expect.objectContaining({
+						derivedMismatches: ["types"],
+						typesDetail: {
+							postgres: {
+								[conformingId("entity", NEWS_STORY)]: 1,
+								[conformingId("entity", OTHER_TYPE)]: 1,
+							},
+							geo: {
+								[conformingId("entity", NEWS_STORY)]: 1,
+							},
+						},
+					}),
+				}),
+			)
+		})
+
+		it("matches when geo-db and Postgres hold the same typeIds set in a different order with duplicates", async () => {
+			const OTHER_TYPE = "b1c2d3e4f5a64b7c8d9e0f1a2b3c4d5e"
+			const THIRD_TYPE = "c2d3e4f5a6b74c8d9e0f1a2b3c4d5e6f"
+			const s = everySetup({
+				[geoSpace(SPACE_A)]: typeRow(HEX, OTHER_TYPE, "Other", 90) + typeRow(HEX, NEWS_STORY, "News story", 91),
+				[geoSpace(SPACE_B)]: typeRow(HEX, NEWS_STORY, "News story", 92) + typeRow(HEX, THIRD_TYPE, "Third", 93),
+				[geoSpace(SPACE_C)]: typeRow(HEX, THIRD_TYPE, "Third", 94) + typeRow(HEX, OTHER_TYPE, "Other", 95),
+			})
+			await run(s, typeIdsOnly([THIRD_TYPE, NEWS_STORY, OTHER_TYPE, NEWS_STORY]))
+			expect(results()).toEqual({match: 1})
+			expect(uncompared().cross_space).toBeUndefined()
+			expect(s.log.warn).not.toHaveBeenCalled()
+		})
+
+		describe("unscoped typeIds set compare (compareDerived direction and order insensitivity)", () => {
+			const OTHER_TYPE = "b1c2d3e4f5a64b7c8d9e0f1a2b3c4d5e"
+			const THIRD_TYPE = "c2d3e4f5a6b74c8d9e0f1a2b3c4d5e6f"
+			const plainPlan = {
+				spaceId: null,
+				allValues: null,
+				types: {key: "typeIds", idKey: null, nameKey: null, plain: true},
+			}
+			const cardWithSpaces = (types: string[], spaceIds: string[]) => ({
+				values: [],
+				relations: [],
+				truncated: false,
+				types,
+				spaceIds,
+			})
+
+			it("mismatches with directional typesDetail when geo-db holds a strict subset of Postgres types", () => {
+				const geo = [
+					{prop: TYPES, raw: conformingId("entity", OTHER_TYPE)},
+					{prop: TYPES, raw: conformingId("entity", OTHER_TYPE)},
+				]
+				const out = compareDerived(
+					plainPlan,
+					cardWithSpaces([NEWS_STORY, OTHER_TYPE, THIRD_TYPE], [geoSpace(SPACE_A)]),
+					geo,
+					{spaces: [geoSpace(SPACE_A)], populated: [geoSpace(SPACE_A)]},
+				)
+				expect(out.checks.types).toBe("mismatch")
+				expect(out.typesDetail).toEqual({
+					postgres: {
+						[conformingId("entity", NEWS_STORY)]: 1,
+						[conformingId("entity", OTHER_TYPE)]: 1,
+						[conformingId("entity", THIRD_TYPE)]: 1,
+					},
+					geo: {
+						[conformingId("entity", OTHER_TYPE)]: 1,
+					},
+				})
+			})
+
+			it("matches the same typeIds set regardless of order or duplicates on either side", () => {
+				const geo = [
+					{prop: TYPES, raw: conformingId("entity", NEWS_STORY)},
+					{prop: TYPES, raw: conformingId("entity", OTHER_TYPE)},
+					{prop: TYPES, raw: conformingId("entity", THIRD_TYPE)},
+					{prop: TYPES, raw: conformingId("entity", NEWS_STORY)},
+					{prop: TYPES, raw: conformingId("entity", THIRD_TYPE)},
+				]
+				const out = compareDerived(
+					plainPlan,
+					cardWithSpaces([THIRD_TYPE, OTHER_TYPE, NEWS_STORY, OTHER_TYPE], [geoSpace(SPACE_A)]),
+					geo,
+					{spaces: [geoSpace(SPACE_A)], populated: [geoSpace(SPACE_A)]},
+				)
+				expect(out.checks.types).toBe("ok")
+				expect(out.typesDetail).toBeUndefined()
+				expect(out.uncompared).toEqual([])
+			})
+		})
+
+		describe("Space-scoped typeIds set compare (plan.types.plain and plan.types.scoped)", () => {
+			const OTHER_TYPE = "b1c2d3e4f5a64b7c8d9e0f1a2b3c4d5e"
+			const scopedPlainPlan = {
+				spaceId: null,
+				allValues: null,
+				types: {key: "typeIds", idKey: null, nameKey: null, plain: true, scoped: true},
+			}
+			const emptyCard = (types: string[]) => ({values: [], relations: [], truncated: false, types})
+
+			it("matches when geo-db holds the listed Type in several Spaces plus an extra Type", () => {
+				const geo = [
+					{prop: TYPES, raw: conformingId("entity", NEWS_STORY)},
+					{prop: TYPES, raw: conformingId("entity", NEWS_STORY)},
+					{prop: TYPES, raw: conformingId("entity", OTHER_TYPE)},
+				]
+				const out = compareDerived(scopedPlainPlan, emptyCard([NEWS_STORY]), geo, {
+					spaces: ALL,
+					populated: [geoSpace(SPACE_A), geoSpace(SPACE_B)],
+				})
+				expect(out.checks.types).toBe("ok")
+				expect(out.typesDetail).toBeUndefined()
+			})
+
+			it("flags a PG-only Type missing from geo-db when geo-db holds the entity in at least one Space", () => {
+				const geo = [
+					{prop: TYPES, raw: conformingId("entity", OTHER_TYPE)},
+					{prop: TYPES, raw: conformingId("entity", OTHER_TYPE)},
+				]
+				const out = compareDerived(scopedPlainPlan, emptyCard([NEWS_STORY]), geo, {
+					spaces: ALL,
+					populated: [geoSpace(SPACE_A)],
+				})
+				expect(out.checks.types).toBe("mismatch")
+				expect(out.typesDetail).toEqual({
+					postgres: {[conformingId("entity", NEWS_STORY)]: 1},
+					geo: {[conformingId("entity", OTHER_TYPE)]: 1},
+				})
+			})
+
+			it("stays inconclusive when geo-db holds no statements for the entity", () => {
+				const out = compareDerived(scopedPlainPlan, emptyCard([NEWS_STORY]), [], {
+					spaces: ALL,
+					populated: [],
+				})
+				expect(out.checks.types).toBe("inconclusive")
+				expect(out.uncompared).toContain("cross_space")
+			})
 		})
 	})
 
@@ -2097,6 +2598,123 @@ describe("entities answers with no Space (every-Space reads)", () => {
 		})
 	})
 
+	// MAX_TARGET_CARDS (64): the most distinct targets one entity's target-values comparison reads. Past it, or with the
+	// switch off, the targets' own values are not compared. The operation never matches silently: a list that selects a
+	// target's `toEntity` always counts `nested_entity` uncompared, compared targets or not.
+	describe("the relation target-values cap", () => {
+		const typeId = "e550fe517e904b2c8fffdf13408f5634"
+		const edgeType = "0a1b2c3d4e5f4a6b8c7d8e9f0a1b2c3d"
+		const valueProp = "1a1b2c3d4e5f4a6b8c7d8e9f0a1b2c3e"
+		const targetOf = (i: number) => `9999${String(i).padStart(4, "0")}49998999999999999999`.slice(0, 32)
+		const query = `query { entities(first: 10, filter: {typeIds: {anyEqualTo: "${typeId}"}}) { id spaceIds relationsList(filter: {typeId: {is: "${edgeType}"}, spaceId: {in: ["${SPACE_B}"]}}) { toEntityId toEntity { valuesList(filter: {propertyId: {is: "${valueProp}"}}) { propertyId text } } } } }`
+		const run = async (count: number, on = true, held = "x") => {
+			const targets = Array.from({length: count}, (_, i) => targetOf(i))
+			const body = {
+				data: {
+					entities: [
+						{
+							id: FIRST.id,
+							spaceIds: [SPACE_B],
+							relationsList: targets.map((target) => ({
+								toEntityId: target,
+								toEntity: {valuesList: [{propertyId: valueProp, text: "x"}]},
+							})),
+						},
+					],
+				},
+			}
+			const typed = `${TYPES}\t${conformingId("entity", typeId)}\ts1\t${FIRST.id}\t-\t-\t1\n`
+			const edges = targets
+				.map(
+					(target, i) =>
+						`${conformingId("entity", edgeType)}\t${conformingId("entity", target)}\te${i}\t${FIRST.id}\t-\tTarget\t1\n`,
+				)
+				.join("")
+			const outputs = {[geoSpace(SPACE_B)]: typed + edges}
+			const readCards = vi.fn(async (args: {entityIds: string[]}) =>
+				args.entityIds.map((entity) => ({prop: valueProp, raw: held, entity})),
+			)
+			const deps = {
+				nestedTargetValues: on,
+				relationsTypeFilter: true,
+				multiSpace: true,
+				geoDb: {readCard: askOf(outputs), readCardSpaces: askSpacesOf(outputs), readCards},
+				geoSpaceOf: async (space: string) => geoSpace(space),
+				log: {info: vi.fn(), warn: vi.fn()},
+			}
+			await call(createPointReadShadows(deps).get("entities") as never, query, {}, body)
+			return readCards
+		}
+
+		it.each([63, 64])("compares %i distinct targets in one batch read", async (count) => {
+			const readCards = await run(count)
+			expect(results()).toEqual({match: 1})
+			expect(readCards).toHaveBeenCalledTimes(1)
+			expect(readCards.mock.calls[0]?.[0].entityIds).toHaveLength(count)
+		})
+
+		it("flags a differing target value at 64 targets", async () => {
+			await run(64, true, "y")
+			expect(results()).toEqual({mismatch: 1})
+		})
+
+		it("reads no card for 65 distinct targets: a differing value is not judged, nested_entity is counted", async () => {
+			const readCards = await run(65, true, "y")
+			expect(readCards).not.toHaveBeenCalled()
+			expect(results()).toEqual({match: 1})
+			expect(uncompared()).toMatchObject({nested_entity: 1})
+		})
+
+		it("counts nested_entity uncompared with the switch off", async () => {
+			const readCards = await run(1, false)
+			expect(readCards).not.toHaveBeenCalled()
+			expect(uncompared()).toMatchObject({nested_entity: 1})
+		})
+	})
+
+	// MAX_SAMPLED_ENTITIES (3) / MAX_EVERY_SPACE_SAMPLED (1): the entities of an answer that are compared; the rest are
+	// `sampled_rows`, which every `entities` plan counts uncompared.
+	describe("the sampled entity caps", () => {
+		const nodes = (n: number) => Array.from({length: n}, (_, i) => ({id: i}))
+		it("pins the caps", () => {
+			expect(MAX_SAMPLED_ENTITIES).toBe(3)
+			expect(MAX_EVERY_SPACE_SAMPLED).toBe(1)
+		})
+
+		it.each([
+			[2, [0, 1]],
+			[3, [0, 1, 2]],
+			[4, [0, 1, 3]],
+			[10, [0, 4, 9]],
+		])("samples an answer of %i entities evenly, first and last included", (n, ids) => {
+			expect(sampleNodes(nodes(n)).map((node) => (node as {id: number}).id)).toEqual(ids)
+		})
+
+		it.each([
+			[1, [0]],
+			[2, [0]],
+		])("compares only the first of an every-Space answer of %i", (n, ids) => {
+			expect(sampleNodes(nodes(n), MAX_EVERY_SPACE_SAMPLED).map((node) => (node as {id: number}).id)).toEqual(ids)
+		})
+	})
+
+	// MAX_TYPE_FILTER (20): the most Types a typeless relations list's filter may name; a wider one is not planned.
+	describe("the relations list type-filter cap", () => {
+		const edgeType = (i: number) => `0a1b2c3d4e5f4a6b8c7d${String(i).padStart(12, "0")}`
+		const queryOf = (count: number) =>
+			`query { entities(first: 10) { id spaceIds relationsList(filter: {typeId: {in: [${Array.from({length: count}, (_, i) => `"${edgeType(i)}"`).join(", ")}]}}) { toEntityId spaceId } } }`
+		it.each([1, 19, 20])("plans a filter of %i Types", (count) => {
+			expect(analyzeLightEntities(parse(queryOf(count)), null, {}, {relationsTypeFilter: true}).ok).toBe(true)
+		})
+
+		it.each([21, 22])("declines a filter of %i Types as an unsupported selection", (count) => {
+			expect(analyzeLightEntities(parse(queryOf(count)), null, {}, {relationsTypeFilter: true})).toEqual({
+				ok: false,
+				reason: "selection",
+			})
+		})
+	})
+
 	// A type-filtered list that selects the target id and the target's values (no `typeId`): the id ties the values to a
 	// relation, so they are held to geo-db's card of the target. Without the id they stay `nested_entity`.
 	describe("a type-filtered relation list's target values", () => {
@@ -2771,6 +3389,53 @@ describe("entitiesConnection with the light selection", () => {
 		)
 		expect(results()).toEqual({match: 1})
 		expect(uncompared()).toMatchObject({total_count: 1})
+	})
+
+	describe("totalCount, pageInfo and nodes.length disagreeing", () => {
+		// The shadow judges the nodes on their cards only: totalCount is `total_count` (uncompared) and pageInfo is not
+		// read, so a totalCount that contradicts the page's own nodes is NOT a mismatch. These pin that disclosure.
+		const WITH = "totalCount pageInfo { hasNextPage endCursor }"
+		const shape = async (
+			nodes: Entity[],
+			totalCount: number,
+			pageInfo: {hasNextPage: boolean; endCursor: string | null},
+		) => {
+			const s = setup(outputsFor(nodes))
+			const shadow = createEntitiesConnectionShadow({...s.deps, derivedFields: false})
+			await call(
+				shadow as never,
+				connection(args, WITH),
+				{},
+				{data: {entitiesConnection: {totalCount, nodes, pageInfo}}},
+			)
+		}
+
+		it("a last page shorter than first matches, with total_count and nothing else uncompared", async () => {
+			await shape(list(2), 7, {hasNextPage: false, endCursor: "c2"})
+			expect(results()).toEqual({match: 1})
+			expect(uncompared()).toMatchObject({total_count: 1})
+		})
+
+		it("a page of exactly first, with more after it, matches the same way", async () => {
+			await shape(list(5), 12, {hasNextPage: true, endCursor: "c5"})
+			expect(results()).toEqual({match: 1})
+			expect(uncompared()).toMatchObject({total_count: 1})
+		})
+
+		it("a zero-result page is skipped as empty_answer: nothing is judged, so no total_count either", async () => {
+			await shape([], 0, {hasNextPage: false, endCursor: null})
+			expect(results()).toEqual({})
+			expect(skipped()).toEqual({empty_answer: 1})
+			expect(uncompared()).toEqual({})
+		})
+
+		it("a totalCount that contradicts nodes.length or hasNextPage is not a mismatch (known gap: totalCount is never judged)", async () => {
+			// 2 nodes but totalCount 1 and hasNextPage true on a short page: self-inconsistent, still `match`.
+			await shape(list(2), 1, {hasNextPage: true, endCursor: "c2"})
+			expect(results()).toEqual({match: 1})
+			expect(results().mismatch).toBeUndefined()
+			expect(uncompared()).toMatchObject({total_count: 1})
+		})
 	})
 
 	it("flags a node that differs from geo-db", async () => {
@@ -3519,6 +4184,72 @@ describe("entitiesOrderedByPropertyConnection shadow", () => {
 		it("counts a mismatch when geo-db serves rows for a page Postgres left empty", async () => {
 			const s = emptySetup([pageRow(1), pageRow(2)])
 			await call(s.shadow as never, connection(servable), {}, {data: {[ROOT]: {nodes: []}}})
+			expect(results()).toEqual({mismatch: 1})
+			expect(skipped()).toEqual({})
+		})
+
+		it("names the rows geo-db would have served in the mismatch, for either sort direction", async () => {
+			for (const direction of ["ASC", "DESC"]) {
+				__resetGatewayMetricsForTests()
+				const s = emptySetup([pageRow(1), pageRow(2)])
+				const asked = servable.replace("sortDirection: DESC", `sortDirection: ${direction}`)
+				await call(
+					s.shadow as never,
+					connection(asked, "pageInfo { endCursor }"),
+					{},
+					{data: {[ROOT]: {nodes: []}}},
+				)
+				expect(s.readEntitiesPage.mock.calls[0]?.[0]).toMatchObject({direction: direction.toLowerCase()})
+				expect(results()).toEqual({mismatch: 1})
+				expect(skipped()).toEqual({})
+			}
+		})
+
+		it("counts failed, not skipped, when the geo-db read errors", async () => {
+			const s = setup({})
+			const readEntitiesPage = vi.fn(async () => {
+				throw new Error("boom")
+			})
+			const gaiaIdsOf = async () => new Map<string, string>()
+			const deps = {...s.deps, orderPick: true, gaiaIdsOf, geoDb: {...s.deps.geoDb, readEntitiesPage}}
+			const shadow = createEntitiesOrderedConnectionShadow(deps as never)
+			await call(shadow as never, connection(servable), {}, {data: {[ROOT]: {nodes: []}}})
+			expect(results()).toEqual({failed: 1})
+			expect(skipped()).toEqual({})
+		})
+
+		it("stays skipped empty_answer where serving would decline the request (two Types)", async () => {
+			const s = emptySetup([pageRow(1)])
+			const two = `${args}, typeIds: ["${TYPE}", "${HEX}"]`
+			await call(s.shadow as never, connection(two), {}, {data: {[ROOT]: {nodes: []}}})
+			expect(s.readEntitiesPage).not.toHaveBeenCalled()
+			expect(results()).toEqual({})
+			expect(skipped()).toEqual({empty_answer: 1})
+		})
+
+		it("stays skipped empty_answer when the geo-db read is truncated (proves nothing)", async () => {
+			// `first: 5` asks for 5 entities; a read returning 5 distinct entities may hide ties past the cut.
+			const s = emptySetup([1, 2, 3, 4, 5].map(pageRow))
+			await call(
+				s.shadow as never,
+				connection(servable, "pageInfo { endCursor }"),
+				{},
+				{data: {[ROOT]: {nodes: []}}},
+			)
+			expect(results()).toEqual({})
+			expect(skipped()).toEqual({empty_answer: 1})
+		})
+
+		it("counts a mismatch for a non-empty Postgres page that geo-db holds nothing for", async () => {
+			const entities = list(2)
+			const s = setup(outputsFor(entities))
+			const readEntitiesPage = vi.fn(async () => [])
+			const readCards = vi.fn(async () => [])
+			const deps = {...s.deps, orderPick: true, geoDb: {...s.deps.geoDb, readEntitiesPage, readCards}}
+			const shadow = createEntitiesOrderedConnectionShadow(deps as never)
+			await call(shadow as never, connection(servable), {}, {data: {[ROOT]: {nodes: entities}}})
+			// The empty-page branch is not taken (Postgres returned rows); the ordinary card checks find geo-db empty.
+			expect(readEntitiesPage).not.toHaveBeenCalled()
 			expect(results()).toEqual({mismatch: 1})
 			expect(skipped()).toEqual({})
 		})

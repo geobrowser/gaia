@@ -56,8 +56,11 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
+      # `--bins` alone skipped the lib target (geodb_twin lives only in lib.rs) and
+      # tests/*.rs; operator_bins_budget is the DB-free source guard that operator
+      # binaries never touch `storage.pool` (no statement_timeout behind PgBouncer).
       - name: Run unit tests
-        run: cargo test --bins
+        run: cargo test --lib --bins --test operator_bins_budget
         working-directory: ./kg-indexer
         env:
           RUST_BACKTRACE: 1

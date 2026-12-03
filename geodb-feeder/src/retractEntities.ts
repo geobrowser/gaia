@@ -3,9 +3,12 @@
  * edits is refused for entities the feeder backfill re-filled (they hold rows and no `updatedAt`, so `findConflicts`
  * answers "no-updated-at"), so this mode names the entities instead: a file of entity ids plus the Space.
  *
- * Per entity it reads the card from geo-db and classifies it:
- *   - resurrected: it holds exactly the two properties the backfill wrote (Grade, and the language claim on the Grade
- *     statement), one row each, and nothing else (no updatedAt, createdAt, ordinal or any other property). Retracted.
+ * Per entity it reads the card from geo-db WITH its claims (`.claims = true`) and classifies it. The language claim is
+ * not a row of its own: a plain card read returns the Grade row alone, and the claim comes back as two columns on that
+ * row (claim property, claim value). A first version read the plain card and so skipped every entity as
+ * "missing-property".
+ *   - resurrected: it holds exactly what the backfill wrote: one Grade statement carrying exactly one claim, the
+ *     language claim, and nothing else (no updatedAt, createdAt, ordinal or any other property). Retracted.
  *   - empty: geo-db holds nothing for it. Already clean; skipped (this is what makes a second run a no-op).
  *   - skipped: anything else. Never deleted, because a later edit may have legitimately re-created the entity. The
  *     reason is counted: other-properties, missing-property, duplicate-rows.
@@ -18,8 +21,7 @@
  */
 import type {ApplyDeps} from "./apply.js"
 import {applyIntents} from "./apply.js"
-import type {EntityReader} from "./geodbPipe.js"
-import {readWithRetry} from "./geodbPipe.js"
+import type {GeoDbClaimRow, ValueClaimReader} from "./geodbPipe.js"
 import {conformingId} from "./ids.js"
 import {log} from "./log.js"
 
@@ -59,17 +61,18 @@ export function parseRetractArgs(argv: string[]): RetractCli {
 export function parseEntityFile(text: string): string[] {
 	const out = new Set<string>()
 	text.split("\n").forEach((raw, i) => {
-		const line = raw.trim().replaceAll("-", "").toLowerCase()
-		if (line === "") return
+		const trimmed = raw.trim()
+		if (trimmed === "") return
+		const line = trimmed.replaceAll("-", "").toLowerCase()
 		if (!/^[0-9a-f]{32}$/.test(line))
-			throw new Error(`entity file line ${i + 1} is not an entity id: ${raw.trim().slice(0, 60)}`)
+			throw new Error(`entity file line ${i + 1} is not an entity id: ${trimmed.slice(0, 60)}`)
 		out.add(line)
 	})
 	return [...out]
 }
 
 export type RetractDeps = Omit<ApplyDeps, "allowPut"> & {
-	reader: EntityReader
+	reader: ValueClaimReader
 	/** The store's gaia-space-to-geo-db map; a Space missing here is refused, never founded. */
 	spaceRecord: (space: string) => {geo: string | null; nonce: string; keyed: boolean} | undefined
 	chunk: number
@@ -80,14 +83,37 @@ export type SkipReason = "other-properties" | "missing-property" | "duplicate-ro
 export type Verdict = "resurrected" | "empty" | SkipReason
 
 /** The card's verdict, from the rows geo-db holds for one entity. */
-export function classify(rows: readonly {prop: string}[]): Verdict {
+export function classify(rows: readonly Pick<GeoDbClaimRow, "prop" | "statement" | "claimProp">[]): Verdict {
 	if (rows.length === 0) return "empty"
-	if (rows.some((r) => r.prop !== GRADE_PROPERTY && r.prop !== LANGUAGE_PROPERTY)) return "other-properties"
-	const grade = rows.filter((r) => r.prop === GRADE_PROPERTY).length
-	const lang = rows.length - grade
-	if (grade === 0 || lang === 0) return "missing-property"
-	if (grade !== 1 || lang !== 1) return "duplicate-rows"
+	if (rows.some((r) => r.prop !== GRADE_PROPERTY)) return "other-properties"
+	// A statement with several claims comes back as several rows.
+	if (rows.some((r) => r.claimProp !== null && r.claimProp !== LANGUAGE_PROPERTY)) return "other-properties"
+	const statements = new Set(rows.map((r) => r.statement))
+	const lang = rows.filter((r) => r.claimProp === LANGUAGE_PROPERTY).length
+	if (lang === 0) return "missing-property"
+	if (statements.size !== 1 || lang !== 1) return "duplicate-rows"
 	return "resurrected"
+}
+
+/** The claims-carrying card read, retried a few times on a fresh connection (as `readWithRetry` does for plain cards). */
+async function readClaimRows(
+	reader: ValueClaimReader,
+	geoSpace: string,
+	entity: string,
+	sleep: (ms: number) => Promise<void>,
+	attempts = 4,
+): Promise<GeoDbClaimRow[]> {
+	let last: unknown
+	for (let i = 0; i < attempts; i++) {
+		try {
+			return await reader.entityValueClaimRows(geoSpace, entity)
+		} catch (e) {
+			last = e
+			reader.reset()
+			await sleep(1000 * 2 ** i)
+		}
+	}
+	throw last instanceof Error ? last : new Error(String(last))
 }
 
 export type RetractResult =
@@ -132,7 +158,7 @@ export async function runRetractEntities(
 	let skipped = 0
 	for (const raw of new Set(entities)) {
 		const entity = conformingId("entity", raw)
-		const verdict = classify(await readWithRetry(deps.reader, space.geo, entity, sleep))
+		const verdict = classify(await readClaimRows(deps.reader, space.geo, entity, sleep))
 		if (verdict === "resurrected") {
 			resurrected++
 			intents.push(`.{ .delete_entity = "${entity}" }`)

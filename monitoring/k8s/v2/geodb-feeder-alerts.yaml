@@ -9,6 +9,7 @@
 #   GeoDbFeederLagHigh     more than 5000 messages behind for 30m (a first catch-up from the start of
 #                          the topic trips this once; it should clear)
 #   GeoDbFeederDeadLetters the feeder skipped a message or intent (errors.jsonl on the volume)
+#   GeoDbFeederContainerRestarts  any geodb-feeder container restarted in 15m (silent at replicas 0)
 #   GeoDbFeederAppliedAgeHigh  lag waiting and last applied message over 120s old for 10m (card-shadow only_postgres then is lag)
 #   GeoDbFeederDeadLettersGrowing  more than 10 dead letters in 30m (replayable; only_postgres then is not proof of loss)
 #   GeoDbFeederMembershipStalled  space.membership messages have waited unapplied for 30m
@@ -349,6 +350,23 @@ spec:
               /data/feeder/errors.jsonl and skipped. Read it with
               kubectl -n gaia exec deploy/geodb-feeder -- tail /data/feeder/errors.jsonl. Each skipped item
               is a card that can differ in shadow mode.
+
+        - alert: GeoDbFeederContainerRestarts
+          # Restart counter from kube-state-metrics, per pod and container. With the feeder scaled to 0 there is no
+          # pod, so no series and the alert stays silent; a deliberate scale-down is not a restart.
+          expr: |
+            sum by (pod, container) (increase(kube_pod_container_status_restarts_total{namespace="gaia", pod=~"geodb-feeder-.*"}[15m])) > 0
+          labels:
+            severity: warning
+            service: geodb-feeder
+            namespace: gaia
+          annotations:
+            summary: "The geo-db feeder container {{ $labels.container }} restarted ({{ $labels.pod }})"
+            description: >-
+              A container of {{ $labels.pod }} restarted in the last 15m (OOM kill, crash or failed probe). The feeder
+              replays from its stored offset, so a single restart is safe, but repeats are a crash loop. Read
+              kubectl -n gaia describe pod {{ $labels.pod }} for the last state and reason, and kubectl -n gaia logs
+              {{ $labels.pod }} --previous. See also GeoDbFeederMemoryHeadroom.
 
         - alert: GeoDbFeederStalledBehindReadyServe
           # Catches a post-roll feeder wedged on a refused write, dead-letter spike, or checkpoint loop while

@@ -1,0 +1,29 @@
+rule_files:
+  - __RULES__
+evaluation_interval: 1m
+tests:
+  # Seed case proving run.sh reaches monitoring/k8s/tests: last success 14h before eval fires after 5m.
+  # time() starts at 0, so a last-success of 0 reads 14h old at eval_time 14h.
+  - name: MetaAdsImportStale fires when the last success is 14h old
+    interval: 1m
+    input_series:
+      - series: 'kube_cronjob_status_last_successful_time{namespace="geo-analytics", cronjob="geo-analytics-meta-ads-insights"}'
+        values: '0x900'
+    alert_rule_test:
+      - {eval_time: 12h, alertname: MetaAdsImportStale, exp_alerts: []}
+      - eval_time: 14h
+        alertname: MetaAdsImportStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: geo-analytics
+              cronjob: geo-analytics-meta-ads-insights
+            exp_annotations:
+              summary: Meta ads import has not succeeded for 14h 0m 0s
+              description: |
+                CronJob geo-analytics/geo-analytics-meta-ads-insights has missed two
+                runs, so meta_ads_insights_daily (Meta spend on the analytics
+                dashboard) is going stale. Check the newest Job's pod logs; "API
+                access blocked" means Meta locked the developer account, which has
+                to be confirmed at developers.facebook.com. Once it succeeds, the
+                next run back-fills the last 7 days.

@@ -71,7 +71,15 @@ import {
 	recordGatewayShadowSkipped,
 	recordGatewayUnsupported,
 } from "./metrics"
-import {recordTypeaheadFallback, type SearchCall, timedSearchCall} from "./searchCallMetrics"
+import {
+	recordCardExcludeHitIds,
+	recordTieKeysTimeout,
+	recordTypeaheadFallback,
+	type SearchCall,
+	type TieKeysPath,
+	timedSearchCall,
+} from "./searchCallMetrics"
+import {foldName} from "./searchFold"
 import {
 	activateSearchMetrics,
 	compareRanked,
@@ -83,7 +91,12 @@ import {
 	recordTypeFilter,
 	type SearchOrigin,
 	sampleDegraded,
+	sampleGeodbEmpty,
+	sampleTop1Miss,
 } from "./searchMetrics"
+
+/** A final token this short (characters) is likely a partial word the user is still typing. */
+const PREFIX_LIKE_MAX_TOKEN = 4
 
 export const SEARCH_FIELD = "search"
 export const SEARCH_CONNECTION_FIELD = "searchConnection"
@@ -119,8 +132,23 @@ export const MAX_BM25_WORDS = 10
 
 /** The first `MAX_BM25_WORDS` words of `text`, or `text` itself when it has no more. */
 export const capBm25Text = (text: string): string => {
-	const words = text.split(/\s+/u).filter((w) => w.length > 0)
+	const words = text.split(/[\s,;|]+/u).filter((w) => w.length > 0)
 	return words.length <= MAX_BM25_WORDS ? text : words.slice(0, MAX_BM25_WORDS).join(" ")
+}
+
+/**
+ * Most words of a query the exact-name leg is run for. geo-db's typeahead costs about as much per word as bm25 does, and
+ * only the whole text can match a Name exactly, so the leg cannot be shortened like bm25; above this it is skipped and
+ * the answer is bm25's ordering alone, with no exact-name hit added (a skipped leg never invents one). Real search
+ * traffic tops out at 10 words, entity Names are short, and Claim titles (the long ones) are excluded from results anyway.
+ */
+export const MAX_EXACT_LEG_WORDS = 12
+
+/** Whether `text` has few enough words for the exact-name leg (same word split as `capBm25Text`). */
+export const exactLegApplies = (text: string): boolean => {
+	let n = 0
+	for (const w of text.split(/[\s,;|]+/u)) if (w.length > 0 && ++n > MAX_EXACT_LEG_WORDS) return false
+	return true
 }
 
 /** The query's last word, when it can be searched alone. */
@@ -136,19 +164,19 @@ export type TieKey = {score: number; id: string}
  * Reads TieKeys for geo-db ids; an id left out has none (it counts as unscored and sorts after the keyed ones). With
  * `scopeSpace` (gaia Space id) the score is the entity's score in that Space, not its global score.
  */
-export type TieKeys = (geoIds: string[], scopeSpace?: string) => Promise<ReadonlyMap<string, TieKey>>
+export type TieKeys = (
+	geoIds: string[],
+	scopeSpace?: string,
+	/** Set once the caller stopped waiting: a reader should issue no further reads for this call. */
+	signal?: {readonly aborted: boolean},
+) => Promise<ReadonlyMap<string, TieKey>>
+
+/** Reads the first Name of each geo-db id; an id with no Name is left out. */
+export type NameReader = (geoIds: string[]) => Promise<ReadonlyMap<string, string>>
 
 /** Postgres's default for an entity with no global score, and its clamp (opensearch.ts DEFAULT_AVERAGE_SCORE, MAX_SCORE_THRESHOLD). */
 const UNSCORED = 0.08
 const MAX_GLOBAL_SCORE = 1
-
-const foldName = (text: string): string =>
-	text
-		.normalize("NFKC")
-		.replace(/[\u2018\u2019\u02bc]/g, "'")
-		.trim()
-		.replace(/\s+/g, " ")
-		.toLowerCase()
 
 /** Postgres's global-score boost on a hit is (clamp(score, 0, 1) + 1) * 75, added to its text score (opensearch.ts SCORE_SHIFT, SCORE_BOOST). */
 const SCORE_SHIFT = 1
@@ -158,8 +186,117 @@ const EXACT_RERANK_MAX = 50
 /** Likewise for the non-exact hits that follow them. */
 const NON_EXACT_RERANK_MAX = 50
 
+/**
+ * Below the exact-name hits geo-db's bm25 is not Postgres's text score: it sums every matched statement, so a long
+ * description that repeats the query words outscores the short name Postgres puts first (its name clauses carry the
+ * field-length norm and the +50 name-coverage / +100 real-match bonuses). The non-exact rerank therefore weighs, per hit:
+ * bm25 and the global boost down, and the coverage of the query's content words up, with a log length penalty. Coverage
+ * and length are measured on the entity's Name when it can be read (a description that repeats the words is not name
+ * coverage, which is what Postgres's name clauses reward), on the best matched text otherwise. Fitted on 167 organic queries (train/holdout, see the PR), not derived from Postgres's constants.
+ */
+const NON_EXACT_BM25_WEIGHT = 0.1
+const NON_EXACT_GLOBAL_WEIGHT = 0.1
+const NON_EXACT_COVERAGE_BONUS = 200
+const NON_EXACT_LENGTH_PENALTY = 40
+const COVERAGE_STOPWORDS = new Set([
+	"the",
+	"a",
+	"an",
+	"of",
+	"and",
+	"in",
+	"on",
+	"for",
+	"to",
+	"is",
+	"what",
+	"how",
+	"with",
+	"by",
+	"at",
+	"vs",
+	"or",
+])
+
+const coverageTokens = (text: string): string[] =>
+	(text.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? []).map((t) =>
+		t.length > 3 && t.endsWith("s") ? t.slice(0, -1) : t,
+	)
+
+/** Fraction of the query's content words (stopwords dropped unless all are) found in the best-matching text, and that text's token count. */
+function textCoverage(queryTokens: string[], texts: string[]): {coverage: number; length: number} {
+	const content = queryTokens.filter((t) => !COVERAGE_STOPWORDS.has(t))
+	const want = content.length > 0 ? content : queryTokens
+	let best = {coverage: 0, length: 0}
+	for (const text of texts) {
+		const tokens = coverageTokens(text)
+		const have = new Set(tokens)
+		const coverage = want.length === 0 ? 0 : want.filter((t) => have.has(t)).length / want.length
+		if (
+			coverage > best.coverage ||
+			(coverage === best.coverage && best.length > 0 && tokens.length < best.length) ||
+			best.length === 0
+		)
+			best = {coverage, length: tokens.length}
+	}
+	return best
+}
+
 /** The `apostrophe_folded_keyword` normalizer of Postgres's name_raw: Unicode apostrophes to ASCII, nothing else (no case fold, no trim). */
 const foldApostrophes = (text: string): string => text.replace(/[\u2018\u2019\u02bc]/g, "'")
+
+/**
+ * How long ranking waits for the tie keys, on serve and shadow alike (so the shadow's latency and output predict serve's).
+ * A late read (a cold derived worker, an id-map miss) was 5 to 10 s on p99. Past it the ranking keeps geo-db's order, as
+ * for a failed read (`orderLikePostgres` catches the rejection), and the shadow compares that ranking like any other:
+ * it is what serving returns. `gaia_api_search_tie_keys_timeout_total{path}` shows how many runs took it.
+ */
+export const TIE_KEYS_DEADLINE_MS = 400
+
+/** The tie-keys read outlived its deadline (as opposed to rejecting by itself). */
+class TieKeysTimeout extends Error {}
+
+/**
+ * What one `rankAsServed` did, for a log line that must say whether the ranking ran. Enums and counts only.
+ *   tieKeys: ok (read), timeout (deadline missed, geo-db order kept), failed (rejected, geo-db order kept), none (no rerank needed or no reader).
+ *   names: ok / failed (the non-exact rerank's Name read), none (not attempted).
+ *   exactLeg: ran (answered), skipped (every search slot was busy), failed (rejected), off (text too long, or the client reports no scores).
+ */
+export type RankTrace = {
+	tieKeys: "ok" | "timeout" | "failed" | "none"
+	names: "ok" | "failed" | "none"
+	exactLeg: "ran" | "skipped" | "failed" | "off"
+	/** Hits whose matched text is the query itself, after the exact leg was merged in. */
+	exactCount: number
+	restReranked: boolean
+}
+export const newRankTrace = (): RankTrace => ({
+	tieKeys: "none",
+	names: "none",
+	exactLeg: "off",
+	exactCount: 0,
+	restReranked: false,
+})
+
+function withTieKeysDeadline<T>(
+	start: (signal: {aborted: boolean}) => Promise<T>,
+	ms: number,
+	path: TieKeysPath,
+): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined
+	const signal = {aborted: false}
+	const read = start(signal)
+	const late = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => {
+			signal.aborted = true
+			recordTieKeysTimeout(path)
+			reject(new TieKeysTimeout(`tie keys took longer than ${ms} ms`))
+		}, ms)
+	})
+	// The read keeps running after the deadline; its late rejection must not go unhandled.
+	read.catch(() => {})
+	return Promise.race([read, late]).finally(() => clearTimeout(timer))
+}
 
 /**
  * Orders geo-db's bm25 hits the way Postgres's search orders them (opensearch.ts): an entity whose matched text is the
@@ -180,6 +317,8 @@ export async function orderLikePostgres(
 	text: string,
 	first: number,
 	tieKeys?: TieKeys,
+	names?: NameReader,
+	trace?: RankTrace,
 ): Promise<string[]> {
 	const want = foldName(text)
 	const wantRaw = foldApostrophes(text)
@@ -196,9 +335,10 @@ export async function orderLikePostgres(
 			b.cased - a.cased ||
 			(Number.isNaN(a.hit.score) || Number.isNaN(b.hit.score) ? a.i - b.i : b.hit.score - a.hit.score),
 	)
+	const exactEnd = rows.findIndex((r) => r.exact === 0)
+	const exactCount = exactEnd === -1 ? rows.length : exactEnd
+	if (trace) trace.exactCount = exactCount
 	if (tieKeys) {
-		const exactEnd = rows.findIndex((r) => r.exact === 0)
-		const exactCount = exactEnd === -1 ? rows.length : exactEnd
 		const exactRun = exactCount > 1 ? rows.slice(0, Math.min(exactCount, EXACT_RERANK_MAX)) : []
 		// Below the exact-name hits Postgres still adds the global score to the text score, so the best non-exact hits
 		// (bm25 order) are re-ranked the same way; only those that start inside `first` need it.
@@ -208,14 +348,28 @@ export async function orderLikePostgres(
 		const restReranked = restRun.length > 0 && !restNaN
 		const exactNaN = exactRun.some((r) => Number.isNaN(r.hit.score))
 		const reranked = exactRun.length > 0 && !exactNaN
+		if (trace) trace.restReranked = restReranked
 		if (reranked || restReranked) {
 			let keys: ReadonlyMap<string, TieKey> | null = null
 			try {
 				keys = await tieKeys(
 					[...(reranked ? exactRun : []), ...(restReranked ? restRun : [])].map((r) => r.hit.entity),
 				)
-			} catch {
+				if (trace) trace.tieKeys = "ok"
+			} catch (error) {
 				keys = null
+				if (trace) trace.tieKeys = error instanceof TieKeysTimeout ? "timeout" : "failed"
+			}
+			// The Names of the hits being reranked, for their coverage; a failed read leaves them on their matched texts.
+			let nameOf: ReadonlyMap<string, string> = new Map()
+			if (keys && restReranked && names) {
+				try {
+					nameOf = await names(restRun.map((r) => r.hit.entity))
+					if (trace) trace.names = "ok"
+				} catch {
+					nameOf = new Map()
+					if (trace) trace.names = "failed"
+				}
 			}
 			if (keys) {
 				const global = (entity: string) => {
@@ -240,8 +394,23 @@ export async function orderLikePostgres(
 					rows.splice(0, exactRun.length, ...sorted)
 				}
 				if (restReranked) {
-					const combined = (r: (typeof rows)[number]) =>
-						r.hit.score + (global(r.hit.entity) + SCORE_SHIFT) * SCORE_BOOST
+					const queryTokens = coverageTokens(text)
+					const fitted = new Map(
+						restRun.map((r) => {
+							const {coverage, length} = textCoverage(
+								queryTokens,
+								nameOf.has(r.hit.entity) ? [nameOf.get(r.hit.entity) as string] : r.hit.texts,
+							)
+							return [
+								r.hit.entity,
+								NON_EXACT_BM25_WEIGHT * r.hit.score +
+									NON_EXACT_GLOBAL_WEIGHT * (global(r.hit.entity) + SCORE_SHIFT) * SCORE_BOOST +
+									NON_EXACT_COVERAGE_BONUS * coverage -
+									NON_EXACT_LENGTH_PENALTY * Math.log(1 + length),
+							] as const
+						}),
+					)
+					const combined = (r: (typeof rows)[number]) => fitted.get(r.hit.entity) ?? 0
 					const sorted = [...restRun].sort((a, b) => {
 						const ka = keys.get(a.hit.entity)
 						const kb = keys.get(b.hit.entity)
@@ -302,6 +471,14 @@ export async function rankAsServed(
 		aborted?: () => boolean
 		typeaheadLeg?: <T>(run: () => Promise<T>) => Promise<T>
 		tieKeys?: TieKeys
+		/** Test override of `TIE_KEYS_DEADLINE_MS`. */
+		tieKeysDeadlineMs?: number
+		/** Who is ranking, for the timeout counter's `path` label. Default serve. */
+		tieKeysPath?: TieKeysPath
+		/** Reads Names for the non-exact rerank's coverage; absent or failing, coverage comes from the matched texts. */
+		names?: NameReader
+		/** Filled with what this ranking did (see RankTrace); serve leaves it out. */
+		trace?: RankTrace
 	} = {},
 ): Promise<string[] | null> {
 	const {geoSpaceIds, text, first} = args
@@ -313,7 +490,20 @@ export async function rankAsServed(
 		hooks.exclude ? timedSearchCall(call, () => exclude(hits, limit)) : exclude(hits, limit)
 	const tieKeys: TieKeys | undefined =
 		hooks.tieKeys &&
-		((ids) => timedSearchCall("tie_keys", () => hooks.tieKeys?.(ids, args.scopeSpaceId) as ReturnType<TieKeys>))
+		((ids) => {
+			const read = (signal?: {readonly aborted: boolean}) =>
+				timedSearchCall(
+					"tie_keys",
+					() => hooks.tieKeys?.(ids, args.scopeSpaceId, signal) as ReturnType<TieKeys>,
+				)
+			return withTieKeysDeadline(
+				read,
+				hooks.tieKeysDeadlineMs ?? TIE_KEYS_DEADLINE_MS,
+				hooks.tieKeysPath ?? "serve",
+			)
+		})
+	const names: NameReader | undefined =
+		hooks.names && ((ids) => timedSearchCall("names", () => hooks.names?.(ids) as ReturnType<NameReader>))
 	let bm25: string[]
 	if (search.searchLexicalScored) {
 		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())
@@ -321,45 +511,65 @@ export async function rankAsServed(
 		// when hundreds of hits tie, the entity named like the query can sit outside bm25's window, and the
 		// typeahead of the whole text finds it by its Name. It is `optional`: it only runs on a free slot and never
 		// queues, so a request holds one place in the pod's search queue, not two. A failed or skipped leg adds nothing.
+		let legSkipped = false
+		let legFailed = false
 		const bm25Search = timedSearchCall(
 			"bm25",
 			() => search.searchLexicalScored?.({...base, text: capBm25Text(text), mode: "bm25"}) ?? Promise.resolve([]),
 		)
-		const exactLeg = leg(() =>
-			timedSearchCall(
-				"exact_leg",
-				() =>
-					search.searchLexicalScored?.({
-						...base,
-						text,
-						mode: "typeahead",
-						prop: NAME_PROPERTY,
-						optional: true,
-					}) ?? Promise.resolve([]),
-			),
+		// A text past MAX_EXACT_LEG_WORDS skips the leg (serve and shadow both run this function), so it takes no
+		// every-Space typeahead slot either.
+		const exactLeg = (
+			exactLegApplies(text)
+				? leg(() =>
+						timedSearchCall(
+							"exact_leg",
+							() =>
+								search.searchLexicalScored?.({
+									...base,
+									text,
+									mode: "typeahead",
+									prop: NAME_PROPERTY,
+									optional: true,
+									onOptionalSkipped: () => {
+										legSkipped = true
+									},
+								}) ?? Promise.resolve([]),
+						),
+					)
+				: Promise.resolve([] as SearchHit[])
 		)
 			.then((found) => exactNameHits(found, text))
-			.catch((): SearchHit[] => [])
+			.catch((error): SearchHit[] => {
+				// A shed leg ends the request: it is already counted skipped, so it must not also be compared or failed.
+				if (error instanceof ShadowShed) throw error
+				legFailed = true
+				return []
+			})
 		const [scored, exact] = await Promise.all([bm25Search, exactLeg])
 		if (hooks.aborted?.()) return null
-		bm25 = await orderLikePostgres(mergeExact(scored, exact), text, first, tieKeys)
+		if (hooks.trace && exactLegApplies(text))
+			hooks.trace.exactLeg = legSkipped ? "skipped" : legFailed ? "failed" : "ran"
+		bm25 = await orderLikePostgres(mergeExact(scored, exact), text, first, tieKeys, names, hooks.trace)
 	} else
 		bm25 = await timedSearchCall("bm25", () =>
 			search.searchLexical({...base, text: capBm25Text(text), mode: "bm25"}),
 		)
 	if (hooks.aborted?.()) return null
 	const token = finalToken(text)
-	// A short bm25 answer (under the window plus the card read's margin) is the case that so often falls back to the
-	// final-token typeahead that it starts beside the card read, and the fallback's cards are read WITH the bm25 head in
-	// one read (the survivors are taken in bm25-then-typeahead order either way, so the output is the same). Only with
-	// a card read to save, and not in the every-Space scope, where the typeahead leg is capped and shed.
-	if (hooks.exclude && token !== null && !args.everySpace && bm25.length < first + EXCLUDE_READ_MARGIN) {
+	const runTypeahead = (t: string) => {
 		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())
-		const typeahead = await leg(() =>
-			timedSearchCall("typeahead_fallback", () =>
-				search.searchLexical({...base, text: token, mode: "typeahead"}),
-			),
+		return leg(() =>
+			timedSearchCall("typeahead_fallback", () => search.searchLexical({...base, text: t, mode: "typeahead"})),
 		)
+	}
+	// A short bm25 answer (under the window plus the card read's margin) is the case that so often falls back to the
+	// final-token typeahead that the typeahead runs first and the bm25 head and the fallback hits are read in ONE card
+	// read (the survivors are taken in bm25-then-typeahead order either way, so the output is the same). This trades the
+	// overlap of the typeahead with the first card read (below) for the second card read. Only with a card read to
+	// save, and not in the every-Space scope, where the typeahead leg is capped and shed (it keeps the speculative path).
+	if (hooks.exclude && token !== null && !args.everySpace && bm25.length < first + EXCLUDE_READ_MARGIN) {
+		const typeahead = await runTypeahead(token)
 		if (hooks.aborted?.()) return null
 		const seen = new Set(bm25)
 		const survivors = await keep([...bm25, ...typeahead.filter((id) => !seen.has(id))], first)
@@ -367,15 +577,32 @@ export async function rankAsServed(
 		recordTypeaheadFallback(fromBm25 < first ? "fired" : "not_needed")
 		return survivors.slice(0, first)
 	}
-	const hits = await keep(bm25, first)
+	const firstKeep = keep(bm25, first)
+	let speculative: Promise<{ok: true; value: string[]} | {ok: false; error: unknown}> | undefined
+	let speculativeShed: ShadowShed | undefined
+	if (hooks.exclude && token !== null && bm25.length < first + EXCLUDE_READ_MARGIN) {
+		// Overlap the final-token typeahead with the first card_exclude when bm25 returned fewer raw hits than the
+		// exclude read window (likely to need the fallback); discard its result if bm25 survivors fill `first`.
+		speculative = runTypeahead(token).then(
+			(value) => ({ok: true as const, value}),
+			(error) => {
+				if (error instanceof ShadowShed) speculativeShed = error
+				return {ok: false as const, error}
+			},
+		)
+	}
+	const hits = await firstKeep
+	if (hooks.aborted?.()) return null
 	recordTypeaheadFallback(hits.length < first && token !== null ? "fired" : "not_needed")
 	if (hits.length < first && token !== null) {
-		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())
-		const typeahead = await leg(() =>
-			timedSearchCall("typeahead_fallback", () =>
-				search.searchLexical({...base, text: token, mode: "typeahead"}),
-			),
-		)
+		let typeahead: string[]
+		if (speculative) {
+			const settled = await speculative
+			if (!settled.ok) throw settled.error
+			typeahead = settled.value
+		} else {
+			typeahead = await runTypeahead(token)
+		}
 		if (hooks.aborted?.()) return null
 		const seen = new Set(bm25)
 		const kept = await keep(
@@ -384,6 +611,9 @@ export async function rankAsServed(
 			"card_exclude_fallback",
 		)
 		hits.push(...kept.slice(0, first - hits.length))
+	} else if (speculativeShed) {
+		// A shed every-Space typeahead leg already recorded a skip; end the shadow as skipped only, not also compared.
+		throw speculativeShed
 	}
 	return hits
 }
@@ -533,7 +763,7 @@ export async function withoutExcludedTypes(
 }
 
 /** The first Name of each id (geo-db ids), read in one card read; an id with no Name is absent. */
-async function readTopNames(
+export async function readTopNames(
 	readCards: NonNullable<GeoDbCardClient["readCards"]>,
 	geoSpaceIds: string[],
 	entityIds: string[],
@@ -609,9 +839,14 @@ export function analyzeSearchOperation(
 		const args: Record<string, unknown> = {}
 		for (const arg of root.arguments ?? []) args[arg.name.value] = valueFromASTUntyped(arg.value, parsed.variables)
 		const typeFilter = parseSearchFilter(args.filter)
-		// A null argument (the client's `after: $after` on a first page) is not given; a real cursor or offset is a later page.
+		// A null argument (the client's `after: $after` on a first page) or `offset: 0` is page one; a real cursor or nonzero offset is a later page.
 		for (const [name, value] of Object.entries(args))
-			if (value !== undefined && value !== null && !["query", "spaceId", "first", "filter"].includes(name))
+			if (
+				value !== undefined &&
+				value !== null &&
+				!(name === "offset" && value === 0) &&
+				!["query", "spaceId", "first", "filter"].includes(name)
+			)
 				refuse("args")
 		if (args.first !== undefined && args.first !== null && (typeof args.first !== "number" || args.first < 1))
 			refuse("args")
@@ -731,6 +966,15 @@ export async function searchWithWordFallback(
 	return [...hits].slice(0, args.limit)
 }
 
+/** Wraps `readCards` to count repeated hit ids within 5 s on this pod (shadow-only, no caching). */
+const observeCardExcludeRead =
+	(readCards: NonNullable<GeoDbCardClient["readCards"]>): NonNullable<GeoDbCardClient["readCards"]> =>
+	async (args) => {
+		const answer = await readCards(args)
+		recordCardExcludeHitIds(args.geoSpaceIds, args.entityIds)
+		return answer
+	}
+
 function createSearchShadow(
 	deps: SearchShadowDeps,
 	field: SearchField,
@@ -773,12 +1017,16 @@ function createSearchShadow(
 			try {
 				body = await response.json()
 			} catch {
+				recordGatewayShadowSkipped(field, "response_unreadable")
 				return
 			}
 			const postgres = extractRankedIds(body, plan, analysis.idKey ?? "id", analysis.nodesKey)
 			compareMs += performance.now() - parseStart
 			if (!postgres) {
 				deps.log.info(`${label} skipped: PostGraphile answer not comparable`, {})
+				const root = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : null
+				const noData = !root || root.errors !== undefined || !root.data || typeof root.data !== "object"
+				recordGatewayShadowSkipped(field, noData ? "answer_errors" : "unreadable_row")
 				return
 			}
 			const started = performance.now()
@@ -790,6 +1038,7 @@ function createSearchShadow(
 				return
 			}
 			let geodb: string[]
+			const rankTrace = newRankTrace()
 			let searched: string[] = []
 			let spaces = 1
 			let served = false
@@ -838,7 +1087,7 @@ function createSearchShadow(
 								? async (hits: string[], limit: number) => {
 										try {
 											return await withoutExcludedTypes(
-												readCardsNow,
+												observeCardExcludeRead(readCardsNow),
 												geoSpaceIds,
 												hits,
 												limit,
@@ -862,7 +1111,19 @@ function createSearchShadow(
 									...(plan.spaceId ? {scopeSpaceId: plan.spaceId} : {}),
 								},
 								{
-									...(deps.tieKeys ? {tieKeys: deps.tieKeys} : {}),
+									trace: rankTrace,
+									...(deps.tieKeys ? {tieKeys: deps.tieKeys, tieKeysPath: "shadow"} : {}),
+									...(deps.readCards
+										? {
+												names: (ids: string[]) =>
+													readTopNames(
+														deps.readCards as NonNullable<typeof deps.readCards>,
+														geoSpaceIds,
+														ids,
+														deps.everySpaceTimeoutMs,
+													),
+											}
+										: {}),
 									...(exclude ? {exclude} : {}),
 									typeaheadLeg: async (run) => {
 										if (!everySpace) return run()
@@ -891,8 +1152,8 @@ function createSearchShadow(
 							),
 						)
 						geodb = ranked ?? []
-						if (exclude) recordTypeFilter(field, "applied")
-						else if (deps.excludeTypes === true) recordTypeFilter(field, "unavailable")
+						if (exclude) recordTypeFilter(field, "applied", origin)
+						else if (deps.excludeTypes === true) recordTypeFilter(field, "unavailable", origin)
 						served = true
 					} else
 						geodb = await timedRead(() =>
@@ -916,7 +1177,8 @@ function createSearchShadow(
 				if (error instanceof TypeFilterFailed) {
 					const cause = error.cause
 					const unavailable = cause instanceof GeoDbError && cause.reason === "bad_request"
-					recordTypeFilter(field, unavailable ? "unavailable" : "error")
+					recordTypeFilter(field, unavailable ? "unavailable" : "error", origin)
+					recordGatewayShadowSkipped(field, "type_filter_failed")
 					deps.log.warn(`${label} type filter read failed`, {
 						reason: cause instanceof GeoDbError ? cause.reason : "error",
 						error: String(cause),
@@ -962,7 +1224,7 @@ function createSearchShadow(
 					const hits = geodb
 					geodb = await timedRead(() =>
 						withoutExcludedTypes(
-							readCards,
+							observeCardExcludeRead(readCards),
 							searched,
 							hits,
 							GEODB_LIMIT,
@@ -970,17 +1232,18 @@ function createSearchShadow(
 							plan.typeFilter,
 						),
 					)
-					recordTypeFilter(field, "applied")
+					recordTypeFilter(field, "applied", origin)
 				} catch (error) {
 					const unavailable = error instanceof GeoDbError && error.reason === "bad_request"
-					recordTypeFilter(field, unavailable ? "unavailable" : "error")
+					recordTypeFilter(field, unavailable ? "unavailable" : "error", origin)
+					recordGatewayShadowSkipped(field, "type_filter_failed")
 					deps.log.warn(`${label} type filter read failed`, {
 						reason: error instanceof GeoDbError ? error.reason : "error",
 						error: String(error),
 					})
 					return
 				}
-			} else if (deps.excludeTypes === true) recordTypeFilter(field, "unavailable")
+			} else if (deps.excludeTypes === true) recordTypeFilter(field, "unavailable", origin)
 			const compareStart = performance.now()
 			// A degraded verdict is refined by the first results' names (class, and ok_exact); an unreadable name leaves it degraded, class other.
 			let names: {query: string; postgresName?: string; geodbName?: string} | undefined
@@ -1007,7 +1270,14 @@ function createSearchShadow(
 					}
 				}
 			}
-			const verdict = recordSearchComparison(field, postgres, geodb, names, origin)
+			const verdict = recordSearchComparison(
+				field,
+				postgres,
+				geodb,
+				names,
+				origin,
+				plan.spaceId ? "one" : "every",
+			)
 			if (verdict.verdict === "degraded" && sampleDegraded())
 				deps.log.warn(`${label} degraded (sampled 1 in 50)`, {
 					query: plan.query,
@@ -1015,6 +1285,35 @@ function createSearchShadow(
 					postgresTop1: postgres[0],
 					geodbTop1: geodb[0],
 				})
+			// A top1 miss, sampled about once a minute, for offline replay: shape class, scope, sizes, the two top1 ids and
+			// each one's rank on the other side. Ids and numbers only: no query text, no names, no Space ids.
+			if (verdict.outcome === "compared" && verdict.top1Same === false && sampleTop1Miss())
+				deps.log.warn(`${label} top1 miss (sampled about 1 a minute)`, {
+					class: verdict.class ?? "none",
+					scope: plan.spaceId ? "one" : "every",
+					postgresCount: postgres.length,
+					geodbCount: geodb.length,
+					postgresTop1: postgres[0],
+					geodbTop1: geodb[0],
+					geodbRankOfPostgresTop1: geodb.indexOf(postgres[0] as string),
+					postgresRankOfGeodbTop1: postgres.indexOf(geodb[0] as string),
+					// What the ranking did for this request, so a miss from a skipped rerank reads differently from a healthy one.
+					...rankTrace,
+				})
+			// Organic only: why does geo-db return nothing where PostGraphile has hits? Lengths and flags only, no query text.
+			// warn, not info: info is only a Sentry breadcrumb, and only warn and error reach stdout (services/telemetry.ts).
+			if (origin === "organic" && verdict.outcome === "geodb_empty" && sampleGeodbEmpty()) {
+				const tokens = queryTokens(plan.query)
+				const lastTokenLength = tokens.length === 0 ? 0 : [...(tokens[tokens.length - 1] as string)].length
+				deps.log.warn(`${label} geo-db empty, PostGraphile not (sampled 1 in 4, at most 10 a minute)`, {
+					queryLength: plan.query.length,
+					tokenCount: tokens.length,
+					lastTokenLength,
+					finalTokenPrefixLike: tokens.length > 0 && lastTokenLength <= PREFIX_LIKE_MAX_TOKEN,
+					spaceScoped: plan.spaceId !== null,
+					postgresHits: postgres.length,
+				})
+			}
 			compareMs += performance.now() - compareStart
 			compared = true
 			let top1NameSame: boolean | undefined
@@ -1033,7 +1332,12 @@ function createSearchShadow(
 					} catch (error) {
 						deps.log.warn(`${label} top1 name read failed`, {error: String(error)})
 					}
-				const byName = recordTop1Name(field, names.get(postgres[0] as string), names.get(geodb[0] as string))
+				const byName = recordTop1Name(
+					field,
+					names.get(postgres[0] as string),
+					names.get(geodb[0] as string),
+					origin,
+				)
 				if (byName !== "unresolved") top1NameSame = byName === "same"
 			}
 			deps.log.info(`${label} compared`, {

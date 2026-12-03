@@ -17,14 +17,19 @@ import {
 	normalizeName,
 	overlapBucket,
 	resultCountBucket,
+	sampleGeodbEmpty,
+	sampleTop1Miss,
 } from "../searchMetrics"
 import {
 	analyzeSearchOperation,
 	createSearchShadows,
 	EXCLUDED_TYPES,
 	extractRankedIds,
+	MAX_EXACT_LEG_WORDS,
+	newRankTrace,
 	parseSearchFilter,
 	queryTokens,
+	rankAsServed,
 	searchWithWordFallback,
 	withoutExcludedTypes,
 } from "../searchShadow"
@@ -90,6 +95,251 @@ beforeEach(() => {
 	__resetSearchMetricsForTests()
 })
 
+describe("rankAsServed trace: what the ranking did for one request", () => {
+	const ARGS = {geoSpaceIds: [GEO_SPACE], text: "ada", first: 3}
+	const hit = (id: string, score: number) => ({entity: geo(id), score, texts: ["ada"]})
+	const two = ids(2)
+	const scored = (opts: {skip?: boolean; leg?: "reject"} = {}) => ({
+		searchLexical: vi.fn(async () => []),
+		searchLexicalScored: vi.fn(async (a: {mode: string; optional?: boolean; onOptionalSkipped?: () => void}) => {
+			if (a.optional) {
+				if (opts.leg === "reject") throw new Error("leg down")
+				if (opts.skip) {
+					a.onOptionalSkipped?.()
+					return []
+				}
+				return []
+			}
+			return [hit(two[0] as string, 1), hit(two[1] as string, 1)]
+		}),
+	})
+	const keys = (ids: string[]) => new Map(ids.map((id) => [id, {score: 0.5, id}]))
+
+	it("a healthy exact rerank reads the tie keys", async () => {
+		const trace = newRankTrace()
+		await rankAsServed(scored(), ARGS, {tieKeys: async (ids) => keys(ids), trace})
+		expect(trace).toEqual({tieKeys: "ok", names: "none", exactLeg: "ran", exactCount: 2, restReranked: false})
+	})
+
+	it("a tie-key read past its deadline is timeout, and geo-db's order is kept", async () => {
+		const trace = newRankTrace()
+		const out = await rankAsServed(scored(), ARGS, {
+			tieKeys: () => new Promise<never>(() => {}),
+			tieKeysDeadlineMs: 5,
+			trace,
+		})
+		expect(trace.tieKeys).toBe("timeout")
+		expect(out).toEqual([geo(two[0] as string), geo(two[1] as string)])
+	})
+
+	it("a rejected tie-key read is failed", async () => {
+		const trace = newRankTrace()
+		await rankAsServed(scored(), ARGS, {
+			tieKeys: async () => {
+				throw new Error("boom")
+			},
+			trace,
+		})
+		expect(trace.tieKeys).toBe("failed")
+	})
+
+	it("a rejected Name read is names=failed when the non-exact rerank asks for it", async () => {
+		const trace = newRankTrace()
+		const client = {
+			searchLexical: vi.fn(async () => []),
+			searchLexicalScored: vi.fn(async (a: {optional?: boolean}) =>
+				a.optional ? [] : ids(3).map((id, i) => ({entity: geo(id), score: 3 - i, texts: ["ada lovelace"]})),
+			),
+		}
+		await rankAsServed(
+			client,
+			{...ARGS, first: 10},
+			{
+				tieKeys: async (ids) => keys(ids),
+				names: async () => {
+					throw new Error("names down")
+				},
+				trace,
+			},
+		)
+		expect(trace).toMatchObject({tieKeys: "ok", names: "failed", exactCount: 0, restReranked: true})
+	})
+
+	it("an exact leg that found every slot busy is skipped, a rejected one failed, a long text off", async () => {
+		const skipped = newRankTrace()
+		await rankAsServed(scored({skip: true}), ARGS, {trace: skipped})
+		expect(skipped.exactLeg).toBe("skipped")
+		const failed = newRankTrace()
+		await rankAsServed(scored({leg: "reject"}), ARGS, {trace: failed})
+		expect(failed.exactLeg).toBe("failed")
+		const off = newRankTrace()
+		await rankAsServed(
+			scored(),
+			{...ARGS, text: Array.from({length: MAX_EXACT_LEG_WORDS + 1}, () => "ada").join(" ")},
+			{trace: off},
+		)
+		expect(off.exactLeg).toBe("off")
+	})
+
+	it("serve passes no trace and still gets the ranked ids", async () => {
+		expect(await rankAsServed(scored(), ARGS)).toHaveLength(2)
+	})
+})
+
+describe("top1-miss replay log", () => {
+	const missLines = (log: {warn: {mock: {calls: unknown[][]}}}) =>
+		log.warn.mock.calls.filter((c) => String(c[0]).includes("top1 miss"))
+	const pg = ids(10)
+	const body = {data: {search: pg.map((id) => ({id}))}}
+	// geo-db ranks PostGraphile's top1 third and puts its own top1 (pg[5]) at PostGraphile's rank 5.
+	const swapped = [pg[5], pg[1], pg[0], pg[2], pg[3]].map((id) => geo(id as string))
+
+	it("logs ids, ranks, scope and class for a top1 miss, never query text, names or Space ids", async () => {
+		const {shadows, log} = setup(swapped)
+		await run(shadows, "search", SEARCH, body, {q: "ada", spaceId: SPACE})
+		const lines = missLines(log)
+		expect(lines).toHaveLength(1)
+		expect(lines[0]?.[1]).toEqual({
+			class: "none",
+			scope: "one",
+			postgresCount: 10,
+			geodbCount: 5,
+			postgresTop1: geo(pg[0] as string),
+			geodbTop1: geo(pg[5] as string),
+			geodbRankOfPostgresTop1: 2,
+			postgresRankOfGeodbTop1: 5,
+			tieKeys: "none",
+			names: "none",
+			exactLeg: "off",
+			exactCount: 0,
+			restReranked: false,
+		})
+		const text = JSON.stringify(lines[0])
+		for (const secret of ["ada", SPACE, SPACE.replaceAll("-", ""), GEO_SPACE]) expect(text).not.toContain(secret)
+	})
+
+	it("carries the ranking trace: a rejected tie-key read and a skipped exact leg show on the miss line", async () => {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const geoHits = [pg[5], pg[1]].map((id) => ({entity: geo(id as string), score: 1, texts: ["ada"]}))
+		const searchLexicalScored = vi.fn(async (a: {optional?: boolean; onOptionalSkipped?: () => void}) => {
+			if (!a.optional) return geoHits
+			a.onOptionalSkipped?.()
+			return []
+		})
+		const shadows = createSearchShadows({
+			search: {searchLexical: vi.fn(async () => []), searchLexicalScored},
+			allGeoSpaces: async () => [GEO_SPACE],
+			geoSpaceOf: async (space) => (space === SPACE.replaceAll("-", "") ? GEO_SPACE : null),
+			log,
+			tieKeys: async () => {
+				throw new Error("boom")
+			},
+		})
+		await run(shadows, "search", SEARCH, body, {q: "ada", spaceId: SPACE})
+		const lines = missLines(log)
+		expect(lines).toHaveLength(1)
+		expect(lines[0]?.[1]).toMatchObject({tieKeys: "failed", exactLeg: "skipped", exactCount: 2, names: "none"})
+	})
+
+	it("reports rank -1 when the other side does not rank the entity, and scope every when unscoped", async () => {
+		const {shadows, log} = setup(ids(60).slice(40, 50).map(geo))
+		await run(shadows, "search", SEARCH, body, {q: "ada", spaceId: null})
+		expect(missLines(log)[0]?.[1]).toMatchObject({
+			scope: "every",
+			geodbRankOfPostgresTop1: -1,
+			postgresRankOfGeodbTop1: -1,
+		})
+	})
+
+	it("samples about one line a minute and stays silent when top1 matches", async () => {
+		const same = setup(pg.map(geo))
+		await run(same.shadows, "search", SEARCH, body)
+		expect(missLines(same.log)).toHaveLength(0)
+		const {shadows, log} = setup(swapped)
+		for (let i = 0; i < 5; i++) await run(shadows, "search", SEARCH, body)
+		expect(missLines(log)).toHaveLength(1)
+		expect(sampleTop1Miss(Date.now() + 61_000)).toBe(true)
+		expect(sampleTop1Miss(Date.now() + 62_000)).toBe(false)
+	})
+})
+
+describe("organic geo-db-empty diagnostic log", () => {
+	const pg = ids(5)
+	const body = {data: {search: pg.map((id) => ({id}))}}
+	const emptyLines = (log: {warn: {mock: {calls: unknown[][]}}}) =>
+		log.warn.mock.calls.filter((c) => String(c[0]).includes("geo-db empty"))
+
+	it("logs lengths and flags, never the query text, for an organic geodb_empty search", async () => {
+		const {shadows, log} = setup([])
+		await run(shadows, "search", SEARCH, body, {q: "ada lov", spaceId: SPACE})
+		const lines = emptyLines(log)
+		expect(lines).toHaveLength(1)
+		const fields = lines[0]?.[1] as Record<string, unknown>
+		expect(fields).toEqual({
+			queryLength: 7,
+			tokenCount: 2,
+			lastTokenLength: 3,
+			finalTokenPrefixLike: true,
+			spaceScoped: true,
+			postgresHits: 5,
+		})
+		expect(JSON.stringify(lines[0])).not.toContain("ada lov")
+	})
+
+	it("marks a long final token as not prefix-like and a null spaceId as unscoped", async () => {
+		const {shadows, log} = setup([])
+		await run(shadows, "search", SEARCH, body, {q: "ada lovelace", spaceId: null})
+		const fields = emptyLines(log)[0]?.[1] as Record<string, unknown>
+		expect(fields).toMatchObject({
+			finalTokenPrefixLike: false,
+			spaceScoped: false,
+			tokenCount: 2,
+			lastTokenLength: 8,
+		})
+	})
+
+	it("splits top1 and judged by scope: a spaceId search is one, an unscoped search is every", async () => {
+		const pg = ids(10)
+		const hits = pg.map(geo)
+		const body = {data: {search: pg.map((id) => ({id}))}}
+		const scoped = setup(hits)
+		await run(scoped.shadows, "search", SEARCH, body, {q: "ada", spaceId: SPACE})
+		const unscoped = setup(hits)
+		await run(unscoped.shadows, "search", SEARCH, body, {q: "ada", spaceId: null})
+		const bad = setup(ids(60).slice(40, 50).map(geo))
+		await run(bad.shadows, "search", SEARCH, body, {q: "ada", spaceId: null})
+		expect(metric("gaia_api_gateway_shadow_search_top1_total")).toEqual({
+			"field=search,origin=organic,scope=one,result=same": 1,
+			"field=search,origin=organic,scope=every,result=same": 1,
+			"field=search,origin=organic,scope=every,result=different": 1,
+		})
+		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
+			"field=search,origin=organic,scope=one,verdict=ok,class=none": 1,
+			"field=search,origin=organic,scope=every,verdict=ok,class=none": 1,
+			"field=search,origin=organic,scope=every,verdict=degraded,class=other": 1,
+		})
+	})
+
+	it("does not log for probe origin or for other outcomes", async () => {
+		const probe = setup([])
+		await run(probe.shadows, "search", SEARCH, body, undefined, true)
+		expect(emptyLines(probe.log)).toHaveLength(0)
+		const compared = setup(pg.map(geo))
+		await run(compared.shadows, "search", SEARCH, body)
+		expect(emptyLines(compared.log)).toHaveLength(0)
+	})
+
+	it("samples 1 in 4, at most 10 a minute", () => {
+		const t = 1_000_000
+		const first = Array.from({length: 40}, () => sampleGeodbEmpty(t))
+		expect(first.filter(Boolean)).toHaveLength(10)
+		expect(first.slice(0, 5)).toEqual([true, false, false, false, true])
+		// the next minute opens a new window
+		const later = Array.from({length: 4}, () => sampleGeodbEmpty(t + 60_000))
+		expect(later.filter(Boolean)).toHaveLength(1)
+	})
+})
+
 describe("origin label (probe or organic)", () => {
 	const families = ["judged", "top1", "overlap", "results"].map((n) => `gaia_api_gateway_shadow_search_${n}_total`)
 	const originsOf = (name: string) => new Set(Object.keys(metric(name)).map((k) => /origin=(\w+)/.exec(k)?.[1]))
@@ -106,7 +356,7 @@ describe("origin label (probe or organic)", () => {
 			await run(setup(pg.map(geo)).shadows, field, query, body, undefined, true)
 			for (const name of families) expect(originsOf(name)).toEqual(new Set(["probe"]))
 			expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
-				[`field=${field},origin=probe,verdict=ok,class=none`]: 1,
+				[`field=${field},origin=probe,scope=one,verdict=ok,class=none`]: 1,
 			})
 		},
 	)
@@ -127,11 +377,43 @@ describe("origin label (probe or organic)", () => {
 			run(setup(new GeoDbError("timeout", "slow")).shadows, "search", SEARCH, body, undefined, true),
 		)
 		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
-			"field=search,origin=probe,verdict=ok,class=none": 1,
-			"field=search,origin=organic,verdict=ok,class=none": 2,
+			"field=search,origin=probe,scope=one,verdict=ok,class=none": 1,
+			"field=search,origin=organic,scope=one,verdict=ok,class=none": 2,
 		})
 		expect(metric("gaia_api_gateway_shadow_search_failed_total")).toEqual({
 			"field=search,origin=probe,reason=timeout": 1,
+		})
+	})
+
+	it("records searchConnection top1 and degraded under origin=probe while organic empty runs leave organic top1 and judged at zero", async () => {
+		const pg = ids(10)
+		const connBody = (list: string[]) => ({data: {searchConnection: {nodes: list.map((id) => ({id}))}}})
+		// Probe compared: one same-top1 ok, one disjoint degraded.
+		await run(setup(pg.map(geo)).shadows, "searchConnection", CONNECTION, connBody(pg), undefined, true)
+		await run(
+			setup(ids(60).slice(40, 50).map(geo)).shadows,
+			"searchConnection",
+			CONNECTION,
+			connBody(pg),
+			undefined,
+			true,
+		)
+		// Organic empty outcomes (both_empty and geodb_empty): counted in outcome total only, never top1 or judged.
+		await run(setup([]).shadows, "searchConnection", CONNECTION, connBody([]))
+		await run(setup([]).shadows, "searchConnection", CONNECTION, connBody(pg))
+
+		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({
+			"field=searchConnection,origin=probe,outcome=compared": 2,
+			"field=searchConnection,origin=organic,outcome=both_empty": 1,
+			"field=searchConnection,origin=organic,outcome=geodb_empty": 1,
+		})
+		expect(metric("gaia_api_gateway_shadow_search_top1_total")).toEqual({
+			"field=searchConnection,origin=probe,scope=one,result=same": 1,
+			"field=searchConnection,origin=probe,scope=one,result=different": 1,
+		})
+		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
+			"field=searchConnection,origin=probe,scope=one,verdict=ok,class=none": 1,
+			"field=searchConnection,origin=probe,scope=one,verdict=degraded,class=other": 1,
 		})
 	})
 
@@ -208,6 +490,64 @@ describe("analyzeSearchOperation", () => {
 			ok: false,
 			reason: "args",
 		})
+	})
+
+	it("treats null first, offset 0, and an empty filter object as page one", () => {
+		expect(analyze("searchConnection", ORGANIC.replace("first: 20", "first: null"), {q: "bitcoin"})).toMatchObject({
+			ok: true,
+			idKey: "id",
+			nodesKey: "nodes",
+		})
+		const withFirstVar = ORGANIC.replace("$q: String!", "$q: String!, $first: Int").replace(
+			"first: 20",
+			"first: $first",
+		)
+		expect(analyze("searchConnection", withFirstVar, {q: "bitcoin", first: null})).toMatchObject({ok: true})
+		expect(analyze("search", SEARCH.replace("first: 10", "first: 10, offset: 0"))).toMatchObject({ok: true})
+		const withOffsetVar = ORGANIC.replace("$q: String!", "$q: String!, $offset: Int").replace(
+			"after: $after",
+			"offset: $offset",
+		)
+		expect(analyze("searchConnection", withOffsetVar, {q: "bitcoin", offset: 0})).toMatchObject({ok: true})
+		expect(analyze("searchConnection", ORGANIC, {q: "bitcoin", filter: {}})).toMatchObject({
+			ok: true,
+			idKey: "id",
+			nodesKey: "nodes",
+		})
+	})
+
+	it("refuses an empty-string cursor, string offset '0', and an empty object bound to non-filter args", () => {
+		expect(analyze("searchConnection", ORGANIC, {q: "bitcoin", after: ""})).toEqual({ok: false, reason: "args"})
+		expect(analyze("searchConnection", ORGANIC.replace("after: $after", 'after: ""'), {q: "bitcoin"})).toEqual({
+			ok: false,
+			reason: "args",
+		})
+		const withOffsetVar = ORGANIC.replace("$q: String!", "$q: String!, $offset: Int").replace(
+			"after: $after",
+			"offset: $offset",
+		)
+		expect(analyze("searchConnection", withOffsetVar, {q: "bitcoin", offset: "0"})).toEqual({
+			ok: false,
+			reason: "args",
+		})
+		expect(analyze("search", SEARCH.replace("first: 10", 'first: 10, offset: "0"'))).toEqual({
+			ok: false,
+			reason: "args",
+		})
+		expect(analyze("searchConnection", ORGANIC, {q: "bitcoin", after: {}})).toEqual({ok: false, reason: "args"})
+		expect(analyze("searchConnection", withOffsetVar, {q: "bitcoin", offset: {}})).toEqual({
+			ok: false,
+			reason: "args",
+		})
+		const withFirstVar = ORGANIC.replace("$q: String!", "$q: String!, $first: Int").replace(
+			"first: 20",
+			"first: $first",
+		)
+		expect(analyze("searchConnection", withFirstVar, {q: "bitcoin", first: {}})).toEqual({
+			ok: false,
+			reason: "args",
+		})
+		expect(analyze("searchConnection", ORGANIC, {q: "bitcoin", space: {}})).toEqual({ok: false, reason: "args"})
 	})
 
 	it("refuses a query geo-db cannot take, and a bad space", () => {
@@ -357,18 +697,18 @@ describe("degraded search names and sampling", () => {
 		const {shadows, log} = shadowWith([nameRow(geo(ids(60)[40] as string), "Shisir Khanal")])
 		await run(shadows, "search", SEARCH, body("busy morning!"), q)
 		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
-			"field=search,origin=organic,verdict=ok_exact,class=fuzzy_candidate": 1,
+			"field=search,origin=organic,scope=one,verdict=ok_exact,class=fuzzy_candidate": 1,
 		})
-		expect(log.warn).not.toHaveBeenCalled()
+		expect(log.warn.mock.calls.filter((c) => String(c[0]).includes("degraded"))).toHaveLength(0)
 	})
 
 	it("classes a degraded search and logs the first, then 1 in 50, with the query and both top1 ids", async () => {
 		const {shadows, log} = shadowWith([nameRow(geo(ids(60)[40] as string), "Someone else")])
 		for (let i = 0; i < 51; i++) await run(shadows, "search", SEARCH, body("Chima"), q)
 		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
-			"field=search,origin=organic,verdict=degraded,class=fuzzy_candidate": 51,
+			"field=search,origin=organic,scope=one,verdict=degraded,class=fuzzy_candidate": 51,
 		})
-		expect(log.warn).toHaveBeenCalledTimes(2)
+		expect(log.warn.mock.calls.filter((c) => String(c[0]).includes("degraded"))).toHaveLength(2)
 		expect(log.warn).toHaveBeenCalledWith(
 			expect.stringContaining("degraded"),
 			expect.objectContaining({
@@ -384,7 +724,7 @@ describe("degraded search names and sampling", () => {
 		const {shadows} = shadowWith(new GeoDbError("timeout", "slow"))
 		await run(shadows, "search", SEARCH, {data: {search: pg.map((id) => ({id}))}}, q)
 		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
-			"field=search,origin=organic,verdict=degraded,class=other": 1,
+			"field=search,origin=organic,scope=one,verdict=degraded,class=other": 1,
 		})
 	})
 })
@@ -419,7 +759,7 @@ describe("search shadow", () => {
 			"field=search,origin=organic,kind=recall_top20,bucket=50-99": 1,
 		})
 		expect(metric("gaia_api_gateway_shadow_search_top1_total")).toEqual({
-			"field=search,origin=organic,result=same": 1,
+			"field=search,origin=organic,scope=one,result=same": 1,
 		})
 		expect(metric("gaia_api_gateway_shadow_search_results_total")).toEqual({
 			"field=search,origin=organic,source=postgres,bucket=10-19": 1,
@@ -442,9 +782,10 @@ describe("search shadow", () => {
 						"proposal_uuid",
 						"other",
 					])
-						expect(text).toContain(
-							`gaia_api_gateway_shadow_search_judged_total{field="${field}",origin="${origin}",verdict="${verdict}",class="${cls}"} 0`,
-						)
+						for (const scope of ["one", "every"])
+							expect(text).toContain(
+								`gaia_api_gateway_shadow_search_judged_total{field="${field}",origin="${origin}",scope="${scope}",verdict="${verdict}",class="${cls}"} 0`,
+							)
 		expect(text).toContain(
 			'gaia_api_gateway_shadow_search_total{field="searchConnection",origin="probe",outcome="compared"} 0',
 		)
@@ -455,19 +796,19 @@ describe("search shadow", () => {
 		const bad = setup(ids(60).slice(40, 50).map(geo))
 		await run(bad.shadows, "search", SEARCH, {data: {search: pg.map((id) => ({id}))}})
 		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
-			"field=search,origin=organic,verdict=degraded,class=other": 1,
+			"field=search,origin=organic,scope=one,verdict=degraded,class=other": 1,
 		})
 		const good = setup(pg.map(geo))
 		await run(good.shadows, "searchConnection", CONNECTION, {
 			data: {searchConnection: {nodes: pg.map((id) => ({id}))}},
 		})
 		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toMatchObject({
-			"field=searchConnection,origin=organic,verdict=ok,class=none": 1,
+			"field=searchConnection,origin=organic,scope=one,verdict=ok,class=none": 1,
 		})
 		const empty = setup([])
 		await run(empty.shadows, "search", SEARCH, {data: {search: [{id: pg[0]}]}})
 		expect(metric("gaia_api_gateway_shadow_search_judged_total")).not.toHaveProperty(
-			"field=search,origin=organic,verdict=ok,class=none",
+			"field=search,origin=organic,scope=one,verdict=ok,class=none",
 		)
 	})
 
@@ -562,8 +903,8 @@ describe("search shadow", () => {
 				await withFailureScope(async () => run(setup(error).shadows, field, query, body))
 			}
 			expect(metric("gaia_api_gateway_shadow_failed_total")).toEqual({
-				[`field=${field},reason=timeout,scope=one`]: 1,
-				[`field=${field},reason=client_failed,scope=one`]: 1,
+				[`field=${field},reason=timeout,scope=one,error_code=none`]: 1,
+				[`field=${field},reason=client_failed,scope=one,error_code=other_client`]: 1,
 			})
 		},
 	)
@@ -668,13 +1009,21 @@ describe("shadow stage seconds (read vs compare)", () => {
 	const sum = (field: string, stage: string) => {
 		const line = renderGatewayMetrics()
 			.split("\n")
-			.find((l) => l.startsWith(`gaia_api_gateway_shadow_stage_seconds_sum{field="${field}",stage="${stage}"}`))
+			.find((l) =>
+				l.startsWith(
+					`gaia_api_gateway_shadow_stage_seconds_sum{field="${field}",stage="${stage}",scope="one"}`,
+				),
+			)
 		return line === undefined ? undefined : Number(line.split(" ").pop())
 	}
 	const count = (field: string, stage: string) => {
 		const line = renderGatewayMetrics()
 			.split("\n")
-			.find((l) => l.startsWith(`gaia_api_gateway_shadow_stage_seconds_count{field="${field}",stage="${stage}"}`))
+			.find((l) =>
+				l.startsWith(
+					`gaia_api_gateway_shadow_stage_seconds_count{field="${field}",stage="${stage}",scope="one"}`,
+				),
+			)
 		return line === undefined ? undefined : Number(line.split(" ").pop())
 	}
 
@@ -930,8 +1279,15 @@ describe("type exclusion", () => {
 		const {shadows, searchLexical, log} = setupFilter(readCards)
 		await compare(shadows)
 		expect(searchLexical).toHaveBeenCalledWith(expect.objectContaining({limit: 60}))
-		expect(typeMetric()["field=search,result=applied"]).toBe(1)
+		expect(typeMetric()["field=search,origin=organic,result=applied"]).toBe(1)
 		expect(log.info).toHaveBeenCalledWith(expect.stringContaining("compared"), expect.objectContaining({geodb: 11}))
+	})
+
+	it("labels the type filter result origin=probe for a probe request", async () => {
+		const readCards = vi.fn(async () => [typeRow(geo(ids(1)[0] as string), CLAIM)])
+		const {shadows} = setupFilter(readCards)
+		await run(shadows, "search", SEARCH, {data: {search: ids(10).map((id) => ({id}))}}, undefined, true)
+		expect(typeMetric()).toEqual({"field=search,origin=probe,result=applied": 1})
 	})
 
 	it("counts a failed card read as its own result, not failed, and skips the comparison", async () => {
@@ -939,7 +1295,7 @@ describe("type exclusion", () => {
 			throw new GeoDbError("timeout", "slow")
 		})
 		await compare(shadows)
-		expect(typeMetric()["field=search,result=error"]).toBe(1)
+		expect(typeMetric()["field=search,origin=organic,result=error"]).toBe(1)
 		expect(metric("gaia_api_gateway_shadow_total")).toEqual({})
 		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({})
 		expect(log.warn).toHaveBeenCalledWith(
@@ -977,7 +1333,7 @@ describe("type exclusion", () => {
 		await compare(shadows)
 		expect(typeReads()[1]).toMatchObject({geoSpaceIds: [GEO_SPACE]})
 		expect(typeReads()[1]).not.toHaveProperty("timeoutMs")
-		expect(typeMetric()["field=search,result=applied"]).toBe(2)
+		expect(typeMetric()["field=search,origin=organic,result=applied"]).toBe(2)
 	})
 
 	it("counts a refused Space list as unavailable, and a missing reader as unavailable (compares unfiltered)", async () => {
@@ -985,11 +1341,11 @@ describe("type exclusion", () => {
 			throw new GeoDbError("bad_request", "too many spaces")
 		})
 		await compare(refused.shadows)
-		expect(typeMetric()["field=search,result=unavailable"]).toBe(1)
+		expect(typeMetric()["field=search,origin=organic,result=unavailable"]).toBe(1)
 		const none = setupFilter(undefined)
 		await compare(none.shadows)
 		expect(none.searchLexical).toHaveBeenCalledWith(expect.objectContaining({limit: 20}))
-		expect(typeMetric()["field=search,result=unavailable"]).toBe(2)
+		expect(typeMetric()["field=search,origin=organic,result=unavailable"]).toBe(2)
 		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({
 			"field=search,origin=organic,outcome=compared": 1,
 		})
@@ -1049,7 +1405,9 @@ describe("search shadow ranks like the serve by default", () => {
 		const {shadows, searchLexical} = setupServe({ada: hits}, {readCards})
 		await compare(shadows)
 		expect(searchLexical).toHaveBeenCalledTimes(1)
-		expect(metric("gaia_api_gateway_shadow_search_type_filter_total")).toEqual({"field=search,result=applied": 1})
+		expect(metric("gaia_api_gateway_shadow_search_type_filter_total")).toEqual({
+			"field=search,origin=organic,result=applied": 1,
+		})
 		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({
 			"field=search,origin=organic,outcome=compared": 1,
 		})
@@ -1065,7 +1423,9 @@ describe("search shadow ranks like the serve by default", () => {
 			},
 		)
 		await compare(shadows)
-		expect(metric("gaia_api_gateway_shadow_search_type_filter_total")).toEqual({"field=search,result=error": 1})
+		expect(metric("gaia_api_gateway_shadow_search_type_filter_total")).toEqual({
+			"field=search,origin=organic,result=error": 1,
+		})
 		expect(metric("gaia_api_gateway_shadow_total")).toEqual({})
 		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({})
 		expect(log.warn).toHaveBeenCalledWith(expect.stringContaining("type filter read failed"), expect.anything())
@@ -1088,6 +1448,140 @@ describe("search shadow ranks like the serve by default", () => {
 			["ada lov", "bm25"],
 			["lov", "typeahead"],
 		])
+		expect(log.info).toHaveBeenCalledWith(
+			expect.stringContaining("compared"),
+			expect.objectContaining({sampleGeoDb: [b, c, d]}),
+		)
+	})
+
+	const makeDeferred = <T>() => {
+		let resolve!: (value: T) => void
+		let reject!: (reason?: unknown) => void
+		const promise = new Promise<T>((res, rej) => {
+			resolve = res
+			reject = rej
+		})
+		return {promise, resolve, reject}
+	}
+
+	// Outside the every-Space scope a short bm25 answer runs the typeahead first and reads the cards once (above); the
+	// speculative overlap below is what the every-Space scope keeps.
+	it("every-Space: starts final-token typeahead in parallel with the first card_exclude when bm25 is below first + margin", async () => {
+		const [a, b, c, d] = ids(4).map(geo) as [string, string, string, string]
+		const events: string[] = []
+		const excludeEntered = makeDeferred<void>()
+		const firstExclude = makeDeferred<string[]>()
+		const typeaheadStarted = makeDeferred<void>()
+		const typeaheadDone = makeDeferred<string[]>()
+
+		let excludeCalls = 0
+		const exclude = vi.fn((hits: string[], limit: number) => {
+			excludeCalls += 1
+			if (excludeCalls === 1) {
+				events.push("card_exclude:start")
+				excludeEntered.resolve()
+				return firstExclude.promise
+			}
+			events.push("card_exclude_fallback:start")
+			return Promise.resolve(hits.slice(0, limit))
+		})
+		const searchLexical = vi.fn(async ({mode}: {text: string; mode: string}) => {
+			if (mode === "bm25") {
+				events.push("bm25")
+				return [a, b]
+			}
+			events.push("typeahead:start")
+			typeaheadStarted.resolve()
+			return typeaheadDone.promise
+		})
+
+		const pending = rankAsServed(
+			{searchLexical},
+			{geoSpaceIds: [GEO_SPACE], text: "ada lov", first: 3, everySpace: true},
+			{exclude},
+		)
+
+		await excludeEntered.promise
+		// Typeahead must already have started BEFORE the first card_exclude resolves.
+		await Promise.race([
+			typeaheadStarted.promise,
+			new Promise<never>((_, reject) =>
+				setTimeout(() => reject(new Error("typeahead did not start before card_exclude resolved")), 50),
+			),
+		])
+		expect(events).toEqual(["bm25", "card_exclude:start", "typeahead:start"])
+
+		typeaheadDone.resolve([b, c, d])
+		firstExclude.resolve([b])
+		expect(await pending).toEqual([b, c, d])
+		expect(excludeCalls).toBe(2)
+	})
+
+	it("every-Space: discards the speculative typeahead without waiting when card_exclude survivors fill the window", async () => {
+		const hits = ids(5).map(geo)
+		const firstExclude = makeDeferred<string[]>()
+		const typeaheadStarted = makeDeferred<void>()
+		const typeaheadDone = makeDeferred<string[]>()
+
+		const exclude = vi.fn(() => firstExclude.promise)
+		const searchLexical = vi.fn(async ({mode}: {text: string; mode: string}) => {
+			if (mode === "bm25") return hits
+			typeaheadStarted.resolve()
+			return typeaheadDone.promise
+		})
+
+		const pending = rankAsServed(
+			{searchLexical},
+			{geoSpaceIds: [GEO_SPACE], text: "ada lov", first: 3, everySpace: true},
+			{exclude},
+		)
+		await typeaheadStarted.promise
+		firstExclude.resolve(hits.slice(0, 3))
+
+		// Resolves immediately with the bm25 survivors even while typeahead is still pending.
+		expect(await pending).toEqual(hits.slice(0, 3))
+		expect(exclude).toHaveBeenCalledTimes(1)
+		// Late rejection from the discarded speculative call must not become an unhandled rejection.
+		typeaheadDone.reject(new GeoDbError("timeout", "late"))
+		await new Promise((r) => setTimeout(r, 10))
+	})
+
+	it("does not start speculative typeahead when bm25 returns at least first + margin raw hits", async () => {
+		const hits = ids(15).map(geo)
+		const firstExclude = makeDeferred<string[]>()
+		const excludeEntered = makeDeferred<void>()
+		let excludeCalls = 0
+		const exclude = vi.fn((list: string[], limit: number) => {
+			excludeCalls += 1
+			if (excludeCalls === 1) {
+				excludeEntered.resolve()
+				return firstExclude.promise
+			}
+			return Promise.resolve(list.slice(0, limit))
+		})
+		const searchLexical = vi.fn(async ({mode}: {text: string; mode: string}) =>
+			mode === "bm25" ? hits : [geo(ids(16)[15] as string)],
+		)
+
+		const pending = rankAsServed({searchLexical}, {geoSpaceIds: [GEO_SPACE], text: "ada lov", first: 3}, {exclude})
+		await excludeEntered.promise
+		await Promise.resolve()
+		// Only bm25 has run so far; no speculative typeahead while card_exclude is in flight.
+		expect(searchLexical).toHaveBeenCalledTimes(1)
+
+		// If survivors still fall short (e.g. heavy exclusion), fallback still runs afterwards with exact parity.
+		firstExclude.resolve([hits[0] as string])
+		expect(await pending).toEqual([hits[0], geo(ids(16)[15] as string)])
+		expect(searchLexical).toHaveBeenCalledTimes(2)
+	})
+
+	it("preserves exact ranked parity in the shadow when parallel typeahead overlaps card_exclude", async () => {
+		const [a, b, c, d] = ids(4).map(geo) as [string, string, string, string]
+		const readCards = vi.fn(async ({entityIds}: {entityIds: string[]}) =>
+			entityIds.includes(a) ? [typeRow(a, CLAIM)] : [],
+		)
+		const {shadows, log} = setupServe({"ada lov": [a, b], lov: [b, c, d]}, {readCards})
+		await compare(shadows, "ada lov")
 		expect(log.info).toHaveBeenCalledWith(
 			expect.stringContaining("compared"),
 			expect.objectContaining({sampleGeoDb: [b, c, d]}),
@@ -1409,6 +1903,101 @@ describe("every_space typeahead concurrency cap", () => {
 		})
 	})
 
+	it("compares the geo-db-order fallback on a tie-keys deadline miss, as serving would return it", async () => {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const pg = ids(3)
+		const searchLexical = vi.fn(async () => pg.map(geo))
+		const searchLexicalScored = vi.fn(async () => pg.map((id) => ({entity: geo(id), score: 1, texts: ["ada"]})))
+		const tieKeys = vi.fn(() => new Promise<never>(() => {}))
+		const shadows = createSearchShadows({
+			search: {searchLexical, searchLexicalScored},
+			allGeoSpaces: async () => MANY_SPACES,
+			geoSpaceOf: async () => GEO_SPACE,
+			log,
+			tieKeys,
+		})
+		await run(shadows, "search", NO_SPACE_SEARCH, {data: {search: pg.map((id) => ({id}))}}, {q: "ada"})
+		expect(tieKeys).toHaveBeenCalled()
+		expect(metric("gaia_api_gateway_shadow_skipped_total")).toEqual({})
+		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({
+			"field=search,origin=organic,outcome=compared": 1,
+		})
+		expect(metric("gaia_api_gateway_shadow_failed_total")).toEqual({})
+		expect(metric("gaia_api_gateway_shadow_search_failed_total")).toEqual({})
+	})
+
+	it("observes a deadline-missed run in the latency histograms at its real elapsed time", async () => {
+		const pg = ids(3)
+		const shadows = createSearchShadows({
+			search: {
+				searchLexical: vi.fn(async () => pg.map(geo)),
+				searchLexicalScored: vi.fn(async () => pg.map((id) => ({entity: geo(id), score: 1, texts: ["ada"]}))),
+			},
+			allGeoSpaces: async () => [GEO_SPACE],
+			geoSpaceOf: async (space) => (space === SPACE.replaceAll("-", "") ? GEO_SPACE : null),
+			log: {info: vi.fn(), warn: vi.fn()},
+			tieKeys: () => new Promise<never>(() => {}),
+		})
+		const tracked: Promise<void>[] = []
+		const handler = createGateway({
+			config: readGatewayConfig({
+				GRAPHQL_GATEWAY: "on",
+				GRAPHQL_GATEWAY_FIELDS: "search=shadow",
+				GRAPHQL_GATEWAY_SHADOW_SAMPLE: "1",
+			}),
+			shadows,
+			delegate: async () => Response.json({data: {search: pg.map((id) => ({id, name: "ada"}))}}),
+			trackShadow: (p) => void tracked.push(p),
+		})
+		await handler(
+			new Request("http://x/graphql", {
+				method: "POST",
+				headers: {"content-type": "application/json"},
+				body: JSON.stringify({query: SEARCH, variables: {q: "ada", spaceId: SPACE}}),
+			}),
+			{} as never,
+		)
+		await Promise.all(tracked)
+		expect(metric("gaia_api_gateway_shadow_skipped_total")).toEqual({})
+		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({
+			"field=search,origin=organic,outcome=compared": 1,
+		})
+		const value = (name: string) => {
+			const line = renderGatewayMetrics()
+				.split("\n")
+				.find((l) => l.startsWith(`${name}{field="search"`) && !l.includes("le="))
+			return Number(line?.split(" ").pop())
+		}
+		expect(value("gaia_api_gateway_shadow_geodb_seconds_count")).toBe(1)
+		expect(value("gaia_api_gateway_shadow_geodb_seconds_sum")).toBeGreaterThanOrEqual(0.39)
+		const stage = renderGatewayMetrics()
+			.split("\n")
+			.find((l) =>
+				l.startsWith('gaia_api_gateway_shadow_stage_seconds_sum{field="search",stage="read",scope="one"}'),
+			)
+		expect(Number(stage?.split(" ").pop())).toBeGreaterThanOrEqual(0.39)
+	})
+
+	it("counts a request shed on the serve-mode exact leg once, as skipped, not also compared", async () => {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const pg = ids(2)
+		const searchLexical = vi.fn(async () => pg.map(geo))
+		const searchLexicalScored = vi.fn(async () => pg.map((id) => ({entity: geo(id), score: 1, texts: []})))
+		const shadows = createSearchShadows({
+			search: {searchLexical, searchLexicalScored},
+			allGeoSpaces: async () => MANY_SPACES,
+			geoSpaceOf: async () => GEO_SPACE,
+			log,
+			maxEverySpaceTypeaheadInFlight: 0,
+		})
+		await run(shadows, "search", NO_SPACE_SEARCH, {data: {search: pg.map((id) => ({id}))}}, {q: "ada"})
+		expect(metric("gaia_api_gateway_shadow_skipped_total")).toEqual({
+			"field=search,reason=every_space_typeahead_cap": 1,
+		})
+		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({})
+		expect(metric("gaia_api_gateway_shadow_search_failed_total")).toEqual({})
+	})
+
 	it("releases the slot on completion and on rejection so no slots leak", async () => {
 		const log = {info: vi.fn(), warn: vi.fn()}
 		const first = deferred<string[]>()
@@ -1712,6 +2301,16 @@ describe("top1 by normalized name", () => {
 		run(s.shadows, "search", SEARCH, {data: {search: s.pg.map((id) => ({id}))}})
 	const nameMetric = () => metric("gaia_api_gateway_shadow_search_top1_name_total")
 
+	it("labels the name verdict origin=probe for a probe request", async () => {
+		const s = setupNames({})
+		s.reader.mockImplementation(async () => [
+			{prop: NAME_PROPERTY, raw: "Bitcoin", entity: geo(s.pg[0] as string)},
+			{prop: NAME_PROPERTY, raw: "bitcoin", entity: s.geoHits[0] as string},
+		])
+		await run(s.shadows, "search", SEARCH, {data: {search: s.pg.map((id) => ({id}))}}, undefined, true)
+		expect(nameMetric()).toEqual({"field=search,origin=probe,result=same": 1})
+	})
+
 	it("counts a different id with the same normalized name as same by name, and keeps the id verdict different", async () => {
 		const s = setupNames({})
 		s.reader.mockImplementation(async () => [
@@ -1720,9 +2319,9 @@ describe("top1 by normalized name", () => {
 		])
 		await go(s)
 		expect(metric("gaia_api_gateway_shadow_search_top1_total")).toEqual({
-			"field=search,origin=organic,result=different": 1,
+			"field=search,origin=organic,scope=one,result=different": 1,
 		})
-		expect(nameMetric()).toEqual({"field=search,result=same": 1})
+		expect(nameMetric()).toEqual({"field=search,origin=organic,result=same": 1})
 		const compared = s.log.info.mock.calls.find(([m]) => String(m).includes("compared"))
 		expect(compared?.[1]).toMatchObject({top1Same: false, top1NameSame: true})
 	})
@@ -1734,11 +2333,11 @@ describe("top1 by normalized name", () => {
 			{prop: NAME_PROPERTY, raw: "Bitcoin Cash", entity: s.geoHits[0] as string},
 		])
 		await go(s)
-		expect(nameMetric()).toEqual({"field=search,result=different": 1})
+		expect(nameMetric()).toEqual({"field=search,origin=organic,result=different": 1})
 		__resetGatewayMetricsForTests()
 		const u = setupNames({})
 		await go(u)
-		expect(nameMetric()).toEqual({"field=search,result=unresolved": 1})
+		expect(nameMetric()).toEqual({"field=search,origin=organic,result=unresolved": 1})
 	})
 
 	it("a failed name read is unresolved and does not stop the id verdict", async () => {
@@ -1746,7 +2345,7 @@ describe("top1 by normalized name", () => {
 			throw new GeoDbError("client_failed", "boom")
 		})
 		await go(s)
-		expect(nameMetric()).toEqual({"field=search,result=unresolved": 1})
+		expect(nameMetric()).toEqual({"field=search,origin=organic,result=unresolved": 1})
 		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({
 			"field=search,origin=organic,outcome=compared": 1,
 		})

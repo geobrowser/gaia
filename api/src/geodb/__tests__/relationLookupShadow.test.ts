@@ -8,6 +8,7 @@ import {
 	readRelationLookupShadowConfig,
 	renderRelationLookupShadowMetrics,
 } from "../relationLookupShadow"
+import {__resetRelationReadScopeMetricsForTests, renderRelationReadScopeMetrics} from "../relationScope"
 
 const REL_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 const REL_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
@@ -59,12 +60,38 @@ const make = (
 	return {shadow, warn}
 }
 
-beforeEach(() => __resetRelationLookupShadowMetricsForTests())
+beforeEach(() => {
+	__resetRelationLookupShadowMetricsForTests()
+	__resetRelationReadScopeMetricsForTests()
+})
 
 describe("one-Space scope", () => {
+	const scopeCount = (s: string) =>
+		Number(renderRelationReadScopeMetrics().match(new RegExp(`scope="${s}"\\} (\\d+)`))?.[1] ?? 0)
 	const GAIA_SPACE = "99999999-9999-4999-8999-999999999999"
+	const GAIA_SPACE_B = "77777777-7777-4777-8777-777777777777"
 	const GEO_SPACE = "5".repeat(32)
-	const geoSpaceOf = async (id: string) => (id === compact(GAIA_SPACE) ? GEO_SPACE : null)
+	const GEO_SPACE_B = "6".repeat(32)
+	const geoSpaceOf = async (id: string) => {
+		if (id === compact(GAIA_SPACE)) return GEO_SPACE
+		if (id === compact(GAIA_SPACE_B)) return GEO_SPACE_B
+		return null
+	}
+
+	/** In-memory geo-db keyed by geoSpaceId -> compact relationId -> fromEntityId; `*` scans every Space. */
+	const multiSpaceRead = (store: Record<string, Record<string, string>>) =>
+		vi.fn(async ({relationId, geoSpaceId}: {relationId: string; geoSpaceId?: string}) => {
+			if (geoSpaceId) {
+				const from = store[geoSpaceId]?.[relationId]
+				return from ? fromRow(from) : []
+			}
+			const rows: GeoCardRow[] = []
+			for (const space of Object.values(store)) {
+				const from = space[relationId]
+				if (from) rows.push(...fromRow(from))
+			}
+			return rows
+		})
 
 	it("reads the relation's Space first and does not fall back on a hit", async () => {
 		const read = vi.fn(async (args: {relationId: string; geoSpaceId?: string}) =>
@@ -97,6 +124,115 @@ describe("one-Space scope", () => {
 		expect(read.mock.calls.length).toBe(2)
 		expect(read).not.toHaveBeenCalledWith(expect.objectContaining({geoSpaceId: expect.anything()}))
 		expect(result("match")).toBe(1)
+	})
+
+	it("returns the same match for a closed relation (no PG row) both scoped and unscoped", async () => {
+		const store: Record<string, Record<string, string>> = {[GEO_SPACE]: {[compact(REL_A)]: FROM_A}}
+		const readScoped = multiSpaceRead(store)
+		const readUnscoped = multiSpaceRead(store)
+
+		const scoped = make({readRelationEntity: readScoped}, {geoSpaceOf})
+		scoped.shadow.lookup([REL_CLOSED], new Map(), new Map())
+		await settle()
+		const scopedResult = [result("match"), relations("match"), relations("mismatch")]
+
+		__resetRelationLookupShadowMetricsForTests()
+		const unscoped = make({readRelationEntity: readUnscoped})
+		unscoped.shadow.lookup([REL_CLOSED], new Map())
+		await settle()
+		const unscopedResult = [result("match"), relations("match"), relations("mismatch")]
+
+		expect(scopedResult).toEqual([1, 1, 0])
+		expect(unscopedResult).toEqual(scopedResult)
+		expect(readScoped.mock.calls.map(([a]) => a.geoSpaceId)).toEqual([undefined])
+		expect(readUnscoped.mock.calls.map(([a]) => a.geoSpaceId)).toEqual([undefined])
+
+		// Even with a Space hint for a closed relation, the one-Space miss falls back to `*` and still matches.
+		__resetRelationLookupShadowMetricsForTests()
+		const readWithHint = multiSpaceRead(store)
+		const hinted = make({readRelationEntity: readWithHint}, {geoSpaceOf})
+		hinted.shadow.lookup([REL_CLOSED], new Map(), new Map([[REL_CLOSED, GAIA_SPACE]]))
+		await settle()
+		expect([result("match"), relations("match"), relations("mismatch")]).toEqual([1, 1, 0])
+		expect(readWithHint.mock.calls.map(([a]) => a.geoSpaceId)).toEqual([GEO_SPACE, undefined])
+	})
+
+	it("reads the relation's own Space when the same relation id exists in two Spaces", async () => {
+		const read = multiSpaceRead({
+			[GEO_SPACE]: {[compact(REL_A)]: FROM_A},
+			[GEO_SPACE_B]: {[compact(REL_A)]: FROM_B},
+		})
+		const {shadow} = make({readRelationEntity: read}, {geoSpaceOf})
+		shadow.lookup([REL_A], new Map([[REL_A, FROM_B]]), new Map([[REL_A, GAIA_SPACE_B]]))
+		await settle()
+		expect(read).toHaveBeenCalledTimes(1)
+		expect(read).toHaveBeenCalledWith({relationId: conformingId("entity", REL_A), geoSpaceId: GEO_SPACE_B})
+		expect(result("match")).toBe(1)
+		expect(relations("mismatch")).toBe(0)
+	})
+
+	it("never returns a stale Space's row on a scoped miss", async () => {
+		const store: Record<string, Record<string, string>> = {
+			[GEO_SPACE]: {[compact(REL_A)]: FROM_A},
+			[GEO_SPACE_B]: {},
+		}
+		const read = multiSpaceRead(store)
+		const {shadow} = make({readRelationEntity: read}, {geoSpaceOf})
+
+		// Relation is removed from the stale Space and now lives in GEO_SPACE_B.
+		delete store[GEO_SPACE]?.[compact(REL_A)]
+		store[GEO_SPACE_B] = {[compact(REL_A)]: FROM_B}
+
+		shadow.lookup([REL_A], new Map([[REL_A, FROM_B]]), new Map([[REL_A, GAIA_SPACE]]))
+		await settle()
+		expect(read.mock.calls.map(([a]) => a.geoSpaceId)).toEqual([GEO_SPACE, undefined])
+		expect(result("match")).toBe(1)
+		expect(relations("mismatch")).toBe(0)
+	})
+
+	it("issues exactly one scoped read per relation and never an every-Space read on a scoped hit", async () => {
+		const store: Record<string, Record<string, string>> = {
+			[GEO_SPACE]: {[compact(REL_A)]: FROM_A},
+			[GEO_SPACE_B]: {[compact(REL_B)]: FROM_B},
+		}
+		const read = vi.fn(async ({relationId, geoSpaceId}: {relationId: string; geoSpaceId?: string}) => {
+			if (!geoSpaceId) throw new Error("unexpected every-Space read")
+			const from = store[geoSpaceId]?.[relationId]
+			return from ? fromRow(from) : []
+		})
+		const {shadow} = make({readRelationEntity: read}, {geoSpaceOf})
+		shadow.lookup(
+			[REL_A, REL_B],
+			new Map([
+				[REL_A, FROM_A],
+				[REL_B, FROM_B],
+			]),
+			new Map([
+				[REL_A, GAIA_SPACE],
+				[REL_B, GAIA_SPACE_B],
+			]),
+		)
+		await settle()
+		expect(read).toHaveBeenCalledTimes(2)
+		expect(read.mock.calls.map(([a]) => a)).toEqual(
+			expect.arrayContaining([
+				{relationId: conformingId("entity", REL_A), geoSpaceId: GEO_SPACE},
+				{relationId: conformingId("entity", REL_B), geoSpaceId: GEO_SPACE_B},
+			]),
+		)
+		expect(read.mock.calls.every(([a]) => a.geoSpaceId !== undefined)).toBe(true)
+		expect([scopeCount("one"), scopeCount("star"), scopeCount("fallback")]).toEqual([2, 0, 0])
+		expect(result("match")).toBe(1)
+
+		// Even when a scoped hit returns a different from-entity (mismatch), no every-Space read is issued.
+		__resetRelationReadScopeMetricsForTests()
+		read.mockClear()
+		shadow.lookup([REL_A], new Map([[REL_A, FROM_B]]), new Map([[REL_A, GAIA_SPACE]]))
+		await settle()
+		expect(read).toHaveBeenCalledTimes(1)
+		expect(read).toHaveBeenCalledWith({relationId: conformingId("entity", REL_A), geoSpaceId: GEO_SPACE})
+		expect([scopeCount("one"), scopeCount("star"), scopeCount("fallback")]).toEqual([1, 0, 0])
+		expect(result("mismatch")).toBe(1)
 	})
 })
 

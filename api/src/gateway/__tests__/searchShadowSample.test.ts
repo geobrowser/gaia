@@ -1,7 +1,7 @@
 import {readFileSync} from "node:fs"
 import path from "node:path"
-import {describe, expect, it} from "vitest"
-import {readGatewayConfig} from "../config"
+import {afterEach, describe, expect, it, vi} from "vitest"
+import {DEFAULT_SHADOW_SAMPLE_RATE, parseSampleRateByField, readGatewayConfig} from "../config"
 
 /**
  * The shipped manifest must give search and searchConnection a sample fraction above the 5% global one: organic
@@ -65,5 +65,65 @@ describe("shipped sample for fields short of the compared bar", () => {
 		for (const [field, rate] of Object.entries(want)) {
 			expect(config.shadowSampleRateByField?.get(field), field).toBe(rate)
 		}
+	})
+})
+
+describe("GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD parse boundaries", () => {
+	afterEach(() => vi.restoreAllMocks())
+	const rate = (raw: string | undefined, field = "spaces", global = "0.05") => {
+		const config = readGatewayConfig({
+			GRAPHQL_GATEWAY_SHADOW_SAMPLE: global,
+			GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD: raw,
+		})
+		return config.shadowSampleRateByField?.get(field) ?? config.shadowSampleRate
+	}
+
+	it("keeps 0 and 1 and the 0.25 spaces rate exactly", () => {
+		expect(rate("spaces=0")).toBe(0)
+		expect(rate("spaces=1")).toBe(1)
+		expect(rate("spaces=0.25")).toBe(0.25)
+	})
+
+	it("drops a fraction above 1, below 0, non-numeric or empty, warning each time, and never turns it into 1", () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+		const bads = ["1.5", "-1", "abc", "", "NaN", "Infinity", "0.25.1"]
+		for (const bad of bads) {
+			expect(parseSampleRateByField(`spaces=${bad}`).has("spaces"), bad).toBe(false)
+			// the field then samples at the global rate, which is 0.05 here, never 1
+			expect(rate(`spaces=${bad}`), bad).toBe(0.05)
+		}
+		// each value is parsed twice above (once directly, once through readGatewayConfig)
+		expect(warn).toHaveBeenCalledTimes(bads.length * 2)
+	})
+
+	it("an invalid entry does not disturb its valid neighbours", () => {
+		vi.spyOn(console, "warn").mockImplementation(() => {})
+		expect([...parseSampleRateByField("metas=0.15,spaces=1.5,relations=0.6")]).toEqual([
+			["metas", 0.15],
+			["relations", 0.6],
+		])
+	})
+
+	it("a duplicate field takes its last valid value, and a later invalid duplicate does not erase it", () => {
+		vi.spyOn(console, "warn").mockImplementation(() => {})
+		expect(rate("spaces=0.1,spaces=0.25")).toBe(0.25)
+		expect(rate("spaces=0.25,spaces=0.1")).toBe(0.1)
+		expect(rate("spaces=0.25,spaces=abc")).toBe(0.25)
+	})
+
+	it("a field missing from the list, or a list that is unset or empty, falls to the global rate", () => {
+		vi.spyOn(console, "warn").mockImplementation(() => {})
+		expect(rate("metas=0.15", "spaces")).toBe(0.05)
+		expect(rate(undefined)).toBe(0.05)
+		expect(rate("  ")).toBe(0.05)
+		// with no global rate either, the code default (0.01), never 1
+		const bare = readGatewayConfig({GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD: "spaces=oops"})
+		expect(bare.shadowSampleRateByField?.has("spaces")).toBe(false)
+		expect(bare.shadowSampleRate).toBe(DEFAULT_SHADOW_SAMPLE_RATE)
+	})
+
+	it("overrides one field without moving another", () => {
+		expect(rate("spaces=0.25", "metas")).toBe(0.05)
+		expect(rate("spaces=0.25,metas=0.15", "metas")).toBe(0.15)
 	})
 })

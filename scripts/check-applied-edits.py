@@ -41,7 +41,7 @@ def parse_ledger(lines):
     out = {}
     for line in lines:
         f = line.strip().split("|")
-        if len(f) < 5:
+        if len(f) < 5 or not f[0] or not f[1] or f[4] not in ("ok", "partial"):
             continue
         key = (f[0], f[1])
         if out.get(key) != "ok":
@@ -52,7 +52,7 @@ def parse_ledger(lines):
 def missing(pg, ledger, from_block=None, to_block=None):
     """Rows (edit, space, block, reason) for PG edits the ledger lacks or holds only as partial."""
     rows = []
-    for edit, space, block in sorted(set(pg)):
+    for edit, space, block in sorted(set(pg), key=lambda r: (r[0], r[1], r[2] is not None, r[2] or 0)):
         if block is not None and ((from_block is not None and block < from_block) or (to_block is not None and block > to_block)):
             continue
         status = ledger.get((space, edit))
@@ -70,7 +70,8 @@ def main(argv):
     ap.add_argument("--from-block", type=int)
     ap.add_argument("--to-block", type=int)
     a = ap.parse_args(argv)
-    rows = missing(parse_pg(open(a.pg)), parse_ledger(open(a.ledger)), a.from_block, a.to_block)
+    with open(a.pg) as pg_f, open(a.ledger) as ledger_f:
+        rows = missing(parse_pg(pg_f), parse_ledger(ledger_f), a.from_block, a.to_block)
     for edit, space, block, why in rows:
         print(f"{space}\t{edit}\t{block if block is not None else ''}\t{why}")
     print(f"{len(rows)} edit(s) missing from the ledger", file=sys.stderr)

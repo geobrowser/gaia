@@ -74,10 +74,8 @@ GEODB_SCORES_SERVE  serve flags default off by design (unset = Postgres/current 
 GEODB_SCORES_SERVE_BUDGET_S  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_SCORES_SHADOW_SAMPLE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_SCORING_READS_BUDGET_S  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
-GEODB_SEARCH_MAX_CONCURRENT  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_SEARCH_MAX_QUEUE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_SEARCH_MODE  selector, unset = typeahead, the intended default
-GEODB_SEARCH_QUEUE_TIMEOUT_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_SHADOW_BATCH  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_SHADOW_EXTRA_GRACE_SECS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_SHADOW_INTERVAL_SECS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
@@ -103,3 +101,4 @@ GEODB_ENTITY_LISTS_SERVE default off: the entity resolver declines membership-on
 GEODB_READY_HOLD_MS geodb-feeder ready-gate hold between two serve answers; code default 3000 (0 disables)
 GEODB_WAIT_READY_TIMEOUT_MS geodb-feeder ready-gate timeout; code default 300000
 GEODB_GOVERNANCE_SHADOW_LIST_PER_S  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
+GEODB_READY_WAIT_MS api readiness waits this long for the first geo-db pipe worker; code default 30000 (0 disables), no manifest change

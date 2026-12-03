@@ -5,6 +5,7 @@ import {CREATED_AT_PROPERTY, conformingId, rowsFromGeoDbOutput, type ValueRow, v
 import {readGatewayConfig} from "../config"
 import {
 	analyzeEntityOperation,
+	checkCard,
 	compareDerived,
 	createEntityShadow,
 	type EntityPlan,
@@ -456,6 +457,34 @@ describe("derived field checks", () => {
 		expect(compareDerived(plan, withCard(ENTITY_A, {description: "x"}), geo).checks.description).toBe(
 			"inconclusive",
 		)
+	})
+
+	it("types: the card path's mismatch detail names both sides' Type ids (ids only), as the light path does", async () => {
+		const {readCard, log} = setup(geoOutput(ENTITY_A))
+		const outcome = await checkCard(
+			{geoDb: {readCard}, geoSpaceOf: async () => GEO_SPACE_A, log},
+			plan(ENTITY_A),
+			withCard(ENTITY_A, {types: []}),
+			ENTITY_HEX,
+			"entity",
+		)
+		if (outcome.result !== "mismatch") throw new Error(`expected mismatch, got ${outcome.result}`)
+		expect(outcome.detail.derivedMismatches).toContain("types")
+		expect(outcome.detail.typesDetail).toEqual({postgres: {}, geo: {[conformingId("entity", PERSON)]: 1}})
+		expect(JSON.stringify(outcome.detail.typesDetail)).not.toMatch(/name/i)
+	})
+
+	it("a card-path mismatch detail carries `parts`, as the light path's does", async () => {
+		const {readCard, log} = setup(geoOutput(ENTITY_A))
+		const outcome = await checkCard(
+			{geoDb: {readCard}, geoSpaceOf: async () => GEO_SPACE_A, log},
+			plan(ENTITY_A),
+			withCard(ENTITY_A, {types: []}),
+			ENTITY_HEX,
+			"entity",
+		)
+		if (outcome.result !== "mismatch") throw new Error(`expected mismatch, got ${outcome.result}`)
+		expect(outcome.detail.parts).toEqual(["types"])
 	})
 
 	it("types: a Types target the card has but PostGraphile lacks is a mismatch", () => {

@@ -1,6 +1,7 @@
 import {parse} from "graphql"
 import {describe, expect, it, vi} from "vitest"
 import {conformingId, type GeoCardRow} from "../../geodb/card"
+import {defaultLimitForDepth} from "../../kg/paginationCapPlugin"
 import {
 	createEntityResolver,
 	type EntityServeDeps,
@@ -360,6 +361,22 @@ describe("createEntityResolver", () => {
 	})
 })
 
+describe("first-less relationsList is PostGraphile's default page (paginationCapPlugin)", () => {
+	const q = `{ entity(id: "${ENTITY}") { id ${RELATIONS} } }`
+	const refs = (n: number): GeoCardRow[] =>
+		Array.from({length: n}, (_, i) => ({prop: TYPE, raw: i.toString(16).padStart(32, "0")}))
+
+	it("serves a list of exactly the default 100 (Postgres returns all of it)", async () => {
+		const out = await createEntityResolver(deps(refs(defaultLimitForDepth(0))).deps)(context(q))
+		expect(out.ok).toBe(true)
+	})
+
+	it("declines a list longer than the default 100: Postgres cuts it in an order geo-db cannot say", async () => {
+		const out = await createEntityResolver(deps(refs(defaultLimitForDepth(0) + 1)).deps)(context(q))
+		expect(out).toEqual({ok: false, reason: "truncated"})
+	})
+})
+
 describe("nested entities and cross-space fields (GEODB_ENTITY_NESTED_SERVE)", () => {
 	const OTHER = "35a8a6b8c33b4b6ab8f3c2e0a2b1c0d9"
 	const NAME = "a126ca530c8e48d5b88882c734c38935"
@@ -489,6 +506,19 @@ describe("nested entities and cross-space fields (GEODB_ENTITY_NESTED_SERVE)", (
 			const noBatch = makeWide([]).d
 			noBatch.geoDb = {readCard: async () => []} as unknown as EntityServeDeps["geoDb"]
 			expect(reason(await createEntityResolver(noBatch)(context(q)))).toBe("not_enabled")
+		})
+		it("declines unmapped_space when the filtered Space has no geo mapping or is not loaded, without reading cards", async () => {
+			const rows = [row(SPACE, NAME, "Thing"), row(SPACE, TYPE, TARGET)]
+			const noMapping = makeWide(rows, {
+				geoSpaceOf: Object.assign(async () => null, {all: async () => [SPACE, OTHER]}),
+			})
+			expect(reason(await createEntityResolver(noMapping.d)(context(q)))).toBe("unmapped_space")
+			expect(noMapping.readCards).not.toHaveBeenCalled()
+			expect(noMapping.readCard).not.toHaveBeenCalled()
+			const notLoaded = makeWide(rows, {allGeoSpaces: async () => [OTHER]})
+			expect(reason(await createEntityResolver(notLoaded.d)(context(q)))).toBe("unmapped_space")
+			expect(notLoaded.readCards).not.toHaveBeenCalled()
+			expect(notLoaded.readCard).not.toHaveBeenCalled()
 		})
 		it("is not planned without the flag", () => {
 			expect(() => planEntityServe(parse(q), null, {})).toThrow()

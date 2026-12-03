@@ -29,7 +29,7 @@ export type SearchCacheConfig = {ttlMs: number; maxEntries: number; now?: () => 
 /** Env: GEODB_SEARCH_CACHE_TTL_MS (unset, 0 or junk: off; clamped to 30 s), GEODB_SEARCH_CACHE_MAX_ENTRIES (default 1000). */
 export function readSearchCacheConfig(env: Record<string, string | undefined>): SearchCacheConfig | null {
 	const ttl = Number(env.GEODB_SEARCH_CACHE_TTL_MS?.trim())
-	if (!Number.isFinite(ttl) || ttl <= 0) return null
+	if (!Number.isFinite(ttl) || ttl < 1) return null // below 1 ms floors to 0: a cache that never holds
 	const max = Number(env.GEODB_SEARCH_CACHE_MAX_ENTRIES?.trim())
 	return {
 		ttlMs: Math.min(Math.floor(ttl), MAX_SEARCH_CACHE_TTL_MS),
@@ -102,7 +102,10 @@ export function cacheSearchClient(client: GeoDbSearchClient, config: SearchCache
 			entries.delete(key)
 			bump("expired")
 		}
-		const shared = inflight.get(key)
+		// An optional call may be shed to [] without reading geo-db, so it must not hand that answer to a
+		// non-optional caller: the in-flight key (not the entry key) carries the flag.
+		const flightKey = `${args.optional === true ? "opt" : "req"}\t${key}`
+		const shared = inflight.get(flightKey)
 		if (shared) {
 			bump("shared")
 			return clone((await shared) as T)
@@ -110,7 +113,7 @@ export function cacheSearchClient(client: GeoDbSearchClient, config: SearchCache
 		bump("miss")
 		const read = fetch(args).then(
 			(value) => {
-				inflight.delete(key)
+				inflight.delete(flightKey)
 				// An `optional` call returns [] without querying geo-db when slots are busy; avoid caching that empty list.
 				if (!(args.optional === true && value.length === 0)) {
 					entries.set(key, {value: clone(value), expires: now() + config.ttlMs})
@@ -124,11 +127,11 @@ export function cacheSearchClient(client: GeoDbSearchClient, config: SearchCache
 				return value
 			},
 			(error) => {
-				inflight.delete(key)
+				inflight.delete(flightKey)
 				throw error
 			},
 		)
-		inflight.set(key, read)
+		inflight.set(flightKey, read)
 		return clone(await read)
 	}
 

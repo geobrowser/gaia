@@ -75,13 +75,16 @@ import {
 	secondsOrNull,
 	TYPES_PROPERTY,
 	Unsupported,
+	unreadOutcome,
 	uuidArg,
 	VALUE_COLUMNS,
 	VALUE_IGNORED,
+	type WideRead,
 	widenCrossSpace,
 } from "./entityShadow"
 import {
 	type MismatchPart,
+	type OrderSkipCause,
 	recordGatewayUnsupportedShape,
 	type SkippedReason,
 	type UncomparedReason,
@@ -184,6 +187,12 @@ const MAX_SHAPE_DEPTH = 6
 const MAX_SHAPES = 150
 const shapesSeen = new Set<string>()
 const MAX_NOTED = 200
+
+/** Test hook: forget the per-process unsupported-shape dedupe and shape budget. */
+export function __resetUnsupportedNotedForTests(): void {
+	noted.clear()
+	shapesSeen.clear()
+}
 
 /** A value's shape: an object's keys (sorted), each with its own shape; a list's distinct element shapes. No values. */
 function describeShape(value: unknown, depth: number): string {
@@ -522,8 +531,16 @@ function planLightList(
 	let rows: PlannedColumns
 	let nodesKey: string | null = null
 	let relationCount: RelationCountPlan | undefined
+	// The light path reads across every Space; a relation's `toSpaceId` / `verified` are judged against facet claims in
+	// one Space only (the card path), so a row that asks for them leaves them uncompared rather than silently dropped.
+	const askedFacets = (set: SelectionSetNode) =>
+		kind === "relations" &&
+		fieldsOf(set, fragments, 0, [], directiveVars).some(
+			(c) => c.name.value === "toSpaceId" || c.name.value === "verified",
+		)
 	if (!connection) {
 		rows = planColumns(field.selectionSet, fragments, spec, uncompared, undefined, directiveVars)
+		if (askedFacets(field.selectionSet)) uncompared.add("relation_facets")
 	} else {
 		let planned: PlannedColumns | null = null
 		for (const child of fieldsOf(field.selectionSet, fragments, 0, [], directiveVars)) {
@@ -542,6 +559,7 @@ function planLightList(
 			else if (childName === "nodes" && child.selectionSet && !child.arguments?.length && !planned) {
 				nodesKey = responseKeyOf(child)
 				planned = planColumns(child.selectionSet, fragments, spec, uncompared, undefined, directiveVars)
+				if (askedFacets(child.selectionSet)) uncompared.add("relation_facets")
 			} else refuse("selection")
 		}
 		if (!planned) return refuse("selection")
@@ -973,7 +991,9 @@ const ENTITIES_ORDER_BY = /^(CREATED_AT|UPDATED_AT|RANKING_SCORE|QUALITY_SCORE|I
 function readOrderBy(value: unknown, uncompared: Set<UncomparedReason>): EntitiesOrder | null {
 	if (value === undefined || value === null) return null
 	const names = Array.isArray(value) ? value : [value]
-	if (names.length === 0 || names.length > 4) refuse("args")
+	// An empty list orders nothing (PostGraphile's default order), as `null` does; serving accepts it the same way.
+	if (names.length === 0) return null
+	if (names.length > 4) refuse("args")
 	for (const name of names) if (typeof name !== "string" || !ENTITIES_ORDER_BY.test(name)) refuse("args")
 	uncompared.add("order_completeness")
 	const only = names.length === 1 ? /^(CREATED_AT|UPDATED_AT)_(ASC|DESC)$/.exec(names[0] as string) : null
@@ -1799,15 +1819,20 @@ export function reverseCheck(
 /**
  * Whether the answer shows the entity in `spaces` only through derived properties: at least one of its rows sits in
  * them, and every such value property and relation type is derived. A membership-only relation row there counts as
- * derived only when the typed relations in that Space account for it.
+ * derived only when the typed relations in that Space account for it. With `emptyTextToo`, empty-text values (skipped
+ * by the comparison, so held by no one) count like derived ones.
  */
-function onlyDerivedIn(light: LightCard, spaces: string[]): boolean {
+function onlyDerivedIn(light: LightCard, spaces: string[], emptyTextToo = false): boolean {
 	const wanted = new Set<string>(spaces.map((s) => normalizeUuid(s)))
 	const inWanted = (space: string | null) => space !== null && wanted.has(space)
 	let seen = 0
 	for (const [at, row] of light.card.values.entries()) {
 		if (!inWanted(light.valueSpaces[at] ?? null)) continue
-		if (!DERIVED_PROPERTIES.has(conformingId("entity", row.property_id))) return false
+		if (!DERIVED_PROPERTIES.has(conformingId("entity", row.property_id))) {
+			// `emptyTextToo`: an empty-text value is no statement either (the comparison skips it).
+			const [only] = emptyTextToo ? statementsFromPostgres([row], []).statements : []
+			if (only?.kind !== "text" || only.norm !== "") return false
+		}
 		seen++
 	}
 	const typed = new Map<string, number>()
@@ -1825,6 +1850,66 @@ function onlyDerivedIn(light: LightCard, spaces: string[]): boolean {
 	return seen > 0
 }
 
+/** Most (Space, property) reads one narrowed light read makes. */
+export const MAX_NARROWED_READS = 12
+
+/**
+ * The selected properties of a light answer, read alone in each Space (`.args.property`, one read each), for an entity whose
+ * whole card geo-db refused as too large. Null when the answer holds anything a narrowed read cannot judge (a filtered or
+ * unselected list, a target's values), selects no property, or needs more than `MAX_NARROWED_READS` reads; the caller then
+ * keeps the failure. Never throws.
+ */
+async function readNarrowed(
+	deps: EntityShadowDeps,
+	entityId: string,
+	spaces: string[],
+	light: LightCard,
+	label: string,
+): Promise<WideRead | null> {
+	if (!deps.geoDb.readCards) return null
+	if (
+		light.typeless.length + light.typeOnly.length + light.untypedValues.length + light.excludedValues.length > 0 ||
+		light.targetValues.length > 0
+	)
+		return null
+	const props = new Set<string>()
+	for (const row of light.card.values) props.add(conformingId("entity", row.property_id))
+	for (const row of light.card.relations) props.add(conformingId("entity", row.type_id))
+	for (const id of props) if (DERIVED_PROPERTIES.has(id)) props.delete(id)
+	if (props.size === 0 || props.size * spaces.length > MAX_NARROWED_READS) return null
+	if (deps.budget && !deps.budget.tryAcquire(props.size * spaces.length)) return null
+	const started = performance.now()
+	const card = conformingId("entity", entityId)
+	try {
+		const answers = await Promise.all(
+			spaces.map(async (spaceId) => {
+				const parts = await Promise.all(
+					[...props].map((property) =>
+						askGeoDbCards(deps, [card], [spaceId], {
+							names: true,
+							property,
+							...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
+						}).then((byEntity) => byEntity.get(card) ?? []),
+					),
+				)
+				return {spaceId, rows: parts.flat()}
+			}),
+		)
+		const bySpace = new Map(answers.map((a) => [a.spaceId, a.rows]))
+		const populated = spaces.filter((spaceId) => holdsStatement(bySpace.get(spaceId) ?? []))
+		return {
+			ok: true,
+			rows: answers.flatMap((a) => a.rows),
+			bySpace,
+			scope: {spaces, populated},
+			ms: Math.round(performance.now() - started),
+		}
+	} catch (error) {
+		deps.log.warn(`${label} narrowed read failed`, {entityId, spaces, error: String(error)})
+		return null
+	}
+}
+
 /**
  * Judges one entity's light answer against geo-db's cards of its spaces. `claims` are an `entities` filter's
  * promises about this entity, `spaceId` an `entities(spaceId:)` argument.
@@ -1840,8 +1925,18 @@ export async function checkLight(
 	const spaces = options.everySpace ? null : lightSpaces(light, options.spaceIds ?? null)
 	// An answer with no row and no Space says nowhere to look: it is read across every Space, as an `entity(id)` is.
 	const every = options.everySpace === true || spaces === null
-	const read = spaces ? await readWide(deps, entityId, spaces, label) : await readEverySpace(deps, entityId, label)
-	if (!read.ok) return read.result === "failed" ? {result: "failed"} : {result: "unsupported", reason: read.reason}
+	let read = spaces ? await readWide(deps, entityId, spaces, label) : await readEverySpace(deps, entityId, label)
+	// A hub entity's whole card can be past geo-db's read budget (`ResourceExhausted`). The answer's own properties are read
+	// one at a time instead, as serving reads a slice, and only they are judged.
+	let narrowed = false
+	if (!read.ok && read.result === "failed" && read.exhausted && spaces) {
+		const small = await readNarrowed(deps, entityId, spaces, light, label)
+		if (small) {
+			read = small
+			narrowed = true
+		}
+	}
+	if (!read.ok) return unreadOutcome(read)
 
 	// An every-Space read keys its rows by geo-db Space id, a read of named Spaces by the ids it was given. A row's own
 	// Space is PostGraphile's id, so under an every-Space read it is mapped before it picks the Space's rows (the two
@@ -1964,6 +2059,25 @@ export async function checkLight(
 		return {missing, skipped}
 	}
 	let {missing, skipped} = judgeContainment()
+	if (narrowed) {
+		// Only the selected properties were read: what they hold is judged, everything else stays uncompared.
+		const bad = missing.length > 0
+		return {
+			result: bad ? "mismatch" : "match",
+			uncompared: ["partial_values"],
+			settles: [],
+			detail: {
+				entityId,
+				spaces: read.scope.spaces.length,
+				missingInGeoDb: missing.length,
+				sampleMissing: missing.slice(0, 5),
+				skipped,
+				narrowedRead: true,
+				parts: bad ? mismatchPartsOf({missingInGeoDb: missing.length}) : undefined,
+				geoDbMs: read.ms,
+			},
+		}
+	}
 	// A row that names no Space (a list that does not select `spaceId`) comes from any Space the entity lives in. With no
 	// `spaceIds` in the answer the Spaces read are only the ones other rows or the root named, so a row missing from them
 	// is read again across every Space before it is called missing. When that read is not possible the row is left
@@ -2078,7 +2192,10 @@ export async function checkLight(
 	// included; geo-db never holds those, so a Space the answer shows holding only derived rows (a vote Score in the
 	// voter's Space) is not a membership geo-db can settle.
 	const derivedOnly = notHeld && onlyDerivedIn(light, options.spaceIds ?? [])
-	const outsideSpace = notHeld && !derivedOnly
+	// Rows geo-db deliberately skips (an empty-text value) leave it holding nothing in the Space for a card PostGraphile
+	// does list there: nothing geo-db can settle either, so it is uncompared too, not a membership difference.
+	const skippedOnly = notHeld && !derivedOnly && skipped > 0 && onlyDerivedIn(light, options.spaceIds ?? [], true)
+	const outsideSpace = notHeld && !derivedOnly && !skippedOnly
 	// The lists that came back whole must hold every row geo-db has in the Spaces read.
 	const reverse = reverseCheck(light.reverse, read.rows)
 	const bad = missing.length > 0 || wrong.length > 0 || unmet.length > 0 || outsideSpace || reverse.geoOnly.length > 0
@@ -2087,6 +2204,7 @@ export async function checkLight(
 	const uncompared = [...derived.uncompared]
 	if (unplacedUnsettled) uncompared.push("cross_space")
 	if (derivedOnly) uncompared.push("derived_only")
+	if (skippedOnly) uncompared.push("skipped_rows_only")
 	if (every && read.scope.populated.length === 0) uncompared.push("no_statements")
 	// A list that came back cut, or one the plan could not hold both ways, leaves the rows it did not return unchecked.
 	if (reverse.cut) uncompared.push("partial_values")
@@ -2259,7 +2377,13 @@ export type LightOutcome =
 	| {result: "skip"; reason?: SkippedReason}
 	| {result: "failed"}
 	| {result: "unsupported"; reason: UnsupportedReason}
-	| {result: "match" | "mismatch"; uncompared: UncomparedReason[]; detail: Record<string, unknown>}
+	| {
+			result: "match" | "mismatch"
+			uncompared: UncomparedReason[]
+			detail: Record<string, unknown>
+			/** The page named a property order and its check was skipped for this reason: the order stayed unverified. */
+			orderSkip?: OrderSkipCause
+	  }
 
 /**
  * PostGraphile has no entity of this id: geo-db must hold no statement about it in any loaded Space. A Space geo-db
@@ -2267,7 +2391,7 @@ export type LightOutcome =
  */
 async function checkAbsent(deps: EntityShadowDeps, plan: LightEntityPlan, label: string): Promise<LightOutcome> {
 	const read = await readEverySpace(deps, plan.entityId, label)
-	if (!read.ok) return read.result === "failed" ? {result: "failed"} : {result: "unsupported", reason: read.reason}
+	if (!read.ok) return unreadOutcome(read)
 	const holders = read.scope.populated
 	return {
 		result: holders.length > 0 ? "mismatch" : "match",
@@ -2376,7 +2500,8 @@ export async function runLight(
 	const propertyOrder =
 		plan.kind === "entities" && plan.propertyOrder
 			? await checkPropertyOrder(deps, plan.propertyOrder, pageIds, label)
-			: ({result: "skip"} as const)
+			: // No named order: nothing is counted (the skip is only reported when the plan names a property order).
+				({result: "skip", cause: "no_card_reader"} as const)
 	const checks: {id: string; check: LightCheck; backlink?: true}[] = []
 	const backlinkUncompared = new Set<UncomparedReason>()
 	for (const {id, node} of entities) {
@@ -2486,7 +2611,14 @@ export async function runLight(
 		)
 			uncompared.delete(reason)
 	for (const r of backlinkUncompared) uncompared.add(r)
-	return {result: "match", uncompared: [...uncompared], detail: {entities: checks.length}}
+	return {
+		result: "match",
+		uncompared: [...uncompared],
+		detail: {entities: checks.length},
+		...(propertyOrder.result === "skip" && plan.kind === "entities" && plan.propertyOrder
+			? {orderSkip: propertyOrder.cause}
+			: {}),
+	}
 }
 
 /**
