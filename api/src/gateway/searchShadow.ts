@@ -400,9 +400,12 @@ export function parseSearchFilter(filter: unknown): SearchTypeFilter | null {
 	return {typeIds: [...new Set(ids)], all: only === "contains"}
 }
 
+/** Ids read past `limit` in the first card read of an unfiltered exclude. */
+const EXCLUDE_READ_MARGIN = 10
+
 /**
  * `hits` without the entities that hold an excluded Type, in order, and at most `limit`. Reads the hits' Type statements alone (no other
- * property's detached value is read) in one read (the `every_space` scope past MAX_LINE_SPACES Spaces). An entity whose card shows no Type is kept.
+ * property's detached value is read) in one read, or two when the head of an unfiltered list is mostly excluded (the `every_space` scope past MAX_LINE_SPACES Spaces). An entity whose card shows no Type is kept.
  * With a `typeFilter`, only the entities holding its Types (any, or all) are kept, an entity with no Type is dropped, and a Type
  * the filter names is not excluded.
  */
@@ -419,21 +422,23 @@ export async function withoutExcludedTypes(
 	// Past one line's Spaces the search ran in every Space, so the cards are read in the `every_space` scope (one read,
 	// not two lines holding two claims: geo-db DR-177-583).
 	const scope = scopeOfSpaces(geoSpaceIds)
-	const answer = await readCards({
-		geoSpaceIds: scope,
-		entityIds: hits,
-		property: TYPES_PROPERTY,
-		...(scope === "every" && everySpaceTimeoutMs ? {timeoutMs: everySpaceTimeoutMs} : {}),
-	})
 	const mentioned = new Set(typeFilter?.typeIds ?? [])
 	const excluded = new Set<string>()
 	const held = new Map<string, Set<string>>()
-	for (const row of answer) {
-		if (row.prop !== TYPES_PROPERTY || row.entity === undefined) continue
-		if (EXCLUDED_TYPES.has(row.raw) && !mentioned.has(row.raw)) excluded.add(row.entity)
-		const types = held.get(row.entity) ?? new Set<string>()
-		types.add(row.raw)
-		held.set(row.entity, types)
+	const read = async (ids: string[]): Promise<void> => {
+		const answer = await readCards({
+			geoSpaceIds: scope,
+			entityIds: ids,
+			property: TYPES_PROPERTY,
+			...(scope === "every" && everySpaceTimeoutMs ? {timeoutMs: everySpaceTimeoutMs} : {}),
+		})
+		for (const row of answer) {
+			if (row.prop !== TYPES_PROPERTY || row.entity === undefined) continue
+			if (EXCLUDED_TYPES.has(row.raw) && !mentioned.has(row.raw)) excluded.add(row.entity)
+			const types = held.get(row.entity) ?? new Set<string>()
+			types.add(row.raw)
+			held.set(row.entity, types)
+		}
 	}
 	const matches = (id: string): boolean => {
 		if (!typeFilter) return true
@@ -442,6 +447,14 @@ export async function withoutExcludedTypes(
 		return typeFilter.all
 			? typeFilter.typeIds.every((t) => types.has(t))
 			: typeFilter.typeIds.some((t) => types.has(t))
+	}
+	// Unfiltered, only the head of the list can reach the answer unless many are excluded: read `limit` plus a margin
+	// first (a card read costs about 100 ms at 10 ids and 300+ at 100) and the rest only if too few survive. The answer
+	// is the same as one read of everything: the survivors are taken in hit order either way.
+	const head = typeFilter ? hits.length : Math.min(hits.length, limit + EXCLUDE_READ_MARGIN)
+	await read(hits.slice(0, head))
+	if (head < hits.length && hits.slice(0, head).filter((id) => !excluded.has(id)).length < limit) {
+		await read(hits.slice(head))
 	}
 	return hits.filter((id) => !excluded.has(id) && matches(id)).slice(0, limit)
 }
