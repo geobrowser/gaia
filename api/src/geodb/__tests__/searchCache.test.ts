@@ -466,6 +466,28 @@ describe("readSearchCacheConfig", () => {
 	})
 })
 
+describe("cacheSearchClient in-flight sharing and optionality", () => {
+	it("does not let a non-optional call join an in-flight optional read that is shed to []", async () => {
+		__resetSearchCacheMetricsForTests()
+		let release: () => void = () => {}
+		const gate = new Promise<void>((r) => {
+			release = r
+		})
+		// Optional calls are shed (return [] without reading); non-optional calls really read.
+		const searchLexical = vi.fn(async (a: Args) => {
+			await gate
+			return a.optional === true ? [] : ["real"]
+		})
+		const c = cacheSearchClient({searchLexical} as GeoDbSearchClient, {ttlMs: 30_000, maxEntries: 10})
+		const leader = c.searchLexical(base({optional: true}))
+		const follower = c.searchLexical(base())
+		release()
+		expect(await leader).toEqual([])
+		expect(await follower).toEqual(["real"])
+		expect(searchLexical).toHaveBeenCalledTimes(2)
+	})
+})
+
 describe("readSearchCacheConfig edge inputs", () => {
 	const on = {GEODB_SEARCH_CACHE_TTL_MS: "10000"}
 	it("falls back to the default bound for a zero, negative, fractional or junk max-entries value", () => {
