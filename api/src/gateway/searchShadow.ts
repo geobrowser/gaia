@@ -71,7 +71,7 @@ import {
 	recordGatewayShadowSkipped,
 	recordGatewayUnsupported,
 } from "./metrics"
-import {recordTypeaheadFallback, type SearchCall, timedSearchCall} from "./searchCallMetrics"
+import {recordCardExcludeHitIds, recordTypeaheadFallback, type SearchCall, timedSearchCall} from "./searchCallMetrics"
 import {
 	activateSearchMetrics,
 	compareRanked,
@@ -125,6 +125,21 @@ export const MAX_BM25_WORDS = 10
 export const capBm25Text = (text: string): string => {
 	const words = text.split(/[\s,;|]+/u).filter((w) => w.length > 0)
 	return words.length <= MAX_BM25_WORDS ? text : words.slice(0, MAX_BM25_WORDS).join(" ")
+}
+
+/**
+ * Most words of a query the exact-name leg is run for. geo-db's typeahead costs about as much per word as bm25 does, and
+ * only the whole text can match a Name exactly, so the leg cannot be shortened like bm25; above this it is skipped and
+ * the answer is bm25's ordering alone, with no exact-name hit added (a skipped leg never invents one). Real search
+ * traffic tops out at 10 words, entity Names are short, and Claim titles (the long ones) are excluded from results anyway.
+ */
+export const MAX_EXACT_LEG_WORDS = 12
+
+/** Whether `text` has few enough words for the exact-name leg (same word split as `capBm25Text`). */
+export const exactLegApplies = (text: string): boolean => {
+	let n = 0
+	for (const w of text.split(/[\s,;|]+/u)) if (w.length > 0 && ++n > MAX_EXACT_LEG_WORDS) return false
+	return true
 }
 
 /** The query's last word, when it can be searched alone. */
@@ -417,18 +432,24 @@ export async function rankAsServed(
 			"bm25",
 			() => search.searchLexicalScored?.({...base, text: capBm25Text(text), mode: "bm25"}) ?? Promise.resolve([]),
 		)
-		const exactLeg = leg(() =>
-			timedSearchCall(
-				"exact_leg",
-				() =>
-					search.searchLexicalScored?.({
-						...base,
-						text,
-						mode: "typeahead",
-						prop: NAME_PROPERTY,
-						optional: true,
-					}) ?? Promise.resolve([]),
-			),
+		// A text past MAX_EXACT_LEG_WORDS skips the leg (serve and shadow both run this function), so it takes no
+		// every-Space typeahead slot either.
+		const exactLeg = (
+			exactLegApplies(text)
+				? leg(() =>
+						timedSearchCall(
+							"exact_leg",
+							() =>
+								search.searchLexicalScored?.({
+									...base,
+									text,
+									mode: "typeahead",
+									prop: NAME_PROPERTY,
+									optional: true,
+								}) ?? Promise.resolve([]),
+						),
+					)
+				: Promise.resolve([] as SearchHit[])
 		)
 			.then((found) => exactNameHits(found, text))
 			.catch((error): SearchHit[] => {
@@ -444,16 +465,39 @@ export async function rankAsServed(
 			search.searchLexical({...base, text: capBm25Text(text), mode: "bm25"}),
 		)
 	if (hooks.aborted?.()) return null
-	const hits = await keep(bm25, first)
 	const token = finalToken(text)
+	const runTypeahead = (t: string) => {
+		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())
+		return leg(() =>
+			timedSearchCall("typeahead_fallback", () => search.searchLexical({...base, text: t, mode: "typeahead"})),
+		)
+	}
+	const firstKeep = keep(bm25, first)
+	let speculative: Promise<{ok: true; value: string[]} | {ok: false; error: unknown}> | undefined
+	let speculativeShed: ShadowShed | undefined
+	if (hooks.exclude && token !== null && bm25.length < first + EXCLUDE_READ_MARGIN) {
+		// Overlap the final-token typeahead with the first card_exclude when bm25 returned fewer raw hits than the
+		// exclude read window (likely to need the fallback); discard its result if bm25 survivors fill `first`.
+		speculative = runTypeahead(token).then(
+			(value) => ({ok: true as const, value}),
+			(error) => {
+				if (error instanceof ShadowShed) speculativeShed = error
+				return {ok: false as const, error}
+			},
+		)
+	}
+	const hits = await firstKeep
+	if (hooks.aborted?.()) return null
 	recordTypeaheadFallback(hits.length < first && token !== null ? "fired" : "not_needed")
 	if (hits.length < first && token !== null) {
-		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())
-		const typeahead = await leg(() =>
-			timedSearchCall("typeahead_fallback", () =>
-				search.searchLexical({...base, text: token, mode: "typeahead"}),
-			),
-		)
+		let typeahead: string[]
+		if (speculative) {
+			const settled = await speculative
+			if (!settled.ok) throw settled.error
+			typeahead = settled.value
+		} else {
+			typeahead = await runTypeahead(token)
+		}
 		if (hooks.aborted?.()) return null
 		const seen = new Set(bm25)
 		const kept = await keep(
@@ -462,6 +506,9 @@ export async function rankAsServed(
 			"card_exclude_fallback",
 		)
 		hits.push(...kept.slice(0, first - hits.length))
+	} else if (speculativeShed) {
+		// A shed every-Space typeahead leg already recorded a skip; end the shadow as skipped only, not also compared.
+		throw speculativeShed
 	}
 	return hits
 }
@@ -814,6 +861,15 @@ export async function searchWithWordFallback(
 	return [...hits].slice(0, args.limit)
 }
 
+/** Wraps `readCards` to count repeated hit ids within 5 s on this pod (shadow-only, no caching). */
+const observeCardExcludeRead =
+	(readCards: NonNullable<GeoDbCardClient["readCards"]>): NonNullable<GeoDbCardClient["readCards"]> =>
+	async (args) => {
+		const answer = await readCards(args)
+		recordCardExcludeHitIds(args.geoSpaceIds, args.entityIds)
+		return answer
+	}
+
 function createSearchShadow(
 	deps: SearchShadowDeps,
 	field: SearchField,
@@ -921,7 +977,7 @@ function createSearchShadow(
 								? async (hits: string[], limit: number) => {
 										try {
 											return await withoutExcludedTypes(
-												readCardsNow,
+												observeCardExcludeRead(readCardsNow),
 												geoSpaceIds,
 												hits,
 												limit,
@@ -1056,7 +1112,7 @@ function createSearchShadow(
 					const hits = geodb
 					geodb = await timedRead(() =>
 						withoutExcludedTypes(
-							readCards,
+							observeCardExcludeRead(readCards),
 							searched,
 							hits,
 							GEODB_LIMIT,

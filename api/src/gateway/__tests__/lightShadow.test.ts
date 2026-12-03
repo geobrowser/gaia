@@ -240,7 +240,7 @@ describe("the light entity selection (news app)", () => {
 	})
 
 	describe("a hub entity whose whole card is too large for one read", () => {
-		const refused = () =>
+		let refused = () =>
 			new GeoDbError(
 				"client_failed",
 				"derived read refused: refused: ResourceExhausted ResourceExhausted requested 70000 limit 4096",
@@ -278,6 +278,38 @@ describe("the light entity selection (news app)", () => {
 			expect(results()).toEqual({match: 1})
 			expect(uncompared()).toMatchObject({partial_values: 1})
 			expect(w.s.log.warn.mock.calls.map(([m]) => String(m)).join()).not.toContain("narrowed read failed")
+		})
+
+		it("does the same when the whole-card read exceeds its timeout", async () => {
+			refused = () => new GeoDbError("timeout", "geo-db read exceeded 1500 ms")
+			try {
+				const w = hub({[geoSpace(SPACE_A)]: geoOutput(ENTITY)})
+				await call(w.entity as never, FIXTURE.request.query, {}, {data: {entity: ENTITY}})
+				expect(w.readCards).toHaveBeenCalled()
+				expect(results()).toEqual({match: 1})
+			} finally {
+				refused = () =>
+					new GeoDbError(
+						"client_failed",
+						"derived read refused: refused: ResourceExhausted ResourceExhausted requested 70000 limit 4096",
+					)
+			}
+		})
+
+		it("stays failed when the narrowed reads time out too", async () => {
+			refused = () => new GeoDbError("timeout", "geo-db read exceeded 1500 ms")
+			try {
+				const w = hub({[geoSpace(SPACE_A)]: geoOutput(ENTITY)})
+				w.readCards.mockRejectedValue(new GeoDbError("timeout", "geo-db read exceeded 1500 ms"))
+				await call(w.entity as never, FIXTURE.request.query, {}, {data: {entity: ENTITY}})
+				expect(results()).toEqual({failed: 1})
+			} finally {
+				refused = () =>
+					new GeoDbError(
+						"client_failed",
+						"derived read refused: refused: ResourceExhausted ResourceExhausted requested 70000 limit 4096",
+					)
+			}
 		})
 
 		it("still flags a selected row geo-db lacks", async () => {

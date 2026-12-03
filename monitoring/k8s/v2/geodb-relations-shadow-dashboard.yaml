@@ -308,7 +308,7 @@ data:
                 "type": "prometheus",
                 "uid": "$datasource"
               },
-              "expr": "sum by (result) (rate(gaia_api_gateway_shadow_total{namespace=\"gaia\", job=\"api\", field=\"relationsConnection\", result=~\"match|mismatch|failed|unsupported_selection|refused_busy\"}[$__rate_interval]))",
+              "expr": "sum by (result) (rate(gaia_api_gateway_shadow_total{namespace=\"gaia\", job=\"api\", field=\"relationsConnection\", result=~\"match|mismatch|failed|unsupported_selection|refused_busy|both_empty|postgres_empty\"}[$__rate_interval]))",
               "refId": "A",
               "legendFormat": "{{result}}"
             }

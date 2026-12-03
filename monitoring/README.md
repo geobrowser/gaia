@@ -126,6 +126,11 @@ geo-db's own server-side latency. The existing `shadow_geodb_seconds` series kee
 
 ## Shadow read scope: one vs every
 
+`gaia_api_gateway_shadow_failed_total` also carries `error_code`, a closed set naming the kind of GeoDbError behind a
+failed shadow (`none`, `poison_request`, `refused`, `start_failed`, `framing`, `malformed`, `closed`, `worker_exit`,
+`circuit_open`, `space_map`, `other_client`; `backing_off` is never counted failed). Never message text. `none` is always
+rendered; other codes appear once seen. Always `sum by (field, reason)`.
+
 `gaia_api_gateway_shadow_geodb_seconds` and `gaia_api_gateway_shadow_failed_total` carry `scope="one"|"every"`. `every`
 means some geo-db read of that shadow named no Space and covered every loaded Space (entity with no row Space, an
 ordered page with no Space filter, the cross-space names read, a backlink, count or facet read with no Space argument);

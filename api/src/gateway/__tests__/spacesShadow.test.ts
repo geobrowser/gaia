@@ -776,6 +776,81 @@ describe("space / spaces members, editors and voting settings", () => {
 		expect(peak).toBeLessThanOrEqual(4)
 		expect(peak).toBeGreaterThanOrEqual(2)
 	})
+	it("starts all six reads of Space 1 before any read of Space 3 under the cap of 4", async () => {
+		const SPACE_3 = "9c4f1e2a8b7d4e65a3c2f10987654321"
+		const PAGE_B = "8e92dc7a2dc44aff937981e67f9876f0"
+		const PAGE_C = "9fa3ed8b3ed54b00a48a92f780a98701"
+		const spaces = [
+			{index: 1, id: SPACE_A, pageId: PAGE_A},
+			{index: 2, id: SPACE_B, pageId: PAGE_B},
+			{index: 3, id: SPACE_3, pageId: PAGE_C},
+		] as const
+		const d = make({roles, keyed: roles, voting: votingRows()})
+		const spaceByRead = new Map<string, number>()
+		for (const s of spaces) {
+			const geoSpaceId = `geo-${s.id}`
+			spaceByRead.set(`${geoSpaceId}:${conformingId("entity", s.id)}`, s.index)
+			spaceByRead.set(`${geoSpaceId}:${conformingId("entity", s.pageId)}`, s.index)
+			spaceByRead.set(`${GOV}:${conformingId("entity", s.id)}`, s.index)
+			spaceByRead.set(`${GOV}:${recordEntityId(SPACE_VOTING_KIND, [idPart(s.id)])}`, s.index)
+			spaceByRead.set(`${GOV}:${recordEntityId(SPACE_ADDRESS_KIND, [idPart(s.id)])}`, s.index)
+			spaceByRead.set(`${GOV}:${recordEntityId(SPACE_TOPIC_KIND, [idPart(s.id)])}`, s.index)
+		}
+		const startedBySpace: number[] = []
+		const pending: (() => void)[] = []
+		let inFlight = 0
+		let peak = 0
+		const geoDb = {
+			readCard: async ({geoSpaceId, entityId}: {geoSpaceId: string; entityId: string}): Promise<GeoCardRow[]> => {
+				const which = spaceByRead.get(`${geoSpaceId}:${entityId}`)
+				if (!which) throw new Error(`unexpected readCard(${geoSpaceId}, ${entityId})`)
+				startedBySpace.push(which)
+				inFlight++
+				peak = Math.max(peak, inFlight)
+				try {
+					await new Promise<void>((resolve) => pending.push(resolve))
+					return []
+				} finally {
+					inFlight--
+				}
+			},
+		} as never
+		const geoSpaceOf = vi.fn(async (id: string) => (spaces.some((s) => s.id === id) ? `geo-${id}` : null))
+		const q = `query S { spaces { id type topicId address membersList { memberSpaceId } spaceVotingSetting { quorum } page { id name } } }`
+		const a = analyze(q)
+		if (!a.ok) throw new Error("no plan")
+		const rows = spaces.map((s) => ({
+			id: s.id,
+			type: "DAO",
+			topicId: null,
+			address: null,
+			membersList: [{memberSpaceId: M2}, {memberSpaceId: M1}],
+			spaceVotingSetting: {quorum: "2"},
+			page: {id: s.pageId, name: "Alpha"},
+		}))
+		const drainMicrotasks = async () => {
+			for (let i = 0; i < 10; i++) await Promise.resolve()
+		}
+		const done = runSpaces({...d, geoSpaceOf, geoDb}, a.plan, {data: {spaces: rows}})
+		await drainMicrotasks()
+		// The initial 4 in-flight reads all belong to Space 1; the cap never holds Space 1 back behind later Spaces.
+		expect(pending).toHaveLength(4)
+		expect(startedBySpace).toEqual([1, 1, 1, 1])
+		while (pending.length > 0) {
+			pending.shift()?.()
+			await drainMicrotasks()
+		}
+		const outcome = await done
+		expect(outcome.result).not.toBe("failed")
+		expect(peak).toBe(4)
+		expect(startedBySpace).toHaveLength(18)
+		expect(startedBySpace.filter((s) => s === 1)).toHaveLength(6)
+		expect(startedBySpace.filter((s) => s === 2)).toHaveLength(6)
+		expect(startedBySpace.filter((s) => s === 3)).toHaveLength(6)
+		// Every read of Space 1 starts before any read of Space 3 (and in Space order across all three Spaces).
+		expect(startedBySpace.lastIndexOf(1)).toBeLessThan(startedBySpace.indexOf(3))
+		expect(startedBySpace).toEqual([1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3])
+	})
 	const capQuery = `query S { spaces { id type topicId address membersList { memberSpaceId } spaceVotingSetting { quorum } page { id name } } }`
 	const capRows = () =>
 		[1, 2, 3].map(() => ({

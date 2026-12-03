@@ -1,7 +1,7 @@
 import {describe, expect, it} from "vitest"
 import type {GeoDbSearchClient, SearchHit} from "../../geodb/search"
 import {NAME_PROPERTY} from "../entityShadow"
-import {capBm25Text, MAX_BM25_WORDS, rankAsServed} from "../searchShadow"
+import {capBm25Text, exactLegApplies, MAX_BM25_WORDS, MAX_EXACT_LEG_WORDS, rankAsServed} from "../searchShadow"
 
 const id = (n: number) => `${String(n).padStart(8, "0")}00004000800000000000${String(n).padStart(4, "0")}`
 const A = id(1)
@@ -385,10 +385,11 @@ describe("rankAsServed long-query bm25 cap", () => {
 		)
 	})
 
-	it("keeps the exact-name leg on the whole text, so a title still finds its entity by Name", async () => {
+	it("keeps the exact-name leg on the whole text up to its own bound, so a title still finds its entity by Name", async () => {
 		const {calls, search} = seen()
-		await rankAsServed(search, {...args, text: long})
-		expect(calls.find((c) => c.mode === "typeahead")?.text).toBe(long)
+		const twelve = Array.from({length: 12}, (_, i) => `word${i}`).join(" ")
+		await rankAsServed(search, {...args, text: twelve})
+		expect(calls.find((c) => c.mode === "typeahead")?.text).toBe(twelve)
 	})
 
 	it("leaves a query of 10 words or fewer untouched", async () => {
@@ -488,5 +489,58 @@ describe("rankAsServed non-exact hits: coverage from the entity name", () => {
 			names,
 		})
 		expect(asked).toEqual([[A, B]])
+	})
+})
+
+describe("exact-name leg word bound", () => {
+	const words = (n: number) => Array.from({length: n}, (_, i) => `w${i}`).join(" ")
+	const spy = (exact: SearchHit[]) => {
+		const calls: {mode?: string; text: string}[] = []
+		const search: GeoDbSearchClient = {
+			searchLexical: async () => [],
+			searchLexicalScored: async (a) => {
+				calls.push({mode: a.mode, text: a.text})
+				return a.mode === "typeahead" ? exact : [hit(B, 42, "other")]
+			},
+		}
+		return {search, calls}
+	}
+
+	it("runs the leg up to MAX_EXACT_LEG_WORDS and skips it above", () => {
+		expect(exactLegApplies(words(MAX_EXACT_LEG_WORDS))).toBe(true)
+		expect(exactLegApplies(words(MAX_EXACT_LEG_WORDS + 1))).toBe(false)
+		expect(exactLegApplies(`  ${words(MAX_EXACT_LEG_WORDS)},  `)).toBe(true)
+	})
+
+	it("a text at the bound still finds its exact-name hit", async () => {
+		const text = words(MAX_EXACT_LEG_WORDS)
+		const {search, calls} = spy([hit(A, 5, text)])
+		expect(await rankAsServed(search, {...args, text})).toEqual([A, B])
+		expect(calls.map((c) => c.mode)).toEqual(["bm25", "typeahead"])
+	})
+
+	it("a text over the bound makes no typeahead call and answers bm25's order, never an exact hit", async () => {
+		const text = words(MAX_EXACT_LEG_WORDS + 1)
+		const {search, calls} = spy([hit(A, 5, text)])
+		expect(await rankAsServed(search, {...args, text})).toEqual([B])
+		expect(calls.filter((c) => c.mode === "typeahead" && c.text === text)).toEqual([])
+		expect(calls[0]?.text).toBe(capBm25Text(text))
+	})
+
+	it("does not take a typeaheadLeg slot when skipped", async () => {
+		let slots = 0
+		const {search} = spy([])
+		await rankAsServed(
+			search,
+			{...args, text: words(20)},
+			{
+				typeaheadLeg: (run) => {
+					slots++
+					return run()
+				},
+			},
+		)
+		// only the final-token fallback (window short) may use the slot, never the exact leg
+		expect(slots).toBeLessThanOrEqual(1)
 	})
 })

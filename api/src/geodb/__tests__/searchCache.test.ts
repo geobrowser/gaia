@@ -232,6 +232,179 @@ describe("cacheSearchClient", () => {
 		expect(wrapped.scoredCalls).toHaveBeenCalledTimes(2)
 		expect(wrapped.lexicalCalls).toHaveBeenCalledTimes(1)
 	})
+	it("rejects all shared waiters when the leader searchLexical read fails, and lets a later call retry", async () => {
+		__resetSearchCacheMetricsForTests()
+		let failLeader: (err: Error) => void = () => {}
+		let calls = 0
+		const {client, searchLexical} = fake(() => {
+			calls++
+			if (calls === 1) {
+				return new Promise<string[]>((_resolve, reject) => {
+					failLeader = reject
+				})
+			}
+			return Promise.resolve(["recovered"])
+		})
+		const c = cacheSearchClient(client, {ttlMs: 30_000, maxEntries: 10})
+		const pending = [
+			c.searchLexical(base()),
+			c.searchLexical(base()),
+			c.searchLexical(base({text: " ethereum name "})),
+		]
+		failLeader(new Error("geo-db unavailable"))
+		const settled = await Promise.allSettled(pending)
+		for (const outcome of settled) {
+			expect(outcome.status).toBe("rejected")
+			if (outcome.status === "rejected") {
+				expect(outcome.reason).toBeInstanceOf(Error)
+				expect((outcome.reason as Error).message).toBe("geo-db unavailable")
+			}
+		}
+		expect(searchLexical).toHaveBeenCalledTimes(1)
+		expect(metric('gaia_api_geodb_search_cache_total{result="miss"}')).toBe(1)
+		expect(metric('gaia_api_geodb_search_cache_total{result="shared"}')).toBe(2)
+		expect(metric("gaia_api_geodb_search_cache_entries")).toBe(0)
+		expect(await c.searchLexical(base())).toEqual(["recovered"])
+		expect(searchLexical).toHaveBeenCalledTimes(2)
+	})
+	it("rejects all shared waiters when the leader searchLexicalScored read fails, and lets a later call retry", async () => {
+		__resetSearchCacheMetricsForTests()
+		let failLeader: (err: Error) => void = () => {}
+		let calls = 0
+		const searchLexicalScored = vi.fn(() => {
+			calls++
+			if (calls === 1) {
+				return new Promise<SearchHit[]>((_resolve, reject) => {
+					failLeader = reject
+				})
+			}
+			return Promise.resolve([{entity: "e1", score: 12, texts: ["Recovered"]}])
+		})
+		const client: GeoDbSearchClient = {
+			searchLexical: vi.fn(async () => []),
+			searchLexicalScored,
+		}
+		const c = cacheSearchClient(client, {ttlMs: 30_000, maxEntries: 10})
+		const pending = [
+			c.searchLexicalScored?.(base()),
+			c.searchLexicalScored?.(base()),
+			c.searchLexicalScored?.(base({text: " ethereum name "})),
+		]
+		failLeader(new Error("scored timeout"))
+		const settled = await Promise.allSettled(pending)
+		for (const outcome of settled) {
+			expect(outcome.status).toBe("rejected")
+			if (outcome.status === "rejected") {
+				expect(outcome.reason).toBeInstanceOf(Error)
+				expect((outcome.reason as Error).message).toBe("scored timeout")
+			}
+		}
+		expect(searchLexicalScored).toHaveBeenCalledTimes(1)
+		expect(metric('gaia_api_geodb_search_cache_total{result="miss"}')).toBe(1)
+		expect(metric('gaia_api_geodb_search_cache_total{result="shared"}')).toBe(2)
+		expect(metric("gaia_api_geodb_search_cache_entries")).toBe(0)
+		expect(await c.searchLexicalScored?.(base())).toEqual([{entity: "e1", score: 12, texts: ["Recovered"]}])
+		expect(searchLexicalScored).toHaveBeenCalledTimes(2)
+	})
+	it("does not share a cache entry between searchLexical and searchLexicalScored for the same text, mode, and limit", async () => {
+		__resetSearchCacheMetricsForTests()
+		const scoredHits: SearchHit[] = [
+			{entity: "e1", score: 42, texts: ["Alpha"]},
+			{entity: "e2", score: 10, texts: ["Beta"]},
+		]
+		const searchLexical = vi.fn(async () => ["e1", "e2"])
+		const searchLexicalScored = vi.fn(async () => scoredHits)
+		const client: GeoDbSearchClient = {searchLexical, searchLexicalScored}
+		const c = cacheSearchClient(client, {ttlMs: 30_000, maxEntries: 10})
+		const ask = base()
+
+		expect(await c.searchLexicalScored?.(ask)).toEqual(scoredHits)
+		expect(await c.searchLexical(ask)).toEqual(["e1", "e2"])
+		expect(searchLexicalScored).toHaveBeenCalledTimes(1)
+		expect(searchLexical).toHaveBeenCalledTimes(1)
+		expect(metric('gaia_api_geodb_search_cache_total{result="miss"}')).toBe(2)
+		expect(metric('gaia_api_geodb_search_cache_total{result="hit"}')).toBe(0)
+		expect(metric("gaia_api_geodb_search_cache_entries")).toBe(2)
+
+		// Repeating in reverse order hits each method's own entry without cross-contamination.
+		expect(await c.searchLexical(ask)).toEqual(["e1", "e2"])
+		expect(await c.searchLexicalScored?.(ask)).toEqual(scoredHits)
+		expect(searchLexical).toHaveBeenCalledTimes(1)
+		expect(searchLexicalScored).toHaveBeenCalledTimes(1)
+		expect(metric('gaia_api_geodb_search_cache_total{result="hit"}')).toBe(2)
+	})
+	it("does not coalesce concurrent in-flight searchLexical and searchLexicalScored calls for the same key", async () => {
+		__resetSearchCacheMetricsForTests()
+		let releaseIds: (v: string[]) => void = () => {}
+		let releaseScored: (v: SearchHit[]) => void = () => {}
+		const searchLexical = vi.fn(
+			() =>
+				new Promise<string[]>((resolve) => {
+					releaseIds = resolve
+				}),
+		)
+		const searchLexicalScored = vi.fn(
+			() =>
+				new Promise<SearchHit[]>((resolve) => {
+					releaseScored = resolve
+				}),
+		)
+		const client: GeoDbSearchClient = {searchLexical, searchLexicalScored}
+		const c = cacheSearchClient(client, {ttlMs: 30_000, maxEntries: 10})
+		const ask = base()
+
+		const plainPromise = c.searchLexical(ask)
+		const scoredPromise = c.searchLexicalScored?.(ask)
+		expect(searchLexical).toHaveBeenCalledTimes(1)
+		expect(searchLexicalScored).toHaveBeenCalledTimes(1)
+		expect(metric('gaia_api_geodb_search_cache_total{result="miss"}')).toBe(2)
+		expect(metric('gaia_api_geodb_search_cache_total{result="shared"}')).toBe(0)
+
+		releaseIds(["e1"])
+		releaseScored([{entity: "e1", score: 5, texts: ["Alpha"]}])
+		expect(await plainPromise).toEqual(["e1"])
+		expect(await scoredPromise).toEqual([{entity: "e1", score: 5, texts: ["Alpha"]}])
+	})
+	it("does not let a caller's in-place sort mutate the cached scored list or shared waiters' copies", async () => {
+		let release: (v: SearchHit[]) => void = () => {}
+		const original = (): SearchHit[] => [
+			{entity: "e1", score: 10, texts: ["Beta", "Alpha"]},
+			{entity: "e2", score: 50, texts: ["Delta", "Gamma"]},
+			{entity: "e3", score: 25, texts: ["Zeta", "Epsilon"]},
+		]
+		const searchLexicalScored = vi.fn(
+			() =>
+				new Promise<SearchHit[]>((resolve) => {
+					release = resolve
+				}),
+		)
+		const client: GeoDbSearchClient = {
+			searchLexical: vi.fn(async () => []),
+			searchLexicalScored,
+		}
+		const c = cacheSearchClient(client, {ttlMs: 30_000, maxEntries: 10})
+
+		const pLeader = c.searchLexicalScored?.(base())
+		const pWaiter = c.searchLexicalScored?.(base())
+		release(original())
+		const [leaderHits, waiterHits] = await Promise.all([pLeader, pWaiter])
+
+		// Leader sorts its returned list and nested texts array in place.
+		leaderHits?.sort((a, b) => b.score - a.score)
+		leaderHits?.[0]?.texts.sort()
+		expect(leaderHits?.map((h) => h.entity)).toEqual(["e2", "e3", "e1"])
+
+		// Shared waiter and subsequent cache hit still observe the original order and texts.
+		expect(waiterHits).toEqual(original())
+		const warmHits = await c.searchLexicalScored?.(base())
+		expect(warmHits).toEqual(original())
+
+		// Sorting a warm cache hit in place does not mutate the cached entry either.
+		warmHits?.sort((a, b) => b.score - a.score)
+		warmHits?.[0]?.texts.sort()
+		expect(await c.searchLexicalScored?.(base())).toEqual(original())
+		expect(searchLexicalScored).toHaveBeenCalledTimes(1)
+	})
 })
 
 describe("readSearchCacheConfig", () => {

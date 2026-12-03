@@ -9,6 +9,7 @@ import {
 import type {GaiaIdsOf} from "../geodb/idMap"
 import {observeGeoDbRead} from "../geodb/metrics"
 import {askGeoDb, type CardDeps} from "../geodb/service"
+import {defaultLimitForDepth} from "../kg/paginationCapPlugin"
 import {
 	argsOf,
 	DESCRIPTION_PROPERTY,
@@ -525,7 +526,9 @@ export function createEntityResolver(deps: EntityServeDeps): FieldResolver {
 			if (row.datatype !== undefined ? row.datatype === "reference" : REFERENCE.test(row.raw))
 				references.push(row)
 		}
-		if (references.length > PAGE_CAP) return decline("truncated")
+		// The list has no `first`, so PostGraphile answers its default page (100 at the `entity` root, paginationCapPlugin) in
+		// an order geo-db cannot say: a longer list is cut by Postgres, so only a list that fits whole is served.
+		if (references.length > Math.min(PAGE_CAP, defaultLimitForDepth(0))) return decline("truncated")
 		const gaia = await gaiaIdsOf([geoEntity, ...references.flatMap((r) => [r.prop, r.raw])])
 		if (signal.aborted) return decline("timeout")
 		// The asked id must come back as itself: a v4 id that is some legacy entity's conformed id is not that entity.

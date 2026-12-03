@@ -230,7 +230,12 @@ describe("analyzePointRead: relation and relations", () => {
 		const a = analyze("relations", byEntity, {id: A})
 		expect(a.ok).toBe(true)
 		if (a.ok && a.plan.field === "relations") {
-			expect(a.plan.list).toEqual({filter: {entityId: [hex(A)], spaceId: [hex(SPACE)]}, limit: 100, slice: null})
+			expect(a.plan.list).toEqual({
+				filter: {entityId: [hex(A)], spaceId: [hex(SPACE)]},
+				limit: 100,
+				slice: null,
+				probe: null,
+			})
 			// The space is pinned by the filter, so the edge is checkable without selecting it.
 			expect(a.plan.relation.fixed).toEqual({spaceId: hex(SPACE)})
 			expect(a.plan.relation.uncompared).toEqual(["filter_completeness"])
@@ -735,6 +740,61 @@ describe("relations shadow", () => {
 		expect(renderGatewayMetrics()).toContain(
 			'gaia_api_gateway_shadow_unsupported_shape_total{field="relations",reason="filter",shape="args=filter;filter=entityId(startsWith);sel=fromEntityId,id,spaceId,toEntityId,typeId"} 1',
 		)
+	})
+
+	describe("edge items prefetch whole cards once a Space has two distinct from entities", () => {
+		const EDGES = `query Some($ids: [UUID!]) { relations(filter: {id: {in: $ids}}) { id spaceId fromEntityId typeId toEntityId } }`
+		const edge = (id: string, from: string) => ({
+			id,
+			spaceId: SPACE,
+			fromEntityId: from,
+			typeId: REL_TYPE,
+			toEntityId: PERSON,
+		})
+		const lines = (from: string) => [
+			`${NAME}\tname\ts1\t${hex(from)}\t1`,
+			`${REL_TYPE}\t${PERSON}\ts2\t${hex(from)}\t1`,
+		]
+		function client() {
+			const readCard = vi.fn(async ({entityId}: {entityId: string}) =>
+				rowsFromGeoDbOutput(lines(entityId === hex(B) ? B : C).join("\n"), entityId),
+			)
+			const readCards = vi.fn(async ({entityIds, property}: {entityIds: string[]; property?: string}) =>
+				rowsFromGeoDbOutput(
+					entityIds
+						.flatMap((id) => lines(id === hex(B) ? B : C).map((l) => `${l}\t${id}`))
+						.filter((l) => !property || l.startsWith(`${property}\t`))
+						.map((l) => l.split("\t").slice(0, 5).join("\t"))
+						.join("\n"),
+					null,
+				),
+			)
+			const shadows = createPointReadShadows({
+				geoDb: {readCard, readCards},
+				geoSpaceOf: async (space) => (space === hex(SPACE) ? GEO_SPACE : null),
+				log: {info: vi.fn(), warn: vi.fn()},
+			})
+			return {readCard, readCards, shadows}
+		}
+		const vars = {ids: [A, C]}
+
+		it("reads two from entities of one Space as one property-less batch", async () => {
+			const {shadows, readCard, readCards} = client()
+			await run(shadows, "relations", EDGES, {data: {relations: [edge(A, B), edge(C, C)]}}, vars)
+			expect(readCard).not.toHaveBeenCalled()
+			expect(readCards).toHaveBeenCalledTimes(1)
+			const args = readCards.mock.calls[0]?.[0] as {entityIds: string[]; property?: string}
+			expect(args.entityIds.sort()).toEqual([hex(B), hex(C)].sort())
+			expect(args).not.toHaveProperty("property")
+		})
+
+		it("reads one from entity's edges by the Type property alone", async () => {
+			const {shadows, readCard, readCards} = client()
+			await run(shadows, "relations", EDGES, {data: {relations: [edge(A, B), edge(C, B)]}}, vars)
+			expect(readCard).not.toHaveBeenCalled()
+			expect(readCards).toHaveBeenCalledTimes(1)
+			expect(readCards.mock.calls[0]?.[0]).toMatchObject({entityIds: [hex(B)], property: REL_TYPE})
+		})
 	})
 
 	describe("by from entity, type and space (a card slice)", () => {
@@ -1910,6 +1970,80 @@ describe("relationsConnection shadow: every sampled exit is counted, never dropp
 		await fire(RANKERS, Response.json({data: {relationsConnection: {nodes: []}}}), rankerVars)
 		expect(skipped()).toEqual({empty_answer: 1})
 		expect(totals("relationsConnection")).toEqual({})
+	})
+
+	describe("an empty Postgres page for a from-entity list is asked of geo-db", () => {
+		const empty = () => Response.json({data: {relationsConnection: {nodes: []}}})
+		// Two from entities: not one slice, so an empty page used to leave nothing to judge.
+		const two = {...vars, from: [FROM, "66666666-6666-4666-8666-666666666666"]}
+		const probe = async (rows: string[] | "throw", v: Record<string, unknown> = two, query = NODES) => {
+			// `rows` are the relations of the first from entity only; the second holds none.
+			const readCards = vi.fn(async ({entityIds}: {entityIds: string[]}) => {
+				if (rows === "throw") throw new GeoDbError("timeout", "slow")
+				const mine = entityIds[0] === hex(FROM) ? rows : []
+				return rowsFromGeoDbOutput(mine.join("\n"), null)
+			})
+			const shadows = createPointReadShadows({
+				geoDb: {readCard: vi.fn(async () => []), readCards},
+				geoSpaceOf: async () => GEO_SPACE,
+				log: {info: vi.fn(), warn: vi.fn()},
+			} as never)
+			await shadows.get("relationsConnection")?.({
+				classification: {operationName: null, operationType: "query", rootFields: ["relationsConnection"]},
+				params: {query, operationName: null, variables: v},
+				document: parse(query),
+				response: empty(),
+			})
+			return readCards
+		}
+
+		it("both_empty when geo-db holds no such relation either (match-equivalent, not skipped)", async () => {
+			const readCards = await probe([])
+			expect(totals("relationsConnection")).toEqual({both_empty: 1})
+			expect(skipped()).toEqual({})
+			// one slice read per from entity
+			expect(readCards).toHaveBeenCalledTimes(2)
+		})
+
+		it("postgres_empty when geo-db holds relations Postgres returned none of", async () => {
+			await probe([`${TYPE}\t${T1}\ts1\t${FROM.replaceAll("-", "")}\t1`])
+			expect(totals("relationsConnection")).toEqual({postgres_empty: 1})
+			expect(skipped()).toEqual({})
+		})
+
+		it("a failed geo-db read is skipped empty_probe_failed: never both_empty, never failed (alert input)", async () => {
+			await probe("throw")
+			expect(totals("relationsConnection")).toEqual({})
+			expect(skipped()).toEqual({empty_probe_failed: 1})
+		})
+
+		it("first: 0 is not asked: an empty answer to it proves nothing", async () => {
+			const readCards = await probe([], two, NODES.replace("first: 100,", "first: 0,"))
+			expect(skipped()).toEqual({empty_answer: 1})
+			expect(totals("relationsConnection")).toEqual({})
+			expect(readCards).not.toHaveBeenCalled()
+		})
+
+		it("a shape geo-db cannot be asked about (no Space) stays skipped empty_answer", async () => {
+			const readCards = await probe([], rankerVars, RANKERS)
+			expect(skipped()).toEqual({empty_answer: 1})
+			expect(totals("relationsConnection")).toEqual({})
+			expect(readCards).not.toHaveBeenCalled()
+		})
+
+		it("a cursor page is not the whole slice, so an empty one stays skipped", async () => {
+			const paged = NODES.replace("first: 100,", 'first: 100, after: "abc",')
+			await probe([], two, paged)
+			expect(skipped()).toEqual({empty_answer: 1})
+		})
+
+		it("requests reconcile: every outcome lands in exactly one of the result and skipped counters", async () => {
+			await probe([])
+			await probe([`${TYPE}\t${T1}\ts1\t${FROM.replaceAll("-", "")}\t1`])
+			await probe([], rankerVars, RANKERS)
+			const sum = (m: Record<string, number>) => Object.values(m).reduce((a, b) => a + b, 0)
+			expect(sum(totals("relationsConnection")) + sum(skipped())).toBe(3)
+		})
 	})
 
 	it("a document whose only relationsConnection root is @skip-ped is skipped empty_answer", async () => {

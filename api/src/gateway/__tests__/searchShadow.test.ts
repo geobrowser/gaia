@@ -26,6 +26,7 @@ import {
 	extractRankedIds,
 	parseSearchFilter,
 	queryTokens,
+	rankAsServed,
 	searchWithWordFallback,
 	withoutExcludedTypes,
 } from "../searchShadow"
@@ -676,8 +677,8 @@ describe("search shadow", () => {
 				await withFailureScope(async () => run(setup(error).shadows, field, query, body))
 			}
 			expect(metric("gaia_api_gateway_shadow_failed_total")).toEqual({
-				[`field=${field},reason=timeout,scope=one`]: 1,
-				[`field=${field},reason=client_failed,scope=one`]: 1,
+				[`field=${field},reason=timeout,scope=one,error_code=none`]: 1,
+				[`field=${field},reason=client_failed,scope=one,error_code=other_client`]: 1,
 			})
 		},
 	)
@@ -1158,7 +1159,7 @@ describe("search shadow ranks like the serve by default", () => {
 	})
 
 	it("drops excluded types before deciding the window is short, and keeps the filter accounting", async () => {
-		const hits = ids(25).map(geo)
+		const hits = ids(35).map(geo)
 		const readCards = vi.fn(async () => [typeRow(hits[0] as string, CLAIM)])
 		const {shadows, searchLexical} = setupServe({ada: hits}, {readCards})
 		await compare(shadows)
@@ -1183,6 +1184,130 @@ describe("search shadow ranks like the serve by default", () => {
 		expect(metric("gaia_api_gateway_shadow_total")).toEqual({})
 		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({})
 		expect(log.warn).toHaveBeenCalledWith(expect.stringContaining("type filter read failed"), expect.anything())
+	})
+
+	const makeDeferred = <T>() => {
+		let resolve!: (value: T) => void
+		let reject!: (reason?: unknown) => void
+		const promise = new Promise<T>((res, rej) => {
+			resolve = res
+			reject = rej
+		})
+		return {promise, resolve, reject}
+	}
+
+	it("starts final-token typeahead in parallel with the first card_exclude when bm25 is below first + margin", async () => {
+		const [a, b, c, d] = ids(4).map(geo) as [string, string, string, string]
+		const events: string[] = []
+		const excludeEntered = makeDeferred<void>()
+		const firstExclude = makeDeferred<string[]>()
+		const typeaheadStarted = makeDeferred<void>()
+		const typeaheadDone = makeDeferred<string[]>()
+
+		let excludeCalls = 0
+		const exclude = vi.fn((hits: string[], limit: number) => {
+			excludeCalls += 1
+			if (excludeCalls === 1) {
+				events.push("card_exclude:start")
+				excludeEntered.resolve()
+				return firstExclude.promise
+			}
+			events.push("card_exclude_fallback:start")
+			return Promise.resolve(hits.slice(0, limit))
+		})
+		const searchLexical = vi.fn(async ({mode}: {text: string; mode: string}) => {
+			if (mode === "bm25") {
+				events.push("bm25")
+				return [a, b]
+			}
+			events.push("typeahead:start")
+			typeaheadStarted.resolve()
+			return typeaheadDone.promise
+		})
+
+		const pending = rankAsServed({searchLexical}, {geoSpaceIds: [GEO_SPACE], text: "ada lov", first: 3}, {exclude})
+
+		await excludeEntered.promise
+		// Typeahead must already have started BEFORE the first card_exclude resolves.
+		await Promise.race([
+			typeaheadStarted.promise,
+			new Promise<never>((_, reject) =>
+				setTimeout(() => reject(new Error("typeahead did not start before card_exclude resolved")), 50),
+			),
+		])
+		expect(events).toEqual(["bm25", "card_exclude:start", "typeahead:start"])
+
+		typeaheadDone.resolve([b, c, d])
+		firstExclude.resolve([b])
+		expect(await pending).toEqual([b, c, d])
+		expect(excludeCalls).toBe(2)
+	})
+
+	it("discards the speculative typeahead without waiting when card_exclude survivors fill the window", async () => {
+		const hits = ids(5).map(geo)
+		const firstExclude = makeDeferred<string[]>()
+		const typeaheadStarted = makeDeferred<void>()
+		const typeaheadDone = makeDeferred<string[]>()
+
+		const exclude = vi.fn(() => firstExclude.promise)
+		const searchLexical = vi.fn(async ({mode}: {text: string; mode: string}) => {
+			if (mode === "bm25") return hits
+			typeaheadStarted.resolve()
+			return typeaheadDone.promise
+		})
+
+		const pending = rankAsServed({searchLexical}, {geoSpaceIds: [GEO_SPACE], text: "ada lov", first: 3}, {exclude})
+		await typeaheadStarted.promise
+		firstExclude.resolve(hits.slice(0, 3))
+
+		// Resolves immediately with the bm25 survivors even while typeahead is still pending.
+		expect(await pending).toEqual(hits.slice(0, 3))
+		expect(exclude).toHaveBeenCalledTimes(1)
+		// Late rejection from the discarded speculative call must not become an unhandled rejection.
+		typeaheadDone.reject(new GeoDbError("timeout", "late"))
+		await new Promise((r) => setTimeout(r, 10))
+	})
+
+	it("does not start speculative typeahead when bm25 returns at least first + margin raw hits", async () => {
+		const hits = ids(15).map(geo)
+		const firstExclude = makeDeferred<string[]>()
+		const excludeEntered = makeDeferred<void>()
+		let excludeCalls = 0
+		const exclude = vi.fn((list: string[], limit: number) => {
+			excludeCalls += 1
+			if (excludeCalls === 1) {
+				excludeEntered.resolve()
+				return firstExclude.promise
+			}
+			return Promise.resolve(list.slice(0, limit))
+		})
+		const searchLexical = vi.fn(async ({mode}: {text: string; mode: string}) =>
+			mode === "bm25" ? hits : [geo(ids(16)[15] as string)],
+		)
+
+		const pending = rankAsServed({searchLexical}, {geoSpaceIds: [GEO_SPACE], text: "ada lov", first: 3}, {exclude})
+		await excludeEntered.promise
+		await Promise.resolve()
+		// Only bm25 has run so far; no speculative typeahead while card_exclude is in flight.
+		expect(searchLexical).toHaveBeenCalledTimes(1)
+
+		// If survivors still fall short (e.g. heavy exclusion), fallback still runs afterwards with exact parity.
+		firstExclude.resolve([hits[0] as string])
+		expect(await pending).toEqual([hits[0], geo(ids(16)[15] as string)])
+		expect(searchLexical).toHaveBeenCalledTimes(2)
+	})
+
+	it("preserves exact ranked parity in the shadow when parallel typeahead overlaps card_exclude", async () => {
+		const [a, b, c, d] = ids(4).map(geo) as [string, string, string, string]
+		const readCards = vi.fn(async ({entityIds}: {entityIds: string[]}) =>
+			entityIds.includes(a) ? [typeRow(a, CLAIM)] : [],
+		)
+		const {shadows, log} = setupServe({"ada lov": [a, b], lov: [b, c, d]}, {readCards})
+		await compare(shadows, "ada lov")
+		expect(log.info).toHaveBeenCalledWith(
+			expect.stringContaining("compared"),
+			expect.objectContaining({sampleGeoDb: [b, c, d]}),
+		)
 	})
 })
 
