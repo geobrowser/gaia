@@ -1,5 +1,5 @@
 import {type FieldNode, Kind, type OperationDefinitionNode} from "graphql"
-import {conformingId, ENTITY_TIME_PROPERTIES} from "../geodb/card"
+import {conformingId} from "../geodb/card"
 import {GeoDbError, MAX_LINE_SPACES, MAX_TYPE_SCAN, MAX_TYPE_SCAN_TYPES} from "../geodb/client"
 import {type NodeCardsDeps, readNodeCards} from "./cardFieldsServe"
 import {COUNT_WHERE_GUARD} from "./countOnlyShadow"
@@ -10,6 +10,7 @@ import {argsOf, fieldsOf, isPlainField, parseOperation, responseKeyOf, Unsupport
 import type {FieldResolver, ResolveResult} from "./gateway"
 import {analyzeCountOnly} from "./lightShadow"
 import {type NodePlan, type NodeValuesDeps, planNode, readNodeValues, renderNode} from "./nodeValuesServe"
+import {groupByEntity, realHolders} from "./spacesInRead"
 import {typeScanAsk, typeScanWindow} from "./typeScanShadow"
 
 /**
@@ -283,7 +284,6 @@ async function nestedSpaces(
 	signal: AbortSignal,
 ): Promise<Nested> {
 	const {spacesOf} = deps
-	const readHoldersOf = deps.geoDb.readHoldersOf?.bind(deps.geoDb)
 	const readRelationSpaces = deps.geoDb.readRelationSpaces?.bind(deps.geoDb)
 	const readCards = deps.geoDb.readCards?.bind(deps.geoDb)
 	if (!spacesOf || !readCards) return {reason: "not_enabled"}
@@ -295,26 +295,9 @@ async function nestedSpaces(
 		const lookups: {field: NodeField; spaces: Map<string, string[]>}[] = []
 		for (const field of plan.node.fields.flatMap((f) => (f.name === "extra" ? [f.extra] : []))) {
 			if (field.name === "spacesIn") {
-				if (!readHoldersOf) return {reason: "not_enabled"}
-				const held = groupByEntity(await readHoldersOf({geoSpaceIds: "every", entityIds: geoIds}))
-				const union = [...new Set([...held.values()].flat())]
-				if (union.length > MAX_LINE_SPACES) return {reason: "many_spaces"}
-				if (union.length > 0) {
-					// Holders counts the reserved time statements too, which Postgres has no value row for.
-					const cards = await readCards({geoSpaceIds: union, entityIds: geoIds})
-					if (signal.aborted) return {reason: "timeout"}
-					const real = new Set<string>()
-					for (const row of cards) {
-						const space = row.space ?? (union.length === 1 ? union[0] : undefined)
-						if (space === undefined || row.entity === undefined) return {reason: "error"}
-						if (!ENTITY_TIME_PROPERTIES.has(row.prop)) real.add(`${row.entity}:${space}`)
-					}
-					for (const [entity, spaces] of held)
-						held.set(
-							entity,
-							spaces.filter((space) => real.has(`${entity}:${space}`)),
-						)
-				}
+				const real = await realHolders(deps, geoIds, signal)
+				if ("reason" in real) return real
+				const held = real.held
 				lookups.push({field, spaces: held})
 			} else if (field.name === "relationsList") {
 				if (!readRelationSpaces) return {reason: "not_enabled"}
@@ -383,12 +366,6 @@ async function nestedSpaces(
 	} catch (error) {
 		return refusal(error)
 	}
-}
-
-function groupByEntity(rows: {entity: string; space: string}[]): Map<string, string[]> {
-	const by = new Map<string, string[]>()
-	for (const {entity, space} of rows) by.set(entity, [...(by.get(entity) ?? []), space])
-	return by
 }
 
 export function createEntitiesConnectionResolver(deps: EntitiesConnectionServeDeps): FieldResolver {

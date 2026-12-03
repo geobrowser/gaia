@@ -184,10 +184,9 @@ describe("planCreatedAtServe", () => {
 		expect(reason(q(`${base}, ${f(`greaterThan: "${T0}"`)}`, "pageInfo { startCursor }"))).toBe("selection")
 		expect(reason(q(`${base}, ${f(`greaterThan: "${T0}"`)}`, "pageInfo { hasPreviousPage }"))).toBe("selection")
 		expect(reason(q(`${base}, ${f(`greaterThan: "${T0}"`)}`, "edges { node { id } }"))).toBe("selection")
-		// spacesIn and the like are another read
-		expect(reason(q(`${base}, ${f(`greaterThan: "${T0}"`)}`, "nodes { id spacesIn { id type } }"))).toBe(
-			"selection",
-		)
+		// spacesIn is served (spacesInRead.ts); other node fields are another read
+		expect(reason(q(`${base}, ${f(`greaterThan: "${T0}"`)}`, "nodes { id spacesIn { id type } }"))).toBe("ok")
+		expect(reason(q(`${base}, ${f(`greaterThan: "${T0}"`)}`, "nodes { id name }"))).toBe("selection")
 		// a bound that is not ten digits is not the same compared as text
 		expect(reason(q(`${base}, ${f(`greaterThan: "999"`)}`))).toBe("args")
 		expect(reason(q(`${base}, filter: {createdAt: {isNull: false}}`))).toBe("filter")
@@ -384,5 +383,111 @@ describe("serving the createdAt page", () => {
 			`{ entitiesConnection(spaceId: "${SPACE}", typeId: "${TYPE}", first: 5) { nodes { id } } }`,
 		)
 		expect(served).toEqual({ok: true, data: {entitiesConnection: {nodes: [{id: hex(1)}]}}})
+	})
+
+	describe("spacesIn with no orderBy (RecentDebateAgendas)", () => {
+		const AGENDAS = `query RecentDebateAgendas($since: BigFloat!) { entitiesConnection(first: 3, typeId: "${TYPE}", filter: {createdAt: {greaterThanOrEqualTo: $since}}) { nodes { id createdAt spacesIn { id type } } } }`
+		const SPACE_A = hex(0xa1)
+		const SPACE_B = hex(0xb2)
+		const geo = (id: string) => [...id].reverse().join("")
+		const withSpaces = (
+			set: Member[],
+			holders: Record<string, string[]>,
+			extra: Record<string, unknown> = {},
+			cards: (
+				rows: {entity: string; space: string; prop: string}[],
+			) => {entity: string; space: string; prop: string}[] = (rows) => rows,
+		) => {
+			const built = make(set, {
+				spacesOf: async (ids: string[]) => {
+					const table: Record<string, {id: string; type: "DAO" | "PERSONAL"}> = {
+						[SPACE_A]: {id: hex(0xaa), type: "DAO"},
+						[SPACE_B]: {id: hex(0xbb), type: "PERSONAL"},
+					}
+					return new Map(
+						ids.flatMap((id) => (table[id] ? [[id, table[id]] as [string, (typeof table)[string]]] : [])),
+					)
+				},
+				...extra,
+			} as never)
+			;(built.deps.geoDb as unknown as Record<string, unknown>).readHoldersOf = vi.fn(async () =>
+				Object.entries(holders).flatMap(([entity, spaces]) =>
+					spaces.map((space) => ({entity: geo(entity), space})),
+				),
+			)
+			;(built.deps.geoDb as unknown as Record<string, unknown>).readCards = vi.fn(async () =>
+				cards(
+					Object.entries(holders).flatMap(([entity, spaces]) =>
+						spaces.map((space) => ({entity: geo(entity), space, prop: "some-property"})),
+					),
+				),
+			)
+			return built
+		}
+
+		it("plans it and pages by primary key (id ascending), Spaces in Space id order", async () => {
+			const set = members()
+			expect(planCreatedAtServe(parse(AGENDAS), "RecentDebateAgendas", {since: String(T0)})).toMatchObject({
+				order: null,
+			})
+			const {deps} = withSpaces(set, {[hex(1)]: [SPACE_B, SPACE_A], [hex(2)]: [SPACE_A]})
+			const served = await run(deps, AGENDAS, {since: String(T0)})
+			const ids = [...set].sort((a, b) => (a.id < b.id ? -1 : 1)).slice(0, 3)
+			expect(served).toEqual({
+				ok: true,
+				data: {
+					entitiesConnection: {
+						nodes: [
+							{
+								id: ids[0]?.id,
+								createdAt: String(ids[0]?.seconds),
+								spacesIn: [
+									{id: hex(0xaa), type: "DAO"},
+									{id: hex(0xbb), type: "PERSONAL"},
+								],
+							},
+							{
+								id: ids[1]?.id,
+								createdAt: String(ids[1]?.seconds),
+								spacesIn: [{id: hex(0xaa), type: "DAO"}],
+							},
+							{id: ids[2]?.id, createdAt: String(ids[2]?.seconds), spacesIn: []},
+						],
+					},
+				},
+			})
+		})
+
+		it("drops a Space holding only the reserved time statements", async () => {
+			const {deps} = withSpaces(members(), {[hex(1)]: [SPACE_A, SPACE_B]}, {}, (rows) =>
+				rows.map((r) => (r.space === SPACE_B ? {...r, prop: CREATED_AT_PROPERTY} : r)),
+			)
+			const served = (await run(deps, AGENDAS, {since: String(T0)})) as unknown as {
+				data: {entitiesConnection: {nodes: {spacesIn: unknown[]}[]}}
+			}
+			expect(served.data.entitiesConnection.nodes[0]?.spacesIn).toEqual([{id: hex(0xaa), type: "DAO"}])
+		})
+
+		it("declines a Space it cannot map, a missing Space table, and a whole-set read it cannot make", async () => {
+			const unmapped = withSpaces(members(), {[hex(1)]: ["c3".padStart(32, "0")]})
+			expect(await run(unmapped.deps, AGENDAS, {since: String(T0)})).toEqual({
+				ok: false,
+				reason: "unmapped_space",
+			})
+			const bare = withSpaces(members(), {}, {spacesOf: undefined})
+			expect(await run(bare.deps, AGENDAS, {since: String(T0)})).toEqual({ok: false, reason: "not_enabled"})
+			const big = Array.from({length: MAX_PAGE + 5}, (_, i) => ({id: hex(i + 1), seconds: T0 + i}))
+			expect(await run(withSpaces(big, {}).deps, AGENDAS, {since: String(T0)})).toEqual({
+				ok: false,
+				reason: "truncated",
+			})
+		})
+
+		it("still declines a spacesIn that takes arguments or selects another field", () => {
+			const bad = (inner: string) =>
+				`{ entitiesConnection(typeId: "${TYPE}", first: 3, filter: {createdAt: {greaterThanOrEqualTo: "${T0}"}}) { nodes { id spacesIn${inner} } } }`
+			expect(() => planCreatedAtServe(parse(bad("(first: 1) { id }")), null, {})).toThrow()
+			expect(() => planCreatedAtServe(parse(bad(" { id address }")), null, {})).toThrow()
+		})
 	})
 })

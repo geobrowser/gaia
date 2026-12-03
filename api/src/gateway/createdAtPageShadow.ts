@@ -10,7 +10,10 @@
  * - the node ids, in order, are `ordered_page`; a node's `createdAt` is `created_at`;
  * - `pageInfo.hasNextPage` is `page_info`, `pageInfo.endCursor` (PostGraphile's cursor bytes) is `page_cursor`;
  * - nothing the page selects is left uncompared: the plan declines every other selection.
- * A page the serve plan declines (another filter, a node field beyond id/createdAt, `totalCount`, `edges`) is not this form and
+ * A node may also select `spacesIn { id type }` (read for the page's rows by spacesInRead.ts; the Spaces are compared as the list of
+ * (id, type) in Space id order, `space_ids`). With no `orderBy` PostGraphile pages by primary key (id ascending): the compared
+ * order is that, and a read that may not hold the whole filtered set is `unsupported_selection` `truncated`, never a guess.
+ * A page the serve plan declines (another filter, a node field beyond id/createdAt/spacesIn, `totalCount`, `edges`) is not this form and
  * runs the existing light shadow unchanged. A page the plan accepts and the read declines is `unsupported_selection` with the
  * serve's reason (`truncated`, `no_space`, `many_spaces`, `unmapped_space`, `created_at_legacy_id`, `created_at_refused`,
  * `throttled`); a read that fails any other way is `failed`.
@@ -77,6 +80,7 @@ export async function checkCreatedAtPage(
 			geoDb: deps.geoDb,
 			geoSpaceOf: deps.geoSpaceOf,
 			...(deps.gaiaIdsOf ? {gaiaIdsOf: deps.gaiaIdsOf} : {}),
+			...(deps.spacesOf ? {spacesOf: deps.spacesOf} : {}),
 			typeScan: deps.typeScan === true,
 			multiSpace: deps.multiSpace === true,
 			...(deps.allGeoSpaces ? {allGeoSpaces: deps.allGeoSpaces} : {}),
@@ -108,6 +112,22 @@ export async function checkCreatedAtPage(
 			detail.geoDb = got.length
 			for (const leaf of plan.nodeFields) {
 				if (leaf.name === "__typename") continue
+				if (leaf.name === "spacesIn") {
+					// Both sides list a Space once, in Space id order: compared as that list of (id, type).
+					const spaces = (n: unknown) =>
+						JSON.stringify(
+							(Array.isArray(record(n)?.[leaf.key]) ? (record(n)?.[leaf.key] as unknown[]) : []).map(
+								(s) =>
+									leaf.leaves.filter((l) => l.name !== "__typename").map((l) => record(s)?.[l.key]),
+							),
+						)
+					const at = want.findIndex((n, i) => spaces(n) !== spaces(got[i]))
+					if (at >= 0 && want.length === got.length) {
+						parts.add("space_ids")
+						detail.spacesInAt = {index: at}
+					}
+					continue
+				}
 				const wanted = want.map((n) => record(n)?.[leaf.key])
 				const have = got.map((n) => record(n)?.[leaf.key])
 				const same =
