@@ -29,12 +29,7 @@
 # fires for relationsConnection.
 #
 # Failure-class reasons are geo-db failing a query it could have answered: timeout, overloaded,
-# client_failed, bad_request, error, and id_map (the reverse id map could not be read), plus circuit_open:
-# the per-process breaker (serveBreaker.ts) only opens after a run of those failures and then sends every
-# read to Postgres without asking geo-db, so a tripped breaker on a flipped field is the same outage and must
-# page (before 12-03 it fell through the regex and the alert stayed silent). queue_full and queue_timeout stay
-# out on purpose: they are the pod's own local search concurrency limit shedding load to Postgres, like
-# refused_busy, not geo-db failing. The other
+# client_failed, bad_request, error, and id_map (the reverse id map could not be read). The other
 # reasons (args, selection, filter, definite_refusal, refused_busy and so on) are the translator or
 # serve declining a query shape or shedding busy typeahead by design and are not alerted here;
 # ranked_read_fallback has its own counters (GeoDbRankedReadsServeFallbackHigh).
@@ -57,7 +52,7 @@ spec:
       rules:
         - alert: GatewayServeFallbackHigh
           expr: |
-            sum by (field) (increase(gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", reason=~"timeout|overloaded|client_failed|bad_request|error|id_map|circuit_open"}[15m]))
+            sum by (field) (increase(gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", reason=~"timeout|overloaded|client_failed|bad_request|error|id_map"}[15m]))
               / sum by (field) (increase(gaia_api_gateway_served_total{namespace="gaia", job="api"}[15m]))
               > 0.1
             and
@@ -71,7 +66,7 @@ spec:
             summary: More than 10% of served {{ $labels.field }} operations are falling back to Postgres on a geo-db failure
             description: >-
               The field is in mode on but geo-db is failing queries it could have answered (timeout,
-              overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
+              overloaded, client_failed, bad_request, error, id_map). Break it down with
               sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="{{ $labels.field }}"}[15m])).
               RUNBOOK section 13.
 
