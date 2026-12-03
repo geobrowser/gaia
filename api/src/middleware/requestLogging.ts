@@ -144,10 +144,22 @@ export function canonicalRequestLogging() {
 				const duration = Date.now() - startTime
 				const graphqlOperationName = c.get("graphqlOperationName") as string | undefined
 
+				// Hono hands a thrown `Error` to `app.onError` below this middleware, so `next()`
+				// resolves with the error response and the catch block never sees it; the error
+				// stays on `c.error`. Classify it here so a DB failure that surfaces as a 500
+				// carries the same class as one thrown past onError. A client abort is not a
+				// database fault (499), so it keeps no class.
+				const handledError = c.error
+				const handledFailureClass =
+					handledError && !isClientAbortError(handledError) ? detectDbFailureClass(handledError) : undefined
+
 				span.setAttribute("http.status_code", status)
 				span.setAttribute("http.response_time_ms", duration)
 				if (graphqlOperationName) {
 					span.setAttribute("graphql.operation_name", graphqlOperationName)
+				}
+				if (handledFailureClass) {
+					span.setAttribute("db.failure_class", handledFailureClass)
 				}
 
 				// 499 is "client closed request" — by design not a server fault, so
@@ -171,6 +183,7 @@ export function canonicalRequestLogging() {
 					status,
 					durationMs: duration,
 					...(graphqlOperationName ? {graphqlOperationName} : {}),
+					...(handledFailureClass ? {failureClass: handledFailureClass} : {}),
 				}
 				// A 503 carrying `Retry-After` is deliberate shedding, not a fault, and the
 				// client has been told when to come back. It is already counted as the
