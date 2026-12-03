@@ -16,6 +16,7 @@ import type {FieldResolver, ResolveResult} from "./gateway"
 import {
 	parseSearchFilter,
 	rankAsServed,
+	readTopNames,
 	SEARCH_FIELD,
 	type SearchField,
 	type SearchTypeFilter,
@@ -218,6 +219,7 @@ export function createSearchResolver(field: SearchField, deps: SearchServeDeps):
 						withoutExcludedTypes(readCards, geoSpaceIds, found, limit, undefined, plan.typeFilter),
 					aborted: () => signal.aborted,
 					...(deps.tieKeys ? {tieKeys: deps.tieKeys} : {}),
+					names: (ids) => readTopNames(readCards, geoSpaceIds, ids),
 				},
 			)
 		} catch (error) {

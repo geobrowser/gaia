@@ -7,6 +7,7 @@ export const SEARCH_CALLS = [
 	"exact_leg",
 	"card_exclude",
 	"tie_keys",
+	"names",
 	"typeahead_fallback",
 	"card_exclude_fallback",
 ] as const
@@ -46,7 +47,7 @@ export function recordTypeaheadFallback(outcome: FallbackOutcome): void {
 export function renderSearchCallMetrics(): string {
 	const name = "gaia_api_search_geo_call_seconds"
 	const lines = [
-		`# HELP ${name} Wall time of each geo-db call inside one ranked search (serve and shadow), by call: bm25, exact_leg (the exact-name typeahead beside bm25), card_exclude (type-exclusion card read), tie_keys (global-score reads), typeahead_fallback (final-token typeahead when the window is short), card_exclude_fallback. A failed or timed-out call is included.`,
+		`# HELP ${name} Wall time of each geo-db call inside one ranked search (serve and shadow), by call: bm25, exact_leg (the exact-name typeahead beside bm25), card_exclude (type-exclusion card read), tie_keys (global-score reads), names (Name reads for the non-exact rerank's coverage), typeahead_fallback (final-token typeahead when the window is short), card_exclude_fallback. A failed or timed-out call is included.`,
 		`# TYPE ${name} histogram`,
 	]
 	for (const call of SEARCH_CALLS) {

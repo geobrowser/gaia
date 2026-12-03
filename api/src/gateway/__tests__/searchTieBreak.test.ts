@@ -441,3 +441,52 @@ describe("capBm25Text boundaries and separators", () => {
 		expect(capBm25Text(twelveMixed)).toBe(words(MAX_BM25_WORDS).join(" "))
 	})
 })
+
+describe("rankAsServed non-exact hits: coverage from the entity name", () => {
+	// A description that repeats the query words is matched text, not name: Postgres's name clauses carry the coverage bonus,
+	// so coverage and the length penalty are measured on the entity's Name (when it can be read), not on every matched text.
+	const q = {...args, text: "amazon web"}
+	const tieKeys = keys({[A]: {score: 0.4, id: "a"}, [B]: {score: 0.4, id: "b"}})
+	const search = () =>
+		scored([
+			{entity: A, score: 100, texts: ["Acme Corp", "amazon web tools"]},
+			{entity: B, score: 40, texts: ["Amazon Web Services"]},
+		])
+	const nameOf = (m: Record<string, string>) => async (ids: string[]) =>
+		new Map(ids.filter((i) => m[i] !== undefined).map((i) => [i, m[i] as string]))
+
+	it("measures coverage on the Name, so a description that repeats the words does not lead", async () => {
+		const names = nameOf({[A]: "Acme Corp", [B]: "Amazon Web Services"})
+		expect(await rankAsServed(search(), q, {tieKeys, names})).toEqual([B, A])
+	})
+
+	it("keeps the matched-text coverage when no Names are read", async () => {
+		expect(await rankAsServed(search(), q, {tieKeys})).toEqual([A, B])
+	})
+
+	it("keeps the matched-text coverage when the Name read fails or lacks the hit", async () => {
+		const failing = async () => {
+			throw new Error("cards down")
+		}
+		expect(await rankAsServed(search(), q, {tieKeys, names: failing})).toEqual([A, B])
+		expect(await rankAsServed(search(), q, {tieKeys, names: nameOf({})})).toEqual([A, B])
+	})
+
+	it("reads the Names once, for the non-exact hits being reranked, and never for an exact-name hit", async () => {
+		const asked: string[][] = []
+		const names = async (ids: string[]) => {
+			asked.push(ids)
+			return new Map<string, string>()
+		}
+		const s = scored([
+			{entity: C, score: 300, texts: ["amazon web"]},
+			{entity: A, score: 100, texts: ["Acme Corp"]},
+			{entity: B, score: 40, texts: ["Amazon Web Services"]},
+		])
+		await rankAsServed(s, q, {
+			tieKeys: keys({[A]: {score: 0.4, id: "a"}, [B]: {score: 0.4, id: "b"}, [C]: {score: 0.4, id: "c"}}),
+			names,
+		})
+		expect(asked).toEqual([[A, B]])
+	})
+})
