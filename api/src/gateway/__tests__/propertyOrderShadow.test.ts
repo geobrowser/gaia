@@ -66,6 +66,15 @@ describe("judgePairs", () => {
 		const v = judgePairs(["a", "b", "c"], [n("5"), n("5"), n("1")], "desc")
 		expect(v).toEqual({checked: 2, undecided: 0, firstBreak: null})
 	})
+	it("holds a five-way tie to ascending id in both directions and flags any other order", () => {
+		const five = ["a", "b", "c", "d", "e"]
+		const keys = five.map(() => n("5"))
+		for (const dir of ["asc", "desc"] as const) {
+			expect(judgePairs(five, keys, dir)).toEqual({checked: 4, undecided: 0, firstBreak: null})
+			expect(judgePairs([...five].reverse(), keys, dir).firstBreak).toEqual({index: 0, reason: "tie"})
+			expect(judgePairs(["a", "b", "d", "c", "e"], keys, dir).firstBreak).toEqual({index: 2, reason: "tie"})
+		}
+	})
 	it("flags a tie broken the wrong way", () => {
 		const v = judgePairs(["b", "a"], [n("5"), n("5")], "desc")
 		expect(v.firstBreak).toEqual({index: 0, reason: "tie"})
