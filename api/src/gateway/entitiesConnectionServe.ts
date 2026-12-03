@@ -1,6 +1,7 @@
 import {type FieldNode, Kind, type OperationDefinitionNode} from "graphql"
 import {conformingId, ENTITY_TIME_PROPERTIES} from "../geodb/card"
 import {GeoDbError, MAX_LINE_SPACES, MAX_TYPE_SCAN, MAX_TYPE_SCAN_TYPES} from "../geodb/client"
+import {defaultLimitForDepth} from "../kg/paginationCapPlugin"
 import {type NodeCardsDeps, readNodeCards} from "./cardFieldsServe"
 import {COUNT_WHERE_GUARD} from "./countOnlyShadow"
 import {planCreatedAtServe, serveCreatedAt} from "./entitiesConnectionCreatedAtServe"
@@ -335,6 +336,10 @@ async function nestedSpaces(
 				if (!deps.relationSpacesUnordered && [...found.values()].some((spaces) => spaces.length > 1))
 					return {reason: "order"}
 				if (union.length > MAX_LINE_SPACES) return {reason: "many_spaces"}
+				// No `first`: PostGraphile answers its default page for a list inside a connection (25, paginationCapPlugin),
+				// cut in relation id order, so a longer list cannot be served from Spaces alone.
+				if ([...found.values()].some((spaces) => spaces.length > defaultLimitForDepth(1)))
+					return {reason: "truncated"}
 				if (union.length > 0) {
 					const cards = await readCards({geoSpaceIds: union, entityIds: [...found.keys()], property: type})
 					const counts = new Map<string, number>()
