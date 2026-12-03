@@ -1,0 +1,78 @@
+# Governance shadow "unsupported" counters, cap vs shed. Nothing read them before; the difference between
+# the pod's own limit and geo-db pool saturation was visible only by querying Prometheus by hand.
+# Counters (api/src/proposals/governance/metrics.ts and queriesMetrics.ts, since #1942 split the old "busy"):
+#   gaia_api_governance_shadow_unsupported_total{surface,reason}          proposal-status shadow, surface = detail|list
+#   gaia_api_governance_queries_shadow_unsupported_total{query,reason}    governance queries shadow, one series per query
+#   reason=cap   the pod's own limit (comparisons in flight, or the list rate limit): not a geo-db signal
+#   reason=shed  the geo-db client pool was saturated, so the comparison was dropped: a load signal
+#
+# Recording rules (increase over 1h, summed across API pods and by reason):
+#   governance:shadow_unsupported:increase1h{surface,reason}
+#   governance:queries_shadow_unsupported:increase1h{query,reason}
+#
+#   GovernanceShadowShedGrowing         shed grew by 5 or more in 30m on the proposal-status shadow, for 10m (info)
+#   GovernanceQueriesShadowShedGrowing  the same for the governance queries shadow, per query (info)
+#
+# Both are info only: the shadow never changes a response, it just compares less. cap is deliberately not alerted;
+# it is the knob doing its job. Series exist only once the shadow is mounted (flag off exports nothing), so the rules
+# stay silent with it off.
+#
+# Tests: monitoring/k8s/v2/tests/run.sh.
+#
+# Applied by .github/workflows/deploy-monitoring-rules.yml on merge to main.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: governance-shadow
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: governance.shadow.unsupported
+      rules:
+        - record: governance:shadow_unsupported:increase1h
+          expr: |
+            sum by (surface, reason) (
+              increase(gaia_api_governance_shadow_unsupported_total{namespace="gaia"}[1h])
+            )
+        - record: governance:queries_shadow_unsupported:increase1h
+          expr: |
+            sum by (query, reason) (
+              increase(gaia_api_governance_queries_shadow_unsupported_total{namespace="gaia"}[1h])
+            )
+
+        - alert: GovernanceShadowShedGrowing
+          expr: |
+            sum by (surface) (
+              increase(gaia_api_governance_shadow_unsupported_total{namespace="gaia", reason="shed"}[30m])
+            ) >= 5
+          for: 10m
+          labels:
+            severity: info
+            service: api
+            namespace: gaia
+          annotations:
+            summary: Governance shadow comparisons are being shed ({{ $labels.surface }})
+            description: >-
+              The geo-db client pool was saturated and the proposal-status shadow dropped {{ $value | humanize }}
+              {{ $labels.surface }} comparisons in 30m (reason=shed, not the pod's own cap). The shadow never changes a
+              response; it compares less. Compare governance:shadow_unsupported:increase1h by reason, and check
+              gaia_api_geodb_queue_wait_seconds before reading the match rate.
+
+        - alert: GovernanceQueriesShadowShedGrowing
+          expr: |
+            sum by (query) (
+              increase(gaia_api_governance_queries_shadow_unsupported_total{namespace="gaia", reason="shed"}[30m])
+            ) >= 5
+          for: 10m
+          labels:
+            severity: info
+            service: api
+            namespace: gaia
+          annotations:
+            summary: Governance queries shadow comparisons are being shed ({{ $labels.query }})
+            description: >-
+              The geo-db client pool was saturated and the governance queries shadow dropped {{ $value | humanize }}
+              {{ $labels.query }} comparisons in 30m (reason=shed, not the pod's own cap). The shadow never changes a
+              response; it compares less. Compare governance:queries_shadow_unsupported:increase1h by reason.

@@ -311,3 +311,34 @@ tests:
                 /data/feeder/errors.jsonl and can be replayed (geodb/RUNBOOK.md 2b-quater-replay). Read it with
                 kubectl -n gaia exec deploy/geodb-feeder -- tail /data/feeder/errors.jsonl, fix the cause (usually
                 serve refusing or a Space cap), then replay.
+
+  - name: a feeder container restart fires GeoDbFeederContainerRestarts and clears after the window
+    interval: 1m
+    input_series:
+      - series: 'kube_pod_container_status_restarts_total{namespace="gaia", pod="geodb-feeder-abc", container="feeder"}'
+        values: '2x10 3x60'
+    alert_rule_test:
+      - {eval_time: 8m, alertname: GeoDbFeederContainerRestarts, exp_alerts: []}
+      - eval_time: 12m
+        alertname: GeoDbFeederContainerRestarts
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia, pod: geodb-feeder-abc, container: feeder}
+            exp_annotations:
+              summary: "The geo-db feeder container feeder restarted (geodb-feeder-abc)"
+              description: >-
+                A container of geodb-feeder-abc restarted in the last 15m (OOM kill, crash or failed probe). The feeder
+                replays from its stored offset, so a single restart is safe, but repeats are a crash loop. Read
+                kubectl -n gaia describe pod geodb-feeder-abc for the last state and reason, and kubectl -n gaia logs
+                geodb-feeder-abc --previous. See also GeoDbFeederMemoryHeadroom.
+      - {eval_time: 40m, alertname: GeoDbFeederContainerRestarts, exp_alerts: []}
+
+  - name: a feeder scaled to 0 (no pod series) and a flat restart counter stay silent
+    interval: 1m
+    input_series:
+      - series: 'kube_pod_container_status_restarts_total{namespace="gaia", pod="geodb-feeder-old", container="feeder"}'
+        values: '4x20 stale'
+      - series: 'kube_pod_container_status_restarts_total{namespace="gaia", pod="geodb-0", container="serve"}'
+        values: '1x10 9x50'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: GeoDbFeederContainerRestarts, exp_alerts: []}
+      - {eval_time: 45m, alertname: GeoDbFeederContainerRestarts, exp_alerts: []}

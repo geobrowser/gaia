@@ -4,6 +4,8 @@
  * - timeout: the read outlasted its deadline (`GeoDbError` reason `timeout`, or a serve timeout).
  * - client_failed: the pipe worker died, refused the line, broke its framing or answered something malformed.
  * - cooling_down: the pool is backing off after a worker that never became ready, so the read was not tried.
+ * - revision_skew: geo-db refused the connection for its wire revision (`serve refused wire revision N ...`), which is
+ *   what a geo-db/api roll with mismatched pins looks like, not a fault in the read itself.
  * - other: everything else (an overloaded pool, a bad request, a non-GeoDbError, a failure with no read error behind it).
  *
  * The shadow counters (`gaia_api_geodb_card_shadow_total`, `gaia_api_profile_shadow_total`,
@@ -13,7 +15,7 @@
 
 import {AsyncLocalStorage} from "node:async_hooks"
 
-export const FAIL_REASONS = ["timeout", "client_failed", "cooling_down", "other"] as const
+export const FAIL_REASONS = ["timeout", "client_failed", "cooling_down", "revision_skew", "other"] as const
 export type FailReason = (typeof FAIL_REASONS)[number]
 
 /** The message of the `client_failed` a pool throws while it backs off after a worker that never started. */
@@ -22,11 +24,15 @@ export const BACKING_OFF_MESSAGE = "geodb-client is not starting; backing off"
 /** The message of the `client_failed` the derived reader throws while it backs off after a worker that never started. */
 export const DERIVED_BACKING_OFF_MESSAGE = "geodb-client derived pipe is backing off after a failed start"
 
+/** The text geo-db's handshake refusal carries when the client's wire revision is outside what it serves. */
+const REVISION_SKEW = /\bserve refused wire revision \d+/
+
 export function failReason(error: unknown): FailReason {
 	// Duck-typed so this file does not import the client (which imports it).
 	if (!(error instanceof Error) || error.name !== "GeoDbError") return "other"
 	const reason = (error as Error & {reason?: unknown}).reason
 	if (reason === "timeout") return "timeout"
+	if (reason === "client_failed" && REVISION_SKEW.test(error.message)) return "revision_skew"
 	if (reason === "client_failed")
 		return error.message === BACKING_OFF_MESSAGE || error.message === DERIVED_BACKING_OFF_MESSAGE
 			? "cooling_down"

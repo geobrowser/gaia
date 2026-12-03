@@ -54,7 +54,8 @@ const space = (id: string, name: string | null = "Alpha") => ({
 const metric = (name: string, labels: string) => {
 	const line = renderGatewayMetrics()
 		.split("\n")
-		.find((l) => l.startsWith(`${name}{${labels}}`))
+		// Later labels (geodb_build) may follow the ones asked for.
+		.find((l) => l.startsWith(`${name}{${labels}}`) || l.startsWith(`${name}{${labels},`))
 	return Number(line?.split(" ").pop())
 }
 
@@ -432,6 +433,26 @@ describe("space / spaces settings comparison (type, address, topicId)", () => {
 		expect(metric("gaia_api_gateway_shadow_uncompared_total", 'field="space",reason="space_settings"')).toBe(1)
 	})
 
+	it("leaves a selection with updatedAt on space or spaces unsupported, so no Postgres time is ever judged a mismatch", async () => {
+		const q1 = `query S($id: UUID!) { space(id: $id) { id type address topicId updatedAt } }`
+		await runOne(makeSettingsDeps({kind: EOA}), q1, {
+			data: {space: {id: SPACE_A, type: "PERSONAL", address: ADDRESS, topicId: TOPIC_GAIA, updatedAt: "1"}},
+		})
+		const q2 = `query L($ids: [UUID!]!) { spaces(filter: {id: {in: $ids}}) { id updatedAt } }`
+		await createSpacesShadow(makeSettingsDeps({kind: EOA}))({
+			classification: {operationName: null, operationType: "query", rootFields: ["spaces"]},
+			params: {query: q2, operationName: null, variables: {ids: [SPACE_A]}},
+			document: parse(q2),
+			response: new Response(JSON.stringify({data: {spaces: [{id: SPACE_A, updatedAt: "9999999999"}]}}), {
+				headers: {"content-type": "application/json"},
+			}),
+		})
+		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="unsupported_selection"')).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_total", 'field="spaces",result="unsupported_selection"')).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="mismatch"')).toBe(0)
+		expect(metric("gaia_api_gateway_shadow_total", 'field="spaces",result="mismatch"')).toBe(0)
+	})
+
 	it("also compares type, address and topicId on spaces list root", async () => {
 		const d = makeSettingsDeps({kind: DAO})
 		const q = `query L($ids: [UUID!]!) { spaces(filter: {id: {in: $ids}}) { id type address topicId } }`
@@ -506,6 +527,25 @@ describe("createMetasShadow with a derived reader", () => {
 		expect(JSON.stringify(behind.log.warn.mock.calls)).not.toContain("abc")
 		await run({w: "7:other"}, [row("w", "abc", "7")])
 		expect(result("mismatch")).toBe(2)
+	})
+
+	it("treats a mirror one block ahead as freshness only and one block behind as a mismatch, past 2^53 too", async () => {
+		await run({w: "8:other"}, [row("w", "abc", "7")])
+		expect(result("match")).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_uncompared_total", 'field="metas",reason="mirror_newer"')).toBe(1)
+		await run({w: "6:abc"}, [row("w", "abc", "7")])
+		expect(result("mismatch")).toBe(1)
+		// Blocks above Number.MAX_SAFE_INTEGER still compare exactly (BigInt), so a one-block gap is not rounded away.
+		await run({w: "9007199254740992:abc"}, [row("w", "abc", "9007199254740993")])
+		expect(result("mismatch")).toBe(2)
+		await run({w: "9007199254740993:abc"}, [row("w", "abc", "9007199254740992")])
+		expect(metric("gaia_api_gateway_shadow_uncompared_total", 'field="metas",reason="mirror_newer"')).toBe(2)
+	})
+
+	it("cannot judge a differing cursor without Postgres's block: freshness only, never a mismatch", async () => {
+		await run({w: "7:other"}, [{id: "w", cursor: "abc"}], `{ metas { nodes { id cursor } } }`)
+		expect(result("mismatch")).toBe(0)
+		expect(metric("gaia_api_gateway_shadow_uncompared_total", 'field="metas",reason="mirror_newer"')).toBe(1)
 	})
 
 	it("counts an unmirrored row, a malformed value and a failed read apart", async () => {
@@ -1716,6 +1756,68 @@ describe("concurrent shadow reads when idmap rejects while cards succeed", () =>
 				perfSpy.mockRestore()
 			}
 		})
+	})
+})
+
+describe("page name without id when two Spaces share a name", () => {
+	const PAGE_GEO_A = "1c2d3e4f5a6b4c7d8e9f0a1b2c3d4e5f"
+	const PAGE_GEO_B = "2c2d3e4f5a6b4c7d8e9f0a1b2c3d4e5f"
+	const PAGE_GAIA_B = "9d81cb691cb349ee826870d56f8765ef"
+	const Q = `query S($ids: [UUID!]!) { spaces(filter: {id: {in: $ids}}) { id page { name } } }`
+	const plan = () => {
+		const a = analyze(Q)
+		if (!a.ok) throw new Error("no plan")
+		return a.plan
+	}
+	/** geo-db's page name per Space; each Space has exactly one Space-typed entity. */
+	const make = (names: {a: string; b: string}) => {
+		const readCard = vi.fn(async ({entityId}: {entityId: string}) =>
+			cardRows(entityId === conformingId("entity", PAGE_GAIA_B) ? names.b : names.a),
+		)
+		return {
+			geoDb: {
+				readCard,
+				readTypeScan: vi.fn(async ({geoSpaceIds}: {geoSpaceIds: string[]}) => [
+					geoSpaceIds[0] === `geo-${SPACE_A}` ? PAGE_GEO_A : PAGE_GEO_B,
+				]),
+			} as never,
+			geoSpaceOf: vi.fn(async (id: string) => `geo-${id}`),
+			systemSpaceOf: vi.fn(async () => null),
+			gaiaIdsOf: vi.fn(
+				async (ids: readonly string[]) => new Map(ids.map((i) => [i, i === PAGE_GEO_B ? PAGE_GAIA_B : PAGE_A])),
+			),
+			log: {info: vi.fn(), warn: vi.fn()},
+		}
+	}
+	const rows = (order: string[]) => answer(order.map((id) => ({id, page: {name: "Alpha"}})))
+
+	it("matches whichever order the answer lists the Spaces in, with no mismatch on tie order alone", async () => {
+		for (const order of [
+			[SPACE_A, SPACE_B],
+			[SPACE_B, SPACE_A],
+		]) {
+			const out = await runSpaces(make({a: "Alpha", b: "Alpha"}), plan(), rows(order))
+			expect(out).toMatchObject({result: "match", detail: {namesCompared: 2, nameMismatch: 0}})
+		}
+	})
+
+	it("pairs each Space with its own page: a null name on one is one mismatch, a different name only inconclusive, in either order", async () => {
+		for (const order of [
+			[SPACE_A, SPACE_B],
+			[SPACE_B, SPACE_A],
+		]) {
+			const nullOnB = answer(order.map((id) => ({id, page: {name: id === SPACE_B ? null : "Alpha"}})))
+			expect(await runSpaces(make({a: "Alpha", b: "Alpha"}), plan(), nullOnB)).toMatchObject({
+				result: "mismatch",
+				spaceIds: [SPACE_B],
+				detail: {namesCompared: 2, nameMismatch: 1, nameInconclusive: 0},
+			})
+			const other = await runSpaces(make({a: "Alpha", b: "Beta"}), plan(), rows(order))
+			expect(other).toMatchObject({
+				result: "match",
+				detail: {namesCompared: 2, nameMismatch: 0, nameInconclusive: 1},
+			})
+		}
 	})
 })
 

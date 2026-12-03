@@ -688,6 +688,65 @@ describe("handleMessage", () => {
 		expect(all).toContain(".set")
 	})
 
+	it("an in-process retry never skips an intent when another consumer journals the edit's entity during the interrupted attempt", async () => {
+		// The in-process variant of the resume-index hole: no restart, one process, two consumers. Consumer B journals
+		// an entity of this edit while consumer A is between two chunks, then A's message fails and is retried. The retry
+		// translates to a shorter list; its progress (saved against the first list) must not index into it.
+		const store = new Store(tmp())
+		let call = 0
+		const interrupted = fakeDb(() => {
+			if (call++ === 1) {
+				store.commitMarks([`${GAIA}|${hex(1)}`], [])
+				throw new Error("consumer B journaled mid-message, then this call failed")
+			}
+			return ok
+		})
+		await expect(handleMessage({...deps(store, interrupted), chunk: 1}, 0, message("5"))).rejects.toThrow()
+		expect(interrupted.applied).toHaveLength(1)
+		const retry = fakeDb(() => ok)
+		await handleMessage({...deps(store, retry), chunk: 1}, 0, message("5"))
+		const all = [...interrupted.applied, ...retry.applied].join("\n")
+		expect(all).toContain(".add")
+		expect(all).toContain(".set")
+	})
+
+	it("an in-process retry that translates to the same list resumes past what was applied and re-sends nothing", async () => {
+		// Control for the test above: with the journals unchanged the signature matches and the resume index is kept.
+		const store = new Store(tmp())
+		let call = 0
+		const interrupted = fakeDb(() => {
+			if (call++ === 1) throw new Error("shutting down")
+			return ok
+		})
+		await expect(handleMessage({...deps(store, interrupted), chunk: 1}, 0, message("5"))).rejects.toThrow()
+		const retry = fakeDb(() => ok)
+		await handleMessage({...deps(store, retry), chunk: 1}, 0, message("5"))
+		expect(interrupted.applied).toHaveLength(1)
+		expect(retry.applied).toHaveLength(2)
+	})
+
+	// KNOWN GAP, pinned with it.fails: RED today. Remove `.fails` in the PR that persists the dead-letter count with the progress.
+	it.fails(
+		"does not journal the edit when an interrupted attempt dead-lettered an intent and the retry finished the rest",
+		async () => {
+			// The dead letter of attempt one is in errors.jsonl, but `deadLettered` counts the retry's own attempt only, so a
+			// retry that resumes past the refused intent sees 0 and commits the overlay: the refused entity becomes "known"
+			// although geo-db never received it, and no later translation emits it.
+			const store = new Store(tmp())
+			let call = 0
+			const interrupted = fakeDb(() => {
+				if (call++ === 0) return {rc: 1, out: "", err: "error: InvalidIntent"}
+				if (call === 2) throw new Error("shutting down")
+				return ok
+			})
+			await expect(handleMessage({...deps(store, interrupted), chunk: 1}, 0, message("5"))).rejects.toThrow()
+			const retry = fakeDb(() => ok)
+			await handleMessage({...deps(store, retry), chunk: 1}, 0, message("5"))
+			expect([...interrupted.applied, ...retry.applied].join("\n")).not.toContain("create_entity")
+			expect(store.hasEntity(GAIA, hex(1))).toBe(false)
+		},
+	)
+
 	it("names the edit's chain block to the applied-block writer only after every chunk applied", async () => {
 		const store = new Store(tmp())
 		const fake = fakeDb(() => ok)
