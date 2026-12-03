@@ -111,6 +111,15 @@ describe("analyzeRelationFacets", () => {
 			reason: "batch_size",
 		})
 	})
+
+	it("is batch_size past 8 relationsConnection roots, before any read, and plans 8", () => {
+		const root = (n: number) => `r${n}: relationsConnection(filter: ${FILTER}) { ${FACET} }`
+		const operation = (roots: number) => `query { ${Array.from({length: roots}, (_, i) => root(i)).join(" ")} }`
+		expect(analyze(operation(9))).toEqual({ok: false, reason: "batch_size"})
+		const eight = analyze(operation(8))
+		expect(eight.ok).toBe(true)
+		if (eight.ok) expect(eight.plan.roots).toHaveLength(8)
+	})
 })
 
 const deps = (geoDb: Record<string, unknown>, extra: Partial<EntityShadowDeps> = {}) =>

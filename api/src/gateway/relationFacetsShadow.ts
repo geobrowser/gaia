@@ -45,6 +45,9 @@ export type RelationFacetsRoot = {
 
 export type RelationFacetsPlan = {roots: RelationFacetsRoot[]}
 
+/** Most `relationsConnection` roots one operation may carry; the same bound as the distinct-count shadow. */
+const MAX_ROOTS = 8
+
 /** `first`, `last`, `offset`, `after`, `before` and `orderBy` page the rows, which an aggregate does not read. */
 const PAGING_ARGS = new Set(["filter", "first", "last", "offset", "after", "before", "orderBy"])
 
@@ -136,6 +139,8 @@ export function analyzeRelationFacets(
 		const {fragments, variables: resolved, roots} = parseOperation(document, operationName, variables)
 		const matching = roots.filter((r) => r.name.value === RELATIONS_CONNECTION_FIELD)
 		if (matching.length === 0) return {ok: false, reason: "count_only"}
+		// One sequential, individually timed geo-db read a root: bound the operation as the distinct-count shadow does.
+		if (matching.length > MAX_ROOTS) return {ok: false, reason: "batch_size"}
 		const planned: RelationFacetsRoot[] = []
 		const keys = new Set<string>()
 		for (const root of matching) {
