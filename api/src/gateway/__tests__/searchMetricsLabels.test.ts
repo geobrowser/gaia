@@ -98,7 +98,7 @@ describe("search shadow metric labels are bounded", () => {
 						for (const reason of SEARCH_FAILURE_REASONS) recordSearchFailure(field, reason, origin)
 					}
 		for (const field of ["search", "searchConnection"]) {
-			for (const r of TYPE_FILTER_RESULTS) recordTypeFilter(field, r)
+			for (const origin of SEARCH_ORIGINS) for (const r of TYPE_FILTER_RESULTS) recordTypeFilter(field, r, origin)
 			recordTop1Name(field, QUERY, QUERY)
 			recordTop1Name(field, QUERY, "other")
 			recordTop1Name(field, undefined, QUERY)
@@ -118,7 +118,7 @@ describe("search shadow metric labels are bounded", () => {
 				scope: SEARCH_SCOPES,
 				result: TOP1_RESULTS,
 			},
-			gaia_api_gateway_shadow_search_top1_name_total: {result: TOP1_NAME_RESULTS},
+			gaia_api_gateway_shadow_search_top1_name_total: {origin: SEARCH_ORIGINS, result: TOP1_NAME_RESULTS},
 			gaia_api_gateway_shadow_search_judged_total: {
 				origin: SEARCH_ORIGINS,
 				scope: SEARCH_SCOPES,
@@ -130,7 +130,7 @@ describe("search shadow metric labels are bounded", () => {
 				source: ["postgres", "geodb"],
 				bucket: RESULT_COUNT_BUCKETS,
 			},
-			gaia_api_gateway_shadow_search_type_filter_total: {result: TYPE_FILTER_RESULTS},
+			gaia_api_gateway_shadow_search_type_filter_total: {origin: SEARCH_ORIGINS, result: TYPE_FILTER_RESULTS},
 			gaia_api_gateway_shadow_search_failed_total: {origin: SEARCH_ORIGINS, reason: SEARCH_FAILURE_REASONS},
 		}
 		expect([...all.keys()].sort()).toEqual(Object.keys(allowed).sort())
