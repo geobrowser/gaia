@@ -1,14 +1,15 @@
-import {existsSync, mkdtempSync, readFileSync} from "node:fs"
+import {createHash} from "node:crypto"
+import {existsSync, mkdtempSync, readdirSync, readFileSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 import {describe, expect, it} from "vitest"
-import {parseClaimRows, claimsDocument, type GeoDbClaimRow, type RelationReader} from "../geodbPipe.js"
+import {claimsDocument, type GeoDbClaimRow, parseClaimRows, type RelationReader} from "../geodbPipe.js"
 import {cid} from "../ids.js"
 import type {PgRelationRow} from "../pgAdapter.js"
 import type {RelationSeedSource} from "../pgSource.js"
-import {runRelationSeed, type RelationSeedDeps, type RelationSeedOptions} from "../relationSeed.js"
+import {type RelationSeedDeps, type RelationSeedOptions, runRelationSeed} from "../relationSeed.js"
 import {Overlay, Store} from "../state.js"
-import {RELATION_FACET_PROPERTY, translateOps, type GrcOp} from "../translate.js"
+import {type GrcOp, RELATION_FACET_PROPERTY, translateOps} from "../translate.js"
 
 const SPACE = "a19c345ab9866679b001d7d2138d88a1"
 const GEO = "daf0bc83ca744e1a9ee0377967846846"
@@ -62,6 +63,24 @@ function world() {
 		readRelations: async (_s, ids) => relations.filter((r) => ids.includes(r.from_entity_id)),
 	}
 	return {reader, source, reads}
+}
+
+function snapshotDir(root: string): Record<string, string> {
+	const out: Record<string, string> = {}
+	const walk = (dir: string, rel: string) => {
+		for (const entry of readdirSync(dir, {withFileTypes: true}).sort((a, b) => a.name.localeCompare(b.name))) {
+			const full = join(dir, entry.name)
+			const key = rel ? `${rel}/${entry.name}` : entry.name
+			if (entry.isDirectory()) {
+				out[`${key}/`] = "dir"
+				walk(full, key)
+			} else {
+				out[key] = createHash("sha256").update(readFileSync(full)).digest("hex")
+			}
+		}
+	}
+	walk(root, "")
+	return out
 }
 
 const store = () => {
@@ -126,7 +145,10 @@ describe("runRelationSeed", () => {
 		const w = world()
 		const deps: RelationSeedDeps = {
 			...mk(store(), w),
-			now: () => (clock += 20_000),
+			now: () => {
+				clock += 20_000
+				return clock
+			},
 			onProgress: (f) => lines.push(f),
 		}
 		await runRelationSeed(deps, OPTS)
@@ -139,14 +161,26 @@ describe("runRelationSeed", () => {
 		expect(lines.some((l) => !l.spaceDone)).toBe(true)
 	})
 
-	it("a dry run counts what a real run records and writes no journal line and no cursor", async () => {
+	it("a dry run counts what a real run records and leaves the store directory byte-identical", async () => {
 		const s = store()
-		const before = readFileSync(`${s.dir}/known-relations.log`, "utf8")
+		const before = snapshotDir(s.dir)
 		const stats = await runRelationSeed(mk(s, world()), {...OPTS, dryRun: true})
-		expect(stats).toMatchObject({dryRun: true, toSeed: 3, seeded: 0})
-		expect(readFileSync(`${s.dir}/known-relations.log`, "utf8")).toBe(before)
+		expect(stats).toMatchObject({
+			dryRun: true,
+			spaces: 1,
+			entities: 3,
+			relations: 5,
+			alreadyRecorded: 1,
+			notOpen: 1,
+			toSeed: 3,
+			seeded: 0,
+			withFacets: 1,
+			statementsMarked: 3,
+		})
 		expect(s.relationOf(sidOf(1))).toBeUndefined()
+		expect(s.hasStatement(sidOf(1))).toBe(false)
 		expect(existsSync(`${s.dir}/relation-seed`)).toBe(false)
+		expect(snapshotDir(s.dir)).toEqual(before)
 	})
 
 	it("is idempotent: a rerun, and one with the cursor gone, seed nothing more", async () => {

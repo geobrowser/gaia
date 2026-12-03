@@ -73,17 +73,49 @@ impl ConnectionMode {
     /// Valid values: "fail-fast" or "retry" (case-insensitive)
     /// Defaults to "retry" if not set or invalid.
     fn from_env() -> Self {
-        match env::var("OPENSEARCH_CONNECTION_MODE")
-            .unwrap_or_else(|_| "retry".to_string())
-            .to_lowercase()
-            .as_str()
-        {
+        Self::parse(env::var("OPENSEARCH_CONNECTION_MODE").ok().as_deref())
+    }
+
+    /// Parse a raw `OPENSEARCH_CONNECTION_MODE` value (`None` when unset).
+    fn parse(raw: Option<&str>) -> Self {
+        match raw.unwrap_or("retry").to_lowercase().as_str() {
             "fail-fast" | "failfast" | "fail_fast" => Self::FailFast,
             "retry" => Self::Retry,
             _ => {
                 warn!("Invalid OPENSEARCH_CONNECTION_MODE, defaulting to 'retry'");
                 Self::Retry
             }
+        }
+    }
+}
+
+/// The four Kafka consumer group ids, each with the environment prefix applied.
+#[derive(Debug, PartialEq, Eq)]
+struct KafkaGroupIds {
+    edits: String,
+    scores: String,
+    space_topics: String,
+    topology: String,
+}
+
+impl KafkaGroupIds {
+    /// Resolve every group id as `prefix + (override from lookup, else default)`.
+    fn resolve(prefix: &str, lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let id = |var: &str, default: &str| {
+            format!(
+                "{}{}",
+                prefix,
+                lookup(var).unwrap_or_else(|| default.to_string())
+            )
+        };
+        Self {
+            edits: id("KAFKA_GROUP_EDITS_ID", DEFAULT_KAFKA_GROUP_EDITS_ID),
+            scores: id("KAFKA_GROUP_SCORES_ID", DEFAULT_KAFKA_GROUP_SCORES_ID),
+            space_topics: id(
+                "KAFKA_GROUP_SPACE_TOPICS_ID",
+                DEFAULT_KAFKA_GROUP_SPACE_TOPICS_ID,
+            ),
+            topology: id("KAFKA_GROUP_TOPOLOGY_ID", DEFAULT_KAFKA_GROUP_TOPOLOGY_ID),
         }
     }
 }
@@ -112,25 +144,12 @@ impl Dependencies {
             env::var("KAFKA_BROKER").unwrap_or_else(|_| DEFAULT_KAFKA_BROKER.to_string());
 
         // Apply environment prefix to Kafka group IDs for staging isolation
-        let consumer_group_prefix = get_consumer_group_prefix();
-        let base_kafka_group_edits_id = env::var("KAFKA_GROUP_EDITS_ID")
-            .unwrap_or_else(|_| DEFAULT_KAFKA_GROUP_EDITS_ID.to_string());
-        let base_kafka_group_scores_id = env::var("KAFKA_GROUP_SCORES_ID")
-            .unwrap_or_else(|_| DEFAULT_KAFKA_GROUP_SCORES_ID.to_string());
-        let base_kafka_group_space_topics_id = env::var("KAFKA_GROUP_SPACE_TOPICS_ID")
-            .unwrap_or_else(|_| DEFAULT_KAFKA_GROUP_SPACE_TOPICS_ID.to_string());
-        let base_kafka_group_topology_id = env::var("KAFKA_GROUP_TOPOLOGY_ID")
-            .unwrap_or_else(|_| DEFAULT_KAFKA_GROUP_TOPOLOGY_ID.to_string());
-        let kafka_group_edits_id =
-            format!("{}{}", consumer_group_prefix, base_kafka_group_edits_id);
-        let kafka_group_scores_id =
-            format!("{}{}", consumer_group_prefix, base_kafka_group_scores_id);
-        let kafka_group_space_topics_id = format!(
-            "{}{}",
-            consumer_group_prefix, base_kafka_group_space_topics_id
-        );
-        let kafka_group_topology_id =
-            format!("{}{}", consumer_group_prefix, base_kafka_group_topology_id);
+        let KafkaGroupIds {
+            edits: kafka_group_edits_id,
+            scores: kafka_group_scores_id,
+            space_topics: kafka_group_space_topics_id,
+            topology: kafka_group_topology_id,
+        } = KafkaGroupIds::resolve(get_consumer_group_prefix(), |name| env::var(name).ok());
 
         let connection_mode = ConnectionMode::from_env();
         let retry_interval = env::var("OPENSEARCH_RETRY_INTERVAL_SECS")
@@ -401,5 +420,90 @@ impl Dependencies {
             })?;
 
         Ok(search_provider)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_mode_accepts_each_fail_fast_spelling_in_any_case() {
+        for raw in [
+            "fail-fast",
+            "failfast",
+            "fail_fast",
+            "FAIL-FAST",
+            "Fail_Fast",
+            "FailFast",
+        ] {
+            assert_eq!(
+                ConnectionMode::parse(Some(raw)),
+                ConnectionMode::FailFast,
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn connection_mode_retry_is_the_default_and_matches_in_any_case() {
+        assert_eq!(ConnectionMode::parse(None), ConnectionMode::Retry);
+        assert_eq!(ConnectionMode::parse(Some("retry")), ConnectionMode::Retry);
+        assert_eq!(ConnectionMode::parse(Some("RETRY")), ConnectionMode::Retry);
+    }
+
+    /// A typo of fail-fast silently keeps the indexer retrying forever: it is warned about, not rejected.
+    #[test]
+    fn connection_mode_empty_and_typo_fall_back_to_retry() {
+        for raw in ["", "fail fast", "failfats", "fail-fast ", "true"] {
+            assert_eq!(
+                ConnectionMode::parse(Some(raw)),
+                ConnectionMode::Retry,
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn group_ids_default_to_the_constants_with_the_prefix_on_all_four() {
+        let ids = KafkaGroupIds::resolve("staging-", |_| None);
+        assert_eq!(
+            ids,
+            KafkaGroupIds {
+                edits: "staging-search-indexer-group-edits".to_string(),
+                scores: "staging-search-indexer-group-scores".to_string(),
+                space_topics: "staging-search-indexer-group-space-topics".to_string(),
+                topology: "staging-search-indexer-group-topology".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn production_prefix_is_empty_so_defaults_are_unchanged() {
+        let ids = KafkaGroupIds::resolve("", |_| None);
+        assert_eq!(ids.edits, DEFAULT_KAFKA_GROUP_EDITS_ID);
+        assert_eq!(ids.scores, DEFAULT_KAFKA_GROUP_SCORES_ID);
+        assert_eq!(ids.space_topics, DEFAULT_KAFKA_GROUP_SPACE_TOPICS_ID);
+        assert_eq!(ids.topology, DEFAULT_KAFKA_GROUP_TOPOLOGY_ID);
+    }
+
+    #[test]
+    fn an_env_override_is_prefixed_too_and_each_group_reads_its_own_variable() {
+        let ids = KafkaGroupIds::resolve("testnet-", |name| match name {
+            "KAFKA_GROUP_EDITS_ID" => Some("e".to_string()),
+            "KAFKA_GROUP_SCORES_ID" => Some("s".to_string()),
+            "KAFKA_GROUP_SPACE_TOPICS_ID" => Some("t".to_string()),
+            "KAFKA_GROUP_TOPOLOGY_ID" => Some("g".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            (
+                ids.edits.as_str(),
+                ids.scores.as_str(),
+                ids.space_topics.as_str(),
+                ids.topology.as_str()
+            ),
+            ("testnet-e", "testnet-s", "testnet-t", "testnet-g")
+        );
     }
 }

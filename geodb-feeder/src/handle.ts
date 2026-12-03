@@ -81,24 +81,33 @@ export async function handleMessage(
 	// journals it as held.
 	const sig = createHash("sha256").update(intents.join("\0")).digest("hex").slice(0, 16)
 	const from = Math.min(deps.store.progress(partition, offset, sig), intents.length)
-	const {deadLettered} = await applyIntents(
+	// Dead letters of earlier, interrupted attempts at this same message and list: they are in errors.jsonl but not in
+	// this attempt's count, so they ride along with the saved progress.
+	const priorDead = deps.store.deadLettered(partition, offset, sig)
+	if (priorDead > 0) deps.appliedBlock?.hold(partition, blockNumber)
+	let attemptDead = 0
+	const {deadLettered: thisAttempt} = await applyIntents(
 		deps,
 		space,
 		{...meta, space: spaceId, edit: editId, idempotent: true},
 		intents,
 		deps.chunk,
 		from,
-		(done) => deps.store.saveProgress(partition, offset, done, sig),
+		(done) => deps.store.saveProgress(partition, offset, done, sig, priorDead + attemptDead),
 		// A refused intent is skipped, so the edit is not wholly in the store: hold the row below its block. The
 		// `note` below still records the partition's position; the hold caps what the row claims.
-		() => deps.appliedBlock?.hold(partition, blockNumber),
+		() => {
+			attemptDead += 1
+			deps.appliedBlock?.hold(partition, blockNumber)
+		},
 	)
+	const deadLettered = priorDead + thisAttempt
 	// The overlay's journals say "geo-db holds this". An intent that was dead-lettered never reached geo-db, and the marks
 	// are not tied to intents, so an edit with any dead letter commits none: a later translation (a replay, or the next
 	// edit touching these entities) then emits what is missing instead of skipping it as known (742e60d9: all 140
 	// intents dead-lettered, `connect: Refused`, yet committed). The offset still advances and errors.jsonl is as written.
 	// The cost is that an edit's applied entities stay unjournalled: re-emitting a create or add is idempotent per intent.
-	// (`deadLettered` counts this attempt only; a crash-resumed message loses earlier attempts' dead letters.)
+	// (`deadLettered` includes the dead letters of earlier attempts, persisted with the progress; see Store.deadLettered.)
 	if (deadLettered === 0) {
 		// Before the commit: a crash between the two replays the edit, and the list already holds its entities.
 		recordLiveEntities(deps.store, spaceId, overlay.added())

@@ -891,7 +891,7 @@ export function extractTop1Name(body: unknown, plan: SearchPlan, nodesKey?: stri
 }
 
 /** The Names geo-db holds for the given entities (geo ids), one read; undefined when the read is unavailable or fails. */
-async function readTop1Names(
+export async function readTop1Names(
 	readCards: NonNullable<GeoDbCardClient["readCards"]>,
 	geoSpaceIds: string[],
 	entityIds: string[],
