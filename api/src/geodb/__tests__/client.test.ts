@@ -142,6 +142,28 @@ lines((line) => {
 })
 
 describe("createPipeGeoDbClient", () => {
+	it("starts no worker and is not ready until warmUp, then is ready once a worker has handshaken", async () => {
+		const {client, starts} = fakePipe(`process.stdout.write("ready\\n")\nlines(() => frame("+", ""))`, {
+			poolSize: 2,
+		})
+		expect(client.isReady()).toBe(false)
+		await new Promise((r) => setTimeout(r, 100))
+		expect(starts()).toBe(0)
+		client.warmUp()
+		expect(starts()).toBe(2)
+		for (let i = 0; i < 50 && !client.isReady(); i++) await new Promise((r) => setTimeout(r, 20))
+		expect(client.isReady()).toBe(true)
+		client.close()
+	})
+
+	it("is not ready while its worker never handshakes", async () => {
+		const {client} = fakePipe(`lines(() => {})`, {poolSize: 1})
+		client.warmUp()
+		await new Promise((r) => setTimeout(r, 150))
+		expect(client.isReady()).toBe(false)
+		client.close()
+	})
+
 	it("keeps one worker across requests and parses the rows of the entity asked for", async () => {
 		const {client, starts} = fakePipe(`
 process.stdout.write("ready\\n")
@@ -735,7 +757,7 @@ lines(() => {})
 	})
 
 	it("reports the pool's load: workers busy, reads waiting", async () => {
-		const {client} = fakePipe(`process.stdout.write("ready\\n")\nlines(() => {})`, {poolSize: 2, timeoutMs: 5000})
+		const {client} = fakePipe(`process.stdout.write("ready\\n")\nlines(() => {})`, {poolSize: 2, timeoutMs: 200})
 		expect(client.load()).toEqual({slots: 2, busy: 0, queued: 0})
 		const reads = [1, 2, 3, 4, 5].map(() => client.readCard({geoSpaceId: SPACE, entityId: ENTITY}).catch(() => {}))
 		expect(client.load()).toEqual({slots: 2, busy: 2, queued: 3})

@@ -19,6 +19,7 @@ import {
 	observeGatewayGeoDb,
 	recordGatewayShadow,
 	renderGatewayMetrics,
+	SHADOW_LATENCY_BUCKETS_SECONDS,
 } from "../metrics"
 import {checkOrderedPage} from "../orderPickShadow"
 import {createSpaceShadow, createSpacesShadow} from "../spacesShadow"
@@ -79,6 +80,18 @@ describe("the shadow read scope", () => {
 		expect(
 			lines("gaia_api_gateway_shadow_geodb_seconds_count").filter((l) => l.includes('field="entity"')),
 		).toHaveLength(2)
+	})
+
+	it("pins the full latency bucket list, with finer edges around 0.5 to 5 s and every older edge kept", () => {
+		expect([...SHADOW_LATENCY_BUCKETS_SECONDS]).toEqual([
+			0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.35, 0.5, 0.7, 1, 1.5, 2.5, 3.5, 5,
+		])
+		activateGatewayMetrics("entity")
+		observeGatewayGeoDb("entity", 0.3, "every")
+		const out = renderGatewayMetrics()
+		expect(out).toContain('gaia_api_gateway_shadow_geodb_seconds_bucket{field="entity",scope="every",le="0.25"} 0')
+		expect(out).toContain('gaia_api_gateway_shadow_geodb_seconds_bucket{field="entity",scope="every",le="0.35"} 1')
+		expect(out).toContain('gaia_api_gateway_shadow_geodb_seconds_bucket{field="entity",scope="every",le="0.5"} 1')
 	})
 
 	it("puts a latency observation in its scope's histogram and leaves the PostgreSQL series unlabelled", () => {

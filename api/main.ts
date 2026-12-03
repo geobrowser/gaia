@@ -115,6 +115,7 @@ import {
 	readRankedReadsShadowConfig,
 } from "./src/geodb/rankedReadsShadow"
 import {createRankingScoresShadow, readRankingScoresShadowConfig} from "./src/geodb/rankingScoresShadow"
+import {createReadinessGate, installGeoDbReadinessGate, readGeoDbReadyWaitMs} from "./src/geodb/readinessGate"
 import {
 	createRelationLookupServeWithoutShadow,
 	createRelationLookupShadow,
@@ -433,6 +434,7 @@ const serveBreakers = createServeBreakers({
 const sharedGeoDb =
 	geoDbCardConfig.mode !== "off" ||
 	gatewayShadowsAny ||
+	(hasRuntimeReadSwitch && gatewayConfig.mode === "on") ||
 	gatewayServeEntity ||
 	gatewayServeEntities ||
 	gatewayServeEntitiesOrderedByProperty ||
@@ -444,10 +446,22 @@ const sharedGeoDb =
 	gatewayServeSearchFields.length > 0 ||
 	gatewayServeSpace ||
 	gatewayServeSpaces ||
+	gatewayServeMetas ||
 	gatewayServeBestOrder ||
 	gatewayServeTypeCounts
 		? {geoDb: createPipeGeoDbClient(geoDbCardConfig), geoSpaceOf: createSpaceMap(geoDbCardConfig.spaceMapPath)}
 		: null
+// Start the pool's workers now and hold readiness until one has handshaken (GEODB_READY_WAIT_MS, default 30 s, 0 = off),
+// so a rolled pod does not take its first reads with a cold pool.
+if (sharedGeoDb) {
+	const readyWaitMs = readGeoDbReadyWaitMs(process.env)
+	if (readyWaitMs > 0) {
+		sharedGeoDb.geoDb.warmUp()
+		installGeoDbReadinessGate(
+			createReadinessGate({isReady: () => sharedGeoDb.geoDb.isReady(), waitMs: readyWaitMs}),
+		)
+	}
+}
 if (geoDbCardConfig.mode !== "off") {
 	app.route(
 		"/geodb",

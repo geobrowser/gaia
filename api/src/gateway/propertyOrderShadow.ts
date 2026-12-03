@@ -40,7 +40,7 @@ import {GeoDbError, MAX_CARD_IDS, MAX_LINE_SPACES} from "../geodb/client"
 import {observeGeoDbRead} from "../geodb/metrics"
 import type {EntityShadowDeps} from "./entityShadow"
 import type {PropertyOrder} from "./lightShadow"
-import type {UncomparedReason} from "./metrics"
+import type {OrderSkipCause, UncomparedReason} from "./metrics"
 
 /** Most entities of a page whose keys are read (one batch card read). */
 export const MAX_ORDER_ENTITIES = MAX_CARD_IDS
@@ -49,7 +49,7 @@ export const MAX_ORDER_ENTITIES = MAX_CARD_IDS
 const TYPES_RELATION = conformingId("entity", "8f151ba4-de20-4e3c-9cb4-99ddf96f48f1")
 
 export type PropertyOrderCheck =
-	| {result: "skip"}
+	| {result: "skip"; cause: OrderSkipCause}
 	| {result: "failed"}
 	| {
 			result: "match" | "mismatch"
@@ -217,10 +217,13 @@ export async function checkPropertyOrder(
 ): Promise<PropertyOrderCheck> {
 	const readCards = deps.geoDb.readCards?.bind(deps.geoDb)
 	const ids = pageIds.slice(0, MAX_ORDER_ENTITIES)
-	if (!readCards || ids.length < 2 || !ORDERED_DATA_TYPES.has(order.dataType)) return {result: "skip"}
-	if (order.spaceIds.length > MAX_LINE_SPACES) return {result: "skip"}
-	if (DERIVED_PROPERTIES.has(conformingId("entity", order.propertyId))) return {result: "skip"}
-	if (deps.budget && !deps.budget.tryAcquire(1)) return {result: "skip"}
+	if (!readCards) return {result: "skip", cause: "no_card_reader"}
+	if (ids.length < 2) return {result: "skip", cause: "fewer_than_two_ids"}
+	if (!ORDERED_DATA_TYPES.has(order.dataType)) return {result: "skip", cause: "unordered_data_type"}
+	if (order.spaceIds.length > MAX_LINE_SPACES) return {result: "skip", cause: "too_many_spaces"}
+	if (DERIVED_PROPERTIES.has(conformingId("entity", order.propertyId)))
+		return {result: "skip", cause: "derived_property"}
+	if (deps.budget && !deps.budget.tryAcquire(1)) return {result: "skip", cause: "budget"}
 	const started = performance.now()
 	let rows: Awaited<ReturnType<typeof readCards>>
 	try {
@@ -228,7 +231,7 @@ export async function checkPropertyOrder(
 		for (const space of order.spaceIds) {
 			const geo = await deps.geoSpaceOf(space)
 			// A Space geo-db has not loaded holds none of the page's rows: the order cannot be placed.
-			if (!geo) return {result: "skip"}
+			if (!geo) return {result: "skip", cause: "space_not_loaded"}
 			geoSpaceIds.push(geo)
 		}
 		rows = await readCards({
@@ -238,7 +241,8 @@ export async function checkPropertyOrder(
 		})
 		observeGeoDbRead((performance.now() - started) / 1000, "ok")
 		// One Space's read carries no per-row Space; with several, a row without one cannot be placed.
-		if (geoSpaceIds.length > 1 && rows.some((row) => !row.space)) return {result: "skip"}
+		if (geoSpaceIds.length > 1 && rows.some((row) => !row.space))
+			return {result: "skip", cause: "row_without_space"}
 		return judgePage(order, ids, rows, geoSpaceIds.length === 1 ? (geoSpaceIds[0] as string) : null)
 	} catch (error) {
 		observeGeoDbRead((performance.now() - started) / 1000, "error")
@@ -263,7 +267,7 @@ export function judgePage(
 	// A derived property (the vote Score the Top sort orders by) is written into Postgres by an indexer and never held
 	// by geo-db, so every key would read as absent (0 with `includeWithoutValue`) and a page in true score order would
 	// look like a broken id tie. The order cannot be placed from geo-db.
-	if (DERIVED_PROPERTIES.has(property)) return {result: "skip"}
+	if (DERIVED_PROPERTIES.has(property)) return {result: "skip", cause: "derived_property"}
 	const types = order.typeIds ? new Set(order.typeIds.map((id) => conformingId("entity", id))) : null
 	// With `typeIds`, a value counts only in a Space where the entity has one of the Types.
 	const typed = new Set<string>()
@@ -292,7 +296,7 @@ export function judgePage(
 	})
 	const verdict = judgePairs(ids, keys, order.direction)
 	// Nothing could be placed: the page says nothing either way.
-	if (verdict.checked === 0) return {result: "skip"}
+	if (verdict.checked === 0) return {result: "skip", cause: "nothing_placed"}
 	const complete = verdict.undecided === 0
 	const detail = {
 		entities: ids.length,
