@@ -4,6 +4,7 @@ import {beforeEach, describe, expect, it, vi} from "vitest"
 import {relationGroupsFromGeoDbOutput} from "../../geodb/card"
 import {GeoDbError, RELATION_GROUPS_FIRST, relationGroupsDocument} from "../../geodb/client"
 import {readGeoDbCardConfig} from "../../geodb/config"
+import {stripWhitespace} from "../../test-support/stripWhitespace"
 import type {EntityShadowDeps} from "../entityShadow"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
 import {createPointReadShadows} from "../pointReadShadows"
@@ -419,11 +420,11 @@ describe("GEODB_RELATION_GROUPED_FACETS_SHADOW", () => {
 	})
 
 	it("reaches the point-read shadows' deps in main.ts", () => {
-		const main = readFileSync(new URL("../../../main.ts", import.meta.url), "utf8")
-		const start = main.indexOf("...createPointReadShadows(")
+		const main = stripWhitespace(readFileSync(new URL("../../../main.ts", import.meta.url), "utf8"))
+		const start = main.indexOf(stripWhitespace("...createPointReadShadows("))
 		expect(start).toBeGreaterThan(0)
 		expect(main.slice(start, start + 1500)).toContain(
-			"relationGroupedFacets: geoDbCardConfig.relationGroupedFacets === true",
+			stripWhitespace("relationGroupedFacets: geoDbCardConfig.relationGroupedFacets === true"),
 		)
 	})
 })

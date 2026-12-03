@@ -90,6 +90,8 @@ export const UNSUPPORTED_REASONS = [
 	"created_at_refused",
 	/** An `entitiesConnection` createdAt page holding an entity geo-db has no gaia id for (a legacy id Postgres has not got yet), so its rows cannot be named. */
 	"created_at_legacy_id",
+	/** geo-db refused the entity's card read for its size (`ResourceExhausted requested N limit M`) and no narrower read could judge it: a hub entity the read budget cannot hold, not a geo-db defect, so it is neither `failed` nor compared. */
+	"read_budget",
 ] as const
 
 /** Why a sampled shadow was not run at all: the gateway's own cap on shadows at once, the geo-db pool already saturated, or the per-pod every-Space typeahead concurrency cap reached. */
@@ -109,6 +111,8 @@ export const SKIPPED_REASONS = [
 	"empty_probe_failed",
 	/** The sampled answer held a row the light shadow could not read (a missing or malformed id, or a card it cannot lower). */
 	"unreadable_row",
+	/** A search shadow's type-exclusion card read failed, so the comparison was skipped rather than counted failed. */
+	"type_filter_failed",
 ] as const
 export type SkippedReason = (typeof SKIPPED_REASONS)[number]
 
@@ -118,6 +122,7 @@ export type SkippedReason = (typeof SKIPPED_REASONS)[number]
  */
 export const UNCOMPARED_REASONS = [
 	"cross_space",
+	"feeder_lag",
 	"updated_at",
 	"nested_names",
 	"nested_entity",
@@ -246,7 +251,25 @@ const fields = new Set<string>()
 const results = new Map<string, number>()
 const unsupported = new Map<string, number>()
 const failed = new Map<string, number>()
+/**
+ * Why a property-order check left the page's order unverified (a bounded label of
+ * `gaia_api_gateway_shadow_order_check_skipped_total`). `derived_property`: the sort property is one geo-db never holds.
+ */
+export const ORDER_SKIP_CAUSES = [
+	"no_card_reader",
+	"fewer_than_two_ids",
+	"unordered_data_type",
+	"too_many_spaces",
+	"derived_property",
+	"budget",
+	"space_not_loaded",
+	"row_without_space",
+	"nothing_placed",
+] as const
+export type OrderSkipCause = (typeof ORDER_SKIP_CAUSES)[number]
+
 const uncompared = new Map<string, number>()
+const orderCheckSkipped = new Map<string, number>()
 const shapes = new Map<string, number>()
 const mismatchParts = new Map<string, number>()
 const requests = new Map<string, number>()
@@ -270,7 +293,9 @@ export const SHADOW_STAGES = ["read", "compare", "scoped_read", "cards", "idmap"
 export type ShadowStage = (typeof SHADOW_STAGES)[number]
 
 /** Upper bounds in seconds of a shadowed field's PostgreSQL answer and of its geo-db shadow run. */
-export const SHADOW_LATENCY_BUCKETS_SECONDS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5] as const
+export const SHADOW_LATENCY_BUCKETS_SECONDS = [
+	0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.35, 0.5, 0.7, 1, 1.5, 2.5, 3.5, 5,
+] as const
 
 type Histogram = {counts: number[]; sum: number}
 
@@ -394,6 +419,11 @@ export function recordGatewayUncompared(field: string, reason: UncomparedReason)
 	bump(uncompared, `${field}\t${reason}`)
 }
 
+/** A compared page whose named property order was not checked, and why (see ORDER_SKIP_CAUSES). */
+export function recordGatewayOrderCheckSkipped(field: string, cause: OrderSkipCause): void {
+	bump(orderCheckSkipped, `${field}\t${cause}`)
+}
+
 /**
  * The argument shape (names and filter keys, never values) of an operation counted under `reason`. Bounded: a
  * shape is GraphQL names only (else `other`), and once MAX_UNSUPPORTED_SHAPES series exist a new shape is `other`.
@@ -445,7 +475,7 @@ export function renderGatewayMetrics(): string {
 	for (const field of fields)
 		lines.push(`gaia_api_gateway_shadow_requests_total{field="${field}"} ${requests.get(field) ?? 0}`)
 	lines.push(
-		"# HELP gaia_api_gateway_shadow_skipped_total Sampled operations not compared by root field and reason: in_flight (the gateway already ran GRAPHQL_GATEWAY_SHADOW_MAX_IN_FLIGHT shadows at once), pool_busy (the geo-db pool's queue was at GRAPHQL_GATEWAY_SHADOW_SHED_QUEUE, so the read was not sent), every_space_typeahead_cap (the per-pod cap on concurrent every-Space typeahead shadow searches was reached), or an answer with nothing to compare: response_unreadable, response_too_large, answer_errors, empty_answer, empty_probe_failed, unreadable_row.",
+		"# HELP gaia_api_gateway_shadow_skipped_total Sampled operations not compared by root field and reason: in_flight (the gateway already ran GRAPHQL_GATEWAY_SHADOW_MAX_IN_FLIGHT shadows at once), pool_busy (the geo-db pool's queue was at GRAPHQL_GATEWAY_SHADOW_SHED_QUEUE, so the read was not sent), every_space_typeahead_cap (the per-pod cap on concurrent every-Space typeahead shadow searches was reached), type_filter_failed (a search shadow's type-exclusion card read failed), or an answer with nothing to compare: response_unreadable, response_too_large, answer_errors, empty_answer, empty_probe_failed, unreadable_row.",
 		"# TYPE gaia_api_gateway_shadow_skipped_total counter",
 	)
 	for (const field of fields)
@@ -543,6 +573,15 @@ export function renderGatewayMetrics(): string {
 				`gaia_api_gateway_shadow_uncompared_total{field="${field}",reason="${reason}"} ${uncompared.get(`${field}\t${reason}`) ?? 0}`,
 			)
 	lines.push(
+		"# HELP gaia_api_gateway_shadow_order_check_skipped_total Compared pages that named a property order whose order check was skipped (so order_completeness stayed uncompared), by root field and cause: derived_property (a sort property geo-db never holds), fewer_than_two_ids, unordered_data_type, too_many_spaces, budget, space_not_loaded, row_without_space, nothing_placed (no pair of the page could be placed) or no_card_reader.",
+		"# TYPE gaia_api_gateway_shadow_order_check_skipped_total counter",
+	)
+	for (const field of fields)
+		for (const cause of ORDER_SKIP_CAUSES)
+			lines.push(
+				`gaia_api_gateway_shadow_order_check_skipped_total{field="${field}",cause="${cause}"} ${orderCheckSkipped.get(`${field}\t${cause}`) ?? 0}`,
+			)
+	lines.push(
 		"# HELP gaia_api_gateway_shadow_unsupported_shape_total Unsupported shadowed operations by root field, reason and argument shape (argument names and filter keys with their operators, no values).",
 		"# TYPE gaia_api_gateway_shadow_unsupported_shape_total counter",
 	)
@@ -561,6 +600,7 @@ export function __resetGatewayMetricsForTests(): void {
 	results.clear()
 	unsupported.clear()
 	uncompared.clear()
+	orderCheckSkipped.clear()
 	failed.clear()
 	shapes.clear()
 	mismatchParts.clear()

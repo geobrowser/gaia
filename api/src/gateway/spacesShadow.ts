@@ -45,6 +45,7 @@ import {
 	observeGatewayShadowStage,
 	recordGatewayMismatchParts,
 	recordGatewayShadow,
+	recordGatewayShadowSkipped,
 	recordGatewayUncompared,
 	recordGatewayUnsupported,
 	type UncomparedReason,
@@ -747,6 +748,7 @@ function createSpaceRootShadow(field: typeof SPACES_FIELD | typeof SPACE_FIELD, 
 			try {
 				body = await response.json()
 			} catch {
+				recordGatewayShadowSkipped(field, "response_unreadable")
 				return
 			}
 			const timing = {cards: 0, idmap: 0}
@@ -755,7 +757,23 @@ function createSpaceRootShadow(field: typeof SPACES_FIELD | typeof SPACE_FIELD, 
 				observeGatewayShadowStage(field, "cards", timing.cards)
 				observeGatewayShadowStage(field, "idmap", timing.idmap)
 			}
-			if (outcome.result === "skip") return
+			if (outcome.result === "skip") {
+				const root = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : null
+				const data =
+					root && root.errors === undefined && root.data && typeof root.data === "object"
+						? (root.data as Record<string, unknown>)
+						: null
+				const answer = data?.[analysis.plan.key]
+				const empty =
+					data !== null &&
+					analysis.plan.key in data &&
+					(analysis.plan.single ? answer === null : Array.isArray(answer) && answer.length === 0)
+				recordGatewayShadowSkipped(
+					field,
+					!data || !(analysis.plan.key in data) ? "answer_errors" : empty ? "empty_answer" : "unreadable_row",
+				)
+				return
+			}
 			if (outcome.result === "failed") return void recordGatewayShadow(field, "failed")
 			if (outcome.result === "unsupported") {
 				recordGatewayShadow(field, "unsupported_selection")

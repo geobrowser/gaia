@@ -75,6 +75,15 @@ describe("planSearchServe", () => {
 			}),
 		).toBe("ok")
 	})
+	it("declines a selection without id: the shadow cannot compare it", () => {
+		expect(reason("search", `{ search(query: "ada", first: 3) { __typename } }`)).toBe("selection")
+		expect(
+			reason("searchConnection", `{ searchConnection(query: "ada", first: 3) { nodes { __typename } } }`),
+		).toBe("selection")
+		expect(
+			reason("searchConnection", `{ searchConnection(query: "ada", first: 3) { nodes { t: __typename id } } }`),
+		).toBe("ok")
+	})
 	it("names the gap for every other shape", () => {
 		expect(reason("search", `{ search(query: "ada", first: 3) { id name } }`)).toBe("selection")
 		expect(reason("search", `{ search(query: "ada", first: 3) { name } }`)).toBe("selection")
@@ -230,6 +239,49 @@ describe("createSearchResolver", () => {
 		})
 		// A named Space is still served with the switch off.
 		expect(await createSearchResolver("search", off.deps)(context("search", S))).toMatchObject({ok: true})
+	})
+	it("treats the serve switch and the every-Space switch as independent gates, for search and searchConnection alike", async () => {
+		const scopedSearch = S
+		const unscopedSearch = `{ search(query: "ada", first: 3) { id } }`
+		const scopedConnection = C_
+		const unscopedConnection = `{ searchConnection(query: "ada", first: 3) { nodes { id } } }`
+		const served = (field: "search" | "searchConnection", id: string) =>
+			field === "search" ? {search: [{id}]} : {searchConnection: {nodes: [{id}]}}
+		// [enabled, everySpace] -> what a scoped and an unscoped search do. Every row is checked per field and per
+		// switch shape (boolean and runtime function), so a ConfigMap flip behaves like the env flag.
+		const matrix: {enabled: boolean; every: boolean; scoped: string; unscoped: string}[] = [
+			{enabled: false, every: false, scoped: "not_enabled", unscoped: "not_enabled"},
+			{enabled: false, every: true, scoped: "not_enabled", unscoped: "not_enabled"},
+			{enabled: true, every: false, scoped: "served", unscoped: "every_space"},
+			{enabled: true, every: true, scoped: "served", unscoped: "served"},
+		]
+		for (const row of matrix) {
+			for (const asFunction of [false, true]) {
+				const flag = (v: boolean) => (asFunction ? () => v : v)
+				for (const [field, scoped, unscoped] of [
+					["search", scopedSearch, unscopedSearch],
+					["searchConnection", scopedConnection, unscopedConnection],
+				] as const) {
+					for (const [shape, query, want] of [
+						["scoped", scoped, row.scoped],
+						["unscoped", unscoped, row.unscoped],
+					] as const) {
+						const {deps, searchLexical} = make([A], [], {
+							enabled: flag(row.enabled),
+							everySpaceServe: flag(row.every),
+						})
+						const out = await createSearchResolver(field, deps)(context(field, query))
+						const label = JSON.stringify({field, shape, asFunction, ...row})
+						if (want === "served") expect(out, label).toEqual({ok: true, data: served(field, A)})
+						else {
+							expect(out, label).toEqual({ok: false, reason: want})
+							// A decline on a gate never reaches geo-db.
+							expect(searchLexical, label).not.toHaveBeenCalled()
+						}
+					}
+				}
+			}
+		}
 	})
 	it("declines no_space for an empty Space map and many_spaces past geo-db's bound", async () => {
 		const q = `{ search(query: "ada", first: 3) { id } }`

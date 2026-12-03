@@ -90,7 +90,7 @@ const totals = (field: string, metric = "gaia_api_gateway_shadow_total") =>
 		renderGatewayMetrics()
 			.split("\n")
 			.filter((l) => l.startsWith(`${metric}{field="${field}"`) && !l.endsWith(" 0"))
-			.map((l) => [l.match(/(?:result|reason)="(\w+)"/)?.[1], Number(l.split(" ").pop())]),
+			.map((l) => [l.match(/(?:result|reason|part)="(\w+)"/)?.[1], Number(l.split(" ").pop())]),
 	)
 
 beforeEach(() => __resetGatewayMetricsForTests())
@@ -1332,6 +1332,221 @@ describe("relationsConnection shadow", () => {
 		const extra = setup(geo(TARGET, PERSON))
 		await go(extra.shadows, query, conn([{toEntityId: TARGET}]), v)
 		expect(totals("relationsConnection")).toEqual({mismatch: 1})
+	})
+
+	describe("slice totalCount and hasNextPage comparison", () => {
+		const SLICE_PAGE = `query S($f: UUID!, $t: UUID!, $s: UUID!, $first: Int!) {
+  relationsConnection(first: $first, filter: {fromEntityId: {is: $f}, typeId: {is: $t}, spaceId: {is: $s}}) {
+    nodes { toEntityId }
+    totalCount
+    pageInfo { hasNextPage }
+  }
+}`
+		const mismatchParts = () => totals("relationsConnection", "gaia_api_gateway_shadow_mismatch_total")
+		const uncompared = () => totals("relationsConnection", "gaia_api_gateway_shadow_uncompared_total")
+
+		it("flags a mismatch when totalCount differs on a non-truncated slice", async () => {
+			const {shadows} = setup(geo(TARGET, PERSON))
+			await go(
+				shadows,
+				SLICE_PAGE,
+				{
+					data: {
+						relationsConnection: {
+							nodes: [{toEntityId: TARGET}, {toEntityId: PERSON}],
+							totalCount: 3,
+							pageInfo: {hasNextPage: false},
+						},
+					},
+				},
+				{f: FROM, t: REL_TYPE, s: SPACE, first: 5},
+			)
+			expect(totals("relationsConnection")).toEqual({mismatch: 1})
+			expect(mismatchParts()).toEqual({relation_count: 1})
+			expect(uncompared().relation_count ?? 0).toBe(0)
+			expect(uncompared().page_info ?? 0).toBe(0)
+		})
+
+		it("matches and clears relation_count and page_info when totalCount and hasNextPage agree on a non-truncated slice", async () => {
+			const {shadows} = setup(geo(TARGET, PERSON))
+			await go(
+				shadows,
+				SLICE_PAGE,
+				{
+					data: {
+						relationsConnection: {
+							nodes: [{toEntityId: TARGET}, {toEntityId: PERSON}],
+							totalCount: 2,
+							pageInfo: {hasNextPage: false},
+						},
+					},
+				},
+				{f: FROM, t: REL_TYPE, s: SPACE, first: 5},
+			)
+			expect(totals("relationsConnection")).toEqual({match: 1})
+			expect(uncompared().relation_count ?? 0).toBe(0)
+			expect(uncompared().page_info ?? 0).toBe(0)
+		})
+
+		it("flags a mismatch when hasNextPage is true on a non-truncated slice", async () => {
+			const {shadows} = setup(geo(TARGET, PERSON))
+			await go(
+				shadows,
+				SLICE_PAGE,
+				{
+					data: {
+						relationsConnection: {
+							nodes: [{toEntityId: TARGET}, {toEntityId: PERSON}],
+							totalCount: 2,
+							pageInfo: {hasNextPage: true},
+						},
+					},
+				},
+				{f: FROM, t: REL_TYPE, s: SPACE, first: 5},
+			)
+			expect(totals("relationsConnection")).toEqual({mismatch: 1})
+			expect(mismatchParts()).toEqual({page_info: 1})
+			expect(uncompared().relation_count ?? 0).toBe(0)
+			expect(uncompared().page_info ?? 0).toBe(0)
+		})
+
+		const slice = (nodes: unknown[], totalCount: number, hasNextPage: boolean) => ({
+			data: {relationsConnection: {nodes, totalCount, pageInfo: {hasNextPage}}},
+		})
+		const sliceVars = (first: number) => ({f: FROM, t: REL_TYPE, s: SPACE, first})
+		const SLICE_AFTER = SLICE_PAGE.replace("$first: Int!)", "$first: Int!, $after: Cursor)").replace(
+			"first: $first,",
+			"first: $first, after: $after,",
+		)
+
+		it("first=1 with one row and one in geo-db is a page filled to its first, so totals stay uncompared", async () => {
+			const {shadows} = setup(geo(TARGET))
+			await go(shadows, SLICE_PAGE, slice([{toEntityId: TARGET}], 1, false), sliceVars(1))
+			expect(totals("relationsConnection")).toEqual({match: 1})
+			expect(uncompared()).toMatchObject({relation_count: 1, page_info: 1})
+		})
+
+		it("exactly first rows remain with hasNextPage false stays uncompared, not a mismatch", async () => {
+			const {shadows} = setup(geo(TARGET, PERSON))
+			await go(shadows, SLICE_PAGE, slice([{toEntityId: TARGET}, {toEntityId: PERSON}], 2, false), sliceVars(2))
+			expect(totals("relationsConnection")).toEqual({match: 1})
+			expect(mismatchParts()).toEqual({})
+			expect(uncompared()).toMatchObject({relation_count: 1, page_info: 1})
+		})
+
+		it("an empty answer with totalCount 0 against an empty geo-db slice does not mismatch", async () => {
+			const {shadows} = setup(geo())
+			await go(shadows, SLICE_PAGE, slice([], 0, false), sliceVars(5))
+			expect(totals("relationsConnection")).not.toHaveProperty("mismatch")
+		})
+
+		it("an empty answer with totalCount 0 while geo-db holds a row is a mismatch", async () => {
+			const {shadows} = setup(geo(TARGET))
+			await go(shadows, SLICE_PAGE, slice([], 0, false), sliceVars(5))
+			expect(totals("relationsConnection")).toEqual({mismatch: 1})
+		})
+
+		it("an after-cursor page is judged as contained in geo-db, never as the first page", async () => {
+			const {shadows} = setup(geo(TARGET, PERSON))
+			await go(shadows, SLICE_AFTER, slice([{toEntityId: PERSON}], 2, false), {
+				...sliceVars(5),
+				after: "WyJwcmltYXJ5X2tleV9hc2MiLFsiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAwIl1d",
+			})
+			// The later page holds a subset of geo-db's rows: no false "missing", and the counts are left uncompared.
+			expect(totals("relationsConnection")).toEqual({match: 1})
+			expect(uncompared()).toMatchObject({relation_count: 1, filter_completeness: 1, page_info: 1})
+		})
+
+		it("an after-cursor page holding a row geo-db lacks is a loud mismatch, not a match", async () => {
+			const {shadows} = setup(geo(TARGET))
+			await go(shadows, SLICE_AFTER, slice([{toEntityId: PERSON}], 2, false), {
+				...sliceVars(5),
+				after: "WyJwcmltYXJ5X2tleV9hc2MiLFsiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAwIl1d",
+			})
+			expect(totals("relationsConnection")).toEqual({mismatch: 1})
+		})
+
+		it("keeps totalCount and hasNextPage uncompared when Postgres filled the page (truncated)", async () => {
+			const {shadows} = setup(geo(TARGET, PERSON))
+			await go(
+				shadows,
+				SLICE_PAGE,
+				{
+					data: {
+						relationsConnection: {
+							nodes: [{toEntityId: TARGET}, {toEntityId: PERSON}],
+							totalCount: 99,
+							pageInfo: {hasNextPage: true},
+						},
+					},
+				},
+				{f: FROM, t: REL_TYPE, s: SPACE, first: 2},
+			)
+			expect(totals("relationsConnection")).toEqual({match: 1})
+			expect(uncompared()).toMatchObject({
+				filter_completeness: 1,
+				relation_count: 1,
+				page_info: 1,
+			})
+		})
+
+		it("keeps totalCount and hasNextPage uncompared when geo-db's narrowed read returned at least first rows", async () => {
+			const {shadows} = setup(geo(TARGET, PERSON))
+			await go(
+				shadows,
+				SLICE_PAGE,
+				{
+					data: {
+						relationsConnection: {
+							nodes: [{toEntityId: TARGET}],
+							totalCount: 99,
+							pageInfo: {hasNextPage: true},
+						},
+					},
+				},
+				{f: FROM, t: REL_TYPE, s: SPACE, first: 2},
+			)
+			expect(totals("relationsConnection")).toEqual({mismatch: 1})
+			expect(mismatchParts()).toEqual({statements_extra: 1})
+			expect(uncompared()).toMatchObject({
+				relation_count: 1,
+				page_info: 1,
+			})
+		})
+
+		it("still compares hasNextPage when endCursor is also selected, while keeping page_info uncompared for endCursor", async () => {
+			const {shadows} = setup(geo(TARGET))
+			await go(
+				shadows,
+				TARGETS,
+				{data: {relationsConnection: {nodes: [row()], pageInfo: {hasNextPage: true, endCursor: null}}}},
+				vars,
+			)
+			expect(totals("relationsConnection")).toEqual({mismatch: 1})
+			expect(mismatchParts()).toEqual({page_info: 1})
+			expect(uncompared()).toMatchObject({page_info: 1})
+		})
+
+		it("compares aliased totalCount and pageInfo.hasNextPage", async () => {
+			const query = `query S($f: UUID!, $t: UUID!, $s: UUID!) {
+  relationsConnection(first: 5, filter: {fromEntityId: {is: $f}, typeId: {is: $t}, spaceId: {is: $s}}) {
+    nodes { toEntityId }
+    n: totalCount
+    pi: pageInfo { more: hasNextPage }
+  }
+}`
+			const {shadows} = setup(geo(TARGET))
+			await go(
+				shadows,
+				query,
+				{data: {relationsConnection: {nodes: [{toEntityId: TARGET}], n: 4, pi: {more: false}}}},
+				{f: FROM, t: REL_TYPE, s: SPACE},
+			)
+			expect(totals("relationsConnection")).toEqual({mismatch: 1})
+			expect(mismatchParts()).toEqual({relation_count: 1})
+			expect(uncompared().relation_count ?? 0).toBe(0)
+			expect(uncompared().page_info ?? 0).toBe(0)
+		})
 	})
 
 	it("reads a slice's Types alone, as serving does, never the from entity's whole card", async () => {
