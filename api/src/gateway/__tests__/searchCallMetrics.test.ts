@@ -41,7 +41,7 @@ describe("search geo-call metrics", () => {
 	})
 
 	it("times bm25, the exact leg, exclude and tie keys, and counts a skipped fallback", async () => {
-		const out = await rankAsServed(client(8), args, {
+		const out = await rankAsServed(client(15), args, {
 			exclude: async (h, l) => h.slice(0, l),
 			tieKeys: async () => new Map(),
 		})
