@@ -2332,7 +2332,7 @@ export function countLight(
 /** The `entity` shadow for the gateway. Registers its metric series; never throws. */
 export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 	activateGatewayMetrics(ENTITY_FIELD)
-	const shadow: FieldShadow = async ({params, document, classification, response}) => {
+	const shadow: FieldShadow = async ({params, document, classification, response, caller}) => {
 		let entityId: string | null = null
 		try {
 			const analysis = analyzeEntityOperation(document, classification.operationName, params.variables)
@@ -2408,7 +2408,16 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 				const reason = analysis.reason === "not_single_root" ? light.reason : analysis.reason
 				recordGatewayShadow(ENTITY_FIELD, "unsupported_selection")
 				recordGatewayUnsupported(ENTITY_FIELD, reason)
-				noteUnsupported(deps, ENTITY_FIELD, reason, document, classification.operationName, params.variables)
+				noteUnsupported(
+					deps,
+					ENTITY_FIELD,
+					reason,
+					document,
+					classification.operationName,
+					params.variables,
+					undefined,
+					caller,
+				)
 				return
 			}
 			const {plan} = analysis

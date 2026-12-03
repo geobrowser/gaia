@@ -106,7 +106,7 @@ function createLightListShadow(
 		field === ENTITIES_ORDERED_CONNECTION_FIELD
 			? createMismatchLogGate(EOBPC_MISMATCH_LOG_WINDOW_MS, EOBPC_MISMATCH_LOG_MAX_PER_WINDOW)
 			: undefined
-	const shadow: FieldShadow = async ({params, document, classification, response}) => {
+	const shadow: FieldShadow = async ({params, document, classification, response, caller}) => {
 		const shape = () => requestShape(document, field, params.variables)
 		try {
 			const opts = {
@@ -167,6 +167,7 @@ function createLightListShadow(
 					classification.operationName,
 					params.variables,
 					analysis.cause,
+					caller,
 				)
 				return
 			}
