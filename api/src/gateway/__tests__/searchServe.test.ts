@@ -75,6 +75,15 @@ describe("planSearchServe", () => {
 			}),
 		).toBe("ok")
 	})
+	it("declines a selection without id: the shadow cannot compare it", () => {
+		expect(reason("search", `{ search(query: "ada", first: 3) { __typename } }`)).toBe("selection")
+		expect(
+			reason("searchConnection", `{ searchConnection(query: "ada", first: 3) { nodes { __typename } } }`),
+		).toBe("selection")
+		expect(
+			reason("searchConnection", `{ searchConnection(query: "ada", first: 3) { nodes { t: __typename id } } }`),
+		).toBe("ok")
+	})
 	it("names the gap for every other shape", () => {
 		expect(reason("search", `{ search(query: "ada", first: 3) { id name } }`)).toBe("selection")
 		expect(reason("search", `{ search(query: "ada", first: 3) { name } }`)).toBe("selection")
