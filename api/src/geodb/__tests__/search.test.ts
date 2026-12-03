@@ -3,11 +3,13 @@ import {tmpdir} from "node:os"
 import {join} from "node:path"
 import {describe, expect, it, vi} from "vitest"
 import type {GeoDbCardConfig} from "../config"
+import {__resetGeoDbMetricsForTests, activateGeoDbMetrics, renderGeoDbCardMetrics} from "../metrics"
 import {
 	createCliGeoDbSearchClient,
 	DEFAULT_SEARCH_MAX_CONCURRENT,
 	DEFAULT_SEARCH_MAX_QUEUE,
 	DEFAULT_SEARCH_QUEUE_TIMEOUT_MS,
+	parseSearchHits,
 	readGeoDbSearchConfig,
 	searchQueueFull,
 	searchQueueTimeout,
@@ -253,4 +255,81 @@ describe("createCliGeoDbSearchClient default runner output overflow", () => {
 			rmSync(dir, {recursive: true, force: true})
 		}
 	}, 30_000)
+})
+
+describe("parseSearchHits edge cases", () => {
+	const line = (...cells: string[]) => cells.join("\t")
+	const statementSkips = () =>
+		Number(
+			renderGeoDbCardMetrics()
+				.split("\n")
+				.find((l) => l.startsWith('gaia_api_geodb_row_skipped_total{reason="statement_hit"} '))
+				?.split(" ")[1] ?? 0,
+		)
+
+	it("an empty or non-numeric score cell is NaN, a numeric one is read as given", () => {
+		const hits = parseSearchHits(
+			[line(ENTITY_1, "", "x", "a"), line(ENTITY_2, "abc", "x", "b"), line(ENTITY_3, " 2.5 ", "x", "c")].join(
+				"\n",
+			),
+		)
+		expect(Number.isNaN(hits[0]?.score)).toBe(true)
+		expect(Number.isNaN(hits[1]?.score)).toBe(true)
+		expect(hits[2]?.score).toBe(2.5)
+	})
+
+	it("a line with no fourth cell has no texts, and no score cell is NaN", () => {
+		const hits = parseSearchHits([line(ENTITY_1, "3", "x"), ENTITY_2].join("\n"))
+		expect(hits).toEqual([
+			{entity: ENTITY_1, score: 3, texts: []},
+			{entity: ENTITY_2, score: Number.NaN, texts: []},
+		])
+	})
+
+	it("a repeated entity keeps its first line's score and merges only new texts, each once", () => {
+		const hits = parseSearchHits(
+			[
+				line(ENTITY_1, "9", "s1", "red"),
+				line(ENTITY_2, "5", "s2", "other"),
+				line(ENTITY_1, "99", "s3", "blue"),
+				line(ENTITY_1, "1", "s4", "red"),
+			].join("\n"),
+		)
+		expect(hits.map((h) => h.entity)).toEqual([ENTITY_1, ENTITY_2])
+		expect(hits[0]).toEqual({entity: ENTITY_1, score: 9, texts: ["red", "blue"]})
+	})
+
+	it("a repeated line with no fourth cell adds no text; the first line may have none and a later one fill it", () => {
+		const hits = parseSearchHits(
+			[line(ENTITY_1, "9", "s1"), line(ENTITY_1, "8", "s2", "late"), line(ENTITY_1, "7")].join("\n"),
+		)
+		expect(hits).toEqual([{entity: ENTITY_1, score: 9, texts: ["late"]}])
+	})
+
+	it("keeps at most 8 texts per entity", () => {
+		const lines = Array.from({length: 12}, (_, i) => line(ENTITY_1, "1", `s${i}`, `t${i}`))
+		const [hit] = parseSearchHits(lines.join("\n"))
+		expect(hit?.texts).toEqual(["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"])
+	})
+
+	it("unescapes tabs, newlines and backslashes in the text cell", () => {
+		const [hit] = parseSearchHits(line(ENTITY_1, "1", "s", "a\\tb\\nc\\\\d"))
+		expect(hit?.texts).toEqual(["a\tb\nc\\d"])
+	})
+
+	it("ignores a `partial: n` line, blank lines and comment-like lines", () => {
+		const hits = parseSearchHits(["partial: 3", "", line(ENTITY_1, "1", "s", "t"), "# note"].join("\n"))
+		expect(hits.map((h) => h.entity)).toEqual([ENTITY_1])
+	})
+
+	it("a statement-id first cell yields no hit and counts statement_hit once per line", () => {
+		__resetGeoDbMetricsForTests()
+		activateGeoDbMetrics()
+		const before = statementSkips()
+		const hits = parseSearchHits(
+			[line(`statement:${"9".repeat(32)}`, "4", "s", "claim text"), line(ENTITY_1, "1", "s", "t")].join("\n"),
+		)
+		expect(hits.map((h) => h.entity)).toEqual([ENTITY_1])
+		expect(statementSkips() - before).toBe(1)
+	})
 })

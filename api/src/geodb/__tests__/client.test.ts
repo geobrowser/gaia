@@ -491,13 +491,16 @@ lines(() => frame("+", ""))
 					renderGeoDbCardMetrics(),
 				)?.[1],
 			)
+		// The counters are module state other tests also bump, so compare deltas; absolute values fail under shuffle.
 		const oneBefore = count("one")
 		const severalBefore = count("several")
+		const claimsBefore = count("relation_claims")
+		const spacesOfBefore = count("spaces_of")
 		await client.readRelationClaims?.({geoSpaceId: SPACE, entityId: ENTITY})
 		await client.readHoldersOf?.({geoSpaceIds: [SPACE, OTHER_SPACE], entityIds: [ENTITY]})
 		await client.readRelationSpaces?.({geoSpaceIds: [SPACE], entityIds: [ENTITY], typeId: PROP, toEntityId: SPACE})
-		expect(count("relation_claims")).toBe(1)
-		expect(count("spaces_of")).toBe(2)
+		expect(count("relation_claims") - (Number.isNaN(claimsBefore) ? 0 : claimsBefore)).toBe(1)
+		expect(count("spaces_of") - (Number.isNaN(spacesOfBefore) ? 0 : spacesOfBefore)).toBe(2)
 		expect(count("one")).toBe(oneBefore)
 		expect(count("several")).toBe(severalBefore)
 		client.close()

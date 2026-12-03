@@ -6,9 +6,11 @@
 # check-alerts-have-tests.sh fails when a *-alerts.yaml has no test file (deploy applies them all).
 # Finally lint-series.sh checks the geodb_* series, their label keys and the label values geodb-serve-alerts.yaml
 # selects against the golden copy (geodb-metrics-golden.txt) and the pinned values (geodb-label-values.txt).
+# lint-api-series.sh checks every gaia_api_* name the alert exprs select against the names api/src registers.
 # dashboard-check.sh validates geodb-serve-dashboard.yaml and geodb-relations-shadow-dashboard.yaml (JSON, promtool-parsed exprs, series lint).
 # workload-lint.sh checks the cronjob/deployment/statefulset/container/PVC/job names the alerts select against the v2 manifests.
 # annotation-labels-lint.sh fails an alert whose annotation uses $labels.k that the expr aggregates away.
+# feeder-stalled-lint.sh guards the per-consumer GeoDbFeeder*Stalled alerts against sibling drift.
 # Needs promtool (brew install prometheus) and yq. Run from anywhere.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -37,7 +39,9 @@ run_dir() {
 run_dir "${here}"
 run_dir "${here}/../../tests"
 "${here}/lint-series.sh" || status=1
+"${here}/lint-api-series.sh" || status=1
 "${here}/dashboard-check.sh" || status=1
 "${here}/workload-lint.sh" || status=1
 "${here}/annotation-labels-lint.sh" || status=1
+"${here}/feeder-stalled-lint.sh" || status=1
 exit "${status}"
