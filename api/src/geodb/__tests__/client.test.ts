@@ -22,7 +22,7 @@ import {
 	spacesOfDocument,
 	typeScanDocument,
 } from "../client"
-import type {GeoDbCardConfig} from "../config"
+import {type GeoDbCardConfig, readGeoDbCardConfig} from "../config"
 import {__resetGeoDbMetricsForTests, activateGeoDbMetrics, renderGeoDbCardMetrics} from "../metrics"
 
 const ENTITY = "073ff16be7fe4591a984c325d629d92d"
@@ -2060,5 +2060,182 @@ describe("createSpaceMap reverse", () => {
 		expect(back.get(SPACE)?.sort()).toEqual([PROP, ENTITY].sort())
 		expect(back.get(OTHER_SPACE)).toEqual([OTHER_SPACE])
 		expect((await createSpaceMap("").reverse()).size).toBe(0)
+	})
+})
+
+describe("timed pipe lines default off and unknown-timed replies", () => {
+	const EDIT = "00000000000040008000000000000001"
+	const INSTANT = "1700000000000000001"
+	const VERSION_AT_ROW = `9\t${"ab".repeat(16)}\t${INSTANT}\t${EDIT}\t-\t[${OTHER_SPACE}]\t-\t${"cd".repeat(8)}\n`
+	const VERSION_ROW = `${SPACE}\t${VERSION_AT_ROW}`
+	const CARD_ROW = `${[PROP, "Golden", "stmt", ENTITY, "1"].join("\t")}\n`
+	const MULTI_ROW = `${[PROP, "Golden", `${SPACE}:stmt`, ENTITY, "1"].join("\t")}\n`
+
+	function capturingPipe(
+		config: GeoDbCardConfig,
+		replyFor: (rawLine: Buffer, startIndex: number) => string,
+		options: {keepWarmMs?: number} = {},
+	) {
+		const sent: Buffer[] = []
+		let starts = 0
+		const spawn: SpawnPipe = () => {
+			starts++
+			const startIndex = starts
+			const stdout = new PassThrough()
+			const emitter = new EventEmitter()
+			let pending = Buffer.alloc(0)
+			const stdin = new Writable({
+				write(chunk, _encoding, cb) {
+					const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+					pending = pending.length === 0 ? buf : Buffer.concat([pending, buf])
+					for (let nl = pending.indexOf(0x0a); nl >= 0; nl = pending.indexOf(0x0a)) {
+						const line = pending.subarray(0, nl + 1)
+						pending = pending.subarray(nl + 1)
+						sent.push(Buffer.from(line))
+						const reply = replyFor(line, startIndex)
+						queueMicrotask(() => stdout.write(reply))
+					}
+					cb()
+				},
+			})
+			queueMicrotask(() => stdout.write("ready\n"))
+			return {
+				stdin,
+				stdout,
+				stderr: null,
+				kill: () => true,
+				on: (event, listener) => emitter.on(event, listener),
+			}
+		}
+		const client = createPipeGeoDbClient(config, {
+			spawn,
+			keepWarmMs: options.keepWarmMs ?? 60_000,
+		})
+		return {client, sent, starts: () => starts}
+	}
+
+	const okFrame = (body: string) => `+${Buffer.byteLength(body)}\n${body}`
+	const errFrame = (body: string) => `-${Buffer.byteLength(body)}\n${body}`
+
+	it("emits byte-identical pre-#1965 request lines when GEODB_PIPE_TIMED is unset", async () => {
+		const config = {...readGeoDbCardConfig({}), poolSize: 1, timeoutMs: 2000}
+		expect(config.pipeTimed).toBe(false)
+
+		const replies = [
+			okFrame(CARD_ROW),
+			okFrame(MULTI_ROW),
+			okFrame(MULTI_ROW),
+			okFrame(CARD_ROW),
+			okFrame(`${VERSION_ROW}total: 1\n`),
+			okFrame(VERSION_AT_ROW),
+			okFrame(VERSION_AT_ROW),
+		]
+		let index = 0
+		const {client, sent} = capturingPipe(config, () => replies[index++] ?? okFrame(""))
+
+		await client.readCard({geoSpaceId: SPACE, entityId: ENTITY})
+		await client.readCardSpaces?.({geoSpaceIds: [SPACE, OTHER_SPACE], entityId: ENTITY})
+		await client.readCardSpaces?.({geoSpaceIds: "every", entityId: ENTITY})
+		await client.readCardAt?.({geoSpaceId: SPACE, entityId: ENTITY, seq: 7})
+		await client.readEntityVersions?.({entityId: ENTITY, first: 5})
+		await client.readVersionAt?.({geoSpaceId: SPACE, instantNs: INSTANT})
+		await client.readVersionOfEdit?.({geoSpaceId: SPACE, editId: EDIT})
+
+		const expectedLines = [
+			`${SPACE}\t.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${ENTITY}" } } } }\n`,
+			`${SPACE},${OTHER_SPACE}\t.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${ENTITY}" } } } }\n`,
+			`*\t.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${ENTITY}" } } } }\n`,
+			`${SPACE}@7\t.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${ENTITY}" } } } }\n`,
+			`entity-versions\t${ENTITY}\t5\n`,
+			`version-at\t${SPACE}\tt:${INSTANT}\n`,
+			`version-of-edit\t${SPACE}\t${EDIT}\n`,
+		]
+		expect(sent).toHaveLength(expectedLines.length)
+		for (let i = 0; i < expectedLines.length; i++) {
+			expect(sent[i]).toEqual(Buffer.from(expectedLines[i] as string, "utf8"))
+		}
+		client.close()
+	})
+
+	it.each([undefined, "", "0", "off", "false", "OFF", "False"])(
+		"never sends timed\\t when GEODB_PIPE_TIMED is %j",
+		async (rawEnv) => {
+			const env = rawEnv === undefined ? {} : {GEODB_PIPE_TIMED: rawEnv}
+			const config = {...readGeoDbCardConfig(env), poolSize: 1, timeoutMs: 2000}
+			expect(config.pipeTimed).toBe(false)
+
+			const {client, sent} = capturingPipe(config, () => okFrame(CARD_ROW))
+			await client.readCard({geoSpaceId: SPACE, entityId: ENTITY})
+
+			const golden = Buffer.from(
+				`${SPACE}\t.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${ENTITY}" } } } }\n`,
+				"utf8",
+			)
+			expect(sent).toEqual([golden])
+			client.close()
+		},
+	)
+
+	it("with GEODB_PIPE_TIMED enabled, prefixes timed\\t and tolerates a plain untimed server reply without recording wire stage", async () => {
+		const config = {...readGeoDbCardConfig({GEODB_PIPE_TIMED: "1"}), poolSize: 1, timeoutMs: 2000}
+		expect(config.pipeTimed).toBe(true)
+
+		activateGeoDbMetrics()
+		const wireCount = () =>
+			Number(
+				/gaia_api_geodb_read_stage_seconds_count\{stage="wire",shape="one"\} (\d+)/.exec(
+					renderGeoDbCardMetrics(),
+				)?.[1],
+			)
+		const before = wireCount()
+
+		// Server/pipe replies with a plain untimed `+<n>\n` frame (no `rt_us=<n>`).
+		const {client, sent, starts} = capturingPipe(config, () => okFrame(CARD_ROW))
+
+		expect(await client.readCard({geoSpaceId: SPACE, entityId: ENTITY})).toEqual([{prop: PROP, raw: "Golden"}])
+		expect(await client.readCard({geoSpaceId: SPACE, entityId: ENTITY})).toEqual([{prop: PROP, raw: "Golden"}])
+
+		const goldenTimed = Buffer.from(
+			`timed\t${SPACE}\t.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${ENTITY}" } } } }\n`,
+			"utf8",
+		)
+		expect(sent).toEqual([goldenTimed, goldenTimed])
+		expect(starts()).toBe(1)
+		expect(wireCount()).toBe(before)
+		client.close()
+	})
+
+	it("with GEODB_PIPE_TIMED enabled, tolerates an old pipe refusing timed\\t without retry loop or pool backoff", async () => {
+		const config = {...readGeoDbCardConfig({GEODB_PIPE_TIMED: "true"}), poolSize: 1, timeoutMs: 2000}
+		const {client, starts} = capturingPipe(config, (_line, startIndex) =>
+			startIndex === 1 ? errFrame("refused: DefiniteRefusal MalformedLine") : okFrame(CARD_ROW),
+		)
+
+		await expect(client.readCard({geoSpaceId: SPACE, entityId: ENTITY})).rejects.toMatchObject({
+			reason: "client_failed",
+			message: expect.stringContaining("MalformedLine"),
+		})
+		// Refusal did not trigger a retry on the first request.
+		expect(starts()).toBe(1)
+		// Refusal did not put the pool into backoff; the next request immediately starts a fresh worker.
+		expect(await client.readCard({geoSpaceId: SPACE, entityId: ENTITY})).toEqual([{prop: PROP, raw: "Golden"}])
+		expect(starts()).toBe(2)
+		client.close()
+	})
+
+	it("keeps keep-warm lines untimed even when GEODB_PIPE_TIMED is enabled", async () => {
+		const config = {...readGeoDbCardConfig({GEODB_PIPE_TIMED: "on"}), poolSize: 1, timeoutMs: 2000}
+		const {client, sent} = capturingPipe(config, () => okFrame(""), {keepWarmMs: 40})
+
+		await client.readCard({geoSpaceId: SPACE, entityId: ENTITY})
+		await new Promise((r) => setTimeout(r, 150))
+
+		expect(sent.length).toBeGreaterThanOrEqual(2)
+		expect(sent[0]?.subarray(0, 6).toString("utf8")).toBe("timed\t")
+		const expectedKeepWarm = Buffer.from(`${SPACE}\t${cardDocument("0123456789ab4def8123456789abcdef")}\n`, "utf8")
+		for (const line of sent.slice(1)) {
+			expect(line).toEqual(expectedKeepWarm)
+		}
+		client.close()
 	})
 })
