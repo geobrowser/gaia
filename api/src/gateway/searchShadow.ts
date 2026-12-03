@@ -71,7 +71,7 @@ import {
 	recordGatewayShadowSkipped,
 	recordGatewayUnsupported,
 } from "./metrics"
-import {recordTypeaheadFallback, type SearchCall, timedSearchCall} from "./searchCallMetrics"
+import {recordCardExcludeHitIds, recordTypeaheadFallback, type SearchCall, timedSearchCall} from "./searchCallMetrics"
 import {
 	activateSearchMetrics,
 	compareRanked,
@@ -752,6 +752,15 @@ export async function searchWithWordFallback(
 	return [...hits].slice(0, args.limit)
 }
 
+/** Wraps `readCards` to count repeated hit ids within 5 s on this pod (shadow-only, no caching). */
+const observeCardExcludeRead =
+	(readCards: NonNullable<GeoDbCardClient["readCards"]>): NonNullable<GeoDbCardClient["readCards"]> =>
+	async (args) => {
+		const answer = await readCards(args)
+		recordCardExcludeHitIds(args.geoSpaceIds, args.entityIds)
+		return answer
+	}
+
 function createSearchShadow(
 	deps: SearchShadowDeps,
 	field: SearchField,
@@ -859,7 +868,7 @@ function createSearchShadow(
 								? async (hits: string[], limit: number) => {
 										try {
 											return await withoutExcludedTypes(
-												readCardsNow,
+												observeCardExcludeRead(readCardsNow),
 												geoSpaceIds,
 												hits,
 												limit,
@@ -983,7 +992,7 @@ function createSearchShadow(
 					const hits = geodb
 					geodb = await timedRead(() =>
 						withoutExcludedTypes(
-							readCards,
+							observeCardExcludeRead(readCards),
 							searched,
 							hits,
 							GEODB_LIMIT,
