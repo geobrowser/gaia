@@ -282,6 +282,38 @@ describe("checkOrdering", () => {
 		expect(c.ok).toBe(false)
 		expect(c.problems[0]).toMatch(/partition 0/)
 	})
+	it("refuses every partition when the indexer group has no offsets at all (a missing commit reads as -1)", async () => {
+		const noOffsets: OffsetsAdmin = {...admin({}), fetchOffsets: async () => []}
+		const c = await run(noOffsets, store({0: 5, 1: 5}))
+		expect(c.ok).toBe(false)
+		expect(c.problems).toHaveLength(2)
+		expect(c.partitions.map((p) => p.indexerCommitted)).toEqual([-1, -1])
+		expect(c.problems[0]).toMatch(/partition 0: kg-indexer committed -1/)
+		expect(c.problems[1]).toMatch(/partition 1: kg-indexer committed -1/)
+	})
+	it("accepts a feeder group in state Dead with no members", async () => {
+		const c = await run(admin({state: "Dead"}), store({0: 99, 1: 50}))
+		expect(c.ok).toBe(true)
+		expect(c.feederGroupState).toBe("Dead")
+	})
+	it("passes a partition the feeder never applied when the indexer is at 0 (need 0)", async () => {
+		const c = await run(admin({committed: [0, 100], high: [0, 100]}), store({1: 99}))
+		expect(c.ok).toBe(true)
+		expect(c.partitions[0]).toMatchObject({partition: 0, feederDone: null, indexerCommitted: 0})
+	})
+	it("refuses a never-applied partition whose indexer commit is missing (-1 < 0)", async () => {
+		const noOffsets: OffsetsAdmin = {...admin({}), fetchOffsets: async () => []}
+		const c = await run(noOffsets, store({}))
+		expect(c.ok).toBe(false)
+		expect(c.problems).toHaveLength(2)
+	})
+	it("refuses, as Unknown, when describeGroups returns no row for the feeder group", async () => {
+		const noRow: OffsetsAdmin = {...admin({}), describeGroups: async () => ({groups: []})}
+		const c = await run(noRow, store({0: 99, 1: 50}))
+		expect(c.ok).toBe(false)
+		expect(c.feederGroupState).toBe("Unknown")
+		expect(c.problems[0]).toMatch(/is Unknown with \? members: scale geodb-feeder to 0 first/)
+	})
 })
 
 // --- the backfill core, against fakes of Postgres, geo-db and its reader ---
