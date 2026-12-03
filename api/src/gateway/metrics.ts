@@ -114,6 +114,9 @@ export const SKIPPED_REASONS = [
 	/** A search shadow's type-exclusion card read failed, so the comparison was skipped rather than counted failed. */
 	"type_filter_failed",
 ] as const
+/** Why an empty answer was not probed. Fixed set: it is a metric label. */
+export const EMPTY_SHAPES = ["paged", "first_zero", "backlink", "no_space", "too_many", "other"] as const
+export type EmptyShape = (typeof EMPTY_SHAPES)[number]
 export type SkippedReason = (typeof SKIPPED_REASONS)[number]
 
 /**
@@ -358,8 +361,12 @@ export function recordGatewayMismatchParts(field: string, parts: Iterable<Mismat
 }
 
 /** Counts a sampled operation for `field` that was not compared because the gateway already ran its most shadows at once. */
-export function recordGatewayShadowSkipped(field: string, reason: SkippedReason = "in_flight"): void {
-	bump(skipped, `${field}\t${reason}`)
+export function recordGatewayShadowSkipped(
+	field: string,
+	reason: SkippedReason = "in_flight",
+	shape: EmptyShape = "other",
+): void {
+	bump(skipped, reason === "empty_answer" ? `${field}\t${reason}\t${shape}` : `${field}\t${reason}`)
 }
 
 /** Counts an operation for a field set to "on" that has no serve resolver, so is answered by Postgres and shadowed. */
@@ -407,8 +414,13 @@ export function activateGatewayShadowStages(
  * timed-out one included); `compare` is the work the api does itself (parsing PostGraphile's answer, extracting and
  * comparing the ranked lists). `gaia_api_gateway_shadow_geodb_seconds` stays read plus compare.
  */
-export function observeGatewayShadowStage(field: string, stage: ShadowStage, seconds: number): void {
-	observe(stageLatency, `${field}\t${stage}`, seconds)
+export function observeGatewayShadowStage(
+	field: string,
+	stage: ShadowStage,
+	seconds: number,
+	scope: ReadScope = notedReadScope(),
+): void {
+	observe(stageLatency, `${field}\t${stage}\t${scope}`, seconds)
 }
 
 export function recordGatewayUnsupported(field: string, reason: UnsupportedReason): void {
@@ -479,10 +491,19 @@ export function renderGatewayMetrics(): string {
 		"# TYPE gaia_api_gateway_shadow_skipped_total counter",
 	)
 	for (const field of fields)
-		for (const reason of SKIPPED_REASONS)
+		for (const reason of SKIPPED_REASONS) {
+			if (reason === "empty_answer") {
+				// empty_answer also says why it was not probed; the other reasons have no shape.
+				for (const shape of EMPTY_SHAPES)
+					lines.push(
+						`gaia_api_gateway_shadow_skipped_total{field="${field}",reason="${reason}",shape="${shape}"} ${skipped.get(`${field}\t${reason}\t${shape}`) ?? 0}`,
+					)
+				continue
+			}
 			lines.push(
 				`gaia_api_gateway_shadow_skipped_total{field="${field}",reason="${reason}"} ${skipped.get(`${field}\t${reason}`) ?? 0}`,
 			)
+		}
 	for (const [name, help, map] of [
 		[
 			"gaia_api_gateway_shadow_postgres_seconds",
@@ -518,26 +539,27 @@ export function renderGatewayMetrics(): string {
 	{
 		const name = "gaia_api_gateway_shadow_stage_seconds"
 		lines.push(
-			`# HELP ${name} Time a sampled shadow run spent in one stage, by root field and stage: read (waiting on geo-db, a failed or timed-out read included) compare (the api's own parsing and comparison), or scoped_read (a relation read of one known Space, kept out of the geodb series because serving reads every Space). Under api CPU saturation both stages stretch, but a read that grows while geo-db's own latency does not points at the api, not geo-db. gaia_api_gateway_shadow_geodb_seconds is read plus compare.`,
+			`# HELP ${name} Time a sampled shadow run spent in one stage, by root field, stage and scope (one: the request or answer named the Spaces read; every: some read of the shadow covered every loaded Space; sum without (scope) for the whole series): read (waiting on geo-db, a failed or timed-out read included) compare (the api's own parsing and comparison), or scoped_read (a relation read of one known Space, kept out of the geodb series because serving reads every Space). Under api CPU saturation both stages stretch, but a read that grows while geo-db's own latency does not points at the api, not geo-db. gaia_api_gateway_shadow_geodb_seconds is read plus compare.`,
 			`# TYPE ${name} histogram`,
 		)
 		for (const [field, stages] of [...stageFields].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
-			for (const stage of stages) {
-				const histogram = stageLatency.get(`${field}\t${stage}`) ?? {
-					counts: new Array<number>(SHADOW_LATENCY_BUCKETS_SECONDS.length + 1).fill(0),
-					sum: 0,
+			for (const stage of stages)
+				for (const scope of READ_SCOPES) {
+					const histogram = stageLatency.get(`${field}\t${stage}\t${scope}`) ?? {
+						counts: new Array<number>(SHADOW_LATENCY_BUCKETS_SECONDS.length + 1).fill(0),
+						sum: 0,
+					}
+					const labels = `field="${field}",stage="${stage}",scope="${scope}"`
+					let cumulative = 0
+					SHADOW_LATENCY_BUCKETS_SECONDS.forEach((edge, i) => {
+						cumulative += histogram.counts[i] ?? 0
+						lines.push(`${name}_bucket{${labels},le="${edge}"} ${cumulative}`)
+					})
+					cumulative += histogram.counts[SHADOW_LATENCY_BUCKETS_SECONDS.length] ?? 0
+					lines.push(`${name}_bucket{${labels},le="+Inf"} ${cumulative}`)
+					lines.push(`${name}_sum{${labels}} ${histogram.sum}`)
+					lines.push(`${name}_count{${labels}} ${cumulative}`)
 				}
-				const labels = `field="${field}",stage="${stage}"`
-				let cumulative = 0
-				SHADOW_LATENCY_BUCKETS_SECONDS.forEach((edge, i) => {
-					cumulative += histogram.counts[i] ?? 0
-					lines.push(`${name}_bucket{${labels},le="${edge}"} ${cumulative}`)
-				})
-				cumulative += histogram.counts[SHADOW_LATENCY_BUCKETS_SECONDS.length] ?? 0
-				lines.push(`${name}_bucket{${labels},le="+Inf"} ${cumulative}`)
-				lines.push(`${name}_sum{${labels}} ${histogram.sum}`)
-				lines.push(`${name}_count{${labels}} ${cumulative}`)
-			}
 	}
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_failed_total Gateway shadow comparisons whose geo-db read failed (the failed result above), by root field, reason (timeout, client_failed, cooling_down or other) scope (one: the request or answer named the Spaces read; every: some read of the shadow covered every loaded Space) and error_code (a closed set of GeoDbError kinds, see geodb/failReason.ts errorCode; none when no code applies; never message text). sum without (scope, error_code) is the total.",

@@ -73,6 +73,7 @@ import type {FieldShadow} from "./gateway"
 import {analyzeLightEntities, noteUnsupported, runLight} from "./lightShadow"
 import {
 	activateGatewayMetrics,
+	type EmptyShape,
 	recordGatewayMismatchParts,
 	recordGatewayShadow,
 	recordGatewayShadowSkipped,
@@ -190,6 +191,8 @@ export type RelationListPlan = {
 	 * asked the same slices to tell both_empty from postgres_empty. Null for any other shape (nothing is asked).
 	 */
 	probe: {fromEntityIds: string[]; spaceId: string; typeIds: string[]} | null
+	/** A cursor page: starts wherever Postgres' cursor says, so it is never probed. */
+	paged: boolean
 }
 
 /** Most from entities one empty `relationsConnection` answer reads from geo-db (summed over its roots). */
@@ -398,11 +401,11 @@ function planRelationList(args: Args, filter: RelationFilter, connection = false
 			? {fromEntityId, spaceId, typeIds}
 			: null
 	const fromList = filter.fromEntityId ?? []
+	// A single from entity (the slice shape) is probed too: one read, the same bound as a list.
 	const probe =
-		!slice &&
 		// first: 0 asks for no rows, so an empty answer proves nothing about geo-db.
 		limit > 0 &&
-		fromList.length > 1 &&
+		fromList.length > 0 &&
 		fromList.length <= EMPTY_PROBE_MAX_ENTITIES &&
 		spaceId &&
 		typeIds.length > 0 &&
@@ -414,7 +417,7 @@ function planRelationList(args: Args, filter: RelationFilter, connection = false
 		!filter.toEntityId
 			? {fromEntityIds: fromList, spaceId, typeIds}
 			: null
-	return {filter, limit, slice, probe}
+	return {filter, limit, slice, probe, paged}
 }
 
 /** A relation selection must be checkable in at least one way, else it has nothing geo-db can settle. */
@@ -985,6 +988,18 @@ async function judgeSlice(
 			...(pageInfoMismatches.length > 0 ? {pageInfoMismatches} : {}),
 		},
 	}
+}
+
+/** Why an empty `relationsConnection` answer was not probed: a bounded label for `skipped{empty_answer}`. */
+function emptyShape(plans: RelationsPointPlan[] | null): EmptyShape {
+	const list = plans?.find((p) => !p.list?.probe)?.list ?? plans?.[0]?.list
+	if (!list) return "other"
+	if (list.paged) return "paged"
+	if (list.limit === 0) return "first_zero"
+	if (list.filter.toEntityId) return "backlink"
+	if (!list.filter.spaceId || list.filter.spaceId.length !== 1) return "no_space"
+	if ((list.filter.fromEntityId?.length ?? 0) > EMPTY_PROBE_MAX_ENTITIES) return "too_many"
+	return "other"
 }
 
 /**
@@ -1577,7 +1592,7 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 				const emptiness = roots ? await probeEmpty(deps, roots, label) : null
 				if (emptiness === "failed") recordGatewayShadowSkipped(field, "empty_probe_failed")
 				else if (emptiness) recordGatewayShadow(field, emptiness)
-				else recordGatewayShadowSkipped(field, "empty_answer")
+				else recordGatewayShadowSkipped(field, "empty_answer", emptyShape(roots))
 				return
 			}
 			const {reads, cardReads} = prefetchSpaceCards(deps, collected.items)

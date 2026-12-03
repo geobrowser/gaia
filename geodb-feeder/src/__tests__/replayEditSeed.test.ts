@@ -1,12 +1,12 @@
-import {mkdtempSync} from "node:fs"
+import {existsSync, mkdtempSync, readFileSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 import {describe, expect, it} from "vitest"
 import {UPDATED_AT_PROPERTY} from "../entityTimes.js"
-import type {EntityReader, GeoDbRow} from "../geodbPipe.js"
+import type {EntityReader} from "../geodbPipe.js"
 import {cid} from "../ids.js"
 import {createMetrics} from "../metrics.js"
-import {runReplayEdit, type ReplayEditArgs, type ReplayEditDeps} from "../replayEdit.js"
+import {type ReplayEditArgs, type ReplayEditDeps, runReplayEdit, seedHeldStatements} from "../replayEdit.js"
 import {Store} from "../state.js"
 import type {GrcOp} from "../translate.js"
 
@@ -110,5 +110,158 @@ describe("replay-edit on a Space with no per-Space statement journal", () => {
 		})
 		await runReplayEdit(w.deps, args({apply: false}), w.store)
 		expect(w.reads).toEqual([])
+	})
+})
+
+const PAGE_SIZE = 200
+const relId = (n: number) =>
+	new Uint8Array(
+		Array.from({length: 16}, (_, i) =>
+			i === 0 ? n & 0xff : i === 1 ? (n >> 8) & 0xff : i === 2 ? 0xaa : i === 6 ? 0x40 : i === 8 ? 0x80 : i,
+		),
+	)
+
+function readSpaceStatements(dir: string): string[] {
+	const path = join(dir, "known-space-statements.log")
+	if (!existsSync(path)) return []
+	return readFileSync(path, "utf8")
+		.split("\n")
+		.filter((l) => l !== "")
+}
+
+function pagedWorld(heldByEntity: Map<string, string[]>, replayOps: GrcOp[], knownEntities: string[]) {
+	const reads: string[] = []
+	const reader: EntityReader = {
+		entityRows: async (_g, entity) =>
+			heldByEntity.has(entity)
+				? [
+						{
+							prop: UPDATED_AT_PROPERTY,
+							value: String(BigInt(SECONDS - 60) * 1_000_000n),
+							statement: "s0",
+							entity,
+						},
+					]
+				: [],
+		entityStatementIds: async (_g, entity) => {
+			reads.push(entity)
+			return heldByEntity.get(entity) ?? []
+		},
+		reset: () => {},
+	}
+	const applied: string[] = []
+	const db = {
+		apply: async (zon: string) => {
+			applied.push(zon)
+			return {rc: 0, out: "", err: ""}
+		},
+		waitReady: async () => [GEO],
+	}
+	const store = new Store(mkdtempSync(join(tmpdir(), "replay-seed-pages-")))
+	store.spaces[GAIA] = {geo: GEO, nonce: "n", keyed: true}
+	store.commitMarks(
+		knownEntities.map((e) => `${GAIA}|${e}`),
+		[],
+	)
+	const deps: ReplayEditDeps = {
+		db,
+		store,
+		metrics: createMetrics(),
+		beat: async () => {},
+		sleep: async () => {},
+		decode: async () => ({ops: replayOps}),
+		reader,
+		spaceRecord: (s) => store.spaces[s],
+		payload: new Uint8Array([1]),
+		chunk: PAGE_SIZE,
+		entityTimes: true,
+	}
+	return {deps, store, applied, reads}
+}
+
+describe("replay-edit journal seeding boundaries", () => {
+	it("empty Space: seeds nothing when geo-db returns no rows and emits the edit's adds", async () => {
+		const w = pagedWorld(new Map([[FROM, []]]), ops, [FROM])
+		const marked: string[] = []
+		const seeded = await seedHeldStatements(
+			w.deps.reader,
+			w.store,
+			{markStmt: (s) => void marked.push(s)},
+			{gaia: GAIA, geo: GEO},
+			ops,
+			async () => {},
+		)
+		expect(seeded).toEqual({read: 1, held: 0})
+		expect(marked).toEqual([])
+
+		w.reads.length = 0
+		const r = await runReplayEdit(w.deps, args(), w.store)
+		expect(r.outcome).toBe("applied")
+		expect(w.reads).toEqual([FROM])
+		const zon = w.applied.join("\n")
+		expect(zon).toContain(cid("statement", HELD))
+		expect(zon).toContain(cid("statement", NEW))
+	})
+
+	it("exactly one page: seeded set equals the page of rows and no add is re-emitted", async () => {
+		const pageOps: GrcOp[] = Array.from({length: PAGE_SIZE}, (_, i) => ({
+			type: "createRelation",
+			id: relId(i),
+			from: id(1),
+			to: id(2),
+			relationType: id(3),
+		}))
+		const expected = Array.from({length: PAGE_SIZE}, (_, i) => cid("statement", relId(i)))
+		const w = pagedWorld(new Map([[FROM, expected]]), pageOps, [FROM])
+
+		const r = await runReplayEdit(w.deps, args(), w.store)
+		expect(r).toEqual({outcome: "applied", intents: 0, applied: 0, deadLettered: 0})
+		expect(w.applied).toEqual([])
+		expect(w.reads).toEqual([FROM])
+
+		const journaled = readSpaceStatements(w.store.dir)
+		expect(journaled).toHaveLength(PAGE_SIZE)
+		expect(new Set(journaled)).toEqual(new Set(expected.map((s) => `${GAIA}|${s}`)))
+		for (const s of expected) expect(w.store.hasStatementIn(GAIA, s)).toBe(true)
+	})
+
+	it("page+1 rows across reads: seeded set includes the final page and no add is re-emitted", async () => {
+		const FROM_2 = cid("entity", id(2))
+		const pageOneOps: GrcOp[] = Array.from({length: PAGE_SIZE}, (_, i) => ({
+			type: "createRelation",
+			id: relId(i),
+			from: id(1),
+			to: id(3),
+			relationType: id(4),
+		}))
+		const lastOp: GrcOp = {
+			type: "createRelation",
+			id: relId(PAGE_SIZE),
+			from: id(2),
+			to: id(3),
+			relationType: id(4),
+		}
+		const pageOneRows = Array.from({length: PAGE_SIZE}, (_, i) => cid("statement", relId(i)))
+		const lastRow = cid("statement", relId(PAGE_SIZE))
+		const allRows = [...pageOneRows, lastRow]
+
+		const w = pagedWorld(
+			new Map([
+				[FROM, pageOneRows],
+				[FROM_2, [lastRow]],
+			]),
+			[...pageOneOps, lastOp],
+			[FROM, FROM_2],
+		)
+
+		const r = await runReplayEdit(w.deps, args(), w.store)
+		expect(r).toEqual({outcome: "applied", intents: 0, applied: 0, deadLettered: 0})
+		expect(w.applied).toEqual([])
+		expect(w.reads).toEqual([FROM, FROM_2])
+
+		const journaled = readSpaceStatements(w.store.dir)
+		expect(journaled).toHaveLength(PAGE_SIZE + 1)
+		expect(new Set(journaled)).toEqual(new Set(allRows.map((s) => `${GAIA}|${s}`)))
+		expect(w.store.hasStatementIn(GAIA, lastRow)).toBe(true)
 	})
 })
