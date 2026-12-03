@@ -377,6 +377,39 @@ describe("createEntitiesOrderedByPropertyResolver", () => {
 		})
 	})
 
+	it("breaks a five-way tie by gaia id ascending in both directions, whatever order geo-db returns", async () => {
+		// Postgres: ORDER BY sub.sort_value <dir>, e.id. The id is ascending for DESC as well.
+		const ids = [1, 2, 3, 4, 5].map((n) => `${n}b9f649e38b24b9a8e3c1b6a0b3c3c3a`)
+		const shuffled = [ids[3], ids[0], ids[4], ids[2], ids[1]] as string[]
+		for (const direction of ["ASC", "DESC"]) {
+			const {deps} = make(shuffled.map((id) => row(id, "7")))
+			const q = Q.replace("sortDirection: DESC", `sortDirection: ${direction}`)
+			expect(await createEntitiesOrderedByPropertyResolver(deps)(context(q))).toEqual({
+				ok: true,
+				data: {entitiesOrderedByProperty: ids.map((id) => ({id, __typename: "Entity"}))},
+			})
+		}
+	})
+
+	it("keeps the id order under an offset inside a tie, and declines when the tie reaches the window's cut", async () => {
+		const ids = [1, 2, 3, 4, 5].map((n) => `${n}b9f649e38b24b9a8e3c1b6a0b3c3c3a`)
+		const three = [ids[2], ids[0], ids[1]] as string[]
+		const {deps} = make(three.map((id) => row(id, "7")))
+		expect(
+			await createEntitiesOrderedByPropertyResolver(deps)(context(Q.replace("first: 10", "first: 3, offset: 1"))),
+		).toEqual({
+			ok: true,
+			data: {entitiesOrderedByProperty: [ids[1], ids[2]].map((id) => ({id, __typename: "Entity"}))},
+		})
+		// Five tied entities, a window of four: the ones past the cut are unseen, so the order is not PostGraphile's.
+		const cut = make(ids.map((id) => row(id, "7")))
+		expect(
+			await createEntitiesOrderedByPropertyResolver(cut.deps)(
+				context(Q.replace("first: 10", "first: 2, offset: 2")),
+			),
+		).toMatchObject({ok: false, reason: "truncated"})
+	})
+
 	it("orders decimal, boolean, date and datetime values accurately", async () => {
 		const decQ = `{ entitiesOrderedByProperty(propertyId: "${PROP}", spaceIds: ["${SPACE}"], typeIds: ["${TYPE}"], dataType: "decimal", sortDirection: ASC, first: 10) { id } }`
 		expect(
