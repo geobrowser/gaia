@@ -133,6 +133,8 @@ export type GeoDbSearchClient = {
 		 * second search that rides along with a request's main one, so a request never takes two queue places.
 		 */
 		optional?: boolean
+		/** Called when an `optional` search was answered empty because every slot was busy, so the caller can tell that from no hits. */
+		onOptionalSkipped?: () => void
 	}): Promise<SearchHit[]>
 }
 
@@ -156,6 +158,11 @@ const defaultRun: RunSearch = (config, args, timeoutMs) =>
 			{timeout: timeoutMs, maxBuffer: MAX_OUTPUT_BYTES, killSignal: "SIGKILL"},
 			(error, stdout, stderr) => {
 				if (!error) return resolve(stdout)
+				if ((error as {code?: string}).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+					return reject(
+						new GeoDbError("client_failed", `geo-db search output exceeded ${MAX_OUTPUT_BYTES} bytes`),
+					)
+				}
 				const killed = (error as {killed?: boolean}).killed === true
 				const detail = (stdout.trim() || stderr.trim() || String(error)).slice(0, 300)
 				reject(
@@ -321,7 +328,10 @@ export function createCliGeoDbSearchClient(
 		everySpace,
 		prop,
 		optional,
+		onOptionalSkipped,
 	}) => {
+		// Same tick as the slot check below (nothing awaits in between), so this is exactly the case it skips.
+		if (optional === true && inFlight >= maxConcurrent) onOptionalSkipped?.()
 		if (prop !== undefined && !HEX32.test(prop))
 			throw new GeoDbError("bad_request", "property id must be 32 hex digits")
 		const bound = everySpace ? MAX_EVERY_SPACE_SEARCH : MAX_LISTED_SPACES

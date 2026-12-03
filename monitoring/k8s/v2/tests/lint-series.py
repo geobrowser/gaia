@@ -9,8 +9,8 @@ must be a label key some GOLDEN row of that series carries. Rules:
   - Scrape labels (namespace, job, pod, instance, service, container, endpoint, prometheus) are
     attached by Prometheus, not printed by serve, so they are not checked.
   - session="" selects rows that have no session label: it needs a GOLDEN row without that key.
-  - geodb_outbox_mirror_* and geodb_derived_mirror_* come from gaia's own indexers, not serve, so
-    they are skipped explicitly.
+  - geodb_outbox_mirror_*, geodb_derived_mirror_* and geodb_feeder_* come from gaia's own services
+    and indexers, not serve, so they are skipped explicitly.
   - A matcher's value must be pinned in VALUES (geodb-label-values.txt): "=" / "!=" values must be
     listed, "=~" / "!~" literal alternatives (a|b|c) must each be listed, and any other regex must
     fully match at least one listed value. A selected label with no VALUES row fails.
@@ -21,7 +21,7 @@ import re
 import sys
 
 SCRAPE = {"namespace", "job", "pod", "instance", "service", "container", "endpoint", "prometheus"}
-SKIP = re.compile(r"^geodb_(outbox_mirror|derived_mirror)_")
+SKIP = re.compile(r"^geodb_(outbox_mirror|derived_mirror|feeder)_")
 SELECTOR = re.compile(r"\b(geodb_[a-z0-9_]+)\s*(\{[^}]*\})?")
 MATCHER = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)\s*(=~|!~|!=|=)\s*"((?:[^"\\]|\\.)*)"')
 

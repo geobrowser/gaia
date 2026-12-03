@@ -177,3 +177,129 @@ describe("a refused tie-key read degrades the search", () => {
 		expect(stageCount("tie_keys")).toBe(1)
 	})
 })
+
+describe("an absent score row, a zero score and a NaN rank differently (global and local)", () => {
+	// A missing row comes back NaN, which the ranker reads as Postgres's default 0.08 (opensearch.ts DEFAULT_AVERAGE_SCORE);
+	// a real row scored 0 stays 0 and so ranks below the default. Postgres's rule: absent = 0.08, 0 = 0, 0.1 = 0.1.
+	const space = "c9f267dcb0d270c71ac3a45a64afd320"
+	const ids = new Map([1, 2, 3].map((n) => [`g${n}`, gaiaOf(n)]))
+	// g1 has a row scored 0, g2 has no row, g3 has a row scored 0.1, in either collection.
+	const rowOf = (key: string) =>
+		key.startsWith(gaiaOf(2).replaceAll("-", "")) ? null : key.startsWith(gaiaOf(1).replaceAll("-", "")) ? 0 : 0.1
+	const reader = (seen: number[]): DerivedReader => ({
+		get: async (c, key) => {
+			seen.push(c)
+			const score = rowOf(key)
+			return score === null ? null : ({score} as never)
+		},
+		close: () => {},
+	})
+	const hits = [1, 2, 3].map((n): SearchHit => ({entity: `g${n}`, score: 100, texts: ["red apple"]}))
+	const search: GeoDbSearchClient = {
+		searchLexical: async () => [],
+		searchLexicalScored: async ({mode}) => (mode === "bm25" ? hits : []),
+	}
+
+	it.each([
+		["global (collection 2)", undefined, 2],
+		["local (collection 3)", space, 3],
+	])("%s: absent is NaN, zero stays 0, and the order is 0.1, absent, 0", async (_name, scope, collection) => {
+		const seen: number[] = []
+		const tieKeys = createTieKeys({gaiaIdsOf: async () => ids, reader: reader(seen)})
+		const keys = await tieKeys(["g1", "g2", "g3"], scope)
+		expect(new Set(seen)).toEqual(new Set([collection]))
+		expect(keys.get("g1")?.score).toBe(0)
+		expect(Number.isNaN(keys.get("g2")?.score)).toBe(true)
+		expect(keys.get("g3")?.score).toBe(0.1)
+		const args = {
+			geoSpaceIds: ["22222222222242228222222222222222"],
+			text: "red apple",
+			first: 3,
+			scopeSpaceId: scope,
+		}
+		const out = await rankAsServed(search, args, {tieKeys: (i, s, sig) => tieKeys(i, s, sig)})
+		expect(out).toEqual(["g3", "g2", "g1"])
+	})
+})
+
+describe("createTieKeys untested branches", () => {
+	beforeEach(() => __resetSearchCallMetricsForTests())
+	const never: DerivedReader = {
+		get: async () => {
+			throw new Error("no read expected")
+		},
+		close: () => {},
+	}
+
+	it("an empty id list returns an empty map and reads nothing, but still times the id map stage", async () => {
+		expect((await createTieKeys({gaiaIdsOf: async () => new Map(), reader: never})([])).size).toBe(0)
+		expect(stageCount("tie_keys_id_map")).toBe(1)
+		expect(stageCount("tie_keys_derived_get")).toBe(0)
+	})
+
+	it("a throwing id map rejects, is timed under the id map stage, and starts no derived read", async () => {
+		const gaiaIdsOf = async () => {
+			throw new Error("id map down")
+		}
+		await expect(createTieKeys({gaiaIdsOf, reader: never})(["g1"])).rejects.toThrow("id map down")
+		expect(stageCount("tie_keys_id_map")).toBe(1)
+		expect(stageCount("tie_keys_derived_get")).toBe(0)
+	})
+
+	it("partial rows: only some placed entities have a score row; every placed entity is keyed, the others NaN, unplaced left out", async () => {
+		const geoIds = ["g1", "g2", "g3", "g4", "g5"]
+		const gaia = new Map([1, 2, 3, 5].map((n) => [`g${n}`, gaiaOf(n)]))
+		const reader: DerivedReader = {
+			get: async (_c, key) => (key.endsWith("2") || key.endsWith("5") ? null : ({score: 0.7} as never)),
+			close: () => {},
+		}
+		const keys = await createTieKeys({gaiaIdsOf: async () => gaia, reader})(geoIds)
+		expect([...keys.keys()]).toEqual(["g1", "g2", "g3", "g5"])
+		expect(keys.get("g1")?.score).toBe(0.7)
+		expect(keys.get("g3")?.score).toBe(0.7)
+		expect(Number.isNaN(keys.get("g2")?.score)).toBe(true)
+		expect(Number.isNaN(keys.get("g5")?.score)).toBe(true)
+	})
+
+	it("an abort before the derived stage issues no reads; every placed entity comes back unscored", async () => {
+		const gaia = new Map([["g1", gaiaOf(1)]])
+		const keys = await createTieKeys({gaiaIdsOf: async () => gaia, reader: never})(["g1"], undefined, {
+			aborted: true,
+		})
+		expect(Number.isNaN(keys.get("g1")?.score)).toBe(true)
+		expect(stageCount("tie_keys_id_map")).toBe(1)
+		expect(stageCount("tie_keys_derived_get")).toBe(1)
+	})
+
+	it("an abort during the id map stage stops the derived stage before its first read", async () => {
+		const signal = {aborted: false}
+		const gaia = new Map([["g1", gaiaOf(1)]])
+		const gaiaIdsOf = async () => {
+			signal.aborted = true
+			return gaia
+		}
+		const keys = await createTieKeys({gaiaIdsOf, reader: never})(["g1"], undefined, signal)
+		expect(Number.isNaN(keys.get("g1")?.score)).toBe(true)
+	})
+
+	it("an abort during the derived stage leaves the reads not yet issued unscored while finished ones keep their score", async () => {
+		const geoIds = Array.from({length: 20}, (_, i) => `g${i}`)
+		const gaia = new Map(geoIds.map((g, i) => [g, gaiaOf(i)]))
+		const signal = {aborted: false}
+		let gets = 0
+		const reader: DerivedReader = {
+			get: async () => {
+				gets++
+				await new Promise((r) => setTimeout(r, 5))
+				signal.aborted = true
+				return {score: 0.3} as never
+			},
+			close: () => {},
+		}
+		const keys = await createTieKeys({gaiaIdsOf: async () => gaia, reader})(geoIds, undefined, signal)
+		expect(gets).toBeLessThanOrEqual(8)
+		expect(keys.size).toBe(20)
+		expect(keys.get("g0")?.score).toBe(0.3)
+		expect(Number.isNaN(keys.get("g19")?.score)).toBe(true)
+	})
+})

@@ -25,6 +25,8 @@ import {
 	createSearchShadows,
 	EXCLUDED_TYPES,
 	extractRankedIds,
+	MAX_EXACT_LEG_WORDS,
+	newRankTrace,
 	parseSearchFilter,
 	queryTokens,
 	rankAsServed,
@@ -93,6 +95,97 @@ beforeEach(() => {
 	__resetSearchMetricsForTests()
 })
 
+describe("rankAsServed trace: what the ranking did for one request", () => {
+	const ARGS = {geoSpaceIds: [GEO_SPACE], text: "ada", first: 3}
+	const hit = (id: string, score: number) => ({entity: geo(id), score, texts: ["ada"]})
+	const two = ids(2)
+	const scored = (opts: {skip?: boolean; leg?: "reject"} = {}) => ({
+		searchLexical: vi.fn(async () => []),
+		searchLexicalScored: vi.fn(async (a: {mode: string; optional?: boolean; onOptionalSkipped?: () => void}) => {
+			if (a.optional) {
+				if (opts.leg === "reject") throw new Error("leg down")
+				if (opts.skip) {
+					a.onOptionalSkipped?.()
+					return []
+				}
+				return []
+			}
+			return [hit(two[0] as string, 1), hit(two[1] as string, 1)]
+		}),
+	})
+	const keys = (ids: string[]) => new Map(ids.map((id) => [id, {score: 0.5, id}]))
+
+	it("a healthy exact rerank reads the tie keys", async () => {
+		const trace = newRankTrace()
+		await rankAsServed(scored(), ARGS, {tieKeys: async (ids) => keys(ids), trace})
+		expect(trace).toEqual({tieKeys: "ok", names: "none", exactLeg: "ran", exactCount: 2, restReranked: false})
+	})
+
+	it("a tie-key read past its deadline is timeout, and geo-db's order is kept", async () => {
+		const trace = newRankTrace()
+		const out = await rankAsServed(scored(), ARGS, {
+			tieKeys: () => new Promise<never>(() => {}),
+			tieKeysDeadlineMs: 5,
+			trace,
+		})
+		expect(trace.tieKeys).toBe("timeout")
+		expect(out).toEqual([geo(two[0] as string), geo(two[1] as string)])
+	})
+
+	it("a rejected tie-key read is failed", async () => {
+		const trace = newRankTrace()
+		await rankAsServed(scored(), ARGS, {
+			tieKeys: async () => {
+				throw new Error("boom")
+			},
+			trace,
+		})
+		expect(trace.tieKeys).toBe("failed")
+	})
+
+	it("a rejected Name read is names=failed when the non-exact rerank asks for it", async () => {
+		const trace = newRankTrace()
+		const client = {
+			searchLexical: vi.fn(async () => []),
+			searchLexicalScored: vi.fn(async (a: {optional?: boolean}) =>
+				a.optional ? [] : ids(3).map((id, i) => ({entity: geo(id), score: 3 - i, texts: ["ada lovelace"]})),
+			),
+		}
+		await rankAsServed(
+			client,
+			{...ARGS, first: 10},
+			{
+				tieKeys: async (ids) => keys(ids),
+				names: async () => {
+					throw new Error("names down")
+				},
+				trace,
+			},
+		)
+		expect(trace).toMatchObject({tieKeys: "ok", names: "failed", exactCount: 0, restReranked: true})
+	})
+
+	it("an exact leg that found every slot busy is skipped, a rejected one failed, a long text off", async () => {
+		const skipped = newRankTrace()
+		await rankAsServed(scored({skip: true}), ARGS, {trace: skipped})
+		expect(skipped.exactLeg).toBe("skipped")
+		const failed = newRankTrace()
+		await rankAsServed(scored({leg: "reject"}), ARGS, {trace: failed})
+		expect(failed.exactLeg).toBe("failed")
+		const off = newRankTrace()
+		await rankAsServed(
+			scored(),
+			{...ARGS, text: Array.from({length: MAX_EXACT_LEG_WORDS + 1}, () => "ada").join(" ")},
+			{trace: off},
+		)
+		expect(off.exactLeg).toBe("off")
+	})
+
+	it("serve passes no trace and still gets the ranked ids", async () => {
+		expect(await rankAsServed(scored(), ARGS)).toHaveLength(2)
+	})
+})
+
 describe("top1-miss replay log", () => {
 	const missLines = (log: {warn: {mock: {calls: unknown[][]}}}) =>
 		log.warn.mock.calls.filter((c) => String(c[0]).includes("top1 miss"))
@@ -115,9 +208,37 @@ describe("top1-miss replay log", () => {
 			geodbTop1: geo(pg[5] as string),
 			geodbRankOfPostgresTop1: 2,
 			postgresRankOfGeodbTop1: 5,
+			tieKeys: "none",
+			names: "none",
+			exactLeg: "off",
+			exactCount: 0,
+			restReranked: false,
 		})
 		const text = JSON.stringify(lines[0])
 		for (const secret of ["ada", SPACE, SPACE.replaceAll("-", ""), GEO_SPACE]) expect(text).not.toContain(secret)
+	})
+
+	it("carries the ranking trace: a rejected tie-key read and a skipped exact leg show on the miss line", async () => {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const geoHits = [pg[5], pg[1]].map((id) => ({entity: geo(id as string), score: 1, texts: ["ada"]}))
+		const searchLexicalScored = vi.fn(async (a: {optional?: boolean; onOptionalSkipped?: () => void}) => {
+			if (!a.optional) return geoHits
+			a.onOptionalSkipped?.()
+			return []
+		})
+		const shadows = createSearchShadows({
+			search: {searchLexical: vi.fn(async () => []), searchLexicalScored},
+			allGeoSpaces: async () => [GEO_SPACE],
+			geoSpaceOf: async (space) => (space === SPACE.replaceAll("-", "") ? GEO_SPACE : null),
+			log,
+			tieKeys: async () => {
+				throw new Error("boom")
+			},
+		})
+		await run(shadows, "search", SEARCH, body, {q: "ada", spaceId: SPACE})
+		const lines = missLines(log)
+		expect(lines).toHaveLength(1)
+		expect(lines[0]?.[1]).toMatchObject({tieKeys: "failed", exactLeg: "skipped", exactCount: 2, names: "none"})
 	})
 
 	it("reports rank -1 when the other side does not rank the entity, and scope every when unscoped", async () => {
@@ -1432,6 +1553,86 @@ describe("search shadow ranks like the serve by default", () => {
 			expect.stringContaining("compared"),
 			expect.objectContaining({sampleGeoDb: [b, c, d]}),
 		)
+	})
+
+	it("swallows a non-shed speculative typeahead rejection when bm25 survivors fill the window", async () => {
+		const hits = ids(5).map(geo)
+		const firstExclude = makeDeferred<string[]>()
+		const typeaheadRejected = makeDeferred<void>()
+		const unhandled: unknown[] = []
+		const onUnhandled = (reason: unknown) => unhandled.push(reason)
+		process.on("unhandledRejection", onUnhandled)
+		try {
+			const exclude = vi.fn(() => firstExclude.promise)
+			const searchLexical = vi.fn(async ({mode}: {text: string; mode: string}) => {
+				if (mode === "bm25") return hits
+				typeaheadRejected.resolve()
+				throw new GeoDbError("timeout", "speculative typeahead failed")
+			})
+			const pending = rankAsServed(
+				{searchLexical},
+				{geoSpaceIds: [GEO_SPACE], text: "ada lov", first: 3},
+				{exclude},
+			)
+			await typeaheadRejected.promise
+			// The speculative call has already rejected while card_exclude is still in flight.
+			await new Promise((r) => setTimeout(r, 10))
+			firstExclude.resolve(hits.slice(0, 3))
+			expect(await pending).toEqual(hits.slice(0, 3))
+			expect(exclude).toHaveBeenCalledTimes(1)
+			await new Promise((r) => setTimeout(r, 10))
+			expect(unhandled).toEqual([])
+		} finally {
+			process.off("unhandledRejection", onUnhandled)
+		}
+	})
+
+	it("ends the shadow skipped, not compared, when the speculative every-Space typeahead is shed and bm25 survivors fill the window", async () => {
+		const MANY = Array.from({length: 1579}, (_, i) => i.toString(16).padStart(32, "0"))
+		const noSpace = `query S($q: String!) { search(query: $q, first: 20) { id } }`
+		const pg = ids(20)
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const blockerTypeahead = makeDeferred<string[]>()
+		const blockerEntered = makeDeferred<void>()
+		let typeaheads = 0
+		const searchLexical = vi.fn(async ({text, mode}: {text: string; mode: string}) => {
+			if (mode === "typeahead") {
+				// Only the first request's typeahead reaches here: the second is shed before it searches.
+				typeaheads += 1
+				if (typeaheads === 1) {
+					blockerEntered.resolve()
+					return blockerTypeahead.promise
+				}
+				return ids(3).map(geo)
+			}
+			// "ada lov": 25 raw hits is below window + margin (30), so the speculative typeahead starts, but they fill it.
+			return text === "bob lov" ? ids(2).map(geo) : ids(25).map(geo)
+		})
+		const shadows = createSearchShadows({
+			search: {searchLexical},
+			allGeoSpaces: async () => MANY,
+			geoSpaceOf: async () => GEO_SPACE,
+			log,
+			excludeTypes: true,
+			readCards: async () => [],
+		})
+		const send = (q: string) => run(shadows, "search", noSpace, {data: {search: pg.map((id) => ({id}))}}, {q})
+		// The first request's final-token typeahead holds the pod's one every-Space typeahead slot.
+		const holder = send("bob lov")
+		await blockerEntered.promise
+
+		await send("ada lov")
+		expect(metric("gaia_api_gateway_shadow_skipped_total")).toEqual({
+			"field=search,reason=every_space_typeahead_cap": 1,
+		})
+		expect(metric("gaia_api_gateway_shadow_total")).toEqual({})
+		expect(metric("gaia_api_gateway_shadow_failed_total")).toEqual({})
+		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({})
+		expect(log.warn).not.toHaveBeenCalled()
+
+		expect(typeaheads).toBe(1)
+		blockerTypeahead.resolve([])
+		await holder
 	})
 })
 

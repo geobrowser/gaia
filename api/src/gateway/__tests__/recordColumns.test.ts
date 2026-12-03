@@ -9,7 +9,9 @@ const here = dirname(fileURLToPath(import.meta.url))
 describe("RECORD_REFERENCE_COLUMNS", () => {
 	it("holds every entity-reference column of the feeder's record kinds", () => {
 		const file = join(here, "../../../../geodb-feeder/src/recordKinds.ts")
-		if (!existsSync(file)) return
+		// The api tests run from a full checkout (api-integration-tests.yml), so the feeder tree is
+		// always present; a missing file is a moved or renamed source, not a reason to skip.
+		expect(existsSync(file)).toBe(true)
 		const text = readFileSync(file, "utf8")
 		const columns = text.slice(text.indexOf("RECORD_COLUMNS = {"))
 		const found = [...columns.matchAll(/\/\*\*((?:(?!\*\/)[\s\S])*)\*\/\s*(\w+): "([0-9a-f]{32})"/g)]

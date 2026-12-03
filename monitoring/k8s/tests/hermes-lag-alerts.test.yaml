@@ -1,0 +1,66 @@
+rule_files:
+  - __RULES__
+evaluation_interval: 1m
+tests:
+  # Tip 100 vs atlas 90 (10 blocks behind, > 5) for 6m fires with service="atlas".
+  # A healthy sibling service in the same namespace exercises the group_right join
+  # and confirms only the lagging service fires.
+  - name: HermesBehindChainTip fires when tip is 100 and atlas is 90 for 6m
+    interval: 1m
+    input_series:
+      - series: 'chain_tip_block_number{gaia_namespace="gaia"}'
+        values: '100x15'
+      - series: 'hermes_latest_processed_block{namespace="gaia", service="atlas"}'
+        values: '90x15'
+      - series: 'hermes_latest_processed_block{namespace="gaia", service="hermes-pipeline"}'
+        values: '98x15'
+    alert_rule_test:
+      - {eval_time: 4m, alertname: HermesBehindChainTip, exp_alerts: []}
+      - eval_time: 6m
+        alertname: HermesBehindChainTip
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: gaia
+              service: atlas
+            exp_annotations:
+              summary: hermes atlas is behind chain tip
+              description: hermes atlas in gaia is 10 blocks behind chain tip for over 5 minutes.
+
+  # Tip 100 vs atlas 97 (3 blocks behind) and a sibling at 95 (exact 5-block boundary) stay quiet.
+  - name: HermesBehindChainTip stays quiet when lag is 3 blocks or at the 5-block boundary
+    interval: 1m
+    input_series:
+      - series: 'chain_tip_block_number{gaia_namespace="gaia"}'
+        values: '100x15'
+      - series: 'hermes_latest_processed_block{namespace="gaia", service="atlas"}'
+        values: '97x15'
+      - series: 'hermes_latest_processed_block{namespace="gaia", service="hermes-pipeline"}'
+        values: '95x15'
+    alert_rule_test:
+      - {eval_time: 6m, alertname: HermesBehindChainTip, exp_alerts: []}
+      - {eval_time: 12m, alertname: HermesBehindChainTip, exp_alerts: []}
+
+  # A brief lag spike (5 consecutive 1m samples, 4m elapsed) that recovers before for: 5m stays quiet.
+  - name: HermesBehindChainTip stays quiet on a short lag spike that recovers before 5m
+    interval: 1m
+    input_series:
+      - series: 'chain_tip_block_number{gaia_namespace="gaia"}'
+        values: '100x15'
+      - series: 'hermes_latest_processed_block{namespace="gaia", service="atlas"}'
+        values: '100 90 90 90 90 90 100x9'
+    alert_rule_test:
+      - {eval_time: 5m, alertname: HermesBehindChainTip, exp_alerts: []}
+      - {eval_time: 6m, alertname: HermesBehindChainTip, exp_alerts: []}
+      - {eval_time: 10m, alertname: HermesBehindChainTip, exp_alerts: []}
+
+  # Mismatched gaia_namespace vs namespace must not join.
+  - name: HermesBehindChainTip stays quiet when gaia_namespace does not match namespace
+    interval: 1m
+    input_series:
+      - series: 'chain_tip_block_number{gaia_namespace="other"}'
+        values: '100x15'
+      - series: 'hermes_latest_processed_block{namespace="gaia", service="atlas"}'
+        values: '90x15'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: HermesBehindChainTip, exp_alerts: []}

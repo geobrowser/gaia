@@ -318,103 +318,247 @@ impl TopologyConsumer {
         &self,
         msg: &rdkafka::message::BorrowedMessage<'_>,
     ) -> Result<Option<PendingTopologyMessage>, IngestError> {
-        let payload = match msg.payload() {
-            Some(p) => p,
-            None => {
-                warn!("Received topology message with empty payload");
-                return Ok(None);
-            }
-        };
+        parse_payload(msg.payload())
+    }
+}
 
-        let diff = CanonicalGraphDiff::decode(payload).map_err(|e| {
-            IngestError::parse(format!("Failed to decode CanonicalGraphDiff: {}", e))
-        })?;
-
-        if diff.root_id.len() != 16 {
-            warn!(
-                root_id_len = diff.root_id.len(),
-                "Invalid root_id length in CanonicalGraphDiff, expected 16 bytes"
-            );
+/// Pure decode of a topology message payload.
+///
+/// Returns `Ok(None)` for an empty payload, a root id that is not 16 bytes, or
+/// a diff with no usable changes; `Err` for bytes that do not decode. Changes
+/// with a bad space id or an unspecified or unknown change type are dropped.
+fn parse_payload(payload: Option<&[u8]>) -> Result<Option<PendingTopologyMessage>, IngestError> {
+    let payload = match payload {
+        Some(p) => p,
+        None => {
+            warn!("Received topology message with empty payload");
             return Ok(None);
         }
+    };
 
-        let root_id: [u8; 16] = diff
-            .root_id
+    let diff = CanonicalGraphDiff::decode(payload)
+        .map_err(|e| IngestError::parse(format!("Failed to decode CanonicalGraphDiff: {}", e)))?;
+
+    if diff.root_id.len() != 16 {
+        warn!(
+            root_id_len = diff.root_id.len(),
+            "Invalid root_id length in CanonicalGraphDiff, expected 16 bytes"
+        );
+        return Ok(None);
+    }
+
+    let root_id: [u8; 16] = diff
+        .root_id
+        .as_slice()
+        .try_into()
+        .map_err(|_| IngestError::parse("Failed to convert root_id bytes".to_string()))?;
+
+    let mut changes = Vec::with_capacity(diff.changes.len());
+
+    for node_change in &diff.changes {
+        if node_change.space_id.len() != 16 {
+            warn!(
+                space_id_len = node_change.space_id.len(),
+                "Invalid space_id length in NodeChange, skipping"
+            );
+            continue;
+        }
+
+        let space_id: [u8; 16] = node_change
+            .space_id
             .as_slice()
             .try_into()
-            .map_err(|_| IngestError::parse("Failed to convert root_id bytes".to_string()))?;
+            .map_err(|_| IngestError::parse("Failed to convert space_id bytes".to_string()))?;
 
-        let mut changes = Vec::with_capacity(diff.changes.len());
-
-        for node_change in &diff.changes {
-            if node_change.space_id.len() != 16 {
+        let change_type = match ProtoChangeType::try_from(node_change.change_type) {
+            Ok(ProtoChangeType::Added) => ChangeType::Added,
+            Ok(ProtoChangeType::Removed) => ChangeType::Removed,
+            Ok(ProtoChangeType::Moved) => ChangeType::Moved,
+            Ok(ProtoChangeType::Unspecified) | Err(_) => {
                 warn!(
-                    space_id_len = node_change.space_id.len(),
-                    "Invalid space_id length in NodeChange, skipping"
+                    change_type = node_change.change_type,
+                    "Unknown change type in NodeChange, skipping"
                 );
                 continue;
             }
+        };
 
-            let space_id: [u8; 16] =
-                node_change.space_id.as_slice().try_into().map_err(|_| {
-                    IngestError::parse("Failed to convert space_id bytes".to_string())
-                })?;
+        let parent_id = node_change.parent_edge.as_ref().and_then(|edge| {
+            if edge.parent_id.len() == 16 {
+                let mut arr = [0u8; 16];
+                arr.copy_from_slice(&edge.parent_id);
+                Some(arr)
+            } else {
+                None
+            }
+        });
 
-            let change_type = match ProtoChangeType::try_from(node_change.change_type) {
-                Ok(ProtoChangeType::Added) => ChangeType::Added,
-                Ok(ProtoChangeType::Removed) => ChangeType::Removed,
-                Ok(ProtoChangeType::Moved) => ChangeType::Moved,
-                Ok(ProtoChangeType::Unspecified) | Err(_) => {
-                    warn!(
-                        change_type = node_change.change_type,
-                        "Unknown change type in NodeChange, skipping"
-                    );
-                    continue;
-                }
-            };
-
-            let parent_id = node_change.parent_edge.as_ref().and_then(|edge| {
-                if edge.parent_id.len() == 16 {
-                    let mut arr = [0u8; 16];
-                    arr.copy_from_slice(&edge.parent_id);
-                    Some(arr)
-                } else {
-                    None
-                }
-            });
-
-            changes.push(ParsedNodeChange {
-                space_id,
-                change_type,
-                distance: node_change.distance,
-                parent_id,
-            });
-        }
-
-        if changes.is_empty() {
-            return Ok(None);
-        }
-
-        debug!(
-            root_id = %uuid::Uuid::from_bytes(root_id),
-            change_count = changes.len(),
-            "Parsed CanonicalGraphDiff"
-        );
-
-        Ok(Some(PendingTopologyMessage {
-            diff: ParsedCanonicalGraphDiff { root_id, changes },
-        }))
+        changes.push(ParsedNodeChange {
+            space_id,
+            change_type,
+            distance: node_change.distance,
+            parent_id,
+        });
     }
+
+    if changes.is_empty() {
+        return Ok(None);
+    }
+
+    debug!(
+        root_id = %uuid::Uuid::from_bytes(root_id),
+        change_count = changes.len(),
+        "Parsed CanonicalGraphDiff"
+    );
+
+    Ok(Some(PendingTopologyMessage {
+        diff: ParsedCanonicalGraphDiff { root_id, changes },
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hermes_schema::pb::topology::{EdgeInfo, NodeChange};
+
+    const ROOT: [u8; 16] = [9; 16];
+
+    fn change(space: &[u8], ty: i32, distance: Option<u32>, parent: Option<&[u8]>) -> NodeChange {
+        NodeChange {
+            space_id: space.to_vec(),
+            change_type: ty,
+            distance,
+            parent_edge: parent.map(|p| EdgeInfo {
+                parent_id: p.to_vec(),
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn diff(root: &[u8], changes: Vec<NodeChange>) -> Vec<u8> {
+        CanonicalGraphDiff {
+            root_id: root.to_vec(),
+            changes,
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
+    fn parsed(bytes: &[u8]) -> ParsedCanonicalGraphDiff {
+        parse_payload(Some(bytes))
+            .expect("parse ok")
+            .expect("diff kept")
+            .diff
+    }
 
     #[test]
     fn test_constants() {
         assert_eq!(TopologyConsumer::TOPOLOGY_TOPIC, "topology.canonical");
         assert_eq!(TopologyConsumer::DEFAULT_BATCH_SIZE, 10);
         assert_eq!(TopologyConsumer::DEFAULT_BATCH_TIMEOUT_MS, 1000);
+    }
+
+    #[test]
+    fn valid_diff_maps_every_field() {
+        let added = ProtoChangeType::Added as i32;
+        let removed = ProtoChangeType::Removed as i32;
+        let moved = ProtoChangeType::Moved as i32;
+        let d = parsed(&diff(
+            &ROOT,
+            vec![
+                change(&[1; 16], added, Some(2), Some(&[7; 16])),
+                change(&[2; 16], removed, None, None),
+                change(&[3; 16], moved, Some(0), Some(&[8; 16])),
+            ],
+        ));
+        assert_eq!(d.root_id, ROOT);
+        assert_eq!(d.changes.len(), 3);
+        assert_eq!(d.changes[0].space_id, [1; 16]);
+        assert_eq!(d.changes[0].change_type, ChangeType::Added);
+        assert_eq!(d.changes[0].distance, Some(2));
+        assert_eq!(d.changes[0].parent_id, Some([7; 16]));
+        assert_eq!(d.changes[1].change_type, ChangeType::Removed);
+        assert_eq!(d.changes[1].distance, None);
+        assert_eq!(d.changes[1].parent_id, None);
+        assert_eq!(d.changes[2].change_type, ChangeType::Moved);
+        assert_eq!(d.changes[2].distance, Some(0));
+        assert_eq!(d.changes[2].parent_id, Some([8; 16]));
+    }
+
+    #[test]
+    fn missing_payload_is_skipped() {
+        assert!(parse_payload(None).unwrap().is_none());
+    }
+
+    #[test]
+    fn empty_bytes_decode_to_a_diff_with_no_root_and_are_skipped() {
+        assert!(parse_payload(Some(&[])).unwrap().is_none());
+    }
+
+    #[test]
+    fn undecodable_bytes_are_an_error() {
+        // Field 1, length-delimited, claims 100 bytes, has none.
+        assert!(parse_payload(Some(&[0x0a, 0x64])).is_err());
+    }
+
+    #[test]
+    fn root_id_of_15_or_17_bytes_is_skipped() {
+        let added = ProtoChangeType::Added as i32;
+        for n in [0usize, 15, 17] {
+            let bytes = diff(&vec![9u8; n], vec![change(&[1; 16], added, None, None)]);
+            assert!(parse_payload(Some(&bytes)).unwrap().is_none(), "len {n}");
+        }
+    }
+
+    #[test]
+    fn bad_space_id_length_drops_only_that_change() {
+        let added = ProtoChangeType::Added as i32;
+        let d = parsed(&diff(
+            &ROOT,
+            vec![
+                change(&[1; 15], added, None, None),
+                change(&[2; 16], added, None, None),
+                change(&[3; 17], added, None, None),
+            ],
+        ));
+        assert_eq!(d.changes.len(), 1);
+        assert_eq!(d.changes[0].space_id, [2; 16]);
+    }
+
+    #[test]
+    fn unspecified_and_unknown_change_types_are_dropped() {
+        let added = ProtoChangeType::Added as i32;
+        let d = parsed(&diff(
+            &ROOT,
+            vec![
+                change(&[1; 16], ProtoChangeType::Unspecified as i32, None, None),
+                change(&[2; 16], 99, None, None),
+                change(&[3; 16], added, None, None),
+            ],
+        ));
+        assert_eq!(d.changes.len(), 1);
+        assert_eq!(d.changes[0].space_id, [3; 16]);
+    }
+
+    #[test]
+    fn diff_with_no_usable_changes_is_skipped() {
+        let added = ProtoChangeType::Added as i32;
+        assert!(parse_payload(Some(&diff(&ROOT, vec![]))).unwrap().is_none());
+        let bytes = diff(&ROOT, vec![change(&[1; 15], added, None, None)]);
+        assert!(parse_payload(Some(&bytes)).unwrap().is_none());
+    }
+
+    #[test]
+    fn parent_id_of_wrong_length_becomes_none_but_keeps_the_change() {
+        let added = ProtoChangeType::Added as i32;
+        for n in [0usize, 15, 17] {
+            let d = parsed(&diff(
+                &ROOT,
+                vec![change(&[1; 16], added, Some(1), Some(&vec![7u8; n]))],
+            ));
+            assert_eq!(d.changes.len(), 1, "len {n}");
+            assert_eq!(d.changes[0].parent_id, None, "len {n}");
+            assert_eq!(d.changes[0].distance, Some(1));
+        }
     }
 }

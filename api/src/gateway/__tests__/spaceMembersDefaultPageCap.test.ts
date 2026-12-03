@@ -117,6 +117,64 @@ describe("space/spaces shadow honors the default page cap on membersList", () =>
 	})
 })
 
+const shadowPage = async (m: ReturnType<typeof make>, field: "space" | "spaces", served: string[]) => {
+	const item = {
+		id: SPACE,
+		members: {totalCount: m.gaia.length},
+		membersList: served.map((memberSpaceId) => ({memberSpaceId})),
+		editorsList: sorted(m.eds).map((memberSpaceId) => ({memberSpaceId})),
+	}
+	const query = field === "space" ? SPACE_Q : SPACES_Q
+	const run = field === "space" ? createSpaceShadow(m.deps) : createSpacesShadow(m.deps)
+	await run({
+		classification: {operationName: null, operationType: "query", rootFields: [field]},
+		params: {query, operationName: null, variables: field === "space" ? {id: SPACE} : {ids: [SPACE]}},
+		document: parse(query),
+		response: new Response(JSON.stringify({data: {[field]: field === "space" ? item : [item]}}), {
+			headers: {"content-type": "application/json"},
+		}),
+	})
+}
+
+describe("membersList page cap boundary (>= the cap skips the tail, below it does not)", () => {
+	const roots = [
+		["space", 100],
+		["spaces", 25],
+	] as const
+	for (const [field, cap] of roots) {
+		const result = (r: string) => metric("gaia_api_gateway_shadow_total", `field="${field}",result="${r}"`)
+
+		it(`${field}: a page of exactly ${cap} against exactly ${cap} members matches`, async () => {
+			const m = make(cap)
+			await shadowPage(m, field, sorted(m.gaia))
+			expect(result("match")).toBe(1)
+			expect(result("mismatch")).toBe(0)
+		})
+		it(`${field}: a page of ${cap} against ${cap + 1} members matches, the tail is not an extra`, async () => {
+			const m = make(cap + 1)
+			await shadowPage(m, field, sorted(m.gaia).slice(0, cap))
+			expect(result("match")).toBe(1)
+			expect(result("mismatch")).toBe(0)
+		})
+		it(`${field}: a page of ${cap - 1} against ${cap} members mismatches, the missing one is an extra`, async () => {
+			const m = make(cap)
+			await shadowPage(m, field, sorted(m.gaia).slice(0, cap - 1))
+			expect(result("mismatch")).toBe(1)
+			expect(result("match")).toBe(0)
+		})
+		it(`${field}: a page of ${cap} holding an id geo-db lacks mismatches against ${cap} and ${cap + 1} members`, async () => {
+			for (const held of [cap, cap + 1]) {
+				__resetGatewayMetricsForTests()
+				const m = make(held)
+				const page = [...sorted(m.gaia).slice(0, cap - 1), gaiaOf(9000)]
+				await shadowPage(m, field, page)
+				expect(result("mismatch")).toBe(1)
+				expect(result("match")).toBe(0)
+			}
+		})
+	}
+})
+
 const ctx = (query: string, field: "space" | "spaces", variables: Record<string, unknown>): ResolveContext => ({
 	classification: {operationName: null, operationType: "query", rootFields: [field]},
 	params: {query, operationName: null, variables},
