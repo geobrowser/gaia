@@ -24,6 +24,15 @@ const series = (name: string) =>
 beforeEach(() => __resetGatewayMetricsForTests())
 
 describe("mismatchPartsOf", () => {
+	it("names the grouped-count and facet shadows' differences, not other", () => {
+		const differing = [{root: 0, postgres: 3, geoDb: 2}]
+		expect(mismatchPartsOf({relationsCount: true, roots: 1, differing})).toEqual(["relation_count"])
+		expect(mismatchPartsOf({relationsDistinctCount: true, roots: 1, differing})).toEqual(["relation_count"])
+		expect(mismatchPartsOf({relationFacets: true, roots: 1, differing})).toEqual(["relation_facets"])
+		// A matching operation carries no `differing`: nothing to name.
+		expect(mismatchPartsOf({relationsCount: true, roots: 1})).toEqual(["other"])
+	})
+
 	it("does not read a backlink-only operation as statements_missing (no double count)", () => {
 		// The shape lightShadow builds for a backlink row mismatch: `first` is the backlink check's detail
 		// (onlyPostgres / onlyGeoDb lists), `parts` already names it backlink_rows.
