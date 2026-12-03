@@ -1182,6 +1182,7 @@ export function createPipeGeoDbClient(
 
 	function send(slot: Slot, request: Request) {
 		request.sentAt = performance.now()
+		request.firstByteAt = null
 		const wireLine = config.pipeTimed && !request.keepWarm ? `timed\t${request.line}` : request.line
 		slot.child?.stdin.write(wireLine)
 	}
