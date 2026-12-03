@@ -214,6 +214,38 @@ describe("origin label (probe or organic)", () => {
 		})
 	})
 
+	it("records searchConnection top1 and degraded under origin=probe while organic empty runs leave organic top1 and judged at zero", async () => {
+		const pg = ids(10)
+		const connBody = (list: string[]) => ({data: {searchConnection: {nodes: list.map((id) => ({id}))}}})
+		// Probe compared: one same-top1 ok, one disjoint degraded.
+		await run(setup(pg.map(geo)).shadows, "searchConnection", CONNECTION, connBody(pg), undefined, true)
+		await run(
+			setup(ids(60).slice(40, 50).map(geo)).shadows,
+			"searchConnection",
+			CONNECTION,
+			connBody(pg),
+			undefined,
+			true,
+		)
+		// Organic empty outcomes (both_empty and geodb_empty): counted in outcome total only, never top1 or judged.
+		await run(setup([]).shadows, "searchConnection", CONNECTION, connBody([]))
+		await run(setup([]).shadows, "searchConnection", CONNECTION, connBody(pg))
+
+		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({
+			"field=searchConnection,origin=probe,outcome=compared": 2,
+			"field=searchConnection,origin=organic,outcome=both_empty": 1,
+			"field=searchConnection,origin=organic,outcome=geodb_empty": 1,
+		})
+		expect(metric("gaia_api_gateway_shadow_search_top1_total")).toEqual({
+			"field=searchConnection,origin=probe,result=same": 1,
+			"field=searchConnection,origin=probe,result=different": 1,
+		})
+		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
+			"field=searchConnection,origin=probe,verdict=ok,class=none": 1,
+			"field=searchConnection,origin=probe,verdict=degraded,class=other": 1,
+		})
+	})
+
 	it("the gateway sets probe from the x-gateway-probe header", async () => {
 		const seen: (boolean | undefined)[] = []
 		const shadow = Object.assign(async (c: {probe?: boolean}) => void seen.push(c.probe), {})
