@@ -237,7 +237,7 @@ export async function runHeldRepair(deps: HeldRepairDeps, opts: HeldRepairOption
 					0,
 					() => {},
 				)
-				overlay.commit()
+				if (result.deadLettered === 0) overlay.commit()
 				for (const [key, v] of Object.entries(tstats)) deps.metrics.opsDetail.inc({counter: key}, v)
 				stats.valuesWritten += tstats["values-set"] ?? 0
 				stats.intents += result.applied

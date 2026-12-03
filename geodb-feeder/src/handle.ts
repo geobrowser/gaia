@@ -6,6 +6,7 @@ import {log} from "./log.js"
 import {deadLetterSpaceCap, ensureSpace, SpaceCapError, type SpaceDeps} from "./spaces.js"
 import {recordLiveEntities} from "./liveLoad.js"
 import {Overlay} from "./state.js"
+import {createHash} from "node:crypto"
 import {type GrcOp, translateOps} from "./translate.js"
 
 export type Decode = (payload: Uint8Array) => Promise<{ops: GrcOp[]}>
@@ -74,7 +75,12 @@ export async function handleMessage(
 		valueClaims: deps.valueClaims,
 		blockSeconds: deps.entityTimes ? blockSeconds : undefined,
 	})
-	const from = Math.min(deps.store.progress(partition, offset), intents.length)
+	// Resume by index only into the same list the progress was counted against. A retry that translates differently
+	// (another consumer journaled an entity of this edit meanwhile, or the flags changed across a restart) starts over:
+	// re-sending an applied intent is idempotent, skipping an unapplied one loses it while the overlay below still
+	// journals it as held.
+	const sig = createHash("sha256").update(intents.join("\0")).digest("hex").slice(0, 16)
+	const from = Math.min(deps.store.progress(partition, offset, sig), intents.length)
 	const {deadLettered} = await applyIntents(
 		deps,
 		space,
@@ -82,7 +88,7 @@ export async function handleMessage(
 		intents,
 		deps.chunk,
 		from,
-		(done) => deps.store.saveProgress(partition, offset, done),
+		(done) => deps.store.saveProgress(partition, offset, done, sig),
 		// A refused intent is skipped, so the edit is not wholly in the store: hold the row below its block. The
 		// `note` below still records the partition's position; the hold caps what the row claims.
 		() => deps.appliedBlock?.hold(partition, blockNumber),
