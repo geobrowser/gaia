@@ -123,7 +123,7 @@ export const MAX_BM25_WORDS = 10
 
 /** The first `MAX_BM25_WORDS` words of `text`, or `text` itself when it has no more. */
 export const capBm25Text = (text: string): string => {
-	const words = text.split(/\s+/u).filter((w) => w.length > 0)
+	const words = text.split(/[\s,;|]+/u).filter((w) => w.length > 0)
 	return words.length <= MAX_BM25_WORDS ? text : words.slice(0, MAX_BM25_WORDS).join(" ")
 }
 
