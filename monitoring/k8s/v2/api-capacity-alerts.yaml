@@ -234,3 +234,26 @@ spec:
               traffic. ApiHpaMaxedWithHighP99 and Api5xxRateHigh are blind until fixed. Check PodMonitor
               monitoring/envoy-gateway-proxy-metrics and the httproute/gaia/api/rule/* cluster name in
               monitoring/k8s/v2/gateway-metrics.yaml.
+
+        # Event-loop lag is measured by a 100 ms timer in api/src/geodb/metrics.ts
+        # (gaia_api_event_loop_lag_seconds, buckets 0.001..1s +Inf). Event-loop lag is the first
+        # symptom of a stalled API pod and delays every HTTP response and geodb-client pipe reply.
+        # 250 ms is an exact bucket boundary (le="0.25") and matches the geo-db serve timeout;
+        # `for: 10m` keeps short GC or startup spikes quiet while catching a sustained per-pod stall.
+        - alert: ApiEventLoopLagHigh
+          expr: |
+            histogram_quantile(
+              0.99,
+              sum by (pod, le) (rate(gaia_api_event_loop_lag_seconds_bucket{namespace="gaia", job="api"}[5m]))
+            ) > 0.25
+          for: 10m
+          labels:
+            severity: warning
+            service: api
+          annotations:
+            summary: API pod event-loop lag p99 is over 250 ms
+            description: >-
+              Pod {{ $labels.pod }} has sustained event-loop lag p99 above 250 ms ({{ $value | printf "%.3f" }}s)
+              for 10 minutes (100 ms timer in gaia_api_event_loop_lag_seconds). A stalled event loop delays
+              HTTP responses and geodb-client pipe replies on that pod. Check pod CPU throttling, heap/GC
+              pressure (`kubectl -n gaia top pod {{ $labels.pod }}`), and expensive GraphQL queries in its logs.

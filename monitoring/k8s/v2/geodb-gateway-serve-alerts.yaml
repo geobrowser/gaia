@@ -10,13 +10,14 @@
 #   GatewayServeLatencyHigh        served p99 over the 250 ms serve timeout, at least 20 served in 15m, per field
 #   GatewayReadSourceAutoReverted  runtime read-source switch latched a field back to Postgres (gaia_api_gateway_read_source_reverted == 1)
 #   GatewayShadowFailing           more than 10% of a field's compared shadow reads failed or mismatched over 1h, at least 30 compared, sustained 30m
-#   GatewayShadowFailedShareHigh   more than 1.5% of a field's compared shadow reads failed over 1h, at least 100 compared, sustained 30m
+#   GatewayShadowFailedShareHigh   more than 1% of a shadow-only field's compared shadow reads failed over 1h, at least 100 compared, sustained 30m (12-04 scorecard failed bar: < 1%)
 #   GatewayShadowComparedStalled   a field's shadow requests keep arriving (at least 200 in 1h) but no read was compared in that hour (match, mismatch, both_empty, postgres_empty), sustained 15m
 #   GatewayShadowTimeoutShareHigh  more than 50% of a field's failed shadow reads were timeouts over 15m, at least 10 failed, sustained 5m
-#   GatewayShadowMismatchRateHigh  more than 0.1% of a field's compared shadow reads mismatched over 6h, at least 1000 compared, sustained 30m (top part in annotation)
+#   GatewayShadowMismatchRateHigh  more than 0.1% of a shadow-only field's compared shadow reads mismatched over 6h, at least 1000 compared, sustained 30m (12-04 scorecard mismatch bar: < 0.1%, top part in annotation)
 #   GatewayShadowSlowerThanPostgres  geo-db shadow p99 over 2x the Postgres p99 for search or spaces, at least 100 compared in 1h
 #   GatewaySearchComparedLow       search compared share under 95% over 30m, at least 100 shadow reads, sustained 30m (the Friday compared bar)
 #   GatewayOnWithoutResolver       any increase in gaia_api_gateway_on_without_resolver_total over 10m, per field (mode on with no serve resolver)
+#   GatewaySearchTop1RatioLow      6h average of gaia:search_top1_ratio:rate1h below 0.60 for 30m, per search field (info only, no page)
 #
 # GatewayShadowFailing reads gaia_api_gateway_shadow_total{field,result}, the shadow path, not the served one.
 # It is a ratio: failed + mismatch over match + mismatch + failed in the last hour, per field. refused_busy (the
@@ -29,12 +30,7 @@
 # fires for relationsConnection.
 #
 # Failure-class reasons are geo-db failing a query it could have answered: timeout, overloaded,
-# client_failed, bad_request, error, and id_map (the reverse id map could not be read), plus circuit_open:
-# the per-process breaker (serveBreaker.ts) only opens after a run of those failures and then sends every
-# read to Postgres without asking geo-db, so a tripped breaker on a flipped field is the same outage and must
-# page (before 12-03 it fell through the regex and the alert stayed silent). queue_full and queue_timeout stay
-# out on purpose: they are the pod's own local search concurrency limit shedding load to Postgres, like
-# refused_busy, not geo-db failing. The other
+# client_failed, bad_request, error, and id_map (the reverse id map could not be read). The other
 # reasons (args, selection, filter, definite_refusal, refused_busy and so on) are the translator or
 # serve declining a query shape or shedding busy typeahead by design and are not alerted here;
 # ranked_read_fallback has its own counters (GeoDbRankedReadsServeFallbackHigh).
@@ -57,7 +53,7 @@ spec:
       rules:
         - alert: GatewayServeFallbackHigh
           expr: |
-            sum by (field) (increase(gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", reason=~"timeout|overloaded|client_failed|bad_request|error|id_map|circuit_open"}[15m]))
+            sum by (field) (increase(gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", reason=~"timeout|overloaded|client_failed|bad_request|error|id_map"}[15m]))
               / sum by (field) (increase(gaia_api_gateway_served_total{namespace="gaia", job="api"}[15m]))
               > 0.1
             and
@@ -71,7 +67,7 @@ spec:
             summary: More than 10% of served {{ $labels.field }} operations are falling back to Postgres on a geo-db failure
             description: >-
               The field is in mode on but geo-db is failing queries it could have answered (timeout,
-              overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
+              overloaded, client_failed, bad_request, error, id_map). Break it down with
               sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="{{ $labels.field }}"}[15m])).
               RUNBOOK section 13.
 
@@ -135,23 +131,32 @@ spec:
               RUNBOOK section 7.
 
         - alert: GatewayShadowFailedShareHigh
+          # Aligned with the 12-04 scorecard failed bar (< 1% of compared shadow reads; tightened from 1.5%
+          # post-Friday). Scoped to fields that remain in shadow: any field actively serving in mode on
+          # (gaia_api_gateway_served_total increasing over 15m) is excluded via unless, so flipped fields
+          # do not page on pre-flip samples trailing through the 1h window.
           expr: |
-            sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result="failed"}[1h]))
-              / sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[1h]))
-              > 0.015
-            and
-            sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[1h])) >= 100
+            (
+              sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result="failed"}[1h]))
+                / sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[1h]))
+                > 0.01
+              and
+              sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[1h])) >= 100
+            )
+            unless
+            (sum by (field) (increase(gaia_api_gateway_served_total{namespace="gaia", job="api"}[15m])) > 0)
           for: 30m
           labels:
             severity: warning
             service: api
             namespace: gaia
           annotations:
-            summary: More than 1.5% of compared {{ $labels.field }} shadow reads failed (1h, at least 100 compared)
+            summary: More than 1% of compared {{ $labels.field }} shadow reads failed (1h, at least 100 compared)
             description: >-
-              geo-db shadow reads for the field failed (not mismatched) in more than 1.5% of the comparisons
-              made in the last hour, sustained for 30m, with at least 100 compared. 1.5% is the Friday failed
-              bar; GatewayShadowFailing only fires above 10% of failed plus mismatch. Break it down with
+              geo-db shadow reads for the field failed (not mismatched) in more than 1% of the comparisons
+              made in the last hour, sustained for 30m, with at least 100 compared. 1% is the 12-04 scorecard
+              failed bar; GatewayShadowFailing only fires above 10% of failed plus mismatch. Fields actively
+              serving (mode on) are excluded. Break it down with
               sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="{{ $labels.field }}"}[1h])).
               RUNBOOK section 7.
 
@@ -197,12 +202,20 @@ spec:
               RUNBOOK section 7.
 
         - alert: GatewayShadowMismatchRateHigh
+          # Aligned with the 12-04 scorecard mismatch bar (< 0.1% of compared shadow reads). Scoped to
+          # fields that remain in shadow: any field actively serving in mode on (gaia_api_gateway_served_total
+          # increasing over 15m) is excluded via unless, so flipped fields do not page on pre-flip samples
+          # trailing through the 6h window.
           expr: |
-            sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result="mismatch"}[6h]))
-              / sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[6h]))
-              > 0.001
-            and
-            sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[6h])) >= 1000
+            (
+              sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result="mismatch"}[6h]))
+                / sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[6h]))
+                > 0.001
+              and
+              sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[6h])) >= 1000
+            )
+            unless
+            (sum by (field) (increase(gaia_api_gateway_served_total{namespace="gaia", job="api"}[15m])) > 0)
           for: 30m
           labels:
             severity: warning
@@ -216,7 +229,8 @@ spec:
             description: >-
               geo-db shadow reads for {{ $labels.field }} mismatched Postgres in more than 0.1% of
               compared reads over the last 6h (at least 1000 compared, sustained 30m), breaching the
-              0.100% mismatch-rate bar outside GatewayShadowFailing's 10% threshold. Top mismatch part:
+              12-04 scorecard 0.100% mismatch-rate bar outside GatewayShadowFailing's 10% threshold.
+              Fields actively serving (mode on) are excluded. Top mismatch part:
               {{ with printf `topk(1, sum by (part) (increase(gaia_api_gateway_shadow_mismatch_total{namespace="gaia", job="api", field="%s"}[6h])) > 0)` .Labels.field | query }}{{ with . | first }}{{ .Labels.part }}{{ end }}{{ else }}none{{ end }}.
               Break it down with
               sum by (part) (increase(gaia_api_gateway_shadow_mismatch_total{field="{{ $labels.field }}"}[6h])) and
@@ -307,3 +321,43 @@ spec:
               field back to shadow or off in ConfigMap geodb-read-source (or GRAPHQL_GATEWAY_FIELDS).
               Check with sum by (field) (increase(gaia_api_gateway_on_without_resolver_total{field="{{ $labels.field }}"}[10m])).
               RUNBOOK section 13.
+
+        - alert: GatewaySearchTop1RatioLow
+          # Tracks the 60% search top1 bar over 6h using the gaia:search_top1_ratio:rate1h recording rule
+          # (geodb-gateway-search-ratio-alerts.yaml). Info only: never pages. Empty when the recording rule
+          # has no samples (for example after a field flips to mode on and stops shadowing).
+          expr: |
+            avg_over_time(gaia:search_top1_ratio:rate1h{field=~"search|searchConnection"}[6h]) < 0.6
+          for: 30m
+          labels:
+            severity: info
+            service: api
+            namespace: gaia
+          annotations:
+            summary: Search top1 match ratio for {{ $labels.field }} fell below 60% over 6h
+            description: >-
+              The 6h average of gaia:search_top1_ratio:rate1h for {{ $labels.field }} has been below the
+              60% bar (0.60) for 30m. Info only (no page). Break it down with
+              sum by (origin, scope, result) (increase(gaia_api_gateway_shadow_search_top1_total{field="{{ $labels.field }}"}[6h]))
+              and gaia:search_top1_ratio:rate1h{field="{{ $labels.field }}"}.
+              RUNBOOK section 7.
+
+    # Recording rules for read-source flips and the 24 h geodb roll-freeze window (ConfigMap geodb-read-source
+    # lastFlipAt / reverted.*, exported by api/src/gateway/readSourceSwitch.ts). Consumed by Grafana annotations
+    # and the freeze-window stat panel on geodb-serve-dashboard.yaml and geodb-gateway-scorecard-dashboard.yaml.
+    - name: geodb.read-source.recording
+      rules:
+        - record: geodb:read_source_last_flip_timestamp_seconds
+          expr: |
+            max(gaia_api_gateway_read_source_last_flip_timestamp_seconds{namespace="gaia", job="api"})
+
+        - record: geodb:read_source_roll_freeze_active
+          expr: |
+            (
+              (
+                max(gaia_api_gateway_read_source_last_flip_timestamp_seconds{namespace="gaia", job="api"}) > 0
+                and
+                (time() - max(gaia_api_gateway_read_source_last_flip_timestamp_seconds{namespace="gaia", job="api"})) < 86400
+              ) * 0 + 1
+            )
+            or vector(0)

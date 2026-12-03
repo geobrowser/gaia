@@ -176,11 +176,38 @@ type ParsedFile = {
 	invalidFields: Array<{field: string; rawValue: unknown}>
 	reverted: Map<string, string>
 	resets: Map<string, string>
+	lastFlipAtSeconds: number | null
 }
 
 function parseStrictFieldMode(raw: unknown): FieldMode | null {
 	if (raw === "off" || raw === "shadow" || raw === "on") return raw
 	return null
+}
+
+function parseIsoTimestampSeconds(raw: unknown): number | null {
+	if (typeof raw !== "string") return null
+	const trimmed = raw.trim()
+	if (!trimmed) return null
+	const ms = Date.parse(trimmed)
+	if (!Number.isFinite(ms) || ms <= 0) return null
+	return Math.floor(ms / 1000)
+}
+
+function latestFlipOrRevertSeconds(
+	lastFlipAtSeconds: number | null,
+	reverted: ReadonlyMap<string, string>,
+	local: ReadonlyMap<string, RevertedState>,
+): number {
+	let best = lastFlipAtSeconds ?? 0
+	for (const entry of reverted.values()) {
+		const ts = parseIsoTimestampSeconds(entry.split(/\s+/)[0])
+		if (ts !== null && ts > best) best = ts
+	}
+	for (const state of local.values()) {
+		const ts = Math.floor(state.at / 1000)
+		if (Number.isFinite(ts) && ts > best) best = ts
+	}
+	return best
 }
 
 function parseReadSourceFile(raw: string): ParsedFile {
@@ -220,7 +247,8 @@ function parseReadSourceFile(raw: string): ParsedFile {
 			if (name && token) resets.set(name, token)
 		}
 	}
-	return {fields, invalidFields, reverted, resets}
+	const lastFlipAtSeconds = parseIsoTimestampSeconds(obj.lastFlipAt)
+	return {fields, invalidFields, reverted, resets, lastFlipAtSeconds}
 }
 
 export type KubeApiCall = (
@@ -338,6 +366,7 @@ function p99(values: number[]): number {
 const trackedFields = new Set<string>()
 const autoReverts = new Map<string, number>()
 const revertedGauge = new Map<string, number>()
+let lastFlipTimestampSeconds: number | null = null
 
 const bump = (map: Map<string, number>, key: string) => map.set(key, (map.get(key) ?? 0) + 1)
 
@@ -355,7 +384,14 @@ function classifyReloadFailure(error: unknown): {reason: ReloadFailureReason; er
 }
 
 export function renderReadSourceSwitchMetrics(): string {
-	if (trackedFields.size === 0 && autoReverts.size === 0 && reloadFailures.size === 0) return ""
+	if (
+		trackedFields.size === 0 &&
+		autoReverts.size === 0 &&
+		reloadFailures.size === 0 &&
+		lastFlipTimestampSeconds === null
+	) {
+		return ""
+	}
 	const fields = new Set<string>(trackedFields)
 	for (const key of autoReverts.keys()) {
 		const field = key.split("\t")[0]
@@ -390,6 +426,13 @@ export function renderReadSourceSwitchMetrics(): string {
 	for (const field of fields) {
 		lines.push(`gaia_api_gateway_read_source_reverted{field="${field}"} ${revertedGauge.get(field) ?? 0}`)
 	}
+	if (lastFlipTimestampSeconds !== null) {
+		lines.push(
+			"# HELP gaia_api_gateway_read_source_last_flip_timestamp_seconds Unix timestamp (seconds) of the latest read-source flip or revert from ConfigMap geodb-read-source (0 when none recorded).",
+			"# TYPE gaia_api_gateway_read_source_last_flip_timestamp_seconds gauge",
+			`gaia_api_gateway_read_source_last_flip_timestamp_seconds ${lastFlipTimestampSeconds}`,
+		)
+	}
 	return `${lines.join("\n")}\n`
 }
 
@@ -399,6 +442,7 @@ export function __resetReadSourceSwitchMetricsForTests(): void {
 	autoReverts.clear()
 	revertedGauge.clear()
 	reloadFailures.clear()
+	lastFlipTimestampSeconds = null
 }
 
 export function createReadSourceSwitch(options: ReadSourceSwitchOptions = {}): ReadSourceSwitch {
@@ -413,6 +457,7 @@ export function createReadSourceSwitch(options: ReadSourceSwitchOptions = {}): R
 
 	let fileFields = new Map<string, FieldMode>()
 	let sharedReverted = new Map<string, string>()
+	let fileLastFlipAtSeconds: number | null = null
 	let stamp: string | null = null
 	let checkedAt = Number.NEGATIVE_INFINITY
 	let inflight: Promise<void> | null = null
@@ -462,6 +507,7 @@ export function createReadSourceSwitch(options: ReadSourceSwitchOptions = {}): R
 			if (!nextInvalid.has(field)) loggedInvalidFieldValues.delete(field)
 		}
 		fileFields = nextFields
+		fileLastFlipAtSeconds = parsed.lastFlipAtSeconds
 		stamp = nextStamp
 		loggedReloadFailure = null
 
@@ -489,6 +535,7 @@ export function createReadSourceSwitch(options: ReadSourceSwitchOptions = {}): R
 				resetField(field)
 			}
 		}
+		lastFlipTimestampSeconds = latestFlipOrRevertSeconds(fileLastFlipAtSeconds, sharedReverted, localReverted)
 	}
 
 	const refreshIfDue = async () => {
@@ -557,6 +604,10 @@ export function createReadSourceSwitch(options: ReadSourceSwitchOptions = {}): R
 
 		localReverted.set(field, {reason, at: ts, errorRate, p99LatencyMs, samples: list.length})
 		revertedGauge.set(field, 1)
+		const revertTsSec = Math.floor(ts / 1000)
+		if (Number.isFinite(revertTsSec) && revertTsSec > (lastFlipTimestampSeconds ?? 0)) {
+			lastFlipTimestampSeconds = revertTsSec
+		}
 		bump(autoReverts, `${field}\t${reason}`)
 		options.log?.warn("geodb read source auto-reverted to postgres", {
 			field,

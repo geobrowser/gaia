@@ -797,6 +797,96 @@ describe("space / spaces members, editors and voting settings", () => {
 		expect(unc("space_members")).toBe(1)
 		expect(m('part="space_members"')).toBe(0)
 	})
+	describe("feeder lag guard (observe-only)", () => {
+		// geo-db holds member M1 and editor M3; PostgreSQL also lists M2 as a member (a grant the feeder has not applied).
+		const geoRoles: [string, string][] = [
+			[MEMBER, M1],
+			[EDITOR, M3],
+		]
+		const lagging = async (lag: () => Promise<number | null>, rolesHeld = geoRoles, body = served()) => {
+			const d = {...make({roles: rolesHeld, voting: votingRows()}), feederLagSeconds: vi.fn(lag)}
+			await run(d, body)
+			return d
+		}
+		const verdict = (r: "match" | "mismatch") =>
+			metric("gaia_api_gateway_shadow_total", `field="space",result="${r}"`)
+		const would = () => metric("gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total", 'field="space"')
+		it("neutrality: members only Postgres holds, under lag, still count mismatch (old series) and move the new counter", async () => {
+			const d = await lagging(async () => 300)
+			expect(verdict("mismatch")).toBe(1)
+			expect(verdict("match")).toBe(0)
+			expect(m('part="space_members"')).toBe(1)
+			expect(unc("feeder_lag")).toBe(0)
+			expect(would()).toBe(1)
+			expect(d.feederLagSeconds).toHaveBeenCalledTimes(1)
+			// Same input with no dep (main today): identical old series, new counter at zero.
+			const old = {
+				mismatch: verdict("mismatch"),
+				match: verdict("match"),
+				members: m('part="space_members"'),
+				lag: unc("feeder_lag"),
+			}
+			__resetGatewayMetricsForTests()
+			await run(make({roles: geoRoles, voting: votingRows()}), served())
+			expect({
+				mismatch: verdict("mismatch"),
+				match: verdict("match"),
+				members: m('part="space_members"'),
+				lag: unc("feeder_lag"),
+			}).toEqual(old)
+			expect(would()).toBe(0)
+		})
+		it("covers a count-only difference the same way", async () => {
+			await lagging(async () => 300, geoRoles, served({membersList: [{memberSpaceId: M1}]}))
+			expect(verdict("mismatch")).toBe(1)
+			expect(unc("feeder_lag")).toBe(0)
+			expect(would()).toBe(1)
+		})
+		it("does not move the new counter when the lag is under the minimum, null or throwing", async () => {
+			for (const lag of [async () => 10, async () => null, async () => Promise.reject(new Error("down"))]) {
+				__resetGatewayMetricsForTests()
+				await lagging(lag)
+				expect(verdict("mismatch")).toBe(1)
+				expect(m('part="space_members"')).toBe(1)
+				expect(would()).toBe(0)
+			}
+		})
+		it("does not move the new counter with no dep at all", async () => {
+			await run(make({roles: geoRoles, voting: votingRows()}), served())
+			expect(verdict("mismatch")).toBe(1)
+			expect(would()).toBe(0)
+		})
+		it("does not move the new counter for a member geo-db holds that Postgres does not, under lag", async () => {
+			await lagging(
+				async () => 300,
+				[
+					[MEMBER, M1],
+					[MEMBER, M2],
+					[MEMBER, M3],
+					[EDITOR, M3],
+				],
+			)
+			expect(verdict("mismatch")).toBe(1)
+			expect(m('part="space_members"')).toBe(1)
+			expect(would()).toBe(0)
+		})
+		it("does not move the new counter when something the guard would not clear also differs (an extra editor in geo-db)", async () => {
+			const d = await lagging(
+				async () => 300,
+				[
+					[MEMBER, M1],
+					[EDITOR, M3],
+					[EDITOR, M2],
+				],
+			)
+			expect(verdict("mismatch")).toBe(1)
+			expect(m('part="space_editors"')).toBe(1)
+			expect(m('part="space_members"')).toBe(1)
+			expect(unc("feeder_lag")).toBe(0)
+			expect(would()).toBe(0)
+			expect(d.feederLagSeconds).toHaveBeenCalledTimes(1)
+		})
+	})
 	it("voting: null on both sides for a Personal Space with no record; a record PostgreSQL lacks is a mismatch", async () => {
 		const q = `query S($id: UUID!) { space(id: $id) { id spaceVotingSetting { flatSupportThreshold } } }`
 		await run(make({kind: EOA, roles}), {id: SPACE_A, spaceVotingSetting: null}, q)
