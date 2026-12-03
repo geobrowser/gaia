@@ -1,0 +1,149 @@
+import {beforeEach, describe, expect, it} from "vitest"
+import {GeoDbError} from "../../geodb/client"
+import {
+	__resetSearchMetricsForTests,
+	activateSearchMetrics,
+	OVERLAP_BUCKETS,
+	RESULT_COUNT_BUCKETS,
+	recordSearchComparison,
+	recordSearchFailure,
+	recordTop1Name,
+	recordTypeFilter,
+	renderSearchMetrics,
+	SEARCH_CLASSES,
+	SEARCH_FAILURE_REASONS,
+	SEARCH_ORIGINS,
+	SEARCH_OUTCOMES,
+	SEARCH_VERDICTS,
+	TOP1_NAME_RESULTS,
+	TOP1_RESULTS,
+	TYPE_FILTER_RESULTS,
+} from "../searchMetrics"
+
+/** Every label value one metric carries, by label name, read from the rendered exposition text. */
+function labelValues(text: string): Map<string, Map<string, Set<string>>> {
+	const out = new Map<string, Map<string, Set<string>>>()
+	for (const line of text.split("\n")) {
+		const m = /^(\w+)\{(.*)\} \d+$/.exec(line)
+		if (!m) continue
+		const labels = out.get(m[1] as string) ?? new Map<string, Set<string>>()
+		for (const [, k, v] of (m[2] as string).matchAll(/(\w+)="([^"]*)"/g)) {
+			const set = labels.get(k as string) ?? new Set<string>()
+			set.add(v as string)
+			labels.set(k as string, set)
+		}
+		out.set(m[1] as string, labels)
+	}
+	return out
+}
+
+const QUERY = "red apple"
+const ENTITY = "0123456789abcdef0123456789abcdef"
+const IDS = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u"]
+
+describe("search shadow metric labels are bounded", () => {
+	beforeEach(() => __resetSearchMetricsForTests())
+
+	it("a failure reason that is not a GeoDbError reason becomes `error`, even a plain lowercase word", () => {
+		activateSearchMetrics("search")
+		recordSearchFailure("search", "red_apple" as never)
+		recordSearchFailure("search", "timeout")
+		const reasons = labelValues(renderSearchMetrics())
+			.get("gaia_api_gateway_shadow_search_failed_total")
+			?.get("reason")
+		expect([...(reasons ?? [])].sort()).toEqual(["error", "timeout"])
+	})
+
+	it("the failure reasons cover every GeoDbError reason", () => {
+		const reasons = ["timeout", "unmapped_space", "client_failed", "bad_request", "overloaded"] as const
+		for (const reason of reasons) {
+			expect(new GeoDbError(reason, "x").reason).toBe(reason)
+			expect(SEARCH_FAILURE_REASONS).toContain(reason)
+		}
+	})
+
+	it("drives every record function with every enum value and holds each label to its declared set", () => {
+		activateSearchMetrics("search")
+		activateSearchMetrics("searchConnection")
+		const lists: Record<string, readonly (readonly string[])[]> = {
+			empty: [[], []],
+			pgEmpty: [[], IDS],
+			geoEmpty: [IDS, []],
+			same: [IDS.slice(0, 10), IDS.slice(0, 10)],
+			degraded: [IDS.slice(0, 10), IDS.slice(10, 21)],
+			partial: [IDS.slice(0, 10), IDS.slice(5, 21)],
+		}
+		for (const field of ["search", "searchConnection"])
+			for (const origin of SEARCH_ORIGINS)
+				for (const [pg, geo] of Object.values(lists) as [string[], string[]][]) {
+					recordSearchComparison(
+						field,
+						pg,
+						geo,
+						{query: QUERY, postgresName: QUERY, geodbName: QUERY},
+						origin,
+					)
+					recordSearchComparison(
+						field,
+						pg,
+						geo,
+						{query: QUERY, postgresName: "other", geodbName: QUERY},
+						origin,
+					)
+					recordSearchComparison(field, pg, geo, undefined, origin)
+					for (const reason of SEARCH_FAILURE_REASONS) recordSearchFailure(field, reason, origin)
+				}
+		for (const field of ["search", "searchConnection"]) {
+			for (const r of TYPE_FILTER_RESULTS) recordTypeFilter(field, r)
+			recordTop1Name(field, QUERY, QUERY)
+			recordTop1Name(field, QUERY, "other")
+			recordTop1Name(field, undefined, QUERY)
+		}
+
+		const text = renderSearchMetrics()
+		const all = labelValues(text)
+		const allowed: Record<string, Record<string, readonly string[]>> = {
+			gaia_api_gateway_shadow_search_total: {origin: SEARCH_ORIGINS, outcome: SEARCH_OUTCOMES},
+			gaia_api_gateway_shadow_search_overlap_total: {
+				origin: SEARCH_ORIGINS,
+				kind: ["top10", "recall_top20"],
+				bucket: OVERLAP_BUCKETS,
+			},
+			gaia_api_gateway_shadow_search_top1_total: {origin: SEARCH_ORIGINS, result: TOP1_RESULTS},
+			gaia_api_gateway_shadow_search_top1_name_total: {result: TOP1_NAME_RESULTS},
+			gaia_api_gateway_shadow_search_judged_total: {
+				origin: SEARCH_ORIGINS,
+				verdict: SEARCH_VERDICTS,
+				class: SEARCH_CLASSES,
+			},
+			gaia_api_gateway_shadow_search_results_total: {
+				origin: SEARCH_ORIGINS,
+				source: ["postgres", "geodb"],
+				bucket: RESULT_COUNT_BUCKETS,
+			},
+			gaia_api_gateway_shadow_search_type_filter_total: {result: TYPE_FILTER_RESULTS},
+			gaia_api_gateway_shadow_search_failed_total: {origin: SEARCH_ORIGINS, reason: SEARCH_FAILURE_REASONS},
+		}
+		expect([...all.keys()].sort()).toEqual(Object.keys(allowed).sort())
+		for (const [metric, labels] of all)
+			for (const [label, values] of labels) {
+				if (label === "field") expect([...values].sort()).toEqual(["search", "searchConnection"])
+				else if (label !== "geodb_build")
+					expect(allowed[metric]?.[label], `${metric} label ${label}`).toBeDefined()
+				if (label !== "field" && label !== "geodb_build")
+					for (const v of values) expect(allowed[metric]?.[label], `${metric}.${label}=${v}`).toContain(v)
+			}
+		// Nothing a request carried reaches the exposition text.
+		expect(text).not.toContain(QUERY)
+		expect(text).not.toContain("apple")
+		expect(text).not.toContain(ENTITY)
+	})
+
+	it("a field that was never activated renders nothing, so a field name from a request cannot become a label", () => {
+		activateSearchMetrics("search")
+		recordSearchComparison("not_a_mounted_field", ["a"], ["a"])
+		recordSearchFailure("not_a_mounted_field", "timeout")
+		recordTypeFilter("not_a_mounted_field", "applied")
+		expect(renderSearchMetrics()).not.toContain("not_a_mounted_field")
+	})
+})

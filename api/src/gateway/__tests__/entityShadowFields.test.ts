@@ -474,6 +474,19 @@ describe("derived field checks", () => {
 		expect(JSON.stringify(outcome.detail.typesDetail)).not.toMatch(/name/i)
 	})
 
+	it("a card-path mismatch detail carries `parts`, as the light path's does", async () => {
+		const {readCard, log} = setup(geoOutput(ENTITY_A))
+		const outcome = await checkCard(
+			{geoDb: {readCard}, geoSpaceOf: async () => GEO_SPACE_A, log},
+			plan(ENTITY_A),
+			withCard(ENTITY_A, {types: []}),
+			ENTITY_HEX,
+			"entity",
+		)
+		if (outcome.result !== "mismatch") throw new Error(`expected mismatch, got ${outcome.result}`)
+		expect(outcome.detail.parts).toEqual(["types"])
+	})
+
 	it("types: a Types target the card has but PostGraphile lacks is a mismatch", () => {
 		const {plan, geo} = base()
 		expect(geo.some((row) => row.prop === TYPES && row.raw === PERSON)).toBe(true)
