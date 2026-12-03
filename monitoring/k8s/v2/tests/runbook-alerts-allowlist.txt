@@ -1,0 +1,45 @@
+# Baseline allowlist of alerts in monitoring/k8s/v2/*.yaml not yet mentioned in geodb/RUNBOOK.md.
+# Format: <AlertName> # justification (10+ chars).
+# This list only shrinks: runbook-alerts-lint.py fails if an entry is already in geodb/RUNBOOK.md
+# or no longer defined in monitoring/k8s/v2. Remove an entry in the same PR that documents or removes it.
+#
+# Non-geo-db services (not covered by geodb/RUNBOOK.md):
+ApiGraphqlRejectionSurge # api-security-alerts: non-geodb API security rule
+ApiHiddenSurfaceProbed # api-security-alerts: non-geodb API security rule
+ApiSecuritySignalsDegraded # api-security-alerts: non-geodb API security rule
+ApiSecuritySignalsMissing # api-security-alerts: non-geodb API security rule
+AtlasMetricsMissing # atlas-lag-alerts: non-geodb Atlas service rule
+AtlasRestartingRepeatedly # atlas-lag-alerts: non-geodb Atlas service rule
+GeoChatRecordingFinalizeGivenUp # geo-chat-alerts: non-geodb Geo Chat rule
+IndexerDroppedData # indexer-alerts: non-geodb indexer service rule
+IndexerHalted # indexer-alerts: non-geodb indexer service rule
+IndexerMetricsMissing # indexer-alerts: non-geodb indexer service rule
+IndexerRestartingRepeatedly # indexer-alerts: non-geodb indexer service rule
+KgIndexerBlockDropped # kg-indexer-alerts: non-geodb kg-indexer service rule
+KgIndexerMetricsMissing # kg-indexer-alerts: non-geodb kg-indexer service rule
+#
+# geo-db and shadow alerts pending RUNBOOK.md entries (baseline snapshot; remove as documented):
+ApiGeoDbCardShadowDiffs # geodb-card-alerts: baseline undocumented alert pending RUNBOOK row
+GeoDbAdmissionCeiling # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
+GeoDbAdmissionClaimOverClamp # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
+GeoDbApiServeFallbackHigh # geodb-serve-fallback-alerts: baseline undocumented alert pending RUNBOOK row
+GeoDbClaimsShort # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
+GeoDbDeliveryWorkerLeaseLost # geodb-serve-fallback-alerts: baseline undocumented alert pending RUNBOOK row
+GeoDbDerivedImageNotUsed # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
+GeoDbDerivedRefusedCap # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
+GeoDbDerivedViewFailures # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
+GeoDbFeederDeleteRelationPredatesWindow # geodb-feeder-alerts: baseline undocumented alert pending RUNBOOK row
+GeoDbFeederEditMetaStalled # geodb-feeder-alerts: baseline undocumented alert pending RUNBOOK row
+GeoDbFeederSpaceEntitiesStalled # geodb-feeder-alerts: baseline undocumented alert pending RUNBOOK row
+GeoDbHostPoolHeadroomLow # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
+GeoDbHostPoolRefused # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
+GeoDbMigrateJobFailed # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
+GeoDbRankedReadsServeFallbackHigh # geodb-serve-fallback-alerts: baseline undocumented alert pending RUNBOOK row
+GeoDbSearchIndexerServeFallbackHigh # geodb-serve-fallback-alerts: baseline undocumented alert pending RUNBOOK row
+GeoDbSessionsAtOldestRevision # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
+GeoDbSnapshot4hStale # geodb-snapshot-alerts: baseline undocumented alert pending RUNBOOK row
+GeoDbSpacesNearCap # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
+GeoDbStoreFoldRefused # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
+GeoDbWorkOpenRowsHigh # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
+GovernanceQueriesShadowShedGrowing # governance-shadow-alerts: baseline undocumented alert pending RUNBOOK row
+GovernanceShadowShedGrowing # governance-shadow-alerts: baseline undocumented alert pending RUNBOOK row
