@@ -9,9 +9,11 @@ import {
 	APPLIED_BLOCK_KEY,
 	appliedBlockOf,
 	createAppliedBlockFreshness,
+	createAppliedBlockLagSeconds,
 	createRankedReadsServe,
 	parseServeReads,
 	type RankedReadsServe,
+	readPgOldestUnappliedSeconds,
 	readRankedReadsServeConfig,
 	renderRankedReadsServeMetrics,
 	type ScoresPorts,
@@ -23,6 +25,7 @@ import {
 	serveFeeds,
 	serveTrending,
 	serveTypeCounts,
+	uncappedAppliedBlockOf,
 } from "../rankedReadsServe"
 
 const TOPIC = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -238,6 +241,79 @@ describe("applied-block freshness", () => {
 		expect(appliedBlockOf('105:{"0":105,"1":110}')).toBe(105)
 		expect(appliedBlockOf("x:{}")).toBeNull()
 		expect(appliedBlockOf("")).toBeNull()
+	})
+
+	it("uncappedAppliedBlockOf reads the uncapped field when held, leaving appliedBlockOf unchanged", () => {
+		const held = '120864:{"0":120864,"1":140864,"uncapped":140864}'
+		expect(appliedBlockOf(held)).toBe(120864)
+		expect(uncappedAppliedBlockOf(held)).toBe(140864)
+		expect(uncappedAppliedBlockOf('105:{"0":105,"1":110}')).toBe(105)
+		expect(uncappedAppliedBlockOf("105:v1:legacy")).toBe(105)
+		expect(uncappedAppliedBlockOf("x:{}")).toBeNull()
+		expect(uncappedAppliedBlockOf("")).toBeNull()
+	})
+
+	it("lag seconds guard reads 0 when row is held 20,000 blocks below head and feeder is healthy", async () => {
+		const heldRow = row('120864:{"0":120864,"1":140864,"uncapped":140864}')
+		const get = vi.fn(async () => heldRow)
+		// Strict block freshness still sees the 20,000-block hold.
+		const freshness = createAppliedBlockFreshness({reader: {get} as never, pgHead: async () => 140864, cacheMs: 0})
+		expect(await freshness.lagBlocks()).toBe(20000)
+		// Seconds guard uses the uncapped block, so a healthy feeder yields lag 0.
+		const oldestUnappliedSeconds = vi.fn(async (applied: number) => (applied >= 140864 ? 0 : 86400))
+		const lagSeconds = createAppliedBlockLagSeconds({reader: {get} as never, oldestUnappliedSeconds, cacheMs: 0})
+		expect(await lagSeconds()).toBe(0)
+		expect(oldestUnappliedSeconds).toHaveBeenCalledWith(140864)
+	})
+
+	it("lag seconds guard reports staleness when uncapped block is behind head, and caches/dedupes", async () => {
+		let now = 10_000
+		const get = vi.fn(async () => row('120864:{"0":120864,"1":140800,"uncapped":140800}'))
+		const oldestUnappliedSeconds = vi.fn(async () => 180)
+		const lagSeconds = createAppliedBlockLagSeconds({
+			reader: {get} as never,
+			oldestUnappliedSeconds,
+			cacheMs: 15_000,
+			now: () => now,
+		})
+		const [a, b] = await Promise.all([lagSeconds(), lagSeconds()])
+		expect(a).toBe(180)
+		expect(b).toBe(180)
+		expect(get).toHaveBeenCalledTimes(1)
+		now += 5_000
+		expect(await lagSeconds()).toBe(180)
+		expect(get).toHaveBeenCalledTimes(1)
+		now += 15_000
+		expect(await lagSeconds()).toBe(180)
+		expect(get).toHaveBeenCalledTimes(2)
+	})
+
+	it("lag seconds guard returns null on missing row, malformed value or read error", async () => {
+		const missing = createAppliedBlockLagSeconds({
+			reader: {get: async () => null} as never,
+			oldestUnappliedSeconds: async () => 0,
+			cacheMs: 0,
+		})
+		expect(await missing()).toBeNull()
+		const broken = createAppliedBlockLagSeconds({
+			reader: {
+				get: async () => {
+					throw new Error("pipe")
+				},
+			} as never,
+			oldestUnappliedSeconds: async () => 0,
+			cacheMs: 0,
+		})
+		expect(await broken()).toBeNull()
+	})
+
+	it("readPgOldestUnappliedSeconds returns 0 when caught up and age in seconds when behind", async () => {
+		const caughtUp = {execute: vi.fn(async () => ({rows: []}))} as never
+		expect(await readPgOldestUnappliedSeconds(caughtUp, 140864, () => 1_700_000_000_000)).toBe(0)
+		const behind = {execute: vi.fn(async () => ({rows: [{created_at: 1_699_999_875}]}))} as never
+		expect(await readPgOldestUnappliedSeconds(behind, 140800, () => 1_700_000_000_000)).toBe(125)
+		const future = {execute: vi.fn(async () => ({rows: [{created_at: 1_700_000_050}]}))} as never
+		expect(await readPgOldestUnappliedSeconds(future, 140800, () => 1_700_000_000_000)).toBe(0)
 	})
 
 	it("is the head minus the applied block, never negative", async () => {

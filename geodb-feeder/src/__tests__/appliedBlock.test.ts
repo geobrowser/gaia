@@ -47,8 +47,18 @@ describe("applied block watermark", () => {
 		expect(t.watermark()).toBe(119)
 		expect(t.hold(0, 125)).toBe(false) // a newer dead letter does not lift the hold
 		expect(t.hold(0, 110)).toBe(true) // an older one lowers it
-		expect(t.value()).toBe('109:{"0":109,"1":500}')
+		expect(t.uncappedWatermark()).toBe(130)
+		expect(t.value()).toBe('109:{"0":109,"1":500,"uncapped":130}')
 		expect(t.holds()).toEqual({"0": 109})
+	})
+
+	it("with a hold 20,000 blocks below head, prefix stays held while uncapped tracks live progress", () => {
+		const t = new AppliedBlockTracker({"0": 120864})
+		t.observe(0, 140864)
+		t.observe(1, 140865)
+		expect(t.watermark()).toBe(120864)
+		expect(t.uncappedWatermark()).toBe(140864)
+		expect(t.value()).toBe('120864:{"0":120864,"1":140865,"uncapped":140864}')
 	})
 
 	it("a hold with no block freezes the partition where it is; holds load back", () => {
@@ -124,5 +134,26 @@ describe("applied block writer", () => {
 		await w.note(0, null)
 		await w.flush()
 		expect(calls).toHaveLength(0)
+	})
+
+	it("keeps publishing uncapped progress when a partition is held below head", async () => {
+		let now = 1_000_000
+		const values: string[] = []
+		const w = createAppliedBlockWriter({
+			run: async (args): Promise<RunResult> => {
+				values.push(Buffer.from(String(args[6]).slice(4), "hex").toString())
+				return {rc: 0, out: "applied: 1\n", err: ""}
+			},
+			minIntervalMs: 5000,
+			now: () => now,
+		})
+		w.hold(0, 120865)
+		await w.note(0, 140864)
+		now += 6000
+		await w.note(0, 140865)
+		expect(values).toEqual([
+			'120864:{"0":120864,"uncapped":140864}',
+			'120864:{"0":120864,"uncapped":140865}',
+		])
 	})
 })
