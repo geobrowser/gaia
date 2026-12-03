@@ -14,6 +14,7 @@
 #   GatewayShadowTimeoutShareHigh  more than 50% of a field's failed shadow reads were timeouts over 15m, at least 10 failed, sustained 5m
 #   GatewayShadowMismatchRateHigh  more than 0.1% of a field's compared shadow reads mismatched over 6h, at least 1000 compared, sustained 30m (top part in annotation)
 #   GatewayShadowSlowerThanPostgres  geo-db shadow p99 over 2x the Postgres p99 for search or spaces, at least 100 compared in 1h
+#   GatewayServeTruncatedHigh      more than 5% of a field's served operations declined as truncated over 15m, at least 20 served, sustained 15m (shape in description query)
 #   GatewayOnWithoutResolver       any increase in gaia_api_gateway_on_without_resolver_total over 10m, per field (mode on with no serve resolver)
 #
 # GatewayShadowFailing reads gaia_api_gateway_shadow_total{field,result}, the shadow path, not the served one.
@@ -225,6 +226,31 @@ spec:
               histogram_quantile(0.99, sum by (le) (rate(gaia_api_gateway_shadow_postgres_seconds_bucket{field="{{ $labels.field }}"}[1h]))).
               A geo-db p99 of 5 s is the top histogram bucket, so the true ratio is at least this.
               RUNBOOK section 7.
+
+        - alert: GatewayServeTruncatedHigh
+          # truncated is a by-design decline (the page hit its cap, so geo-db hands the operation to Postgres), so
+          # GatewayServeFallbackHigh does not count it. A steady share still means a served field is paying for a
+          # geo-db read and a Postgres read on the same operation. The denominator is served_total over both sources,
+          # as in GatewayServeFallbackHigh. Silent until a field is served: no samples, and the floor needs traffic.
+          expr: |
+            sum by (field) (increase(gaia_api_gateway_serve_truncated_total{namespace="gaia", job="api"}[15m]))
+              / sum by (field) (increase(gaia_api_gateway_served_total{namespace="gaia", job="api"}[15m]))
+              > 0.05
+            and
+            sum by (field) (increase(gaia_api_gateway_served_total{namespace="gaia", job="api"}[15m])) >= 20
+          for: 15m
+          labels:
+            severity: warning
+            service: api
+            namespace: gaia
+          annotations:
+            summary: More than 5% of served {{ $labels.field }} operations are declined as truncated (15m, at least 20 served)
+            description: >-
+              geo-db answered {{ $labels.field }} with a page cut short by its cap in more than 5% of the
+              operations in the last 15m, sustained for 15m, so they were handed to Postgres. Find the
+              page shape with
+              sum by (shape) (increase(gaia_api_gateway_serve_truncated_total{field="{{ $labels.field }}"}[15m])).
+              RUNBOOK section 13.
 
         - alert: GatewayOnWithoutResolver
           expr: |
