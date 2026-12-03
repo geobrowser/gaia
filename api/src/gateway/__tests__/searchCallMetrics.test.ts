@@ -4,7 +4,7 @@ import {conformingId} from "../../geodb/card"
 import type {GeoDbCardClient} from "../../geodb/client"
 import type {GeoDbSearchClient, SearchHit} from "../../geodb/search"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
-import {CARD_EXCLUDE_HIT_TTL_MS, recordCardExcludeHitIds} from "../searchCallMetrics"
+import {CARD_EXCLUDE_HIT_TTL_60_MS, CARD_EXCLUDE_HIT_TTL_MS, recordCardExcludeHitIds} from "../searchCallMetrics"
 import {createSearchResolver} from "../searchServe"
 import {createSearchShadows, rankAsServed} from "../searchShadow"
 
@@ -85,6 +85,13 @@ describe("search geo-call metrics", () => {
 	})
 })
 
+const cardExcludeHitIds60 = (r: "hit" | "miss") =>
+	Number(
+		new RegExp(`gaia_api_search_card_exclude_hit_ids_60s_total\\{result="${r}"\\} (\\d+)`).exec(
+			renderGatewayMetrics(),
+		)?.[1],
+	)
+
 describe("card-exclude hit-id repeat counter", () => {
 	beforeEach(() => __resetGatewayMetricsForTests())
 
@@ -110,6 +117,20 @@ describe("card-exclude hit-id repeat counter", () => {
 		// while ID(4) from t0+2s is still within 5 s.
 		recordCardExcludeHitIds("every", [ID(1), ID(2), ID(4)], t0 + CARD_EXCLUDE_HIT_TTL_MS)
 		expect([cardExcludeHitIds("hit"), cardExcludeHitIds("miss")]).toEqual([3, 7])
+	})
+
+	it("counts the same ids over a 60 s window alongside the 5 s one", () => {
+		const t0 = 3_000_000
+		expect([cardExcludeHitIds60("hit"), cardExcludeHitIds60("miss")]).toEqual([0, 0])
+		recordCardExcludeHitIds("every", [ID(1), ID(2)], t0)
+		// 30 s later: past the 5 s window (miss) but inside the 60 s one (hit).
+		recordCardExcludeHitIds("every", [ID(1), ID(2)], t0 + 30_000)
+		expect([cardExcludeHitIds("hit"), cardExcludeHitIds("miss")]).toEqual([0, 4])
+		expect([cardExcludeHitIds60("hit"), cardExcludeHitIds60("miss")]).toEqual([2, 2])
+		// A different scope never hits, and the 60 s entry expires after exactly 60 s from first sight.
+		recordCardExcludeHitIds(["22222222222242228222222222222222"], [ID(1)], t0 + 31_000)
+		recordCardExcludeHitIds("every", [ID(1)], t0 + CARD_EXCLUDE_HIT_TTL_60_MS)
+		expect([cardExcludeHitIds60("hit"), cardExcludeHitIds60("miss")]).toEqual([2, 4])
 	})
 
 	it("evicts oldest entries when maxEntries is exceeded", () => {
