@@ -1,0 +1,203 @@
+rule_files:
+  - __RULES__
+evaluation_interval: 1m
+tests:
+  - name: EntityDiffShadowFailedRatioHigh fires above 5% after 30m hold and ignores unsupported
+    interval: 1m
+    input_series:
+      # entity_diff: 1/min total (0.9 match + 0.1 failed = 10% failed), reaches 20 at t=20m, fires after 30m hold at t=50m.
+      - series: 'gaia_api_entity_diff_shadow_total{namespace="gaia", job="api", pod="api-a", route="entity_diff", result="match"}'
+        values: '0+0.9x100'
+      - series: 'gaia_api_entity_diff_shadow_total{namespace="gaia", job="api", pod="api-a", route="entity_diff", result="failed"}'
+        values: '0+0.1x100'
+      # High unsupported volume must not dilute the denominator.
+      - series: 'gaia_api_entity_diff_shadow_total{namespace="gaia", job="api", pod="api-a", route="entity_diff", result="unsupported"}'
+        values: '0+5x100'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: EntityDiffShadowFailedRatioHigh, exp_alerts: []}
+      - {eval_time: 45m, alertname: EntityDiffShadowFailedRatioHigh, exp_alerts: []}
+      - eval_time: 60m
+        alertname: EntityDiffShadowFailedRatioHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              route: entity_diff
+            exp_annotations:
+              summary: More than 5% of entity-diff shadow reads failed for route entity_diff (1h, at least 20 compared)
+              description: >-
+                geo-db reads for the entity-diff shadow route entity_diff failed in more than 5% of
+                compared+failed comparisons over the last hour, sustained for 30m, with at least 20 comparisons.
+                unsupported comparisons are excluded. The shadow never changes a response, but high failure hides
+                parity regressions. Break it down with
+                sum by (reason) (increase(gaia_api_entity_diff_shadow_failed_total{route="entity_diff"}[1h]))
+                and sum by (result) (increase(gaia_api_entity_diff_shadow_total{route="entity_diff"}[1h])).
+                RUNBOOK section 6.
+
+  - name: EntityDiffShadowFailedRatioHigh stays quiet below 5% or below min-traffic guard of 20
+    interval: 1m
+    input_series:
+      # entity_diff: 3% failed (below 5%), 60 compared/hr
+      - series: 'gaia_api_entity_diff_shadow_total{namespace="gaia", job="api", pod="api-a", route="entity_diff", result="match"}'
+        values: '0+0.97x100'
+      - series: 'gaia_api_entity_diff_shadow_total{namespace="gaia", job="api", pod="api-a", route="entity_diff", result="failed"}'
+        values: '0+0.03x100'
+      # review: 50% failed, but only 12 compared/hr (< 20 guard); unsupported does not count toward the guard.
+      - series: 'gaia_api_entity_diff_shadow_total{namespace="gaia", job="api", pod="api-a", route="review", result="match"}'
+        values: '0+0.1x100'
+      - series: 'gaia_api_entity_diff_shadow_total{namespace="gaia", job="api", pod="api-a", route="review", result="failed"}'
+        values: '0+0.1x100'
+      - series: 'gaia_api_entity_diff_shadow_total{namespace="gaia", job="api", pod="api-a", route="review", result="unsupported"}'
+        values: '0+5x100'
+    alert_rule_test:
+      - {eval_time: 60m, alertname: EntityDiffShadowFailedRatioHigh, exp_alerts: []}
+      - {eval_time: 95m, alertname: EntityDiffShadowFailedRatioHigh, exp_alerts: []}
+
+  - name: EntityDiffShadowMismatchRatioHigh fires above 2% after 30m hold
+    interval: 1m
+    input_series:
+      # review: 1/min total (0.95 match + 0.05 mismatch = 5% > 2%), reaches 20 at t=20m, fires after 30m hold.
+      - series: 'gaia_api_entity_diff_shadow_total{namespace="gaia", job="api", pod="api-a", route="review", result="match"}'
+        values: '0+0.95x100'
+      - series: 'gaia_api_entity_diff_shadow_total{namespace="gaia", job="api", pod="api-a", route="review", result="mismatch"}'
+        values: '0+0.05x100'
+      - series: 'gaia_api_entity_diff_shadow_total{namespace="gaia", job="api", pod="api-a", route="review", result="unsupported"}'
+        values: '0+5x100'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: EntityDiffShadowMismatchRatioHigh, exp_alerts: []}
+      - eval_time: 60m
+        alertname: EntityDiffShadowMismatchRatioHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              route: review
+            exp_annotations:
+              summary: More than 2% of entity-diff shadow reads mismatched for route review (1h, at least 20 compared)
+              description: >-
+                geo-db differed from Postgres on more than 2% of compared+failed entity-diff shadow comparisons for
+                route review over the last hour, sustained for 30m, with at least 20 comparisons.
+                unsupported comparisons are excluded. Break it down with
+                sum by (field) (increase(gaia_api_entity_diff_shadow_mismatch_total{route="review"}[1h]))
+                (after_missing, base_missing, removed_open) and check feeder lag before investigating.
+                RUNBOOK section 6.
+
+  - name: EntityDiffShadowMismatchRatioHigh stays quiet below 2% or below min-traffic guard of 20
+    interval: 1m
+    input_series:
+      # entity_diff: 1% mismatch (below 2%), 60 compared/hr
+      - series: 'gaia_api_entity_diff_shadow_total{namespace="gaia", job="api", pod="api-a", route="entity_diff", result="match"}'
+        values: '0+0.99x100'
+      - series: 'gaia_api_entity_diff_shadow_total{namespace="gaia", job="api", pod="api-a", route="entity_diff", result="mismatch"}'
+        values: '0+0.01x100'
+      # review: 25% mismatch, but only 12 compared/hr (< 20 guard)
+      - series: 'gaia_api_entity_diff_shadow_total{namespace="gaia", job="api", pod="api-a", route="review", result="match"}'
+        values: '0+0.15x100'
+      - series: 'gaia_api_entity_diff_shadow_total{namespace="gaia", job="api", pod="api-a", route="review", result="mismatch"}'
+        values: '0+0.05x100'
+    alert_rule_test:
+      - {eval_time: 60m, alertname: EntityDiffShadowMismatchRatioHigh, exp_alerts: []}
+      - {eval_time: 95m, alertname: EntityDiffShadowMismatchRatioHigh, exp_alerts: []}
+
+  - name: EntityAtVersionShadowFailedRatioHigh fires above 5% after 30m hold and ignores unsupported and absent_ok
+    interval: 1m
+    input_series:
+      # snapshot: 1/min total (0.9 match + 0.1 failed = 10% > 5%), reaches 20 at t=20m, fires after 30m hold.
+      - series: 'gaia_api_entity_at_version_shadow_total{namespace="gaia", job="api", pod="api-a", route="snapshot", result="match"}'
+        values: '0+0.9x100'
+      - series: 'gaia_api_entity_at_version_shadow_total{namespace="gaia", job="api", pod="api-a", route="snapshot", result="failed"}'
+        values: '0+0.1x100'
+      # High unsupported and absent_ok volume must not dilute the denominator.
+      - series: 'gaia_api_entity_at_version_shadow_total{namespace="gaia", job="api", pod="api-a", route="snapshot", result="unsupported"}'
+        values: '0+5x100'
+      - series: 'gaia_api_entity_at_version_shadow_total{namespace="gaia", job="api", pod="api-a", route="snapshot", result="absent_ok"}'
+        values: '0+5x100'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: EntityAtVersionShadowFailedRatioHigh, exp_alerts: []}
+      - {eval_time: 45m, alertname: EntityAtVersionShadowFailedRatioHigh, exp_alerts: []}
+      - eval_time: 60m
+        alertname: EntityAtVersionShadowFailedRatioHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              route: snapshot
+            exp_annotations:
+              summary: More than 5% of entity-at-version shadow reads failed for route snapshot (1h, at least 20 compared)
+              description: >-
+                geo-db reads for the entity-at-version shadow route snapshot failed in more than 5% of
+                compared+failed comparisons over the last hour, sustained for 30m, with at least 20 comparisons.
+                unsupported and absent_ok comparisons are excluded. The shadow never changes a response, but high
+                failure hides parity regressions. Break it down with
+                sum by (reason) (increase(gaia_api_entity_at_version_shadow_failed_total{route="snapshot"}[1h]))
+                and sum by (result) (increase(gaia_api_entity_at_version_shadow_total{route="snapshot"}[1h])).
+                RUNBOOK section 6.
+
+  - name: EntityAtVersionShadowFailedRatioHigh stays quiet below 5% or below min-traffic guard of 20
+    interval: 1m
+    input_series:
+      # snapshot: 3% failed (below 5%), 60 compared/hr
+      - series: 'gaia_api_entity_at_version_shadow_total{namespace="gaia", job="api", pod="api-a", route="snapshot", result="match"}'
+        values: '0+0.97x100'
+      - series: 'gaia_api_entity_at_version_shadow_total{namespace="gaia", job="api", pod="api-a", route="snapshot", result="failed"}'
+        values: '0+0.03x100'
+      # enrich_names: 50% failed, but only 12 compared/hr (< 20 guard); absent_ok must not satisfy the guard.
+      - series: 'gaia_api_entity_at_version_shadow_total{namespace="gaia", job="api", pod="api-a", route="enrich_names", result="match"}'
+        values: '0+0.1x100'
+      - series: 'gaia_api_entity_at_version_shadow_total{namespace="gaia", job="api", pod="api-a", route="enrich_names", result="failed"}'
+        values: '0+0.1x100'
+      - series: 'gaia_api_entity_at_version_shadow_total{namespace="gaia", job="api", pod="api-a", route="enrich_names", result="absent_ok"}'
+        values: '0+5x100'
+    alert_rule_test:
+      - {eval_time: 60m, alertname: EntityAtVersionShadowFailedRatioHigh, exp_alerts: []}
+      - {eval_time: 95m, alertname: EntityAtVersionShadowFailedRatioHigh, exp_alerts: []}
+
+  - name: EntityAtVersionShadowMismatchRatioHigh fires above 2% after 30m hold
+    interval: 1m
+    input_series:
+      # enrich_names: 1/min total (0.95 match + 0.05 mismatch = 5% > 2%), reaches 20 at t=20m, fires after 30m hold.
+      - series: 'gaia_api_entity_at_version_shadow_total{namespace="gaia", job="api", pod="api-a", route="enrich_names", result="match"}'
+        values: '0+0.95x100'
+      - series: 'gaia_api_entity_at_version_shadow_total{namespace="gaia", job="api", pod="api-a", route="enrich_names", result="mismatch"}'
+        values: '0+0.05x100'
+      - series: 'gaia_api_entity_at_version_shadow_total{namespace="gaia", job="api", pod="api-a", route="enrich_names", result="absent_ok"}'
+        values: '0+5x100'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: EntityAtVersionShadowMismatchRatioHigh, exp_alerts: []}
+      - eval_time: 60m
+        alertname: EntityAtVersionShadowMismatchRatioHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              route: enrich_names
+            exp_annotations:
+              summary: More than 2% of entity-at-version shadow reads mismatched for route enrich_names (1h, at least 20 compared)
+              description: >-
+                geo-db differed from Postgres on more than 2% of compared+failed entity-at-version shadow comparisons
+                for route enrich_names over the last hour, sustained for 30m, with at least 20 comparisons.
+                unsupported and absent_ok comparisons are excluded. Break it down with
+                sum by (field) (increase(gaia_api_entity_at_version_shadow_mismatch_total{route="enrich_names"}[1h]))
+                (only_postgres, only_geo_db, name) and check feeder lag before investigating.
+                RUNBOOK section 6.
+
+  - name: EntityAtVersionShadowMismatchRatioHigh stays quiet below 2% or below min-traffic guard of 20
+    interval: 1m
+    input_series:
+      # enrich_names: 1% mismatch (below 2%), 60 compared/hr
+      - series: 'gaia_api_entity_at_version_shadow_total{namespace="gaia", job="api", pod="api-a", route="enrich_names", result="match"}'
+        values: '0+0.99x100'
+      - series: 'gaia_api_entity_at_version_shadow_total{namespace="gaia", job="api", pod="api-a", route="enrich_names", result="mismatch"}'
+        values: '0+0.01x100'
+      # snapshot: 25% mismatch, but only 12 compared/hr (< 20 guard)
+      - series: 'gaia_api_entity_at_version_shadow_total{namespace="gaia", job="api", pod="api-a", route="snapshot", result="match"}'
+        values: '0+0.15x100'
+      - series: 'gaia_api_entity_at_version_shadow_total{namespace="gaia", job="api", pod="api-a", route="snapshot", result="mismatch"}'
+        values: '0+0.05x100'
+    alert_rule_test:
+      - {eval_time: 60m, alertname: EntityAtVersionShadowMismatchRatioHigh, exp_alerts: []}
+      - {eval_time: 95m, alertname: EntityAtVersionShadowMismatchRatioHigh, exp_alerts: []}
