@@ -237,6 +237,65 @@ export async function readPgHeadBlock(db: Database): Promise<number | null> {
 	return head === null || head === undefined ? null : Number(head)
 }
 
+/** Default cache TTL for the entity-shadow feeder-lag source (ms). */
+export const DEFAULT_FEEDER_LAG_CACHE_MS = 15_000
+
+/**
+ * Unix epoch seconds of the oldest `public.edit_versions` row with `block_number > afterBlock`, or null when Postgres holds
+ * no edit above `afterBlock` (the feeder is caught up). Uses the `(block_number, sequence)` index.
+ */
+export async function readPgOldestUnappliedSeconds(db: Database, afterBlock: number): Promise<number | null> {
+	const result = (await db.execute(
+		sql`SELECT extract(epoch FROM created_at)::double precision AS created_at FROM public.edit_versions WHERE block_number > ${afterBlock} ORDER BY block_number ASC LIMIT 1`,
+	)) as {rows?: {created_at: number | string | null}[]}
+	const raw = result.rows?.[0]?.created_at
+	if (raw === null || raw === undefined) return null
+	const n = Number(raw)
+	return Number.isFinite(n) ? n : null
+}
+
+/**
+ * Seconds the feeder is behind Postgres, derived from the feeder's applied-block row (`geodb-feeder-applied` in `cursors`)
+ * and the timestamp of the oldest `public.edit_versions` row above that block. Cached for `cacheMs` with single-flight
+ * deduplication (including `null` on error or missing/malformed row so a broken source is not hammered). Never throws.
+ */
+export function createAppliedBlockLagSeconds(deps: {
+	reader: Pick<DerivedReader, "get">
+	/** Unix epoch seconds of the oldest Postgres edit with `block_number > afterBlock`, or null when caught up. */
+	oldestUnappliedSeconds: (afterBlock: number) => Promise<number | null>
+	cacheMs: number
+	now?: () => number
+}): () => Promise<number | null> {
+	const now = deps.now ?? Date.now
+	let at = Number.NEGATIVE_INFINITY
+	let cached: number | null = null
+	let pending: Promise<number | null> | null = null
+	const measure = async (): Promise<number | null> => {
+		try {
+			const row = await deps.reader.get(CURSORS_COLLECTION, APPLIED_KEY_HEX)
+			if (row === null) return null
+			const applied = appliedBlockOf(row.value.toString("utf8"))
+			if (applied === null) return null
+			const oldest = await deps.oldestUnappliedSeconds(applied)
+			if (oldest === null) return 0
+			if (!Number.isFinite(oldest)) return null
+			return Math.max(0, now() / 1000 - oldest)
+		} catch {
+			return null
+		}
+	}
+	return () => {
+		if (now() - at < deps.cacheMs) return Promise.resolve(cached)
+		pending ??= measure().then((lag) => {
+			cached = lag
+			at = now()
+			pending = null
+			return lag
+		})
+		return pending
+	}
+}
+
 // ---- the switch ------------------------------------------------------------------------------------------------------------
 
 export type RankedReadsServe = {
