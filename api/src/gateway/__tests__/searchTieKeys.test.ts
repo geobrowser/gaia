@@ -154,7 +154,7 @@ describe("a refused tie-key read degrades the search", () => {
 		}
 		const tieKeys = createTieKeys({gaiaIdsOf: async () => gaia, reader: scored})
 		const out = await rankAsServed(search, args, {tieKeys: (ids, space, signal) => tieKeys(ids, space, signal)})
-		expect(out[0]).toBe("g3")
+		expect(out?.[0]).toBe("g3")
 		expect(stageCount("tie_keys")).toBe(1)
 	})
 })
