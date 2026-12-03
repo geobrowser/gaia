@@ -256,3 +256,33 @@ tests:
               description: >-
                 Pod api-flap changed its ready condition four or more times in 30 minutes. Check its
                 /health/readiness reasons and gaia_api_geodb_worker_start_failed_total.
+
+  # Three ready flips in 30m is under the `>= 4` line: silent. (The flapping case above has 29 flips.)
+  - name: three readiness flips in 30m stay silent
+    interval: 1m
+    input_series:
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-three"}'
+        values: '1x5 0x5 1x5 0x20'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: ApiReadinessFlapping, exp_alerts: []}
+      - {eval_time: 25m, alertname: ApiReadinessFlapping, exp_alerts: []}
+
+  # Exactly four flips (1 0 1 0 1) in 30m is the boundary: the fourth lands at 24m and it fires after the 5m `for`.
+  - name: four readiness flips in 30m fire
+    interval: 1m
+    input_series:
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-four"}'
+        values: '1x5 0x5 1x5 0x5 1x20'
+    alert_rule_test:
+      - eval_time: 32m
+        alertname: ApiReadinessFlapping
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              pod: api-four
+            exp_annotations:
+              summary: An API pod's readiness is flapping
+              description: >-
+                Pod api-four changed its ready condition four or more times in 30 minutes. Check its
+                /health/readiness reasons and gaia_api_geodb_worker_start_failed_total.
