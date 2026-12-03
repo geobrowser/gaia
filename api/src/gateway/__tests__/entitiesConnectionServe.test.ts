@@ -441,6 +441,30 @@ describe("node spacesIn and relationsList { spaceId }", () => {
 		expect(readCards).toHaveBeenCalledTimes(1)
 	})
 
+	it("declines a spacesIn longer than PostGraphile's nested default (25)", async () => {
+		const geoSpaces = Array.from(
+			{length: 26},
+			(_, i) => `${i.toString(16).padStart(2, "0")}aaaaaaaaaa4aaa8aaaaaaaaaaaaaaa`,
+		)
+		const info26 = new Map(
+			geoSpaces.map((g, i) => [
+				g,
+				{id: `${i.toString(16).padStart(2, "0")}1111111111411181111111111111`, type: "DAO" as const},
+			]),
+		)
+		const run = async (n: number) => {
+			const used = geoSpaces.slice(0, n)
+			const {deps} = build({
+				holders: used.map((space) => ({entity: A, space})),
+				cards: used.map((space) => row(A, space)),
+				spacesOf: async () => info26,
+			})
+			return createEntitiesConnectionResolver(deps)(context(SPACES_IN))
+		}
+		expect((await run(25)).ok).toBe(true)
+		expect(await run(26)).toEqual({ok: false, reason: "truncated"})
+	})
+
 	it("drops a Space holding only the reserved time statements", async () => {
 		const {deps} = build({
 			holders: [

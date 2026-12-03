@@ -468,6 +468,19 @@ describe("serving the createdAt page", () => {
 			expect(served.data.entitiesConnection.nodes[0]?.spacesIn).toEqual([{id: hex(0xaa), type: "DAO"}])
 		})
 
+		it("declines a spacesIn longer than PostGraphile's nested default page (25): Postgres cuts it", async () => {
+			const spaces = Array.from({length: 26}, (_, i) => hex(0x100 + i))
+			const table = new Map(spaces.map((s, i) => [s, {id: hex(0x200 + i), type: "DAO" as const}]))
+			const serve = (n: number) =>
+				run(
+					withSpaces(members(), {[hex(1)]: spaces.slice(0, n)}, {spacesOf: async () => table}).deps,
+					AGENDAS,
+					{since: String(T0)},
+				)
+			expect((await serve(25)).ok).toBe(true)
+			expect(await serve(26)).toEqual({ok: false, reason: "truncated"})
+		})
+
 		it("declines a Space it cannot map, a missing Space table, and a whole-set read it cannot make", async () => {
 			const unmapped = withSpaces(members(), {[hex(1)]: ["c3".padStart(32, "0")]})
 			expect(await run(unmapped.deps, AGENDAS, {since: String(T0)})).toEqual({

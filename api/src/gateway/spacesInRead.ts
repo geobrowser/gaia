@@ -1,5 +1,6 @@
 import {ENTITY_TIME_PROPERTIES} from "../geodb/card"
 import {GeoDbError, MAX_LINE_SPACES} from "../geodb/client"
+import {defaultLimitForDepth} from "../kg/paginationCapPlugin"
 import type {EntitiesServeDeps} from "./entitiesServe"
 
 /**
@@ -47,6 +48,9 @@ export async function realHolders(
 					spaces.filter((space) => real.has(`${entity}:${space}`)),
 				)
 		}
+		// `spacesIn` is a PostGraphile collection with no `first` here: inside a connection it answers its default page (25,
+		// paginationCapPlugin), so a node in more Spaces is cut by Postgres and is not served whole.
+		if ([...held.values()].some((spaces) => spaces.length > defaultLimitForDepth(1))) return {reason: "truncated"}
 		return {held}
 	} catch (error) {
 		return {reason: error instanceof GeoDbError ? error.reason : "error"}
