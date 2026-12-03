@@ -12,7 +12,8 @@ import {type SpaceRow, spacesInOf} from "./spacesInRead"
  * createdAt order (the RecentDebateAgendas read and the explore feed's index pages):
  *
  *   entitiesConnection(typeId: T, first: n, after: c, offset: m, spaceId | spaceIds: {in},
- *                      filter: {createdAt: {greaterThan | greaterThanOrEqualTo | lessThan | lessThanOrEqualTo: "<seconds>"}},
+ *                      filter: {createdAt: {greaterThan | greaterThanOrEqualTo | lessThan | lessThanOrEqualTo: "<seconds>"}}
+ *                              (or the same terms as `and: [{createdAt: {..}}, {createdAt: {..}}]`),
  *                      orderBy: [CREATED_AT_ASC | CREATED_AT_DESC (, ID_ASC | ID_DESC)]) {
  *     nodes { id createdAt spacesIn { id type __typename } __typename }
  *     pageInfo { endCursor hasNextPage __typename }
@@ -64,7 +65,9 @@ export type CreatedAtPlan = {
 	after: {seconds: number; id: string} | null
 }
 
-const decline = (reason: string): ResolveResult => ({ok: false, reason})
+const decline = (reason: string, shape?: string): ResolveResult => ({ok: false, reason, ...(shape ? {shape} : {})})
+const truncatedShape = (plan: CreatedAtPlan) =>
+	plan.gte !== null || plan.lt !== null ? "createdAt_range" : "createdAt_order"
 const given = (value: unknown) => value !== undefined && value !== null
 const ARGS = new Set(["spaceId", "spaceIds", "typeId", "typeIds", "first", "offset", "after", "filter", "orderBy"])
 const SECONDS = /^\d{10}$/
@@ -90,24 +93,36 @@ const seconds = (value: unknown): number => {
 	return Number(value)
 }
 
+/** The `createdAt` clauses of `filter`: the one `{createdAt: {..}}` object, or an `and` list of such objects (the live page's form). */
+function createdAtClauses(filter: unknown): Record<string, unknown>[] {
+	const object = record(filter)
+	if (!object || Object.keys(object).length !== 1) throw new Unsupported("filter")
+	if ("createdAt" in object) {
+		const clause = record(object.createdAt)
+		if (!clause) throw new Unsupported("filter")
+		return [clause]
+	}
+	// `and: [{createdAt: {greaterThan}}, {createdAt: {lessThanOrEqualTo}}]` is the same range as one clause holding both bounds.
+	if (!Array.isArray(object.and) || object.and.length === 0) throw new Unsupported("filter")
+	return object.and.flatMap((term) => createdAtClauses(term))
+}
+
 /** The createdAt bounds of `filter` as whole seconds `[gte, lt)`; at least one is required. */
 function rangeOf(filter: unknown): {gte: number | null; lt: number | null} {
-	const object = record(filter)
-	if (!object || Object.keys(object).length !== 1 || !("createdAt" in object)) throw new Unsupported("filter")
-	const clause = record(object.createdAt)
-	if (!clause) throw new Unsupported("filter")
 	let gte: number | null = null
 	let lt: number | null = null
 	let terms = 0
-	for (const [name, operand] of Object.entries(clause)) {
-		if (!given(operand)) continue
-		if (!(RANGE_OPERATORS as readonly string[]).includes(name)) throw new Unsupported("filter")
-		terms++
-		const s = seconds(operand)
-		if (name === "greaterThan") gte = Math.max(gte ?? 0, s + 1)
-		else if (name === "greaterThanOrEqualTo") gte = Math.max(gte ?? 0, s)
-		else if (name === "lessThan") lt = Math.min(lt ?? Number.POSITIVE_INFINITY, s)
-		else lt = Math.min(lt ?? Number.POSITIVE_INFINITY, s + 1)
+	for (const clause of createdAtClauses(filter)) {
+		for (const [name, operand] of Object.entries(clause)) {
+			if (!given(operand)) continue
+			if (!(RANGE_OPERATORS as readonly string[]).includes(name)) throw new Unsupported("filter")
+			terms++
+			const s = seconds(operand)
+			if (name === "greaterThan") gte = Math.max(gte ?? 0, s + 1)
+			else if (name === "greaterThanOrEqualTo") gte = Math.max(gte ?? 0, s)
+			else if (name === "lessThan") lt = Math.min(lt ?? Number.POSITIVE_INFINITY, s)
+			else lt = Math.min(lt ?? Number.POSITIVE_INFINITY, s + 1)
+		}
 	}
 	if (terms === 0) throw new Unsupported("filter")
 	return {gte, lt}
@@ -309,7 +324,7 @@ export async function serveCreatedAt(
 	}
 	// The window and its lookahead row: whether anything follows the page.
 	const needed = plan.offset + plan.first + 1
-	if (needed > MAX_PAGE) return decline("truncated")
+	if (needed > MAX_PAGE) return decline("truncated", truncatedShape(plan))
 	// The cursor's own second stays in range (rows of it before the cursor's id are dropped below).
 	let gte = plan.gte
 	let lt = plan.lt
@@ -361,11 +376,11 @@ export async function serveCreatedAt(
 	if (!full) hasNextPage = kept.length > plan.offset + plan.first
 	else {
 		// A full read may have more rows than it holds. The id order is not the read's order, so only the whole set serves it.
-		if (!plan.order) return decline("truncated")
+		if (!plan.order) return decline("truncated", truncatedShape(plan))
 		// The window and its lookahead must sit in whole equal-createdAt groups: the lookahead starts a later one.
 		const last = kept[needed - 1]
 		const next = kept[needed]
-		if (!last || !next || last.seconds === next.seconds) return decline("truncated")
+		if (!last || !next || last.seconds === next.seconds) return decline("truncated", truncatedShape(plan))
 		hasNextPage = true
 	}
 	const page = kept.slice(plan.offset, plan.offset + plan.first)

@@ -303,6 +303,58 @@ describe("narrowed reads: no hub whole-card read", () => {
 		expect(calls.filter((a) => a.property !== NAME).every((a) => a.names === true)).toBe(true)
 	})
 
+	describe("more rows of the asked Types than the page", () => {
+		const targets = ["a", "b", "c", "d"].map((d) => `${d}d4f1a2b3c4d4e5f8a6b7c8d9e0f1a2b`)
+		const many: GeoCardRow[] = [
+			...targets.map((raw) => ({prop: TYPE, raw})),
+			{prop: OTHER, raw: "a literal"},
+			{prop: OTHER, raw: T1},
+		]
+		const CONN = (first: number) =>
+			`{ relationsConnection(filter: {fromEntityId: {is: "${FROM}"}, spaceId: {is: "${SPACE}"}, typeId: {is: "${TYPE}"}}, first: ${first}) { nodes { toEntityId } totalCount pageInfo { hasNextPage hasPreviousPage } } }`
+		const serve = (first: number) => {
+			const readCard = vi.fn(async () => many)
+			const readCards = vi.fn(async ({entityIds, property}: {entityIds: string[]; property?: string}) =>
+				many.filter((r) => !property || r.prop === property).map((r) => ({...r, entity: entityIds[0]})),
+			)
+			const deps: RelationsServeDeps = {
+				geoDb: {readCard, readCards} as unknown as RelationsServeDeps["geoDb"],
+				geoSpaceOf: async (s) => s,
+				gaiaIdsOf: identity,
+			}
+			const ctx: ResolveContext = {
+				...context(CONN(first)),
+				classification: {operationName: null, operationType: "query", rootFields: ["relationsConnection"]},
+			}
+			return {run: () => createRelationsResolver(deps, "relationsConnection")(ctx), readCard, readCards}
+		}
+
+		it("declines `truncated` rather than serving a short page with a wrong totalCount or hasNextPage", async () => {
+			const {run, readCard, readCards} = serve(2)
+			expect(await run()).toEqual({ok: false, reason: "truncated"})
+			expect(readCards).toHaveBeenCalledTimes(1)
+			expect(readCard).not.toHaveBeenCalled()
+		})
+
+		it("declines at exactly `first` rows, since the page may have been cut", async () => {
+			expect(await serve(4).run()).toEqual({ok: false, reason: "truncated"})
+		})
+
+		it("serves a slice one short of `first` whole, with totalCount its length and no next page", async () => {
+			const out = await serve(5).run()
+			expect(out).toEqual({
+				ok: true,
+				data: {
+					relationsConnection: {
+						nodes: targets.map((toEntityId) => ({toEntityId})),
+						totalCount: 4,
+						pageInfo: {hasNextPage: false, hasPreviousPage: false},
+					},
+				},
+			})
+		})
+	})
+
 	it("decides an entity with none of the Types from its whole card, as before", async () => {
 		const {deps, readCard} = makeWide()
 		readCard.mockImplementation(async (args: {relations?: boolean}) =>

@@ -229,3 +229,96 @@ describe("shipped api.yaml and ConfigMap defaults set no serve mode", () => {
 		for (const [field, mode] of Object.entries(parsed.fields)) expect(mode, field).toBe("shadow")
 	})
 })
+
+describe("read-source fail-safe: malformed edits and unknown names", () => {
+	let dir: string
+	let filePath: string
+	const warns: string[] = []
+	beforeEach(() => {
+		dir = mkdtempSync(path.join(tmpdir(), "read-source-malformed-"))
+		filePath = path.join(dir, "read-source.json")
+		warns.length = 0
+	})
+	afterEach(() => rmSync(dir, {recursive: true, force: true}))
+	let clock = 0
+	const make = (defaults?: Map<string, FieldMode>) =>
+		createReadSourceSwitch({
+			path: filePath,
+			...(defaults ? {defaults} : {}),
+			refreshMs: 1,
+			now: () => ++clock * 10, // every refreshIfDue is due, whatever the wall clock
+			log: {info: () => {}, warn: (m) => warns.push(m)},
+		})
+
+	it("a trailing comma resolves every field to off", async () => {
+		for (const field of ALL_FIELDS) {
+			writeFileSync(filePath, `{"fields": {"${field}": "on",}}`, "utf8")
+			const sw = make()
+			await sw.refreshIfDue()
+			expect(sw.effectiveMode(field), field).toBe("off")
+		}
+	})
+
+	it("a trailing comma over a shadow startup default stays shadow, never on", async () => {
+		for (const field of ALL_FIELDS) {
+			writeFileSync(filePath, `{"fields": {"${field}": "on",}}`, "utf8")
+			const sw = make(new Map([[field, "shadow" as const]]))
+			await sw.refreshIfDue()
+			expect(sw.effectiveMode(field), field).toBe("shadow")
+		}
+	})
+
+	it("a duplicate key whose last value is invalid or off resolves to the safe default, not to the earlier on", async () => {
+		for (const field of ALL_FIELDS) {
+			for (const last of ["banana", "off"]) {
+				writeFileSync(filePath, `{"fields": {"${field}": "on", "${field}": "${last}"}}`, "utf8")
+				const sw = make()
+				await sw.refreshIfDue()
+				expect(sw.effectiveMode(field), `${field} ${last}`).toBe("off")
+			}
+		}
+	})
+
+	it("field names that differ only by case do not switch the real field", async () => {
+		for (const field of ALL_FIELDS) {
+			const lower = field.toLowerCase()
+			if (lower === field) continue
+			writeFileSync(filePath, JSON.stringify({fields: {[lower]: "on", [field.toUpperCase()]: "on"}}), "utf8")
+			const sw = make()
+			await sw.refreshIfDue()
+			expect(sw.effectiveMode(field), field).toBe("off")
+			expect(sw.configuredMode(field), field).toBe("off")
+		}
+	})
+
+	it("an unknown field set to on changes none of the 14 known fields and logs no warning", async () => {
+		writeFileSync(filePath, JSON.stringify({fields: {notAField: "on", entitiesConection: "on"}}), "utf8")
+		const sw = make()
+		await sw.refreshIfDue()
+		for (const field of ALL_FIELDS) expect(sw.effectiveMode(field), field).toBe("off")
+		expect(warns).toEqual([])
+	})
+
+	it("an invalid value warns once per field and value, however many times the file is re-read", async () => {
+		writeFileSync(filePath, JSON.stringify({fields: {entity: "banana"}}), "utf8")
+		const sw = make()
+		await sw.refreshIfDue()
+		// A different file body (so the size stamp changes) carrying the same invalid value for the same field.
+		writeFileSync(filePath, JSON.stringify({fields: {entity: "banana", entities: "shadow"}}), "utf8")
+		await sw.refreshIfDue()
+		expect(warns).toEqual(["geodb read source invalid field mode; using safe default"])
+		expect(sw.effectiveMode("entity")).toBe("off")
+		expect(sw.effectiveMode("entities")).toBe("shadow")
+	})
+
+	it("a trailing-comma edit after a good all-shadow file keeps shadow (last known good), never on", async () => {
+		const good: Record<string, string> = {}
+		for (const f of ALL_FIELDS) good[f] = "shadow"
+		writeFileSync(filePath, JSON.stringify({fields: good}), "utf8")
+		const sw = make()
+		await sw.refreshIfDue()
+		writeFileSync(filePath, `{"fields": {"entity": "on",}}`, "utf8")
+		await sw.refreshIfDue()
+		for (const field of ALL_FIELDS) expect(sw.effectiveMode(field), field).toBe("shadow")
+	})
+})
