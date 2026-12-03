@@ -120,6 +120,7 @@ export type SkippedReason = (typeof SKIPPED_REASONS)[number]
  */
 export const UNCOMPARED_REASONS = [
 	"cross_space",
+	"feeder_lag",
 	"updated_at",
 	"nested_names",
 	"nested_entity",
