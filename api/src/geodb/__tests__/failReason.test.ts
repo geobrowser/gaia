@@ -445,7 +445,7 @@ describe("failReason and errorCode boundary message shapes", () => {
 				"client_failed",
 				"serve refused wire revision 16 (this client speaks 9..16; the serve speaks up to 12)",
 			),
-			expectedReason: "client_failed",
+			expectedReason: "revision_skew",
 			expectedCode: "refused",
 		},
 		{
@@ -454,7 +454,7 @@ describe("failReason and errorCode boundary message shapes", () => {
 				"client_failed",
 				"geodb-client did not start: serve refused wire revision 16 (this client speaks 9..16; the serve's answer did not name its own)",
 			),
-			expectedReason: "client_failed",
+			expectedReason: "revision_skew",
 			expectedCode: "start_failed",
 		},
 		{
@@ -463,7 +463,7 @@ describe("failReason and errorCode boundary message shapes", () => {
 				"client_failed",
 				"geodb-client exited with code 1: serve refused wire revision 16 (this client speaks 9..16; the serve speaks up to 12)",
 			),
-			expectedReason: "client_failed",
+			expectedReason: "revision_skew",
 			expectedCode: "refused",
 		},
 		{
