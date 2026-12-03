@@ -187,6 +187,101 @@ describe("entitiesOrderedByPropertyConnection serve: connection paging as PostGr
 	})
 })
 
+describe("entitiesOrderedByPropertyConnection serve: entities with no value of the property", () => {
+	const OTHER = conformingId("entity", "00000000aaaaaaaaaaaa0000000000cc")
+	// A and D hold values (10, 30); B holds a blank cell only; C holds a value of another property only.
+	const MIXED = [
+		row(A, "10"),
+		{entity: B, prop: conformingId("entity", PROP), raw: "  "},
+		{entity: C, prop: OTHER, raw: "99"},
+		row(D, "30"),
+	]
+	const query = (direction: "ASC" | "DESC", selection: string, extra: string) =>
+		`{ entitiesOrderedByPropertyConnection(propertyId: "${PROP}", spaceIds: ["${SPACE}"], typeIds: ["${TYPE}"], dataType: "integer", sortDirection: ${direction}, ${extra}) { ${selection} } }`
+	const run = (rows: GeoPageRow[], direction: "ASC" | "DESC", selection: string, extra: string) =>
+		createEntitiesOrderedByPropertyConnectionResolver(make(rows).deps)(context(query(direction, selection, extra)))
+	const WHOLE = "totalCount pageInfo { hasNextPage hasPreviousPage endCursor } nodes { id }"
+
+	it.each([
+		["DESC", [D, A]],
+		["ASC", [A, D]],
+	] as const)(
+		"leaves unvalued entities out of the order, the total and the pages, %s: no nulls first or last",
+		async (direction, order) => {
+			expect(await run(MIXED, direction, WHOLE, "first: 5")).toEqual({
+				ok: true,
+				data: {
+					entitiesOrderedByPropertyConnection: {
+						totalCount: 2,
+						pageInfo: {hasNextPage: false, hasPreviousPage: false, endCursor: cursor(2)},
+						nodes: order.map((id) => ({id})),
+					},
+				},
+			})
+		},
+	)
+
+	it.each([
+		["DESC", [D, A]],
+		["ASC", [A, D]],
+	] as const)(
+		"pages across the valued/unvalued boundary without ever reaching an unvalued entity, %s",
+		async (direction, order) => {
+			const first = await run(MIXED, direction, WHOLE, "first: 1")
+			expect(first).toEqual({
+				ok: true,
+				data: {
+					entitiesOrderedByPropertyConnection: {
+						totalCount: 2,
+						pageInfo: {hasNextPage: true, hasPreviousPage: false, endCursor: cursor(1)},
+						nodes: [{id: order[0]}],
+					},
+				},
+			})
+			const second = await run(MIXED, direction, WHOLE, `first: 1, after: "${cursor(1)}"`)
+			expect(second).toEqual({
+				ok: true,
+				data: {
+					entitiesOrderedByPropertyConnection: {
+						totalCount: 2,
+						pageInfo: {hasNextPage: false, hasPreviousPage: true, endCursor: cursor(2)},
+						nodes: [{id: order[1]}],
+					},
+				},
+			})
+			// Past the last valued entity the page is empty, not an unvalued entity.
+			expect(await run(MIXED, direction, WHOLE, `first: 2, after: "${cursor(2)}"`)).toEqual({
+				ok: true,
+				data: {
+					entitiesOrderedByPropertyConnection: {
+						totalCount: 2,
+						pageInfo: {hasNextPage: false, hasPreviousPage: true, endCursor: null},
+						nodes: [],
+					},
+				},
+			})
+		},
+	)
+
+	it.each(["DESC", "ASC"] as const)(
+		"gives the same order and total when no entity is unvalued, %s",
+		async (direction) => {
+			const valued = [row(A, "10"), row(D, "30")]
+			const without = await run(valued, direction, WHOLE, "first: 5")
+			const withUnvalued = await run(MIXED, direction, WHOLE, "first: 5")
+			expect(withUnvalued).toEqual(without)
+		},
+	)
+
+	it.each(["DESC", "ASC"] as const)(
+		"declines a window that unvalued entities fill, rather than answer a short order, %s",
+		async (direction) => {
+			// Without totalCount or hasNextPage the read asks for exactly start+first rows; four seen rows fill a window of 3.
+			expect(await run(MIXED, direction, "nodes { id }", "first: 3")).toEqual({ok: false, reason: "truncated"})
+		},
+	)
+})
+
 describe("entitiesOrderedByPropertyConnection serve: shapes it declines", () => {
 	const reason = (query: string) => {
 		try {
