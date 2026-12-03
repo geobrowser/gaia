@@ -6,11 +6,13 @@ import {checkCreatedAtPage} from "../createdAtPageShadow"
 import {planCreatedAtServe} from "../entitiesConnectionCreatedAtServe"
 import type {EntityShadowDeps} from "../entityShadow"
 import {analyzeLightEntities} from "../lightShadow"
+import {__resetShadowWouldBeReadBudgetForTests, renderShadowWouldBeReadBudget} from "../readBudgetWouldBe"
 import {checkTypeScan} from "../typeScanShadow"
 
-// A geo-db refusal for a read's size is `unsupported{read_budget}` (gaia #2097): no rows came back to judge. A shed
-// refusal and a timeout stay `failed`. One table per catch that can see a refusal: the backlink rows read, the backlink
-// count read, and the type scan; the createdAt page already labels a client_failed refusal and is pinned here too.
+// Neutrality: every thrown read error still returns `failed`, as on main. A geo-db refusal for a read's size (gaia
+// #2097) is also counted on the observe-only gaia_api_gateway_shadow_would_be_read_budget_total; a shed refusal and a
+// timeout are not. One table per catch: the backlink rows read, the backlink count read, and the type scan; the
+// createdAt page already labels a client_failed refusal and is pinned here too.
 
 const SIZE = new GeoDbError(
 	"client_failed",
@@ -18,12 +20,17 @@ const SIZE = new GeoDbError(
 )
 const SHED = new GeoDbError("client_failed", "refused: ResourceExhausted opening")
 const SLOW = new GeoDbError("timeout", "geo-db read exceeded 1500 ms")
-const BUDGET = {result: "unsupported", reason: "read_budget"}
 const FAILED = {result: "failed"}
 const SPACE = "0123456789ab4bcd8ef0123456789abc"
 const TYPE = "e550fe517e904b2c8fffdf13408f5634"
 const ENTITY = "aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa"
 const A = "10000000000040008000000000000001"
+
+const counted = (site: string) =>
+	renderShadowWouldBeReadBudget().includes(
+		`gaia_api_gateway_shadow_would_be_read_budget_total{field="entitiesConnection",site="${site}"} 1`,
+	)
+const LABEL = "gateway entitiesConnection shadow"
 
 const throwing = (error: Error) =>
 	vi.fn(async () => {
@@ -51,26 +58,30 @@ describe("backlink rows read", () => {
 		uncompared: [],
 	}
 	for (const [name, error, want] of [
-		["a size refusal", SIZE, BUDGET],
-		["a shed refusal", SHED, FAILED],
-		["a timeout", SLOW, FAILED],
+		["a size refusal", SIZE, true],
+		["a shed refusal", SHED, false],
+		["a timeout", SLOW, false],
 	] as const)
-		it(`${name} is ${want.result}`, async () => {
+		it(`${name} stays failed; new counter moves: ${want}`, async () => {
 			const deps = base({readBacklinks: throwing(error)})
-			expect(await compareBacklinks(deps, input as never, "t")).toEqual(want)
+			__resetShadowWouldBeReadBudgetForTests()
+			expect(await compareBacklinks(deps, input as never, LABEL)).toEqual(FAILED)
+			expect(counted("backlink_rows")).toBe(want)
 		})
 })
 
 describe("backlink count read", () => {
 	const input = {entityId: ENTITY, spaces: [SPACE], types: [TYPE], postgresCount: 1}
 	for (const [name, error, want] of [
-		["a size refusal", SIZE, BUDGET],
-		["a shed refusal", SHED, FAILED],
-		["a timeout", SLOW, FAILED],
+		["a size refusal", SIZE, true],
+		["a shed refusal", SHED, false],
+		["a timeout", SLOW, false],
 	] as const)
-		it(`${name} is ${want.result}`, async () => {
+		it(`${name} stays failed; new counter moves: ${want}`, async () => {
 			const deps = base({readBacklinks: throwing(error)})
-			expect(await compareBacklinkCount(deps, input, "t")).toEqual(want)
+			__resetShadowWouldBeReadBudgetForTests()
+			expect(await compareBacklinkCount(deps, input, LABEL)).toEqual(FAILED)
+			expect(counted("backlink_count")).toBe(want)
 		})
 })
 
@@ -82,13 +93,15 @@ describe("type scan read", () => {
 	)
 	if (!analysis.ok) throw new Error("not planned")
 	for (const [name, error, want] of [
-		["a size refusal", SIZE, BUDGET],
-		["a shed refusal", SHED, FAILED],
-		["a timeout", SLOW, FAILED],
+		["a size refusal", SIZE, true],
+		["a shed refusal", SHED, false],
+		["a timeout", SLOW, false],
 	] as const)
-		it(`${name} is ${want.result}`, async () => {
+		it(`${name} stays failed; new counter moves: ${want}`, async () => {
 			const deps = base({readTypeScan: throwing(error)})
-			expect(await checkTypeScan(deps, analysis.plan, [A], "t")).toEqual(want)
+			__resetShadowWouldBeReadBudgetForTests()
+			expect(await checkTypeScan(deps, analysis.plan, [A], LABEL)).toEqual(FAILED)
+			expect(counted("type_scan")).toBe(want)
 		})
 })
 

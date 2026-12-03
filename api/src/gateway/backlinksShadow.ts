@@ -37,6 +37,7 @@ import {
 } from "./entityShadow"
 import type {LightOutcome} from "./lightShadow"
 import type {UncomparedReason, UnsupportedReason} from "./metrics"
+import {recordShadowWouldBeReadBudget} from "./readBudgetWouldBe"
 import {RECORD_REFERENCE_COLUMNS} from "./recordColumns"
 import {SPACE_ADDRESS_COLUMNS, SPACE_BY_ADDRESS_COLUMNS, SPACE_TOPIC_COLUMNS} from "./spaceServe"
 
@@ -584,8 +585,8 @@ export async function compareBacklinks(
 			reason,
 			error: String(error),
 		})
-		// Refused for its size: no rows came back to judge (#2097). A shed refusal and a timeout stay failed.
-		if (isReadExhausted(error)) return {result: "unsupported", reason: "read_budget"}
+		// Counted failed as before; a size refusal is also counted under its own observe-only name.
+		if (isReadExhausted(error)) recordShadowWouldBeReadBudget(label, "backlink_rows")
 		return {result: "failed"}
 	}
 	const geoSet = new Set<string>()
@@ -778,7 +779,8 @@ export async function compareBacklinkCount(
 			reason,
 			error: String(error),
 		})
-		if (isReadExhausted(error)) return {result: "unsupported", reason: "read_budget"}
+		// Counted failed as before; a size refusal is also counted under its own observe-only name.
+		if (isReadExhausted(error)) recordShadowWouldBeReadBudget(label, "backlink_count")
 		return {result: "failed"}
 	}
 	if (geoTruncated) {

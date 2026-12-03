@@ -25,6 +25,7 @@ import {observeGeoDbRead} from "../geodb/metrics"
 import {type EntityShadowDeps, isReadExhausted} from "./entityShadow"
 import type {LightEntitiesPlan} from "./lightShadow"
 import type {UncomparedReason, UnsupportedReason} from "./metrics"
+import {recordShadowWouldBeReadBudget} from "./readBudgetWouldBe"
 
 export type TypeScanCheck =
 	| {result: "skip"}
@@ -106,8 +107,8 @@ export async function checkTypeScan(
 			reason: error instanceof GeoDbError ? error.reason : "error",
 			error: String(error),
 		})
-		// Refused for its size: no ids came back to judge (#2097). A shed refusal and a timeout stay failed.
-		if (isReadExhausted(error)) return {result: "unsupported", reason: "read_budget"}
+		// Counted failed as before; a size refusal is also counted under its own observe-only name.
+		if (isReadExhausted(error)) recordShadowWouldBeReadBudget(label, "type_scan")
 		return {result: "failed"}
 	}
 	const geoIds = typeScanWindow(scanned, shape)
