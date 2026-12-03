@@ -76,9 +76,25 @@ export function activateSearchMetrics(field: string): void {
 	fields.add(field)
 }
 
+/** The GeoDbError reasons, plus `error` for anything that is not a GeoDbError. The only values a failure label can hold. */
+export const SEARCH_FAILURE_REASONS = [
+	"timeout",
+	"unmapped_space",
+	"client_failed",
+	"bad_request",
+	"overloaded",
+	"error",
+] as const
+export type SearchFailureReason = (typeof SEARCH_FAILURE_REASONS)[number]
+
 /** Why a search shadow's geo-db read failed: the GeoDbError reason (timeout, overloaded, client_failed, ...) or `error`. */
-export function recordSearchFailure(field: string, reason: string, origin: SearchOrigin = "organic"): void {
-	bump(`failure\t${field}\t${origin}\t${/^[a-z_]{1,32}$/.test(reason) ? reason : "error"}`)
+export function recordSearchFailure(
+	field: string,
+	reason: SearchFailureReason,
+	origin: SearchOrigin = "organic",
+): void {
+	// Allow-list at runtime too: a lowercase word (a query, say) would pass a shape check and become a label value.
+	bump(`failure\t${field}\t${origin}\t${SEARCH_FAILURE_REASONS.includes(reason) ? reason : "error"}`)
 }
 
 export function recordTypeFilter(field: string, result: TypeFilterResult): void {
