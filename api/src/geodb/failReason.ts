@@ -34,6 +34,44 @@ export function failReason(error: unknown): FailReason {
 	return "other"
 }
 
+/**
+ * A finer, closed label under `reason`: what kind of GeoDbError a failed read threw, never its message text.
+ * `poison_request` is the error's own `code`; the rest classify a `client_failed` by the fixed message families the
+ * client and derived reader throw. `none` when no error was noted or it is not a `client_failed` with a known family.
+ */
+export const ERROR_CODES = [
+	"none",
+	"poison_request",
+	"backing_off",
+	"refused",
+	"start_failed",
+	"framing",
+	"malformed",
+	"closed",
+	"worker_exit",
+	"circuit_open",
+	"space_map",
+	"other_client",
+] as const
+export type ErrorCode = (typeof ERROR_CODES)[number]
+
+export function errorCode(error: unknown): ErrorCode {
+	if (!(error instanceof Error) || error.name !== "GeoDbError") return "none"
+	if ((error as Error & {code?: unknown}).code === "poison_request") return "poison_request"
+	if ((error as Error & {reason?: unknown}).reason !== "client_failed") return "none"
+	const m = error.message
+	if (m === BACKING_OFF_MESSAGE || m === DERIVED_BACKING_OFF_MESSAGE) return "backing_off"
+	if (m === "circuit_open") return "circuit_open"
+	if (m.startsWith("space map unreadable")) return "space_map"
+	if (/did not start|cannot start/.test(m)) return "start_failed"
+	if (/framing|malformed frame|no request owed/.test(m)) return "framing"
+	if (/malformed|not a number|short scores|no served row|unrequested|answered \d+ rows/.test(m)) return "malformed"
+	if (/closed$/.test(m)) return "closed"
+	if (/refused/.test(m)) return "refused"
+	if (/^(geodb-client|derived pipe)/.test(m)) return "worker_exit"
+	return "other_client"
+}
+
 /** How wide a shadow's geo-db reads were: `one` (Spaces the request or answer named) or `every` (no Space named, so every loaded Space). */
 export const READ_SCOPES = ["one", "every"] as const
 export type ReadScope = (typeof READ_SCOPES)[number]
@@ -103,4 +141,10 @@ export function errorLogFields(
 export function notedFailErrorFields(): Partial<ReturnType<typeof errorLogFields>> {
 	const store = scope.getStore()
 	return store && store.error !== undefined ? errorLogFields(store.error) : {}
+}
+
+/** {@link errorCode} of the first read failure noted in the running shadow; `none` when none was noted. */
+export function notedErrorCode(): ErrorCode {
+	const store = scope.getStore()
+	return store && store.error !== undefined ? errorCode(store.error) : "none"
 }

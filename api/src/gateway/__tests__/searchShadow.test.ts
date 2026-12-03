@@ -677,8 +677,8 @@ describe("search shadow", () => {
 				await withFailureScope(async () => run(setup(error).shadows, field, query, body))
 			}
 			expect(metric("gaia_api_gateway_shadow_failed_total")).toEqual({
-				[`field=${field},reason=timeout,scope=one`]: 1,
-				[`field=${field},reason=client_failed,scope=one`]: 1,
+				[`field=${field},reason=timeout,scope=one,error_code=none`]: 1,
+				[`field=${field},reason=client_failed,scope=one,error_code=other_client`]: 1,
 			})
 		},
 	)

@@ -6,7 +6,15 @@
  */
 
 import {geodbBuildLabel} from "../geodb/build"
-import {FAIL_REASONS, notedFailReason, notedReadScope, READ_SCOPES, type ReadScope} from "../geodb/failReason"
+import {
+	ERROR_CODES,
+	FAIL_REASONS,
+	notedErrorCode,
+	notedFailReason,
+	notedReadScope,
+	READ_SCOPES,
+	type ReadScope,
+} from "../geodb/failReason"
 import {__resetSearchCacheMetricsForTests, renderSearchCacheMetrics} from "../geodb/searchCache"
 import {__resetSearchCallMetricsForTests, renderSearchCallMetrics} from "./searchCallMetrics"
 import {__resetSearchMetricsForTests, renderSearchMetrics} from "./searchMetrics"
@@ -300,7 +308,7 @@ export function recordGatewayShadow(field: string, result: ShadowResult): void {
 			bump(unsupported, `${field}\tcooling_down`)
 			return
 		}
-		bump(failed, `${field}\t${why}\t${notedReadScope()}`)
+		bump(failed, `${field}\t${why}\t${notedReadScope()}\t${notedErrorCode()}`)
 	}
 	bump(results, `${field}\t${result}`)
 }
@@ -441,7 +449,7 @@ export function renderGatewayMetrics(): string {
 		],
 		[
 			"gaia_api_gateway_shadow_geodb_seconds",
-			"Time a sampled shadow run took (the geo-db read plus the comparison, a failed or timed-out read included), by root field and scope (one: the request or answer named the Spaces read; every: some read of the shadow covered every loaded Space; sum without (scope) for the field's whole series). Compare with the PostgreSQL series of the same field for the p99 within 2x test.",
+			"Time a sampled shadow run took (the geo-db read plus the comparison, a failed or timed-out read included), by root field scope (one: the request or answer named the Spaces read; every: some read of the shadow covered every loaded Space; sum without (scope) for the field's whole series). Compare with the PostgreSQL series of the same field for the p99 within 2x test.",
 			geodbLatency,
 		],
 	] as const) {
@@ -490,15 +498,20 @@ export function renderGatewayMetrics(): string {
 			}
 	}
 	lines.push(
-		"# HELP gaia_api_gateway_shadow_failed_total Gateway shadow comparisons whose geo-db read failed (the failed result above), by root field, reason (timeout, client_failed, cooling_down or other) and scope (one: the request or answer named the Spaces read; every: some read of the shadow covered every loaded Space). sum without (scope) is the total.",
+		"# HELP gaia_api_gateway_shadow_failed_total Gateway shadow comparisons whose geo-db read failed (the failed result above), by root field, reason (timeout, client_failed, cooling_down or other) scope (one: the request or answer named the Spaces read; every: some read of the shadow covered every loaded Space) and error_code (a closed set of GeoDbError kinds, see geodb/failReason.ts errorCode; none when no code applies; never message text). sum without (scope, error_code) is the total.",
 		"# TYPE gaia_api_gateway_shadow_failed_total counter",
 	)
 	for (const field of fields)
 		for (const reason of FAIL_REASONS)
 			for (const scope of READ_SCOPES)
-				lines.push(
-					`gaia_api_gateway_shadow_failed_total{field="${field}",reason="${reason}",scope="${scope}"} ${failed.get(`${field}\t${reason}\t${scope}`) ?? 0}`,
-				)
+				for (const code of ERROR_CODES) {
+					const n = failed.get(`${field}\t${reason}\t${scope}\t${code}`) ?? 0
+					// `none` is always printed (the zero baseline); a code only once it has been seen, to keep the series count down.
+					if (n > 0 || code === "none")
+						lines.push(
+							`gaia_api_gateway_shadow_failed_total{field="${field}",reason="${reason}",scope="${scope}",error_code="${code}"} ${n}`,
+						)
+				}
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_unsupported_total Shadowed operations whose selection geo-db cannot answer, by root field and reason.",
 		"# TYPE gaia_api_gateway_shadow_unsupported_total counter",
