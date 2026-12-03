@@ -207,6 +207,32 @@ describe("pgAdapter", () => {
 	})
 })
 
+describe("excludeFrom", () => {
+	const A = "41e851610e13a19441c4d980f2f2ce6b"
+
+	it("unset, empty and whitespace-only mean the derived properties", () => {
+		const want = new Set(DERIVED_PROPERTIES)
+		expect(excludeFrom(undefined)).toEqual(want)
+		expect(excludeFrom("")).toEqual(want)
+		expect(excludeFrom("   ")).toEqual(want)
+	})
+
+	it("normalises a dashed uppercase uuid to the compact lowercase id", () => {
+		expect(excludeFrom("41E85161-0E13-A194-41C4-D980F2F2CE6B")).toEqual(new Set([A]))
+	})
+
+	it("drops empty and whitespace entries and collapses duplicates", () => {
+		const ids = excludeFrom(` ${A} , ,,41e85161-0e13-a194-41c4-d980f2f2ce6b,\t`)
+		expect(ids).toEqual(new Set([A]))
+	})
+
+	it("keeps several distinct ids and treats padded none as none", () => {
+		const B = "b".repeat(32)
+		expect(excludeFrom(`${A},${B}`)).toEqual(new Set([A, B]))
+		expect(excludeFrom("  none ").size).toBe(0)
+	})
+})
+
 describe("parseScope", () => {
 	it("accepts mapped, all, and space lists; refuses the placeholder", () => {
 		expect(parseScope("mapped")).toEqual({kind: "mapped"})
@@ -281,6 +307,38 @@ describe("checkOrdering", () => {
 		const c = await run(admin({committed: [99, 100]}), store({0: 99}))
 		expect(c.ok).toBe(false)
 		expect(c.problems[0]).toMatch(/partition 0/)
+	})
+	it("refuses every partition when the indexer group has no offsets at all (a missing commit reads as -1)", async () => {
+		const noOffsets: OffsetsAdmin = {...admin({}), fetchOffsets: async () => []}
+		const c = await run(noOffsets, store({0: 5, 1: 5}))
+		expect(c.ok).toBe(false)
+		expect(c.problems).toHaveLength(2)
+		expect(c.partitions.map((p) => p.indexerCommitted)).toEqual([-1, -1])
+		expect(c.problems[0]).toMatch(/partition 0: kg-indexer committed -1/)
+		expect(c.problems[1]).toMatch(/partition 1: kg-indexer committed -1/)
+	})
+	it("accepts a feeder group in state Dead with no members", async () => {
+		const c = await run(admin({state: "Dead"}), store({0: 99, 1: 50}))
+		expect(c.ok).toBe(true)
+		expect(c.feederGroupState).toBe("Dead")
+	})
+	it("passes a partition the feeder never applied when the indexer is at 0 (need 0)", async () => {
+		const c = await run(admin({committed: [0, 100], high: [0, 100]}), store({1: 99}))
+		expect(c.ok).toBe(true)
+		expect(c.partitions[0]).toMatchObject({partition: 0, feederDone: null, indexerCommitted: 0})
+	})
+	it("refuses a never-applied partition whose indexer commit is missing (-1 < 0)", async () => {
+		const noOffsets: OffsetsAdmin = {...admin({}), fetchOffsets: async () => []}
+		const c = await run(noOffsets, store({}))
+		expect(c.ok).toBe(false)
+		expect(c.problems).toHaveLength(2)
+	})
+	it("refuses, as Unknown, when describeGroups returns no row for the feeder group", async () => {
+		const noRow: OffsetsAdmin = {...admin({}), describeGroups: async () => ({groups: []})}
+		const c = await run(noRow, store({0: 99, 1: 50}))
+		expect(c.ok).toBe(false)
+		expect(c.feederGroupState).toBe("Unknown")
+		expect(c.problems[0]).toMatch(/is Unknown with \? members: scale geodb-feeder to 0 first/)
 	})
 })
 

@@ -14,6 +14,7 @@
 #   GatewayShadowTimeoutShareHigh  more than 50% of a field's failed shadow reads were timeouts over 15m, at least 10 failed, sustained 5m
 #   GatewayShadowMismatchRateHigh  more than 0.1% of a field's compared shadow reads mismatched over 6h, at least 1000 compared, sustained 30m (top part in annotation)
 #   GatewayShadowSlowerThanPostgres  geo-db shadow p99 over 2x the Postgres p99 for search or spaces, at least 100 compared in 1h
+#   GatewaySearchComparedLow       search compared share under 95% over 30m, at least 100 shadow reads, sustained 30m (the Friday compared bar)
 #   GatewayOnWithoutResolver       any increase in gaia_api_gateway_on_without_resolver_total over 10m, per field (mode on with no serve resolver)
 #
 # GatewayShadowFailing reads gaia_api_gateway_shadow_total{field,result}, the shadow path, not the served one.
@@ -197,19 +198,20 @@ spec:
               RUNBOOK section 7.
 
         - alert: GatewayShadowSlowerThanPostgres
-          # The Friday latency bar for search and spaces (GO-PACKET-DECISIONS-0212Z): geo-db p99 at most 2x the
-          # Postgres p99 for the same field. Both come from the shadow histograms
+          # The Friday latency bar (GO-PACKET-DECISIONS-0212Z): geo-db p99 at most 2x the Postgres p99 for the same
+          # field. It covers every shadowed field (it was search and spaces only; the scorecard has a p99 bar for
+          # each switchable field). Both come from the shadow histograms
           # gaia_api_gateway_shadow_geodb_seconds and gaia_api_gateway_shadow_postgres_seconds over 1h. The
           # histograms stop at 5 s, so a geo-db p99 in the top bucket reads as 5 s: the ratio is then a lower
           # bound and the alert can only be late, never wrong. Roll minutes are not excluded here (the scorecard
           # does that); the 1h window and the 30m hold absorb a single roll. The floor of 100 compared reads in
           # the hour keeps a quiet field from paging on a few slow samples.
           expr: |
-            histogram_quantile(0.99, sum by (field, le) (rate(gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", field=~"search|spaces"}[1h])))
-              / histogram_quantile(0.99, sum by (field, le) (rate(gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", field=~"search|spaces"}[1h])))
+            histogram_quantile(0.99, sum by (field, le) (rate(gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api"}[1h])))
+              / histogram_quantile(0.99, sum by (field, le) (rate(gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api"}[1h])))
               > 2
             and
-            sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", field=~"search|spaces", result=~"match|mismatch|failed"}[1h])) >= 100
+            sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[1h])) >= 100
           for: 30m
           labels:
             severity: warning
@@ -219,11 +221,48 @@ spec:
             summary: geo-db shadow p99 for {{ $labels.field }} is over 2x the Postgres p99 (1h, at least 100 compared)
             description: >-
               The geo-db shadow read p99 for the field has been more than twice the Postgres p99 over the
-              last hour for 30m, with at least 100 compared. This is the Friday latency bar for search and
-              spaces. Compare the two with
+              last hour for 30m, with at least 100 compared. This is the Friday latency bar for every
+              shadowed field. Compare the two with
               histogram_quantile(0.99, sum by (le) (rate(gaia_api_gateway_shadow_geodb_seconds_bucket{field="{{ $labels.field }}"}[1h]))) and
               histogram_quantile(0.99, sum by (le) (rate(gaia_api_gateway_shadow_postgres_seconds_bucket{field="{{ $labels.field }}"}[1h]))).
               A geo-db p99 of 5 s is the top histogram bucket, so the true ratio is at least this.
+              RUNBOOK section 7.
+
+        - alert: GatewaySearchComparedLow
+          # The Friday search bar (compared at least 95% of search shadows), read with the formula of the
+          # queue scorecard (bin/scorecard.py): compared / (all search outcomes + gaia_api_gateway_shadow_total
+          # for field search, which is non-compared: failed, refused_busy, unsupported_selection). Roll minutes
+          # are not excluded here (the scorecard does that); the 30m hold absorbs a single roll. The floor of 100
+          # shadow reads in 30m keeps a quiet window from paging on a handful of samples.
+          expr: |
+            (
+              sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search", outcome="compared"}[30m]))
+                or sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search"}[30m])) * 0
+            )
+              / (
+                sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search"}[30m]))
+                  + (
+                    sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="search"}[30m]))
+                      or sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search"}[30m])) * 0
+                  )
+              )
+              < 0.95
+            and
+            sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search"}[30m])) >= 100
+          for: 30m
+          labels:
+            severity: warning
+            service: api
+            namespace: gaia
+          annotations:
+            summary: Less than 95% of {{ $labels.field }} shadow reads were compared over 30m
+            description: >-
+              Fewer than 95% of the field's shadow reads reached a comparison in the last 30m, for 30m, with at
+              least 100 shadow reads. This is the Friday search compared bar. The rest were failed, refused_busy,
+              unsupported_selection or an empty side. Break it down with
+              sum by (outcome) (increase(gaia_api_gateway_shadow_search_total{field="{{ $labels.field }}"}[30m])) and
+              sum by (result) (increase(gaia_api_gateway_shadow_total{field="{{ $labels.field }}"}[30m])).
+              A roll in the window drags the share down; check the roll-exclude list before acting.
               RUNBOOK section 7.
 
         - alert: GatewayOnWithoutResolver

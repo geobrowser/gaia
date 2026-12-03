@@ -9,6 +9,7 @@
 # geodb_aura_sync_wait_ns_total, geodb_store_aura_warm_jobs_total (geo-db a6f582fbc3) and geodb_store_fold_refused_total (geo-db 734a950889) added by hand (on final; not yet in the live pin 727c925f8e).
 # geodb_requests_refused_by_code_total and geodb_requests_refused_by_reason_total added by hand from geo-db tests/server/metrics_names.txt (live on rev-10 serve).
 # geodb_requests_refused_by_reason_total (geo-db ca1173027e) added by hand from geo-db src/server/http.zig on origin/final.
+# geodb_workers_pool_size (geo-db db2635bc34) added by hand from geo-db tests/server/metrics_names.txt (live on geodb-0).
 # Used only by lint-series.sh (label values for each series: geodb-label-values.txt). To refresh: copy the file again and update the commit above.
 geodb_aura_sync_wait_ns_total
 geodb_claim_bytes_held{class,session}
@@ -244,3 +245,4 @@ geodb_worker_queue_depth
 geodb_worker_queue_depth_max
 geodb_workers_busy
 geodb_workers_busy_max
+geodb_workers_pool_size

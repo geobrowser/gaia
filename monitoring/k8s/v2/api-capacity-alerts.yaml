@@ -52,9 +52,12 @@ spec:
 
         # A geodb-client worker that dies before its `ready` line is a failed handshake (geo-db down, refusing, or
         # the key/binding wrong). Reads fall back or shadow-fail on their own, so nothing else pages it.
+        # `exit` and `broken` are a real worker fault and page at any rate. `timeout` is split out below: on
+        # 2026-12-03 12:11Z an HPA burst (12 to 21 api pods) made each new pod's workers time out against a busy
+        # geodb-0 and self-heal in minutes, which paged this alert with no exit or broken at all.
         - alert: ApiGeoDbWorkerHandshakeFailing
           expr: |
-            sum(rate(gaia_api_geodb_worker_start_failed_total{namespace="gaia", job="api"}[10m])) > 0
+            sum(rate(gaia_api_geodb_worker_start_failed_total{namespace="gaia", job="api", reason=~"exit|broken"}[10m])) > 0
           for: 10m
           labels:
             severity: warning
@@ -65,7 +68,28 @@ spec:
               API geodb-client workers ended before handshaking for 10 minutes. Break it down with
               sum by (reason) (rate(gaia_api_geodb_worker_start_failed_total[10m])): exit means the process died,
               broken means it printed something other than ready, timeout means a read's timer killed a worker still
-              starting. Pods stay out of the Service until the geo-db readiness wait passes.
+              starting (that reason has its own alert, ApiGeoDbWorkerHandshakeTimeouts). Pods stay out of the Service
+              until the geo-db readiness wait passes.
+
+        # Timeouts alone are normal during an HPA burst or a geodb-0 restart, so this pages only when most worker
+        # starts are timing out for a sustained 20 minutes (the 12-03 burst self-healed in under 10).
+        - alert: ApiGeoDbWorkerHandshakeTimeouts
+          expr: |
+            sum(rate(gaia_api_geodb_worker_start_failed_total{namespace="gaia", job="api", reason="timeout"}[10m]))
+            /
+            sum(rate(gaia_api_geodb_worker_starts_total{namespace="gaia", job="api"}[10m]))
+            > 0.5
+          for: 20m
+          labels:
+            severity: warning
+            service: api
+          annotations:
+            summary: Most geodb-client worker starts are timing out
+            description: >-
+              More than half of API geodb-client worker starts have timed out before their handshake for 20 minutes.
+              A short burst after an HPA scale-up is expected and does not page; this is sustained, so geodb-0 is
+              not answering new workers. Check geodb-0 load (GeoDbWorkerPoolSaturated) and
+              sum by (reason) (rate(gaia_api_geodb_worker_start_failed_total[10m])).
 
         # Restores the old cluster's pairing: saturation alone is normal and
         # self-correcting, saturation WITH a latency tail is not. Firing on the
