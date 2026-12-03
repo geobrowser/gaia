@@ -328,6 +328,7 @@ describe("serving the createdAt page", () => {
 		expect(await run(make(big, {allGeoSpaces: async () => [SPACE]} as never).deps, query)).toEqual({
 			ok: false,
 			reason: "truncated",
+			shape: "createdAt_range",
 		})
 	})
 
@@ -336,8 +337,16 @@ describe("serving the createdAt page", () => {
 		const deps = {allGeoSpaces: async () => [SPACE]} as never
 		const q = (first: number) =>
 			`{ entitiesConnection(typeId: "${TYPE}", first: ${first}, filter: {createdAt: {greaterThanOrEqualTo: "${T0}"}}, orderBy: [CREATED_AT_ASC]) { nodes { id } } }`
-		expect(await run(make(tied, deps).deps, q(5))).toEqual({ok: false, reason: "truncated"})
-		expect(await run(make(tied, deps).deps, q(MAX_PAGE))).toEqual({ok: false, reason: "truncated"})
+		expect(await run(make(tied, deps).deps, q(5))).toEqual({
+			ok: false,
+			reason: "truncated",
+			shape: "createdAt_range",
+		})
+		expect(await run(make(tied, deps).deps, q(MAX_PAGE))).toEqual({
+			ok: false,
+			reason: "truncated",
+			shape: "createdAt_range",
+		})
 		// many rows, but the window ends in a group that closes inside the read
 		const mixed = [...Array.from({length: 150}, (_, i) => ({id: hex(i + 1), seconds: T0 + 1 + Math.floor(i / 2)}))]
 		const served = await run(make(mixed, deps).deps, q(5))
@@ -493,6 +502,7 @@ describe("serving the createdAt page", () => {
 			expect(await run(withSpaces(big, {}).deps, AGENDAS, {since: String(T0)})).toEqual({
 				ok: false,
 				reason: "truncated",
+				shape: "createdAt_range",
 			})
 		})
 

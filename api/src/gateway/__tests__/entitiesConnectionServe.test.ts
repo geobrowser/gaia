@@ -163,11 +163,16 @@ describe("createEntitiesConnectionResolver", () => {
 		expect(await createEntitiesConnectionResolver(make([A, B]).deps)(context(cut))).toEqual({
 			ok: false,
 			reason: "truncated",
+			shape: "type_scan",
 		})
 
 		const huge = `{ entitiesConnection(spaceId: "${SPACE}", typeId: "${TYPE}", first: ${MAX_TYPE_SCAN}, offset: 1) { nodes { id } } }`
 		const {deps, readTypeScan} = make([])
-		expect(await createEntitiesConnectionResolver(deps)(context(huge))).toEqual({ok: false, reason: "truncated"})
+		expect(await createEntitiesConnectionResolver(deps)(context(huge))).toEqual({
+			ok: false,
+			reason: "truncated",
+			shape: "type_scan",
+		})
 		expect(readTypeScan).not.toHaveBeenCalled()
 	})
 
@@ -462,7 +467,7 @@ describe("node spacesIn and relationsList { spaceId }", () => {
 			return createEntitiesConnectionResolver(deps)(context(SPACES_IN))
 		}
 		expect((await run(25)).ok).toBe(true)
-		expect(await run(26)).toEqual({ok: false, reason: "truncated"})
+		expect(await run(26)).toEqual({ok: false, reason: "truncated", shape: "node_relations"})
 	})
 
 	it("drops a Space holding only the reserved time statements", async () => {
@@ -601,7 +606,7 @@ describe("node spacesIn and relationsList { spaceId }", () => {
 			return createEntitiesConnectionResolver(deps)(context(REL_LIST))
 		}
 		expect((await run(25)).ok).toBe(true)
-		expect(await run(26)).toEqual({ok: false, reason: "truncated"})
+		expect(await run(26)).toEqual({ok: false, reason: "truncated", shape: "node_relations"})
 	})
 
 	it("declines relationsList it cannot order or count exactly (several Spaces, several statements, a refusal)", async () => {

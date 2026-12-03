@@ -65,6 +65,19 @@ export const SERVE_FALLBACK_REASONS = [
 	"error",
 ] as const
 
+/**
+ * Which page shape a `truncated` decline came from, a closed set (the label of gaia_api_gateway_serve_truncated_total).
+ * `createdAt_range` / `createdAt_order`: the createdAt page with or without a range bound; `type_scan`: the plain
+ * type scan; `node_relations`: a node's relationsList too long for its default page; `unknown`: a resolver that named none.
+ */
+export const SERVE_TRUNCATED_SHAPES = [
+	"createdAt_range",
+	"createdAt_order",
+	"type_scan",
+	"node_relations",
+	"unknown",
+] as const
+
 export type ServeSource = (typeof SERVE_SOURCES)[number]
 export type ServeFallbackReason = (typeof SERVE_FALLBACK_REASONS)[number]
 
@@ -76,6 +89,7 @@ type Outcome = "served" | "fallback"
 const fields = new Set<string>()
 const served = new Map<string, number>()
 const fallbacks = new Map<string, number>()
+const truncated = new Map<string, number>()
 const buckets = new Map<string, number[]>()
 const sums = new Map<string, number>()
 
@@ -94,6 +108,16 @@ export function recordServeSource(field: string, source: ServeSource): void {
 
 export function recordServeFallback(field: string, reason: string): void {
 	bump(fallbacks, `${field}\t${asServeFallbackReason(reason)}`)
+}
+
+export const asServeTruncatedShape = (shape: string | undefined): (typeof SERVE_TRUNCATED_SHAPES)[number] =>
+	(SERVE_TRUNCATED_SHAPES as readonly string[]).includes(shape ?? "")
+		? (shape as (typeof SERVE_TRUNCATED_SHAPES)[number])
+		: "unknown"
+
+/** A `truncated` decline, by the page shape that hit the cap. The same event is also counted under reason="truncated". */
+export function recordServeTruncated(field: string, shape: string | undefined): void {
+	bump(truncated, `${field}\t${asServeTruncatedShape(shape)}`)
 }
 
 /** The gateway's time on a served field before it answered or gave up: planning, the geo-db read, rendering. */
@@ -127,6 +151,15 @@ export function renderServeMetrics(): string {
 			lines.push(
 				`gaia_api_gateway_serve_fallback_total{field="${field}",reason="${reason}"} ${fallbacks.get(`${field}\t${reason}`) ?? 0}`,
 			)
+	lines.push(
+		"# HELP gaia_api_gateway_serve_truncated_total Served-field declines for reason truncated, by the page shape that hit the cap.",
+		"# TYPE gaia_api_gateway_serve_truncated_total counter",
+	)
+	for (const field of fields)
+		for (const shape of SERVE_TRUNCATED_SHAPES)
+			lines.push(
+				`gaia_api_gateway_serve_truncated_total{field="${field}",shape="${shape}"} ${truncated.get(`${field}\t${shape}`) ?? 0}`,
+			)
 	const name = "gaia_api_gateway_serve_seconds"
 	lines.push(
 		`# HELP ${name} Time the gateway spent on a served root field before answering from geo-db (served) or handing the operation to PostgreSQL (fallback; the PostgreSQL read is not included).`,
@@ -154,6 +187,7 @@ export function __resetServeMetricsForTests(): void {
 	fields.clear()
 	served.clear()
 	fallbacks.clear()
+	truncated.clear()
 	buckets.clear()
 	sums.clear()
 }
