@@ -17,8 +17,10 @@ import {
 	SEARCH_SCOPES,
 	SEARCH_VERDICTS,
 	TOP1_NAME_RESULTS,
+	TOP1_RANK_BUCKETS,
 	TOP1_RESULTS,
 	TYPE_FILTER_RESULTS,
+	top1RankBucket,
 } from "../searchMetrics"
 
 /** Every label value one metric carries, by label name, read from the rendered exposition text. */
@@ -118,6 +120,11 @@ describe("search shadow metric labels are bounded", () => {
 				scope: SEARCH_SCOPES,
 				result: TOP1_RESULTS,
 			},
+			gaia_api_gateway_shadow_search_top1_rank_total: {
+				origin: SEARCH_ORIGINS,
+				scope: SEARCH_SCOPES,
+				bucket: TOP1_RANK_BUCKETS,
+			},
 			gaia_api_gateway_shadow_search_top1_name_total: {origin: SEARCH_ORIGINS, result: TOP1_NAME_RESULTS},
 			gaia_api_gateway_shadow_search_judged_total: {
 				origin: SEARCH_ORIGINS,
@@ -146,6 +153,34 @@ describe("search shadow metric labels are bounded", () => {
 		expect(text).not.toContain(QUERY)
 		expect(text).not.toContain("apple")
 		expect(text).not.toContain(ENTITY)
+	})
+
+	it("the top1 rank buckets sum to the top1 series and place Postgres's first result in geo-db's list", () => {
+		activateSearchMetrics("search")
+		const at = (rank: number) => {
+			const geo = IDS.slice(1, 21)
+			geo.splice(rank - 1, 0, "a")
+			return geo.slice(0, 20)
+		}
+		for (const rank of [1, 2, 3, 4, 5, 6, 20]) recordSearchComparison("search", ["a", "b"], at(rank))
+		recordSearchComparison("search", ["a", "b"], IDS.slice(1, 21)) // absent
+		recordSearchComparison("search", ["a"], [], undefined, "probe", "one") // geodb_empty: not compared, no rank
+		expect([1, 2, 3, 4, 5, 6, 20].map(top1RankBucket)).toEqual(["1", "2", "3", "4-5", "4-5", "6-20", "6-20"])
+		expect(top1RankBucket(undefined)).toBe("absent")
+		const series = (name: string) =>
+			[...renderSearchMetrics().matchAll(new RegExp(`^${name}\\{([^}]*)\\} (\\d+)$`, "gm"))].map(
+				(m) => [m[1] as string, Number(m[2])] as const,
+			)
+		const rank = series("gaia_api_gateway_shadow_search_top1_rank_total")
+		const top1 = series("gaia_api_gateway_shadow_search_top1_total")
+		const sum = (rows: readonly (readonly [string, number])[]) => rows.reduce((n, [, v]) => n + v, 0)
+		expect(sum(top1)).toBe(8)
+		expect(sum(rank)).toBe(sum(top1))
+		const get = (b: string) =>
+			rank.find(
+				([l]) => l.includes('origin="organic"') && l.includes('scope="every"') && l.includes(`bucket="${b}"`),
+			)?.[1]
+		expect(["1", "2", "3", "4-5", "6-20", "absent"].map(get)).toEqual([1, 1, 1, 2, 2, 1])
 	})
 
 	it("a field that was never activated renders nothing, so a field name from a request cannot become a label", () => {
