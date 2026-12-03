@@ -1,0 +1,44 @@
+# Alerts whose `for` is shorter than half of their longest range-vector window (see lint-for-window.py).
+# Baselined on 2026-12-03, report-only: most are `increase(x[15m]) > 0` with for: 0m on purpose (page on the first event).
+# The list only shrinks: raise the alert's `for` (or shorten its window) and delete its line.
+ApiHiddenSurfaceProbed
+ApiReadinessFlapping
+ApiRestartingRepeatedly
+ApiSecuritySignalsDegraded
+AtlasRestartingRepeatedly
+GatewayOnWithoutResolver
+GatewayServeFallbackHigh
+GatewayServeLatencyHigh
+GatewayShadowMismatchRateHigh
+GatewayShadowTimeoutShareHigh
+GeoDbAdmissionCeiling
+GeoDbAdmissionClaimOverClamp
+GeoDbApiServeFallbackHigh
+GeoDbClaimsRefused
+GeoDbClaimsShort
+GeoDbDeliveryWorkerLeaseLost
+GeoDbDerivedRefusedCap
+GeoDbDerivedViewFailures
+GeoDbFeederContainerRestarts
+GeoDbFeederDeadLetters
+GeoDbFeederDeadLettersGrowing
+GeoDbHostPoolRefused
+GeoDbOutboxMirrorBacklogDropped
+GeoDbOutboxMirrorDropped
+GeoDbOutboxMirrorErrors
+GeoDbRankedReadsServeFallbackHigh
+GeoDbResourceExhaustedByReason
+GeoDbSearchIndexerServeFallbackHigh
+GeoDbServeCrashLoop
+GeoDbServeRestarting
+GeoDbStoreFoldRefused
+GeoDbWireRefusedOther
+GeoDbWireRevisionRefused
+GeoDbWorkerPoolSaturated
+GeoDbWorkerQueueGrowing
+GovernanceQueriesShadowShedGrowing
+GovernanceShadowShedGrowing
+IndexerDroppedData
+IndexerHalted
+IndexerRestartingRepeatedly
+KgIndexerBlockDropped

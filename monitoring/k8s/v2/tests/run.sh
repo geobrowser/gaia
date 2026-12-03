@@ -7,6 +7,7 @@
 # Finally lint-series.sh checks the geodb_* series, their label keys and the label values geodb-serve-alerts.yaml
 # selects against the golden copy (geodb-metrics-golden.txt) and the pinned values (geodb-label-values.txt).
 # dashboard-check.sh validates geodb-serve-dashboard.yaml and geodb-relations-shadow-dashboard.yaml (JSON, promtool-parsed exprs, series lint).
+# lint-for-window.sh flags alerts whose `for` is under half their longest range window (baseline: for-window-baseline.txt).
 # Needs promtool (brew install prometheus) and yq. Run from anywhere.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -36,4 +37,5 @@ run_dir "${here}"
 run_dir "${here}/../../tests"
 "${here}/lint-series.sh" || status=1
 "${here}/dashboard-check.sh" || status=1
+"${here}/lint-for-window.sh" || status=1
 exit "${status}"
