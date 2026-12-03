@@ -79,8 +79,6 @@ export const SKIPPED_REASONS = [
 	"in_flight",
 	"pool_busy",
 	"every_space_typeahead_cap",
-	/** The ranked search's tie keys were not back within the shadow's deadline; ranking without them would read as a mismatch. */
-	"tie_keys_timeout",
 	/** The sampled answer PostGraphile gave was not a readable 200 JSON body (an error status, another content type, or a body that did not parse): there was nothing to compare. */
 	"response_unreadable",
 	/** The sampled answer was past MAX_SHADOW_RESPONSE_BYTES, so it was not cloned or compared. */

@@ -1488,7 +1488,7 @@ describe("every_space typeahead concurrency cap", () => {
 		})
 	})
 
-	it("counts a tie-keys deadline miss as its own skipped outcome, not compared, failed or a mismatch", async () => {
+	it("compares the geo-db-order fallback on a tie-keys deadline miss, as serving would return it", async () => {
 		const log = {info: vi.fn(), warn: vi.fn()}
 		const pg = ids(3)
 		const searchLexical = vi.fn(async () => pg.map(geo))
@@ -1503,13 +1503,15 @@ describe("every_space typeahead concurrency cap", () => {
 		})
 		await run(shadows, "search", NO_SPACE_SEARCH, {data: {search: pg.map((id) => ({id}))}}, {q: "ada"})
 		expect(tieKeys).toHaveBeenCalled()
-		expect(metric("gaia_api_gateway_shadow_skipped_total")).toEqual({"field=search,reason=tie_keys_timeout": 1})
-		expect(metric("gaia_api_gateway_shadow_total")).toEqual({})
+		expect(metric("gaia_api_gateway_shadow_skipped_total")).toEqual({})
+		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({
+			"field=search,origin=organic,outcome=compared": 1,
+		})
 		expect(metric("gaia_api_gateway_shadow_failed_total")).toEqual({})
 		expect(metric("gaia_api_gateway_shadow_search_failed_total")).toEqual({})
 	})
 
-	it("still observes a deadline-missed run in the latency histograms at its real elapsed time", async () => {
+	it("observes a deadline-missed run in the latency histograms at its real elapsed time", async () => {
 		const pg = ids(3)
 		const shadows = createSearchShadows({
 			search: {
@@ -1541,7 +1543,10 @@ describe("every_space typeahead concurrency cap", () => {
 			{} as never,
 		)
 		await Promise.all(tracked)
-		expect(metric("gaia_api_gateway_shadow_skipped_total")).toEqual({"field=search,reason=tie_keys_timeout": 1})
+		expect(metric("gaia_api_gateway_shadow_skipped_total")).toEqual({})
+		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({
+			"field=search,origin=organic,outcome=compared": 1,
+		})
 		const value = (name: string) => {
 			const line = renderGatewayMetrics()
 				.split("\n")

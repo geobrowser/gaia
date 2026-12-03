@@ -177,22 +177,12 @@ const NON_EXACT_RERANK_MAX = 50
 const foldApostrophes = (text: string): string => text.replace(/[\u2018\u2019\u02bc]/g, "'")
 
 /**
- * How long ranking waits for the tie keys, on serve and shadow alike (so the shadow's latency predicts serve's). A late
- * read (a cold derived worker, an id-map miss) was 5 to 10 s on p99. Past it, serving ranks with geo-db's order, as for a
- * failed read; the shadow does not compare the run, since that order would read as a mismatch that is not a ranking
- * difference, and counts it skipped.
+ * How long ranking waits for the tie keys, on serve and shadow alike (so the shadow's latency and output predict serve's).
+ * A late read (a cold derived worker, an id-map miss) was 5 to 10 s on p99. Past it the ranking keeps geo-db's order, as
+ * for a failed read (`orderLikePostgres` catches the rejection), and the shadow compares that ranking like any other:
+ * it is what serving returns. `gaia_api_search_tie_keys_timeout_total{path}` shows how many runs took it.
  */
 export const TIE_KEYS_DEADLINE_MS = 400
-
-/** The tie keys were not back within the deadline. A shadow's `orderLikePostgres` lets it through; serving falls back. */
-export class TieKeysDeadline extends Error {
-	constructor(
-		message: string,
-		readonly fallback: boolean,
-	) {
-		super(message)
-	}
-}
 
 function withTieKeysDeadline<T>(
 	start: (signal: {aborted: boolean}) => Promise<T>,
@@ -206,7 +196,7 @@ function withTieKeysDeadline<T>(
 		timer = setTimeout(() => {
 			signal.aborted = true
 			recordTieKeysTimeout(path)
-			reject(new TieKeysDeadline(`tie keys took longer than ${ms} ms`, path === "serve"))
+			reject(new Error(`tie keys took longer than ${ms} ms`))
 		}, ms)
 	})
 	// The read keeps running after the deadline; its late rejection must not go unhandled.
@@ -268,7 +258,6 @@ export async function orderLikePostgres(
 					[...(reranked ? exactRun : []), ...(restReranked ? restRun : [])].map((r) => r.hit.entity),
 				)
 			} catch (error) {
-				if (error instanceof TieKeysDeadline && !error.fallback) throw error
 				keys = null
 			}
 			if (keys) {
@@ -358,7 +347,7 @@ export async function rankAsServed(
 		tieKeys?: TieKeys
 		/** Test override of `TIE_KEYS_DEADLINE_MS`. */
 		tieKeysDeadlineMs?: number
-		/** Who is ranking: the shadow skips a run past the deadline, serving falls back to geo-db's order. Default serve. */
+		/** Who is ranking, for the timeout counter's `path` label. Default serve. */
 		tieKeysPath?: TieKeysPath
 	} = {},
 ): Promise<string[] | null> {
@@ -980,16 +969,6 @@ function createSearchShadow(
 					deps.log.warn(`${label} type filter read failed`, {
 						reason: cause instanceof GeoDbError ? cause.reason : "error",
 						error: String(cause),
-					})
-					return
-				}
-				if (error instanceof TieKeysDeadline) {
-					// Its own outcome: not a mismatch, and not a failed read (which feeds the failing alert).
-					recordGatewayShadowSkipped(field, "tie_keys_timeout")
-					deps.log.info(`${label} skipped: tie keys past their deadline`, {
-						spaceId: plan.spaceId,
-						reason: "tie_keys_timeout",
-						deadlineMs: TIE_KEYS_DEADLINE_MS,
 					})
 					return
 				}

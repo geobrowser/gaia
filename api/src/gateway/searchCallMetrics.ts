@@ -78,7 +78,7 @@ export function renderSearchCallMetrics(): string {
 	for (const o of FALLBACK_OUTCOMES)
 		lines.push(`gaia_api_search_typeahead_fallback_total{outcome="${o}"} ${fallback.get(o) ?? 0}`)
 	lines.push(
-		"# HELP gaia_api_search_tie_keys_timeout_total Ranked searches whose tie_keys read passed its deadline, by path: serve (answered with geo-db's order) or shadow (the run is skipped, not compared).",
+		"# HELP gaia_api_search_tie_keys_timeout_total Ranked searches whose tie_keys read passed its deadline, by path, serve or shadow. Either way the ranking went on with geo-db's order, as serving does.",
 		"# TYPE gaia_api_search_tie_keys_timeout_total counter",
 		...TIE_KEYS_PATHS.map(
 			(path) => `gaia_api_search_tie_keys_timeout_total{path="${path}"} ${tieKeysTimeouts.get(path) ?? 0}`,
