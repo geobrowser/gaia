@@ -737,6 +737,61 @@ describe("relations shadow", () => {
 		)
 	})
 
+	describe("edge items prefetch whole cards once a Space has two distinct from entities", () => {
+		const EDGES = `query Some($ids: [UUID!]) { relations(filter: {id: {in: $ids}}) { id spaceId fromEntityId typeId toEntityId } }`
+		const edge = (id: string, from: string) => ({
+			id,
+			spaceId: SPACE,
+			fromEntityId: from,
+			typeId: REL_TYPE,
+			toEntityId: PERSON,
+		})
+		const lines = (from: string) => [
+			`${NAME}\tname\ts1\t${hex(from)}\t1`,
+			`${REL_TYPE}\t${PERSON}\ts2\t${hex(from)}\t1`,
+		]
+		function client() {
+			const readCard = vi.fn(async ({entityId}: {entityId: string}) =>
+				rowsFromGeoDbOutput(lines(entityId === hex(B) ? B : C).join("\n"), entityId),
+			)
+			const readCards = vi.fn(async ({entityIds, property}: {entityIds: string[]; property?: string}) =>
+				rowsFromGeoDbOutput(
+					entityIds
+						.flatMap((id) => lines(id === hex(B) ? B : C).map((l) => `${l}\t${id}`))
+						.filter((l) => !property || l.startsWith(`${property}\t`))
+						.map((l) => l.split("\t").slice(0, 5).join("\t"))
+						.join("\n"),
+					null,
+				),
+			)
+			const shadows = createPointReadShadows({
+				geoDb: {readCard, readCards},
+				geoSpaceOf: async (space) => (space === hex(SPACE) ? GEO_SPACE : null),
+				log: {info: vi.fn(), warn: vi.fn()},
+			})
+			return {readCard, readCards, shadows}
+		}
+		const vars = {ids: [A, C]}
+
+		it("reads two from entities of one Space as one property-less batch", async () => {
+			const {shadows, readCard, readCards} = client()
+			await run(shadows, "relations", EDGES, {data: {relations: [edge(A, B), edge(C, C)]}}, vars)
+			expect(readCard).not.toHaveBeenCalled()
+			expect(readCards).toHaveBeenCalledTimes(1)
+			const args = readCards.mock.calls[0]?.[0] as {entityIds: string[]; property?: string}
+			expect(args.entityIds.sort()).toEqual([hex(B), hex(C)].sort())
+			expect(args).not.toHaveProperty("property")
+		})
+
+		it("reads one from entity's edges by the Type property alone", async () => {
+			const {shadows, readCard, readCards} = client()
+			await run(shadows, "relations", EDGES, {data: {relations: [edge(A, B), edge(C, B)]}}, vars)
+			expect(readCard).not.toHaveBeenCalled()
+			expect(readCards).toHaveBeenCalledTimes(1)
+			expect(readCards.mock.calls[0]?.[0]).toMatchObject({entityIds: [hex(B)], property: REL_TYPE})
+		})
+	})
+
 	describe("by from entity, type and space (a card slice)", () => {
 		const BY_FROM = `query RelationsByFromEntityId($fromEntityId: UUID!, $typeId: UUID!, $spaceId: UUID!) {
   relations(filter: {fromEntityId: {is: $fromEntityId}, typeId: {is: $typeId}, spaceId: {is: $spaceId}}) {
