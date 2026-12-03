@@ -851,6 +851,29 @@ describe("governance membership read edge cases (membershipRowsOf, rolesOf, spac
 		})
 	})
 
+	it("two references mapping to one gaia id list that member once (the (member, space) primary key allows one row)", async () => {
+		// A legacy and a conformed reference of one member: distinct raw values, the same gaia id.
+		const legacyRef = geoOf(M1)
+		const conformedRef = `${geoOf(M1)}-conformed`
+		const rows: GeoCardRow[] = [
+			{prop: MEMBER, raw: legacyRef},
+			{prop: MEMBER, raw: conformedRef},
+			{prop: MEMBER, raw: geoOf(M2)},
+			{prop: EDITOR, raw: legacyRef},
+			{prop: EDITOR, raw: conformedRef},
+		]
+		const gaiaIdsOf = async (refs: readonly string[]) =>
+			new Map(refs.map((r) => [r, r === geoOf(M2) ? M2 : M1] as const))
+		const got = await rolesOf({gaiaIdsOf}, rows)
+		if (typeof got === "string") throw new Error(`expected roles, got ${got}`)
+		for (const role of ["member", "editor"] as const) {
+			expect(new Set(got[role]).size, `${role} list holds a duplicate: ${got[role].join(",")}`).toBe(
+				got[role].length,
+			)
+		}
+		expect(got).toEqual({member: [M1, M2], editor: [M1]})
+	})
+
 	it("Space whose governance rows exist but all role rows are revoked must NOT fall back to the stale own card", async () => {
 		// Governance entity exists (holds non-role governance row), and all membership roles were revoked.
 		const store = govStore([{prop: NON_ROLE_GOV_PROP, raw: geoOf(M3)}])
