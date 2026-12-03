@@ -25,7 +25,6 @@ GeoDbClaimsShort # geodb-serve-alerts: baseline undocumented alert pending RUNBO
 GeoDbDeliveryWorkerLeaseLost # geodb-serve-fallback-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbDerivedImageNotUsed # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbDerivedRefusedCap # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
-GeoDbDerivedViewFailures # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbFeederDeleteRelationPredatesWindow # geodb-feeder-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbFeederEditMetaStalled # geodb-feeder-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbFeederSpaceEntitiesStalled # geodb-feeder-alerts: baseline undocumented alert pending RUNBOOK row
@@ -37,7 +36,6 @@ GeoDbSearchIndexerServeFallbackHigh # geodb-serve-fallback-alerts: baseline undo
 GeoDbSessionsAtOldestRevision # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbSnapshot4hStale # geodb-snapshot-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbSpacesNearCap # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
-GeoDbStoreFoldRefused # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbWorkOpenRowsHigh # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GovernanceQueriesShadowShedGrowing # governance-shadow-alerts: baseline undocumented alert pending RUNBOOK row
 GovernanceShadowShedGrowing # governance-shadow-alerts: baseline undocumented alert pending RUNBOOK row
