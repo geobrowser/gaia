@@ -3716,6 +3716,69 @@ notification-indexer `..-governance-testnet-v1` and `..-knowledge-edits-testnet-
 
 If anything turns red and the cause is unclear: put every flag from the last step back first, then diagnose. If the
 whole day goes wrong, restore the pair from §9c, which reached serving in about 20 s; it is the only recovery source.
+Once a flipped field (R4 or R5) clears the 10-minute post-check above, follow [§13.4a](#134a-first-24-h-post-flip-watch-pack-dashboards-alerts-and-revert-criteria) for the first 24 h watch.
+
+#### 13.4a First 24 h post-flip watch pack (dashboards, alerts, and revert criteria)
+
+After flipping a gateway field (R4) or `entityCards` (R5) to `"on"` in ConfigMap `geodb-read-source`, hold for **24 h**
+before flipping another field. The 24 h watch aligns with the automatic geodb roll freeze (`scripts/check-geodb-freeze.py`
+reads `lastFlipAt` and `reverted` from `read-source.json` and blocks `geodb-serve`, `geodb-feeder`, and any `geo/geodb:<tag>`
+pin change for 24 h). Check at **T+10 m** (§13.4), **T+1 h** (first full 1 h rate/p99 window), **T+6 h**, and **T+24 h**
+(full diurnal cycle).
+
+**Dashboards to keep open:**
+
+| Dashboard (Grafana UID) | Manifest | What to watch in the first 24 h |
+| -- | -- | -- |
+| `gaia-overview` | `monitoring/k8s/gaia-overview-dashboard.yaml` | API traffic, Envoy upstream p99 (`api:gateway_p99_latency_seconds:5m`), 5xx ratio (`api:gateway_5xx_ratio:rate5m`), pod health, DB/GraphQL pool health. |
+| `geodb-feeder` (`geo-db feeder: lag, freshness and health`) | `monitoring/k8s/v2/geodb-feeder-dashboard.yaml` | `geodb:feeder_behind_seconds`, applied age, `geodb_feeder_serve_up`, `geodb_feeder_consumer_running`, edits and per-consumer lag, dead letters, container restarts, memory headroom. Mode `"on"` does not fall back when geo-db is merely behind, so freshness is a hard gate. |
+| `geodb-serve-u5` (`geo-db serve: U5 fold and Aura warm`) | `monitoring/k8s/v2/geodb-serve-dashboard.yaml` | `geodb_store_fold_refused_total`, Aura sync wait, Aura warm jobs. |
+| `geodb-gateway-scorecard` (`geo-db gateway: shadow scorecard (every field)`) | `monitoring/k8s/v2/geodb-gateway-scorecard-dashboard.yaml` | Pre-flip baseline and remaining shadowed fields. Once a field is `"on"`, its own shadow stops; watch its served series directly (`gaia_api_gateway_served_total`, `gaia_api_gateway_serve_fallback_total`, `gaia_api_gateway_serve_seconds`, or `gaia_api_geodb_card_*` for `entityCards`). |
+| `geodb-relations-shadow` (`geo-db gateway: relationsConnection shadow`) | `monitoring/k8s/v2/geodb-relations-shadow-dashboard.yaml` | Pre-flip / post-revert soak for `relationsConnection` (`relationsCount` and `relationGroupedFacets`). |
+
+**Alert pack to watch (all must stay quiet):**
+
+- **Flipped-field serve & auto-revert** (`monitoring/k8s/v2/geodb-gateway-serve-alerts.yaml`, `monitoring/k8s/v2/geodb-card-alerts.yaml`):
+  - `GatewayServeFallbackHigh` — failure-class fallbacks (`timeout|overloaded|client_failed|bad_request|error|id_map`) > 10% of `gaia_api_gateway_served_total` (>= 20 ops in 15m, `for: 5m`).
+  - `GatewayServeLatencyHigh` — served p99 (`gaia_api_gateway_serve_seconds_bucket{outcome="served"}`) > 250 ms (>= 20 served in 15m, `for: 5m`).
+  - `GatewayReadSourceAutoReverted` — `gaia_api_gateway_read_source_reverted > 0` (`for: 1m`); fires when a pod latches a field back to Postgres (> 10% failure-class fallbacks or served p99 > 250 ms over 15m, min 100 ops/pod).
+  - `GatewayOnWithoutResolver` — `gaia_api_gateway_on_without_resolver_total` increased in 10m (`for: 1m`).
+  - `ApiGeoDbCardFallbackRateHigh` (R5) — > 5% of card reads falling back (`gaia_api_geodb_card_fallback_total`) and fallback rate > 0.1/s over 10m (`for: 10m`).
+  - `ApiGeoDbCardReadLatencyHigh` (R5) — `gaia_api_geodb_card_read_seconds_bucket{outcome="ok"}` p99 > 250 ms (>= 20 reads in 10m, `for: 10m`).
+- **API capacity & worker handshakes** (`monitoring/k8s/v2/api-capacity-alerts.yaml`):
+  - `Api5xxRateHigh` (> 2% 5xx for 10m), `ApiHpaMaxedWithHighP99` (HPA at max and `api:gateway_p99_latency_seconds:5m > 5`, `for: 10m`), `ApiHpaAtMaxReplicas` (`for: 15m`), `ApiReadinessDegraded` (< 75% ready, `for: 5m`), `ApiReadinessFlapping` (>= 4 transitions in 30m, `for: 5m`), `ApiGeoDbWorkerHandshakeFailing` (`gaia_api_geodb_worker_start_failed_total` rate > 0 over 10m, `for: 10m`), `ApiRestartingRepeatedly` (>= 3 restarts in 1h, `for: 5m`), `ApiGatewayMetricsMissing` (`for: 10m`, guards against blind 5xx/p99 alerts).
+- **Freshness & feeder** (`monitoring/k8s/v2/geodb-freshness-alerts.yaml`, `monitoring/k8s/v2/geodb-feeder-alerts.yaml`):
+  - `GeoDbBehindPostgres` (`geodb:feeder_behind_seconds > 120`, `for: 2m`), `GeoDbBehindPostgresCritical` (`> 600`, `for: 2m`).
+  - `GeoDbFeederDown` (`for: 10m`), `GeoDbFeederStalled` (lag > 0 and last applied > 15m ago, `for: 5m`), `GeoDbFeederStalledBehindReadyServe` (`sts/geodb` Ready 1/1 yet stalled/retrying/dead-lettering for 15m), `GeoDbFeederLagHigh` (> 5000 msgs, `for: 30m`), `GeoDbFeederAppliedAgeHigh` (> 120s, `for: 10m`), `GeoDbFeederDeadLetters`, `GeoDbFeederDeadLettersGrowing` (> 10 in 30m), `GeoDbFeederContainerRestarts` (any restart in 15m).
+- **Serve health & saturation** (`monitoring/k8s/v2/geodb-serve-alerts.yaml`):
+  - `GeoDbServeCrashLoop` (>= 2 restarts in 10m, critical), `GeoDbServeRestarting` (>= 3 in 30m), `GeoDbServeNotReady` (`for: 20m`), `GeoDbStoreFenced` (`geodb_store_fenced == 1`, `for: 1m`, critical), `GeoDbRoomsAtCap` (`for: 5m`, critical), `GeoDbRoomsNearCap` (90%, `for: 10m`), `GeoDbWorkerPoolSaturated` (`for: 10m`), `GeoDbWorkerQueueGrowing` (`for: 10m`), `GeoDbClaimsRefused` (15m), `GeoDbParkWaitSustained` (> 100ms, `for: 10m`), `GeoDbLexicalTypeaheadShareRefusalsHigh` (> 60 in 15m, `for: 15m`, relevant for `search`/`searchConnection`), `GeoDbResourceExhaustedByReason` (15m).
+- **Remaining shadowed fields** (`monitoring/k8s/v2/geodb-gateway-serve-alerts.yaml`):
+  - `GatewayShadowFailedShareHigh` (> 1.5% failed over 1h, >= 100 compared, `for: 30m`), `GatewayShadowMismatchRateHigh` (> 0.1% mismatch over 6h, >= 1000 compared, `for: 30m`), `GatewayShadowTimeoutShareHigh` (> 50% of failures are timeouts over 15m, >= 10 failed, `for: 5m`), `GatewayShadowSlowerThanPostgres` (geo-db shadow p99 > 2x Postgres p99 for `search|spaces` over 1h, >= 100 compared, `for: 30m`). A regression on unflipped fields under the flipped field's traffic signals shared `geodb-0` contention.
+
+**Revert criteria tied to the scorecard bars:**
+
+Any row below turning red is a revert to `"shadow"` first, diagnose second.
+
+| Dimension | Pre-flip scorecard bar | Post-flip 24 h signal | Revert trigger |
+| -- | -- | -- | -- |
+| Auto-revert latch | — | `gaia_api_gateway_read_source_reverted{field}` / `GatewayReadSourceAutoReverted` | Any pod latches (> 10% failure-class fallbacks or served p99 > 250 ms over 15m, min 100 ops/pod). Traffic is already back on Postgres; patch `.fields.<field>` to `"shadow"` with fresh `lastFlipAt` and investigate before clearing `reverted.<field>`. |
+| Failure-class fallback rate | Failed `< 0.5%` on scorecard dashboard (`<= 1.5%` alert bar on `GatewayShadowFailedShareHigh`; `< 1%` for search) | `sum(increase(gaia_api_gateway_serve_fallback_total{field="<field>",reason=~"timeout\|overloaded\|client_failed\|bad_request\|error\|id_map"}[1h])) / sum(increase(gaia_api_gateway_served_total{field="<field>"}[1h]))` (R5: `gaia_api_geodb_card_fallback_total` share) | Sustained `> 1.5%` over 1 h (>= 100 ops), or `GatewayServeFallbackHigh` (> 10% / 15m), `ApiGeoDbCardFallbackRateHigh` (> 5% / 10m), or `GatewayOnWithoutResolver` firing. |
+| Served latency (p99) | `geo-db p99 <= 2x Postgres p99` (or `<= 250 ms` absolute floor on fast-PG fields); serve timeout 250 ms (`GRAPHQL_GATEWAY_SERVE_TIMEOUT_MS`) | `histogram_quantile(0.99, sum by (le) (rate(gaia_api_gateway_serve_seconds_bucket{field="<field>",outcome="served"}[15m])))` (R5: `gaia_api_geodb_card_read_seconds_bucket{outcome="ok"}`) vs pre-flip Postgres p99 | `GatewayServeLatencyHigh` or `ApiGeoDbCardReadLatencyHigh` (> 250 ms p99) firing, or served p99 > 2x pre-flip Postgres p99 (and > 250 ms) over 1 h, or `ApiHpaMaxedWithHighP99` firing. |
+| Freshness (staleness) | Feeder lag 0, `geodb:feeder_behind_seconds` ~0 (§13.1 check 2) | `geodb:feeder_behind_seconds`, `GeoDbBehindPostgres` (> 2m), `GeoDbBehindPostgresCritical` (> 10m), `GeoDbFeederDown`, `GeoDbFeederStalled`, `GeoDbFeederStalledBehindReadyServe` | `GeoDbBehindPostgresCritical` (> 10m behind) fires (revert immediately: mode `"on"` serves stale data without falling back), or `GeoDbFeederDown` / `GeoDbFeederStalledBehindReadyServe` persists past 15m. |
+| Correctness & API errors | Mismatch `< 0.1%` (`GatewayShadowMismatchRateHigh` > 0.1% / 6h; dashboard bar `< 0.5%`; search top1 >= 60%, degraded <= 20%, compared >= 95%) | `Api5xxRateHigh` (> 2% 5xx for 10m), `GRAPHQL_VALIDATION_FAILED` logs, user-reported wrong/missing data on the flipped field | Any confirmed wrong answer on the flipped field, or `Api5xxRateHigh` attributable to the flip. Shadow stops in mode `"on"`, so reverting to `"shadow"` is also how you re-measure mismatch % against Postgres. |
+| Serve & API capacity | No saturation or handshake failures | `GeoDbServeCrashLoop`, `GeoDbStoreFenced`, `GeoDbRoomsAtCap`, `GeoDbWorkerPoolSaturated`, `ApiGeoDbWorkerHandshakeFailing`, `ApiRestartingRepeatedly`, shadow alerts on remaining fields | Any critical serve alert (`GeoDbServeCrashLoop`, `GeoDbStoreFenced`, `GeoDbRoomsAtCap`), sustained `GeoDbWorkerPoolSaturated` or `ApiGeoDbWorkerHandshakeFailing`, or flipped-field load pushing remaining shadowed fields over their latency/failure bars. |
+
+**Revert command (durable, no pod restart, keeps shadow evidence flowing):**
+
+```bash
+FIELD=<field> MODE=shadow; NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ); \
+  kubectl -n gaia get cm geodb-read-source -o jsonpath='{.data.read-source\.json}' \
+  | jq --arg f "$FIELD" --arg m "$MODE" --arg t "$NOW" '.fields[$f]=$m | .lastFlipAt=$t' \
+  | jq -Rs '{data:{"read-source.json":.}}' \
+  | kubectl -n gaia patch cm geodb-read-source --type=merge --patch-file /dev/stdin
+```
+
+If auto-revert already set `reverted.<field>`, keep it in place while diagnosing and clear it (`del(.reverted[$f])`, as in §13.2) only once ready to resume `"shadow"`.
 
 ### 13.5 What stays on Postgres until D2
 
