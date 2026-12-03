@@ -137,6 +137,24 @@ export function sampleDegraded(): boolean {
 	return degradedSeen++ % DEGRADED_LOG_EVERY === 0
 }
 
+export const GEODB_EMPTY_LOG_EVERY = 4
+export const GEODB_EMPTY_LOG_PER_MINUTE = 10
+let geodbEmptySeen = 0
+let geodbEmptyWindowStart = 0
+let geodbEmptyInWindow = 0
+
+/** True for the first geodb_empty search and every GEODB_EMPTY_LOG_EVERY-th after it, at most GEODB_EMPTY_LOG_PER_MINUTE a minute. */
+export function sampleGeodbEmpty(now: number = Date.now()): boolean {
+	if (geodbEmptySeen++ % GEODB_EMPTY_LOG_EVERY !== 0) return false
+	if (now - geodbEmptyWindowStart >= 60_000) {
+		geodbEmptyWindowStart = now
+		geodbEmptyInWindow = 0
+	}
+	if (geodbEmptyInWindow >= GEODB_EMPTY_LOG_PER_MINUTE) return false
+	geodbEmptyInWindow++
+	return true
+}
+
 export function compareRanked(
 	postgres: readonly string[],
 	geodb: readonly string[],
@@ -288,4 +306,7 @@ export function __resetSearchMetricsForTests(): void {
 	fields.clear()
 	counts.clear()
 	degradedSeen = 0
+	geodbEmptySeen = 0
+	geodbEmptyWindowStart = 0
+	geodbEmptyInWindow = 0
 }
