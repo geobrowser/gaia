@@ -10,6 +10,15 @@ on:
       - 'hermes-kafka/**'
       - 'wire/**'
       - 'api/**'
+      # The job only boots `bun run main.ts` from api/. Tests, docs, k8s manifests and
+      # the README are not in its import graph, so they must not start the 14-minute run.
+      - '!api/**/__tests__/**'
+      - '!api/src/test-support/**'
+      - '!api/drizzle/tests/**'
+      - '!api/docs/**'
+      - '!api/k8s/**'
+      - '!api/README.md'
+      - '!api/vitest.config.ts'
       - 'search-indexer/tests/load-test/**'
       - '.github/workflows/search-indexer-e2e-tests.yml'
   pull_request:
@@ -21,6 +30,15 @@ on:
       - 'hermes-kafka/**'
       - 'wire/**'
       - 'api/**'
+      # The job only boots `bun run main.ts` from api/. Tests, docs, k8s manifests and
+      # the README are not in its import graph, so they must not start the 14-minute run.
+      - '!api/**/__tests__/**'
+      - '!api/src/test-support/**'
+      - '!api/drizzle/tests/**'
+      - '!api/docs/**'
+      - '!api/k8s/**'
+      - '!api/README.md'
+      - '!api/vitest.config.ts'
       - 'search-indexer/tests/load-test/**'
       - '.github/workflows/search-indexer-e2e-tests.yml'
   workflow_dispatch:
