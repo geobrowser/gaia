@@ -239,6 +239,69 @@ describe("the light entity selection (news app)", () => {
 		expect(uncompared()).toMatchObject({partial_values: 1})
 	})
 
+	describe("a hub entity whose whole card is too large for one read", () => {
+		const refused = () =>
+			new GeoDbError(
+				"client_failed",
+				"derived read refused: refused: ResourceExhausted ResourceExhausted requested 70000 limit 4096",
+			)
+		// The whole-card read is refused; a read of one property returns that property's rows alone.
+		const hub = (outputs: Record<string, string>) => {
+			const s = setup(outputs)
+			s.deps.geoDb.readCard = vi.fn(async () => {
+				throw refused()
+			}) as never
+			const readCards = vi.fn(
+				async ({
+					geoSpaceIds,
+					entityIds,
+					property,
+				}: {
+					geoSpaceIds: string[]
+					entityIds: string[]
+					property?: string
+				}) =>
+					geoSpaceIds.flatMap((geo) =>
+						rowsFromGeoDbOutput(outputs[geo] ?? "", entityIds[0] as string, {names: true})
+							.filter((row) => row.prop === property)
+							.map((row) => ({...row, entity: entityIds[0] as string, space: geo})),
+					),
+			)
+			;(s.deps.geoDb as Record<string, unknown>).readCards = readCards
+			return {s, readCards, entity: createEntityShadow(s.deps as never)}
+		}
+
+		it("reads the selected properties alone and compares them, leaving the rest uncompared", async () => {
+			const w = hub({[geoSpace(SPACE_A)]: geoOutput(ENTITY)})
+			await call(w.entity as never, FIXTURE.request.query, {}, {data: {entity: ENTITY}})
+			expect(w.readCards).toHaveBeenCalled()
+			expect(results()).toEqual({match: 1})
+			expect(uncompared()).toMatchObject({partial_values: 1})
+			expect(w.s.log.warn.mock.calls.map(([m]) => String(m)).join()).not.toContain("narrowed read failed")
+		})
+
+		it("still flags a selected row geo-db lacks", async () => {
+			const drop = clone(ENTITY)
+			const type = (ENTITY.lightRels.nodes[0] as Rel).type.id
+			const outputs = {
+				[geoSpace(SPACE_A)]: geoOutput(ENTITY)
+					.split("\n")
+					.filter((line) => !line.startsWith(`${conformingId("entity", type)}\t`))
+					.join("\n"),
+			}
+			const w = hub(outputs)
+			await call(w.entity as never, FIXTURE.request.query, {}, {data: {entity: drop}})
+			expect(results()).toEqual({mismatch: 1})
+		})
+
+		it("stays failed when the client cannot read one property", async () => {
+			const w = hub({[geoSpace(SPACE_A)]: geoOutput(ENTITY)})
+			delete (w.s.deps.geoDb as Record<string, unknown>).readCards
+			await call(w.entity as never, FIXTURE.request.query, {}, {data: {entity: ENTITY}})
+			expect(results()).toEqual({failed: 1})
+		})
+	})
+
 	describe("a nested name geo-db prints as none (the target is named in a Space outside the read)", () => {
 		// geo-db's card names a row's target only from the Spaces read: blank every target name in the output.
 		const unnamed = (text: string) =>
