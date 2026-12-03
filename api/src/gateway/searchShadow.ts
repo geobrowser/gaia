@@ -157,6 +157,9 @@ export type TieKey = {score: number; id: string}
  */
 export type TieKeys = (geoIds: string[], scopeSpace?: string) => Promise<ReadonlyMap<string, TieKey>>
 
+/** Reads the first Name of each geo-db id; an id with no Name is left out. */
+export type NameReader = (geoIds: string[]) => Promise<ReadonlyMap<string, string>>
+
 /** Postgres's default for an entity with no global score, and its clamp (opensearch.ts DEFAULT_AVERAGE_SCORE, MAX_SCORE_THRESHOLD). */
 const UNSCORED = 0.08
 const MAX_GLOBAL_SCORE = 1
@@ -181,8 +184,9 @@ const NON_EXACT_RERANK_MAX = 50
  * Below the exact-name hits geo-db's bm25 is not Postgres's text score: it sums every matched statement, so a long
  * description that repeats the query words outscores the short name Postgres puts first (its name clauses carry the
  * field-length norm and the +50 name-coverage / +100 real-match bonuses). The non-exact rerank therefore weighs, per hit:
- * bm25 and the global boost down, and the matched text's coverage of the query's content words up, with a log length
- * penalty. Fitted on 167 organic queries (train/holdout, see the PR), not derived from Postgres's constants.
+ * bm25 and the global boost down, and the coverage of the query's content words up, with a log length penalty. Coverage
+ * and length are measured on the entity's Name when it can be read (a description that repeats the words is not name
+ * coverage, which is what Postgres's name clauses reward), on the best matched text otherwise. Fitted on 167 organic queries (train/holdout, see the PR), not derived from Postgres's constants.
  */
 const NON_EXACT_BM25_WEIGHT = 0.1
 const NON_EXACT_GLOBAL_WEIGHT = 0.1
@@ -254,6 +258,7 @@ export async function orderLikePostgres(
 	text: string,
 	first: number,
 	tieKeys?: TieKeys,
+	names?: NameReader,
 ): Promise<string[]> {
 	const want = foldName(text)
 	const wantRaw = foldApostrophes(text)
@@ -291,6 +296,15 @@ export async function orderLikePostgres(
 			} catch {
 				keys = null
 			}
+			// The Names of the hits being reranked, for their coverage; a failed read leaves them on their matched texts.
+			let nameOf: ReadonlyMap<string, string> = new Map()
+			if (keys && restReranked && names) {
+				try {
+					nameOf = await names(restRun.map((r) => r.hit.entity))
+				} catch {
+					nameOf = new Map()
+				}
+			}
 			if (keys) {
 				const global = (entity: string) => {
 					const score = keys.get(entity)?.score
@@ -317,7 +331,10 @@ export async function orderLikePostgres(
 					const queryTokens = coverageTokens(text)
 					const fitted = new Map(
 						restRun.map((r) => {
-							const {coverage, length} = textCoverage(queryTokens, r.hit.texts)
+							const {coverage, length} = textCoverage(
+								queryTokens,
+								nameOf.has(r.hit.entity) ? [nameOf.get(r.hit.entity) as string] : r.hit.texts,
+							)
 							return [
 								r.hit.entity,
 								NON_EXACT_BM25_WEIGHT * r.hit.score +
@@ -388,6 +405,8 @@ export async function rankAsServed(
 		aborted?: () => boolean
 		typeaheadLeg?: <T>(run: () => Promise<T>) => Promise<T>
 		tieKeys?: TieKeys
+		/** Reads Names for the non-exact rerank's coverage; absent or failing, coverage comes from the matched texts. */
+		names?: NameReader
 	} = {},
 ): Promise<string[] | null> {
 	const {geoSpaceIds, text, first} = args
@@ -400,6 +419,8 @@ export async function rankAsServed(
 	const tieKeys: TieKeys | undefined =
 		hooks.tieKeys &&
 		((ids) => timedSearchCall("tie_keys", () => hooks.tieKeys?.(ids, args.scopeSpaceId) as ReturnType<TieKeys>))
+	const names: NameReader | undefined =
+		hooks.names && ((ids) => timedSearchCall("names", () => hooks.names?.(ids) as ReturnType<NameReader>))
 	let bm25: string[]
 	if (search.searchLexicalScored) {
 		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())
@@ -438,7 +459,7 @@ export async function rankAsServed(
 			})
 		const [scored, exact] = await Promise.all([bm25Search, exactLeg])
 		if (hooks.aborted?.()) return null
-		bm25 = await orderLikePostgres(mergeExact(scored, exact), text, first, tieKeys)
+		bm25 = await orderLikePostgres(mergeExact(scored, exact), text, first, tieKeys, names)
 	} else
 		bm25 = await timedSearchCall("bm25", () =>
 			search.searchLexical({...base, text: capBm25Text(text), mode: "bm25"}),
@@ -637,7 +658,7 @@ export async function withoutExcludedTypes(
 }
 
 /** The first Name of each id (geo-db ids), read in one card read; an id with no Name is absent. */
-async function readTopNames(
+export async function readTopNames(
 	readCards: NonNullable<GeoDbCardClient["readCards"]>,
 	geoSpaceIds: string[],
 	entityIds: string[],
@@ -981,6 +1002,17 @@ function createSearchShadow(
 								},
 								{
 									...(deps.tieKeys ? {tieKeys: deps.tieKeys} : {}),
+									...(deps.readCards
+										? {
+												names: (ids: string[]) =>
+													readTopNames(
+														deps.readCards as NonNullable<typeof deps.readCards>,
+														geoSpaceIds,
+														ids,
+														deps.everySpaceTimeoutMs,
+													),
+											}
+										: {}),
 									...(exclude ? {exclude} : {}),
 									typeaheadLeg: async (run) => {
 										if (!everySpace) return run()
