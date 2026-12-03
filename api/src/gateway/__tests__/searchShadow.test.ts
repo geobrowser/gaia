@@ -193,6 +193,23 @@ describe("analyzeSearchOperation", () => {
 		expect(analyze("search", query)).toEqual({ok: false, reason})
 	})
 
+	// Live organic shape (12-03): the client sends `after: $after` with a null cursor on the first page, selects
+	// name/description/spaceIds/types beside id, and asks for pageInfo. Only a non-null cursor is a later page.
+	const ORGANIC = `query ($q: String!, $after: Cursor, $space: UUID, $filter: EntityFilter) { searchConnection(query: $q, spaceId: $space, filter: $filter, first: 20, after: $after) { nodes { id name description spaceIds types(first: 25) { id name } } pageInfo { hasNextPage endCursor } } }`
+
+	it("accepts the organic first page: a null or absent cursor, extra node fields, pageInfo", () => {
+		for (const vars of [{q: "bitcoin", after: null}, {q: "bitcoin"}])
+			expect(analyze("searchConnection", ORGANIC, vars)).toMatchObject({ok: true, idKey: "id", nodesKey: "nodes"})
+	})
+
+	it("accepts a null offset, refuses a real cursor", () => {
+		expect(analyze("search", SEARCH.replace("first: 10", "first: 10, offset: null")).ok).toBe(true)
+		expect(analyze("searchConnection", ORGANIC, {q: "bitcoin", after: "WyJjdXJzb3IiXQ=="})).toEqual({
+			ok: false,
+			reason: "args",
+		})
+	})
+
 	it("refuses a query geo-db cannot take, and a bad space", () => {
 		expect(analyze("search", SEARCH, {q: "a"})).toEqual({ok: false, reason: "args"})
 		expect(analyze("search", SEARCH, {q: "--limit"})).toEqual({ok: false, reason: "args"})

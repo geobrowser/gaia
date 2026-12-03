@@ -575,8 +575,10 @@ export function analyzeSearchOperation(
 		const args: Record<string, unknown> = {}
 		for (const arg of root.arguments ?? []) args[arg.name.value] = valueFromASTUntyped(arg.value, parsed.variables)
 		const typeFilter = parseSearchFilter(args.filter)
-		for (const name of Object.keys(args))
-			if (!["query", "spaceId", "first", "filter"].includes(name)) refuse("args")
+		// A null argument (the client's `after: $after` on a first page) is not given; a real cursor or offset is a later page.
+		for (const [name, value] of Object.entries(args))
+			if (value !== undefined && value !== null && !["query", "spaceId", "first", "filter"].includes(name))
+				refuse("args")
 		if (args.first !== undefined && args.first !== null && (typeof args.first !== "number" || args.first < 1))
 			refuse("args")
 		const text = typeof args.query === "string" ? args.query.trim() : ""
