@@ -343,14 +343,15 @@ describe("the light entity selection (news app)", () => {
 			expect(results()).toEqual({mismatch: 1})
 		})
 
-		it("stays failed when the client cannot read one property", async () => {
+		it("is unsupported read_budget, not failed, when the client cannot read one property", async () => {
 			const w = hub({[geoSpace(SPACE_A)]: geoOutput(ENTITY)})
 			delete (w.s.deps.geoDb as Record<string, unknown>).readCards
 			await call(w.entity as never, FIXTURE.request.query, {}, {data: {entity: ENTITY}})
-			expect(results()).toEqual({failed: 1})
+			expect(results()).toEqual({unsupported_selection: 1})
+			expect(unsupported()).toEqual({read_budget: 1})
 		})
 
-		it("narrows up to 12 selected properties and refuses a 13-property selection", async () => {
+		it("narrows up to 12 selected properties and leaves a 13-property selection unsupported read_budget", async () => {
 			const twelve = withProps(12)
 			const ok = hub({[geoSpace(SPACE_A)]: geoOutput(twelve)})
 			await call(ok.entity as never, FIXTURE.request.query, {}, {data: {entity: twelve}})
@@ -363,7 +364,8 @@ describe("the light entity selection (news app)", () => {
 			const over = hub({[geoSpace(SPACE_A)]: geoOutput(thirteen)})
 			await call(over.entity as never, FIXTURE.request.query, {}, {data: {entity: thirteen}})
 			expect(over.readCards).not.toHaveBeenCalled()
-			expect(results()).toEqual({failed: 1})
+			expect(results()).toEqual({unsupported_selection: 1})
+			expect(unsupported()).toEqual({read_budget: 1})
 		})
 
 		it("counts (Space, property) reads against the 12-read cap and the read budget", async () => {
@@ -371,7 +373,8 @@ describe("the light entity selection (news app)", () => {
 			const over = hub({[geoSpace(SPACE_A)]: geoOutput(wide), [geoSpace(SPACE_B)]: geoOutput(wide)})
 			await call(over.entity as never, FIXTURE.request.query, {}, {data: {entity: wide}})
 			expect(over.readCards).not.toHaveBeenCalled()
-			expect(results()).toEqual({failed: 1})
+			expect(results()).toEqual({unsupported_selection: 1})
+			expect(unsupported()).toEqual({read_budget: 1})
 
 			__resetGatewayMetricsForTests()
 			const small = withProps(3)
@@ -380,7 +383,8 @@ describe("the light entity selection (news app)", () => {
 			const tight = hub({[geoSpace(SPACE_A)]: geoOutput(small)}, {budget})
 			await call(tight.entity as never, FIXTURE.request.query, {}, {data: {entity: small}})
 			expect(tight.readCards).not.toHaveBeenCalled()
-			expect(results()).toEqual({failed: 1})
+			expect(results()).toEqual({unsupported_selection: 1})
+			expect(unsupported()).toEqual({read_budget: 1})
 		})
 
 		it("never narrows when the answer holds a filtered/unselected list or target values", async () => {
@@ -452,7 +456,7 @@ describe("the light entity selection (news app)", () => {
 				const w = hub(outputs, {relationsTypeFilter: true})
 				await call(w.entity as never, query, {}, body)
 				expect(w.readCards, c.name).not.toHaveBeenCalled()
-				expect(results(), c.name).toEqual({failed: 1})
+				expect(results(), c.name).toEqual({unsupported_selection: 1})
 			}
 		})
 

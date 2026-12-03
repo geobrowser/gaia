@@ -29,7 +29,7 @@ export type SearchCacheConfig = {ttlMs: number; maxEntries: number; now?: () => 
 /** Env: GEODB_SEARCH_CACHE_TTL_MS (unset, 0 or junk: off; clamped to 30 s), GEODB_SEARCH_CACHE_MAX_ENTRIES (default 1000). */
 export function readSearchCacheConfig(env: Record<string, string | undefined>): SearchCacheConfig | null {
 	const ttl = Number(env.GEODB_SEARCH_CACHE_TTL_MS?.trim())
-	if (!Number.isFinite(ttl) || ttl <= 0) return null
+	if (!Number.isFinite(ttl) || ttl < 1) return null // below 1 ms floors to 0: a cache that never holds
 	const max = Number(env.GEODB_SEARCH_CACHE_MAX_ENTRIES?.trim())
 	return {
 		ttlMs: Math.min(Math.floor(ttl), MAX_SEARCH_CACHE_TTL_MS),
