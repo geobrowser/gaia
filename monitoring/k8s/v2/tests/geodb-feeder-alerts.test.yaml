@@ -342,3 +342,124 @@ tests:
     alert_rule_test:
       - {eval_time: 15m, alertname: GeoDbFeederContainerRestarts, exp_alerts: []}
       - {eval_time: 45m, alertname: GeoDbFeederContainerRestarts, exp_alerts: []}
+
+  - name: feeder down, serve and consumer both healthy stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_serve_up{namespace="gaia", job="geodb-feeder"}'
+        values: '1x60'
+      - series: 'geodb_feeder_consumer_running{namespace="gaia", job="geodb-feeder"}'
+        values: '1x60'
+    alert_rule_test:
+      - {eval_time: 50m, alertname: GeoDbFeederDown, exp_alerts: []}
+
+  - name: feeder down, serve_up 0 fires only after 10m
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_serve_up{namespace="gaia", job="geodb-feeder"}'
+        values: '1x10 0x50'
+      - series: 'geodb_feeder_consumer_running{namespace="gaia", job="geodb-feeder"}'
+        values: '1x60'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: GeoDbFeederDown, exp_alerts: []}
+      - eval_time: 30m
+        alertname: GeoDbFeederDown
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: The geo-db feeder or geodb-serve is down
+              description: >-
+                Cards read from geo-db are going stale (mode on falls back to Postgres only when geo-db
+                errors, not when it is merely behind). Check kubectl -n gaia get pod geodb-0 and
+                the feeder pod (app=geodb-feeder), and their logs. serve_up 0 means serve is down or refusing; consumer_running 0
+                means Kafka (credentials, ACL on the group geodb-feeder-v1-testnet).
+
+  - name: feeder down, consumer_running 0 fires with serve up
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_serve_up{namespace="gaia", job="geodb-feeder"}'
+        values: '1x60'
+      - series: 'geodb_feeder_consumer_running{namespace="gaia", job="geodb-feeder"}'
+        values: '1x10 0x50'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: GeoDbFeederDown, exp_alerts: []}
+      - eval_time: 30m
+        alertname: GeoDbFeederDown
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: The geo-db feeder or geodb-serve is down
+              description: >-
+                Cards read from geo-db are going stale (mode on falls back to Postgres only when geo-db
+                errors, not when it is merely behind). Check kubectl -n gaia get pod geodb-0 and
+                the feeder pod (app=geodb-feeder), and their logs. serve_up 0 means serve is down or refusing; consumer_running 0
+                means Kafka (credentials, ACL on the group geodb-feeder-v1-testnet).
+
+  - name: feeder stalled, lag with a recent apply stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_consumer_lag{namespace="gaia", job="geodb-feeder", topic="t", partition="0"}'
+        values: '50x60'
+      - series: 'geodb_feeder_last_applied_timestamp_seconds{namespace="gaia", job="geodb-feeder"}'
+        values: '0+60x60'
+    alert_rule_test:
+      - {eval_time: 50m, alertname: GeoDbFeederStalled, exp_alerts: []}
+
+  - name: feeder stalled, no lag and an old apply stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_consumer_lag{namespace="gaia", job="geodb-feeder", topic="t", partition="0"}'
+        values: '0x60'
+      - series: 'geodb_feeder_last_applied_timestamp_seconds{namespace="gaia", job="geodb-feeder"}'
+        values: '0x60'
+    alert_rule_test:
+      - {eval_time: 50m, alertname: GeoDbFeederStalled, exp_alerts: []}
+
+  - name: feeder stalled, lag with no apply for over 15m fires after 5m more
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_consumer_lag{namespace="gaia", job="geodb-feeder", topic="t", partition="0"}'
+        values: '50x60'
+      - series: 'geodb_feeder_last_applied_timestamp_seconds{namespace="gaia", job="geodb-feeder"}'
+        values: '0x60'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: GeoDbFeederStalled, exp_alerts: []}
+      - eval_time: 40m
+        alertname: GeoDbFeederStalled
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: The geo-db feeder has work waiting and is applying nothing
+              description: >-
+                No message applied for 15m while the topic is ahead. The feeder retries a failing apply
+                forever instead of skipping it, so look at the feeder log for the repeating error
+                (kind transient = serve unreachable; exhausted = serve is out of a per-process resource and needs
+                kubectl -n gaia rollout restart statefulset/geodb, which drains it cleanly).
+
+  - name: feeder lag high, 5000 or fewer stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_consumer_lag{namespace="gaia", job="geodb-feeder", topic="t", partition="0"}'
+        values: '5000x90'
+    alert_rule_test:
+      - {eval_time: 80m, alertname: GeoDbFeederLagHigh, exp_alerts: []}
+
+  - name: feeder lag high, over 5000 summed across partitions fires after 30m
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_consumer_lag{namespace="gaia", job="geodb-feeder", topic="t", partition="0"}'
+        values: '3000x90'
+      - series: 'geodb_feeder_consumer_lag{namespace="gaia", job="geodb-feeder", topic="t", partition="1"}'
+        values: '3000x90'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: GeoDbFeederLagHigh, exp_alerts: []}
+      - eval_time: 40m
+        alertname: GeoDbFeederLagHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: The geo-db feeder is more than 5000 messages behind
+              description: >-
+                The replica lags the topic. Shadow comparisons will show only_postgres rows for recent
+                edits until it catches up. A first catch-up from the start of the topic is expected to
+                trip this once.
