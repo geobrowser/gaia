@@ -15,7 +15,17 @@ import {__resetSearchMetricsForTests, renderSearchMetrics} from "./searchMetrics
  * `refused_busy`: the serve refused the read at once because its share of the worker pool for that kind of read
  * was taken (today only the every-Space typeahead, geo-db e163cb72a9). The serve answered, so it is not `failed`.
  */
-export const SHADOW_RESULTS = ["match", "mismatch", "unsupported_selection", "refused_busy", "failed"] as const
+export const SHADOW_RESULTS = [
+	"match",
+	"mismatch",
+	"unsupported_selection",
+	"refused_busy",
+	"failed",
+	/** `relationsConnection`: Postgres answered no rows and geo-db holds none either. Agreement, match-equivalent, kept apart so a compared match stays a compared one. */
+	"both_empty",
+	/** `relationsConnection`: Postgres answered no rows but geo-db holds some. Disagreement; counted apart from `mismatch`, as search does. */
+	"postgres_empty",
+] as const
 /** Why a selection cannot be answered from geo-db. A closed set, so it is safe as a label. */
 export const UNSUPPORTED_REASONS = [
 	"not_single_root",
@@ -399,7 +409,7 @@ export function renderGatewayMetrics(): string {
 		return `${renderFieldRequests()}${renderSearchMetrics()}${renderSearchCallMetrics()}${renderSearchCacheMetrics()}${renderOnWithoutResolver()}`
 	const build = geodbBuildLabel()
 	const lines = [
-		"# HELP gaia_api_gateway_shadow_total Gateway shadow comparisons by root field and result: match, mismatch, unsupported_selection (geo-db cannot answer the selection), refused_busy (the serve refused the read at once because its share of the worker pool for it was taken; not a read failure) or failed (geo-db read failed). Carries geodb_build, the geo-db pin the pod runs against.",
+		"# HELP gaia_api_gateway_shadow_total Gateway shadow comparisons by root field and result: match, mismatch, unsupported_selection (geo-db cannot answer the selection), refused_busy (the serve refused the read at once because its share of the worker pool for it was taken; not a read failure), failed (geo-db read failed), both_empty (relationsConnection: Postgres answered no rows and geo-db holds none either) or postgres_empty (Postgres answered no rows but geo-db holds some). Carries geodb_build, the geo-db pin the pod runs against.",
 		"# TYPE gaia_api_gateway_shadow_total counter",
 	]
 	for (const field of fields)

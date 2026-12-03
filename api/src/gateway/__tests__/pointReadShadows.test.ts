@@ -230,7 +230,12 @@ describe("analyzePointRead: relation and relations", () => {
 		const a = analyze("relations", byEntity, {id: A})
 		expect(a.ok).toBe(true)
 		if (a.ok && a.plan.field === "relations") {
-			expect(a.plan.list).toEqual({filter: {entityId: [hex(A)], spaceId: [hex(SPACE)]}, limit: 100, slice: null})
+			expect(a.plan.list).toEqual({
+				filter: {entityId: [hex(A)], spaceId: [hex(SPACE)]},
+				limit: 100,
+				slice: null,
+				probe: null,
+			})
 			// The space is pinned by the filter, so the edge is checkable without selecting it.
 			expect(a.plan.relation.fixed).toEqual({spaceId: hex(SPACE)})
 			expect(a.plan.relation.uncompared).toEqual(["filter_completeness"])
@@ -1910,6 +1915,73 @@ describe("relationsConnection shadow: every sampled exit is counted, never dropp
 		await fire(RANKERS, Response.json({data: {relationsConnection: {nodes: []}}}), rankerVars)
 		expect(skipped()).toEqual({empty_answer: 1})
 		expect(totals("relationsConnection")).toEqual({})
+	})
+
+	describe("an empty Postgres page for a from-entity list is asked of geo-db", () => {
+		const empty = () => Response.json({data: {relationsConnection: {nodes: []}}})
+		// Two from entities: not one slice, so an empty page used to leave nothing to judge.
+		const two = {...vars, from: [FROM, "66666666-6666-4666-8666-666666666666"]}
+		const probe = async (rows: string[] | "throw", v: Record<string, unknown> = two, query = NODES) => {
+			// `rows` are the relations of the first from entity only; the second holds none.
+			const readCards = vi.fn(async ({entityIds}: {entityIds: string[]}) => {
+				if (rows === "throw") throw new GeoDbError("timeout", "slow")
+				const mine = entityIds[0] === hex(FROM) ? rows : []
+				return rowsFromGeoDbOutput(mine.join("\n"), null)
+			})
+			const shadows = createPointReadShadows({
+				geoDb: {readCard: vi.fn(async () => []), readCards},
+				geoSpaceOf: async () => GEO_SPACE,
+				log: {info: vi.fn(), warn: vi.fn()},
+			} as never)
+			await shadows.get("relationsConnection")?.({
+				classification: {operationName: null, operationType: "query", rootFields: ["relationsConnection"]},
+				params: {query, operationName: null, variables: v},
+				document: parse(query),
+				response: empty(),
+			})
+			return readCards
+		}
+
+		it("both_empty when geo-db holds no such relation either (match-equivalent, not skipped)", async () => {
+			const readCards = await probe([])
+			expect(totals("relationsConnection")).toEqual({both_empty: 1})
+			expect(skipped()).toEqual({})
+			// one slice read per from entity
+			expect(readCards).toHaveBeenCalledTimes(2)
+		})
+
+		it("postgres_empty when geo-db holds relations Postgres returned none of", async () => {
+			await probe([`${TYPE}\t${T1}\ts1\t${FROM.replaceAll("-", "")}\t1`])
+			expect(totals("relationsConnection")).toEqual({postgres_empty: 1})
+			expect(skipped()).toEqual({})
+		})
+
+		it("a failed geo-db read is failed, never both_empty", async () => {
+			await probe("throw")
+			expect(totals("relationsConnection")).toEqual({failed: 1})
+			expect(skipped()).toEqual({})
+		})
+
+		it("a shape geo-db cannot be asked about (no Space) stays skipped empty_answer", async () => {
+			const readCards = await probe([], rankerVars, RANKERS)
+			expect(skipped()).toEqual({empty_answer: 1})
+			expect(totals("relationsConnection")).toEqual({})
+			expect(readCards).not.toHaveBeenCalled()
+		})
+
+		it("a cursor page is not the whole slice, so an empty one stays skipped", async () => {
+			const paged = NODES.replace("first: 100,", 'first: 100, after: "abc",')
+			await probe([], two, paged)
+			expect(skipped()).toEqual({empty_answer: 1})
+		})
+
+		it("requests reconcile: every outcome lands in exactly one of the result and skipped counters", async () => {
+			await probe([])
+			await probe([`${TYPE}\t${T1}\ts1\t${FROM.replaceAll("-", "")}\t1`])
+			await probe([], rankerVars, RANKERS)
+			const sum = (m: Record<string, number>) => Object.values(m).reduce((a, b) => a + b, 0)
+			expect(sum(totals("relationsConnection")) + sum(skipped())).toBe(3)
+		})
 	})
 
 	it("a document whose only relationsConnection root is @skip-ped is skipped empty_answer", async () => {

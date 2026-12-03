@@ -180,7 +180,15 @@ export type RelationListPlan = {
 	limit: number
 	/** One from entity, one space, the types: the answer is compared as that slice of the card. */
 	slice: {fromEntityId: string; spaceId: string; typeIds: string[]} | null
+	/**
+	 * A small from-entity list in one space and types, from the first page: when Postgres answers it empty, geo-db is
+	 * asked the same slices to tell both_empty from postgres_empty. Null for any other shape (nothing is asked).
+	 */
+	probe: {fromEntityIds: string[]; spaceId: string; typeIds: string[]} | null
 }
+
+/** Most from entities one empty `relationsConnection` answer reads from geo-db (summed over its roots). */
+export const EMPTY_PROBE_MAX_ENTITIES = 4
 
 export type RelationPlan = {
 	/** Edge columns the filter pins to one value: a row need not select them. */
@@ -384,7 +392,22 @@ function planRelationList(args: Args, filter: RelationFilter, connection = false
 		!filter.toEntityId
 			? {fromEntityId, spaceId, typeIds}
 			: null
-	return {filter, limit, slice}
+	const fromList = filter.fromEntityId ?? []
+	const probe =
+		!slice &&
+		fromList.length > 1 &&
+		fromList.length <= EMPTY_PROBE_MAX_ENTITIES &&
+		spaceId &&
+		typeIds.length > 0 &&
+		offset === 0 &&
+		!paged &&
+		!partial &&
+		!filter.id &&
+		!filter.entityId &&
+		!filter.toEntityId
+			? {fromEntityIds: fromList, spaceId, typeIds}
+			: null
+	return {filter, limit, slice, probe}
 }
 
 /** A relation selection must be checkable in at least one way, else it has nothing geo-db can settle. */
@@ -890,6 +913,52 @@ async function judgeSlice(
 	}
 }
 
+/**
+ * Postgres answered a `relationsConnection` with no rows. When every root pins a small from-entity list, one Space and
+ * its Types, geo-db is asked the same slices: `both_empty` if it holds none (agreement, match-equivalent),
+ * `postgres_empty` if it holds some Postgres did not return (the disagreement), `failed` if a read failed. Null when
+ * any root has another shape (a backlink page, no Space, a cursor page): nothing is asked and the caller skips it.
+ * Search's `both_empty` / `postgres_empty` outcomes are the model.
+ */
+async function probeEmpty(
+	deps: EntityShadowDeps,
+	plans: RelationsPointPlan[],
+	label: string,
+): Promise<"both_empty" | "postgres_empty" | "failed" | null> {
+	const probes = plans.map((p) => p.list?.probe ?? null)
+	if (probes.length === 0 || probes.some((p) => p === null)) return null
+	const asks = (probes as NonNullable<(typeof probes)[number]>[]).flatMap((p) =>
+		p.fromEntityIds.map((id) => ({id, spaceId: p.spaceId, typeIds: p.typeIds})),
+	)
+	if (asks.length > EMPTY_PROBE_MAX_ENTITIES) return null
+	// A derived relation type (ranking position) is never held by geo-db: an empty read of it says nothing.
+	if (asks.some((a) => a.typeIds.every((t) => DERIVED_PROPERTIES.has(conformingId("entity", t))))) return null
+	try {
+		const reads = new Map<string, ReturnType<typeof sliceRead>>()
+		const found = await Promise.all(
+			asks.map(async (a) => {
+				const key = `${a.id}\t${a.spaceId}\t${a.typeIds.join(",")}`
+				let read = reads.get(key)
+				if (!read) {
+					read = sliceRead(deps, a.id, a.spaceId, [
+						...new Set(a.typeIds.map((t) => conformingId("entity", t))),
+					])
+					reads.set(key, read)
+				}
+				const types = new Set(a.typeIds.map((t) => conformingId("entity", t)))
+				return (await read).some((row) => types.has(row.prop))
+			}),
+		)
+		return found.some(Boolean) ? "postgres_empty" : "both_empty"
+	} catch (error) {
+		deps.log.warn(`${label} empty-answer read failed`, {
+			reason: error instanceof GeoDbError ? error.reason : "error",
+			error: String(error),
+		})
+		return "failed"
+	}
+}
+
 /** The served relation read, run for its latency only. Never fails and never counts toward the shadow's result. */
 async function timeServedRead(
 	deps: EntityShadowDeps,
@@ -1385,7 +1454,16 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 				return
 			}
 			if (collected.items.length === 0) {
-				recordGatewayShadowSkipped(field, "empty_answer")
+				// Postgres answered no rows. Where geo-db can be asked the same slices, say whether it is empty too.
+				const roots =
+					plan.field === RELATIONS_CONNECTION_FIELD
+						? plan.plans
+						: plan.field === RELATIONS_FIELD && plan.connection
+							? [plan]
+							: null
+				const emptiness = roots ? await probeEmpty(deps, roots, label) : null
+				if (emptiness) recordGatewayShadow(field, emptiness)
+				else recordGatewayShadowSkipped(field, "empty_answer")
 				return
 			}
 			const {reads, cardReads} = prefetchSpaceCards(deps, collected.items)
