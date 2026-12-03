@@ -28,6 +28,9 @@ export const SERVE_FALLBACK_REASONS = [
 	// The ordering property is derived (written to Postgres by an indexer, never held by geo-db).
 	"derived_property",
 	"truncated",
+	// A totalCount-only entitiesConnection declined: a reference-term where (COUNT_WHERE_GUARD) or a count walk that did not finish.
+	"count_where_declined",
+	"count_incomplete",
 	"unmapped_space",
 	"legacy_id",
 	"empty",
