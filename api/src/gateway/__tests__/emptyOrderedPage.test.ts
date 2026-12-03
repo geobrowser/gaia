@@ -91,6 +91,7 @@ describe("checkEmptyOrderedPage", () => {
 			detail: {
 				entities: 0,
 				mismatches: 0,
+				sampledIds: ["gaia-g0", "gaia-g1", "gaia-g2", "gaia-g3", "gaia-g4"],
 				orderedPage: {
 					reason: "postgres_empty_geodb_rows",
 					postgres: 0,
