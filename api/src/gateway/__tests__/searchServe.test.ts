@@ -9,7 +9,8 @@ import {TYPES_PROPERTY} from "../entityShadow"
 import {createGateway, type ResolveContext} from "../gateway"
 import {isGeoDbErrorReason} from "../readSourceSwitch"
 import {createSearchResolver, planSearchServe, type SearchServeDeps} from "../searchServe"
-import {__resetServeMetricsForTests, renderServeMetrics} from "../serveMetrics"
+import {createSearchShadows, type TieKeys} from "../searchShadow"
+import {__resetServeMetricsForTests, asServeFallbackReason, renderServeMetrics} from "../serveMetrics"
 
 const SPACE = "11111111-1111-4111-8111-111111111111"
 const GEO_SPACE = "22222222222242228222222222222222"
@@ -521,5 +522,203 @@ describe("serving a Type filter", () => {
 			reason: "filter",
 		})
 		expect(searchLexical).not.toHaveBeenCalled()
+	})
+})
+
+describe("serve-only paths shadow never runs", () => {
+	const EXCLUDED = conformingId("entity", "96f859ef-a1ca-4b22-9372-c86ad58b694b")
+	const TYPE_PROP = conformingId("entity", "8f151ba4-de20-4e3c-9cb4-99ddf96f48f1")
+	const POOL = Array.from({length: 150}, (_, i) => hex(1000 + i))
+	const FALLBACK = Array.from({length: 150}, (_, i) => hex(5000 + i))
+	const excludedAt = (id: string, every: number) => POOL.indexOf(id) % every === every - 1
+
+	/** A scored client over POOL (best first, every `every`th hit an excluded Type) and a typeahead over FALLBACK. */
+	function scoredWorld(every: number) {
+		const calls: Call[] = []
+		const tieAsked: string[][] = []
+		const searchLexicalScored = vi.fn(async (args: Call) => {
+			calls.push(args)
+			if (args.mode !== "bm25") return []
+			return POOL.slice(0, args.limit).map((entity, i) => ({entity, score: 100 - i, texts: [] as string[]}))
+		})
+		const searchLexical = vi.fn(async (args: Call) => {
+			calls.push(args)
+			return args.mode === "typeahead" ? FALLBACK.slice(0, args.limit) : []
+		})
+		const readCards = vi.fn(async (args: {entityIds: string[]}) =>
+			args.entityIds
+				.filter((id) => excludedAt(id, every))
+				.map((entity) => ({entity, prop: TYPE_PROP, raw: EXCLUDED})),
+		)
+		const tieKeys: TieKeys = async (found) => {
+			tieAsked.push([...found])
+			return new Map(found.map((id) => [id, {score: 0.5, id}]))
+		}
+		const {deps} = make([], [], {
+			search: {searchLexical, searchLexicalScored},
+			readCards: readCards as never,
+			tieKeys,
+		})
+		return {deps, calls, tieAsked}
+	}
+	const page = (first: number) => `{ search(query: "ada lovelace", spaceId: "${SPACE}", first: ${first}) { id } }`
+	const idsOf = (result: unknown) => ((result as {data: {search: {id: string}[]}}).data.search ?? []).map((r) => r.id)
+
+	it("first=21 serves exactly 21 rows from a 63-hit ask, dropping excluded Types, tie keys only from the asked window", async () => {
+		const {deps, calls, tieAsked} = scoredWorld(4)
+		const result = await createSearchResolver("search", deps)(context("search", page(21)))
+		const expected = POOL.slice(0, 63)
+			.filter((id) => !excludedAt(id, 4))
+			.slice(0, 21)
+		expect(result).toMatchObject({ok: true})
+		expect(idsOf(result)).toEqual(expected)
+		const bm25 = calls.find((c) => c.mode === "bm25")
+		expect(bm25?.limit).toBe(63)
+		// The 21 survivors were found without the typeahead fallback.
+		expect(calls.filter((c) => c.mode === "typeahead" && c.text === "lovelace")).toHaveLength(0)
+		// Tie keys are read once, only for ids of the asked window (never beyond it), and capped.
+		const asked = new Set(POOL.slice(0, 63))
+		for (const batch of tieAsked) {
+			expect(batch.length).toBeLessThanOrEqual(50)
+			for (const id of batch) expect(asked.has(id)).toBe(true)
+		}
+	})
+
+	it("first=100 asks for 100 hits and fills the page to exactly 100 from the typeahead fallback", async () => {
+		const {deps, calls} = scoredWorld(10)
+		const result = await createSearchResolver("search", deps)(context("search", page(100)))
+		const kept = POOL.slice(0, 100).filter((id) => !excludedAt(id, 10))
+		expect(kept.length).toBe(90)
+		expect(result).toMatchObject({ok: true})
+		expect(idsOf(result)).toEqual([...kept, ...FALLBACK.slice(0, 10)])
+		expect(calls.find((c) => c.mode === "bm25")?.limit).toBe(100)
+		expect(calls.find((c) => c.mode === "typeahead" && c.text === "lovelace")?.limit).toBe(100)
+	})
+
+	it("never serves more than first rows even when every hit survives", async () => {
+		const {deps} = scoredWorld(1_000_000)
+		for (const first of [21, 22, 40, 100]) {
+			const result = await createSearchResolver("search", deps)(context("search", page(first)))
+			expect(idsOf(result)).toEqual(POOL.slice(0, first))
+		}
+	})
+
+	describe("when the type-exclusion card read rejects", () => {
+		const failing = (error: Error) => {
+			const {deps} = make([A, B, C])
+			deps.readCards = vi.fn(async () => {
+				throw error
+			}) as never
+			return deps
+		}
+		it("lets the GeoDbError through the resolver for each failure reason", async () => {
+			for (const reason of ["timeout", "bad_request"] as const) {
+				const deps = failing(new GeoDbError(reason, `read ${reason}`))
+				await expect(createSearchResolver("search", deps)(context("search", S))).rejects.toMatchObject({reason})
+			}
+		})
+		it("falls back to PostGraphile through the gateway and counts client_failed, not served", async () => {
+			for (const reason of ["timeout", "bad_request"] as const) {
+				__resetServeMetricsForTests()
+				const delegate = vi.fn(async () => new Response("pg"))
+				const resolvers = new Map([
+					["search", createSearchResolver("search", failing(new GeoDbError(reason, `read ${reason}`)))],
+				])
+				const config = readGatewayConfig({GRAPHQL_GATEWAY: "on", GRAPHQL_GATEWAY_FIELDS: "search=on"})
+				const response = await createGateway({config, delegate, resolvers})(
+					new Request("http://api/graphql", {
+						method: "POST",
+						headers: {"content-type": "application/json"},
+						body: JSON.stringify({query: S}),
+					}),
+					{},
+				)
+				expect(await response.text()).toBe("pg")
+				expect(delegate).toHaveBeenCalledTimes(1)
+				const metrics = renderServeMetrics()
+				expect(metrics).toContain(`gaia_api_gateway_serve_fallback_total{field="search",reason="${reason}"} 1`)
+				expect(metrics).toContain('gaia_api_gateway_served_total{field="search",source="geodb"} 0')
+			}
+		})
+	})
+
+	it("serves what the shadow measures: same fakes, same query, first=20", async () => {
+		// 8 hits, one excluded; a reverse id map that renames every id, so the serve ids are mapped back to compare.
+		const geoIds = Array.from({length: 8}, (_, i) => hex(2000 + i))
+		const excluded = geoIds[2] as string
+		const toGaia = new Map(geoIds.map((id, i) => [id, hex(9000 + i)]))
+		const toGeo = new Map([...toGaia].map(([geoId, gaiaId]) => [gaiaId, geoId]))
+		const searchLexicalScored = vi.fn(async (args: Call) =>
+			args.mode === "bm25" ? geoIds.map((entity, i) => ({entity, score: 50 - i, texts: [] as string[]})) : [],
+		)
+		const searchLexical = vi.fn(async () => [] as string[])
+		const readCards = vi.fn(async (args: {entityIds: string[]}) =>
+			args.entityIds.includes(excluded) ? [{entity: excluded, prop: TYPE_PROP, raw: EXCLUDED}] : [],
+		)
+		const tieKeys: TieKeys = async (found) => new Map(found.map((id) => [id, {score: 0.5, id}]))
+		const search = {searchLexical, searchLexicalScored}
+		const geoSpaceOf = Object.assign(async (s: string) => (s === SPACE.replaceAll("-", "") ? GEO_SPACE : null), {
+			all: async () => [GEO_SPACE],
+		})
+		const q = `{ search(query: "ada lovelace", spaceId: "${SPACE}", first: 20) { id } }`
+
+		const served = await createSearchResolver("search", {
+			search,
+			geoSpaceOf,
+			readCards: readCards as never,
+			tieKeys,
+			gaiaIdsOf: async (found) => new Map(found.map((id) => [id, toGaia.get(id) as string])),
+			enabled: true,
+		})(context("search", q))
+		expect(served).toMatchObject({ok: true})
+		const serveGeoIds = idsOf(served).map((id) => toGeo.get(id))
+
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const shadows = createSearchShadows({
+			search,
+			allGeoSpaces: async () => [GEO_SPACE],
+			geoSpaceOf,
+			readCards: readCards as never,
+			excludeTypes: true,
+			tieKeys,
+			log,
+		})
+		await shadows.get("search")?.({
+			classification: {operationName: null, operationType: "query", rootFields: ["search"]},
+			params: {query: q, operationName: null, variables: {}},
+			document: parse(q),
+			response: Response.json({data: {search: geoIds.map((id) => ({id}))}}),
+		})
+		const compared = log.info.mock.calls.find((c) => String(c[0]).includes("compared"))?.[1] as {
+			geodb: number
+			sampleGeoDb: string[]
+		}
+		expect(compared).toBeDefined()
+		expect(serveGeoIds).toEqual(geoIds.filter((id) => id !== excluded))
+		expect(compared.geodb).toBe(serveGeoIds.length)
+		expect(compared.sampleGeoDb).toEqual(serveGeoIds.slice(0, compared.sampleGeoDb.length))
+	})
+
+	it("declines legacy_id when 1 of 20 hits has no gaia id, and serves no partial page", async () => {
+		const hits = Array.from({length: 20}, (_, i) => hex(3000 + i))
+		const missing = hits[13] as string
+		const {deps} = make(hits, [], {
+			gaiaIdsOf: async (found) => new Map(found.filter((id) => id !== missing).map((id) => [id, id])),
+		})
+		const q = `{ search(query: "ada lovelace", spaceId: "${SPACE}", first: 20) { id } }`
+		expect(await createSearchResolver("search", deps)(context("search", q))).toEqual({
+			ok: false,
+			reason: "legacy_id",
+		})
+		const connection = `{ searchConnection(query: "ada lovelace", spaceId: "${SPACE}", first: 20) { nodes { id } } }`
+		expect(await createSearchResolver("searchConnection", deps)(context("searchConnection", connection))).toEqual({
+			ok: false,
+			reason: "legacy_id",
+		})
+	})
+
+	it("counts every decline the search resolver names under its own fallback reason, not error", () => {
+		for (const reason of ["every_space", "underfill", "filter_operator"])
+			expect(asServeFallbackReason(reason)).toBe(reason)
 	})
 })

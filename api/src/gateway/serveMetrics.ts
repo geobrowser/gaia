@@ -23,6 +23,10 @@ export const SERVE_FALLBACK_REASONS = [
 	"variables",
 	"selection",
 	"filter",
+	"filter_operator",
+	// A search that names no Space while GEODB_SEARCH_SERVE_EVERY_SPACE is off, and a type-filtered search that returned fewer than `first` rows.
+	"every_space",
+	"underfill",
 	"no_space",
 	"many_spaces",
 	// The ordering property is derived (written to Postgres by an indexer, never held by geo-db).
