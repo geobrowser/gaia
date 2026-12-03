@@ -117,4 +117,23 @@ describe("createTieKeys", () => {
 		expect(read).toEqual([[3, "aaaaaaaaaaaa4aaa8aaa000000000001c9f267dcb0d270c71ac3a45a64afd320"]])
 		expect(keys.get("g1")?.score).toBe(0.4888)
 	})
+	it("without a Space it never reads local_scores (collection 3), only global_scores (collection 2)", async () => {
+		const read: [number, string][] = []
+		const reader: DerivedReader = {
+			get: async (c, key) => {
+				read.push([c, key])
+				return {score: 0.5} as never
+			},
+			close: () => {},
+		}
+		const ids = new Map([
+			["g1", gaiaOf(1)],
+			["g2", gaiaOf(2)],
+		])
+		await createTieKeys({gaiaIdsOf: async () => ids, reader})(["g1", "g2"])
+		await createTieKeys({gaiaIdsOf: async () => ids, reader})(["g1", "g2"], undefined)
+		expect(read).toHaveLength(4)
+		expect(read.filter(([c]) => c === 3)).toEqual([])
+		expect(read.every(([c, key]) => c === 2 && key.length === 32)).toBe(true)
+	})
 })
