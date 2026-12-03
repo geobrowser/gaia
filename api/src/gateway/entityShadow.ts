@@ -70,7 +70,14 @@ import {GeoDbError, type GeoSpaceScope, isHoldersUnknownArgument, MAX_LINE_SPACE
 import {notedFailErrorFields, notedFailReason, noteEverySpaceRead} from "../geodb/failReason"
 import type {GaiaIdsOf} from "../geodb/idMap"
 import {observeGeoDbRead} from "../geodb/metrics"
-import {askGeoDb, askGeoDbRelationClaims, askGeoDbSpaces, type CardDeps, type CardLogger} from "../geodb/service"
+import {
+	askGeoDb,
+	askGeoDbCards,
+	askGeoDbRelationClaims,
+	askGeoDbSpaces,
+	type CardDeps,
+	type CardLogger,
+} from "../geodb/service"
 import {isValidUuid, normalizeUuid} from "../utils/uuid"
 import {
 	analyzeBacklinks,
@@ -1752,6 +1759,65 @@ export function unreadOutcome(
 	return read.refused ? {result: "unsupported", reason: "read_budget"} : {result: "failed"}
 }
 
+/** Most (Space, property) reads one narrowed read makes. */
+export const MAX_NARROWED_READS = 12
+
+/** The properties a narrowed read asks for: the Properties of the value rows and the Types of the relation rows, less the derived ones. */
+export function narrowedProps(values: readonly ValueRow[], relations: readonly RelationRow[]): Set<string> {
+	const props = new Set<string>()
+	for (const row of values) props.add(conformingId("entity", row.property_id))
+	for (const row of relations) props.add(conformingId("entity", row.type_id))
+	for (const id of props) if (DERIVED_PROPERTIES.has(id)) props.delete(id)
+	return props
+}
+
+/**
+ * Reads each of `props` alone in each of `spaces` (`.args.property`, one read each), for an entity whose whole card geo-db
+ * refused as too large. Null when the client cannot read one property, `props` is empty or needs more than
+ * `MAX_NARROWED_READS` reads, the read budget is short, or a read fails; the caller then keeps the failure. Never throws.
+ */
+export async function readNarrowedProps(
+	deps: EntityShadowDeps,
+	entityId: string,
+	spaces: string[],
+	props: ReadonlySet<string>,
+	label: string,
+): Promise<Extract<WideRead, {ok: true}> | null> {
+	if (!deps.geoDb.readCards) return null
+	if (props.size === 0 || props.size * spaces.length > MAX_NARROWED_READS) return null
+	if (deps.budget && !deps.budget.tryAcquire(props.size * spaces.length)) return null
+	const started = performance.now()
+	const card = conformingId("entity", entityId)
+	try {
+		const answers = await Promise.all(
+			spaces.map(async (spaceId) => {
+				const parts = await Promise.all(
+					[...props].map((property) =>
+						askGeoDbCards(deps, [card], [spaceId], {
+							names: true,
+							property,
+							...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
+						}).then((byEntity) => byEntity.get(card) ?? []),
+					),
+				)
+				return {spaceId, rows: parts.flat()}
+			}),
+		)
+		const bySpace = new Map(answers.map((a) => [a.spaceId, a.rows]))
+		const populated = spaces.filter((spaceId) => holdsStatement(bySpace.get(spaceId) ?? []))
+		return {
+			ok: true,
+			rows: answers.flatMap((a) => a.rows),
+			bySpace,
+			scope: {spaces, populated},
+			ms: Math.round(performance.now() - started),
+		}
+	} catch (error) {
+		deps.log.warn(`${label} narrowed read failed`, {entityId, spaces, error: String(error)})
+		return null
+	}
+}
+
 /**
  * Reads the card of `entityId` in each of `spaces` (concurrently, within the read budget) and concatenates the
  * rows. A space geo-db has not loaded, too many spaces, or an exhausted budget make the entity unsupported
@@ -2219,6 +2285,35 @@ export async function checkCard(
 		// every Space it has loaded (it prunes by presence) and must hold nothing either.
 		read = await readEverySpace(deps, entityId, label)
 	} else read = await readWide(deps, entityId, spaces, label)
+	// A hub entity's whole card can be past geo-db's read budget. The card's own properties are read one at a time instead
+	// (as the light shadow does), and only what Postgres holds is judged: geo-db's other statements stay uncompared.
+	if (!read.ok && read.result === "failed" && read.exhausted && spaces.length > 0) {
+		const small = await readNarrowedProps(
+			deps,
+			entityId,
+			spaces,
+			narrowedProps(postgres.values, postgres.relations),
+			label,
+		)
+		if (small) {
+			const diff = diffCards(statementsFromPostgres(postgres.values, postgres.relations), small.rows, {
+				skipEmptyText: true,
+			})
+			const bad = diff.onlyPostgres.length > 0
+			const detail: Record<string, unknown> = {
+				entityId,
+				spaceId: plan.spaceId,
+				spaces: spaces.length,
+				onlyPostgres: diff.onlyPostgres.length,
+				skipped: diff.skipped,
+				samplePostgres: diff.onlyPostgres.slice(0, SAMPLE),
+				narrowedRead: true,
+				geoDbMs: small.ms,
+			}
+			if (bad) detail.parts = mismatchPartsOf(detail)
+			return {result: bad ? "mismatch" : "match", uncompared: ["partial_values"], detail}
+		}
+	}
 	if (!read.ok) return unreadOutcome(read)
 	const rows = read.rows
 	const diff = diffCards(statementsFromPostgres(postgres.values, postgres.relations), rows, {skipEmptyText: true})

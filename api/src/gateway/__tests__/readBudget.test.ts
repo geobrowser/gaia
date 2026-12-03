@@ -1,7 +1,6 @@
 import {readFileSync} from "node:fs"
 import {describe, expect, it} from "vitest"
-import {MAX_READ_SPACES} from "../entityShadow"
-import {MAX_NARROWED_READS} from "../lightShadow"
+import {MAX_NARROWED_READS, MAX_READ_SPACES} from "../entityShadow"
 import {budgetNumber, createReadBudget} from "../readBudget"
 
 describe("read budget", () => {
