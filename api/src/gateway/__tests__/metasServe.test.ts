@@ -112,4 +112,15 @@ describe("parity with the metas shadow", () => {
 		const outcome = await runMetas(reader as never, plan, {data: (served as {data: unknown}).data})
 		expect(outcome).toMatchObject({result: "match"})
 	})
+	it("declines timeout when the signal aborts during the scan, with no partial nodes", async () => {
+		const controller = new AbortController()
+		const scan = vi.fn(async (_c: number, _g: string, _n: number) => {
+			controller.abort()
+			return {rows: ROWS, more: false}
+		})
+		const resolve = createMetasResolver({reader: {scan}})
+		const out = await resolve({...context(Q), signal: controller.signal})
+		expect(out).toEqual({ok: false, reason: "timeout"})
+		expect(scan).toHaveBeenCalledTimes(1)
+	})
 })

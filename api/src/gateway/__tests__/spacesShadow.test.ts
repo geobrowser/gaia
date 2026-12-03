@@ -202,6 +202,24 @@ describe("createSpacesShadow", () => {
 		expect(logged).not.toContain("Beta")
 	})
 
+	it("never logs the geo-db title it holds, across many mismatches", async () => {
+		const d = deps({name: "GeoSideTitle"})
+		for (let i = 0; i < 20; i++) await run(d, QUERY, answer([space(SPACE_A, null)]))
+		expect(d.log.warn).toHaveBeenCalled()
+		const logged = JSON.stringify(d.log.warn.mock.calls) + JSON.stringify(d.log.info.mock.calls)
+		for (const title of ["GeoSideTitle", "Alpha"]) expect(logged).not.toContain(title)
+		// Only the Space id (a public chain id) and counts appear.
+		for (const call of d.log.warn.mock.calls) expect(call[1]).toMatchObject({spaceIds: SPACE_A})
+	})
+
+	// No per-minute cap exists on mismatch log lines (spacesShadow.ts logs once per mismatching request; volume is
+	// bounded only by the shadow sample rate). This pins that fact: when a cap lands, change this test with it.
+	it("logs one warn line per mismatching request today (no per-minute log cap)", async () => {
+		const d = deps({name: "Beta"})
+		for (let i = 0; i < 30; i++) await run(d, QUERY, answer([space(SPACE_A, null)]))
+		expect(d.log.warn).toHaveBeenCalledTimes(30)
+	})
+
 	it("counts an unsupported selection with its reason and never reads geo-db", async () => {
 		const d = deps()
 		await run(d, `{ spaces { id wat } }`, answer([]))
@@ -233,6 +251,15 @@ describe("space(id)", () => {
 			response: new Response(JSON.stringify(body), {headers: {"content-type": "application/json"}}),
 		})
 	}
+
+	it("logs a space(id) mismatch with the Space id and counts only, never a title", async () => {
+		const d = deps({name: "GeoSideTitle"})
+		await run(d, SQ, {data: {space: space(SPACE_A, null)}})
+		expect(d.log.warn).toHaveBeenCalledTimes(1)
+		expect(d.log.warn.mock.calls[0]?.[1]).toMatchObject({spaceIds: SPACE_A})
+		const logged = JSON.stringify(d.log.warn.mock.calls)
+		for (const title of ["GeoSideTitle"]) expect(logged).not.toContain(title)
+	})
 
 	it("plans one Space with no page-completeness parts, and refuses other args or roots", () => {
 		const a = analyzeSpaces(parse(SQ), null, {id: SPACE_A}, "space")
@@ -1230,5 +1257,190 @@ describe("page / topic selected without id", () => {
 		)
 		expect(out).toMatchObject({result: "match", uncompared: expect.arrayContaining(["nested_entity"])})
 		expect(out.result === "match" && out.detail.namesCompared).toBe(0)
+	})
+})
+
+describe("unsupported_selection reason table (spaces and space)", () => {
+	// Fragment chain of depth 10 (> MAX_FRAGMENT_DEPTH = 8) to exercise fieldsOf's depth guard.
+	const DEEP_FRAGMENTS = [
+		"fragment F0 on Space { ...F1 }",
+		"fragment F1 on Space { ...F2 }",
+		"fragment F2 on Space { ...F3 }",
+		"fragment F3 on Space { ...F4 }",
+		"fragment F4 on Space { ...F5 }",
+		"fragment F5 on Space { ...F6 }",
+		"fragment F6 on Space { ...F7 }",
+		"fragment F7 on Space { ...F8 }",
+		"fragment F8 on Space { ...F9 }",
+		"fragment F9 on Space { id }",
+	].join("\n")
+
+	const runRoot = async (
+		field: "spaces" | "space",
+		d: ReturnType<typeof deps>,
+		query: string,
+		variables: Record<string, unknown>,
+		body: unknown,
+	) => {
+		const shadow = field === "spaces" ? createSpacesShadow(d) : createSpaceShadow(d)
+		await shadow({
+			classification: {operationName: null, operationType: "query", rootFields: [field]},
+			params: {query, operationName: null, variables},
+			document: parse(query),
+			response: new Response(JSON.stringify(body), {headers: {"content-type": "application/json"}}),
+		})
+	}
+
+	const spacesCases: [string, string, Record<string, unknown>, string][] = [
+		["not_single_root: second root", `{ spaces { id } metas { id } }`, {}, "not_single_root"],
+		["not_single_root: aliased duplicate root", `{ a: spaces { id } b: spaces { id } }`, {}, "not_single_root"],
+		["not_single_root: wrong root", `{ space(id: "${SPACE_A}") { id } }`, {}, "not_single_root"],
+		["not_single_root: non-query operation", `mutation { spaces { id } }`, {}, "not_single_root"],
+		["args: unknown root argument", `{ spaces(condition: {}) { id } }`, {}, "args"],
+		["args: argument on id", `{ spaces { id(x: 1) } }`, {}, "args"],
+		["args: argument on setting scalar", `{ spaces { id type(x: 1) } }`, {}, "args"],
+		["args: argument on page", `{ spaces { id page(first: 1) { id name } } }`, {}, "args"],
+		["directives: operation directive", `query Q @cached { spaces { id } }`, {}, "directives"],
+		["directives: root field directive", `{ spaces @include(if: true) { id } }`, {}, "directives"],
+		["directives: Space field directive", `{ spaces { id @skip(if: false) } }`, {}, "directives"],
+		[
+			"directives: nested page field directive",
+			`{ spaces { id page { id name @include(if: true) } } }`,
+			{},
+			"directives",
+		],
+		[
+			"directives: spaceVotingSetting subfield directive",
+			`{ spaces { id spaceVotingSetting { quorum @skip(if: false) } } }`,
+			{},
+			"directives",
+		],
+		[
+			"directives: members subfield directive",
+			`{ spaces { id members { totalCount @skip(if: false) } } }`,
+			{},
+			"directives",
+		],
+		["selection: unknown Space field", `{ spaces { id proposalsConnection { totalCount } } }`, {}, "selection"],
+		["selection: id omitted", `{ spaces { type } }`, {}, "selection"],
+		["selection: undefined fragment spread", `{ spaces { id ...Missing } }`, {}, "selection"],
+		["selection: fragment depth exceeded", `{ spaces { ...F0 } }\n${DEEP_FRAGMENTS}`, {}, "selection"],
+	]
+
+	it.each(spacesCases)(
+		"spaces planner emits unsupported_selection for %s without reading geo-db",
+		async (_label, query, variables, reason) => {
+			expect(analyzeSpaces(parse(query), null, variables, "spaces")).toEqual({ok: false, reason})
+			const d = deps()
+			await runRoot("spaces", d, query, variables, answer([space(SPACE_A)]))
+			expect(metric("gaia_api_gateway_shadow_total", 'field="spaces",result="unsupported_selection"')).toBe(1)
+			expect(metric("gaia_api_gateway_shadow_unsupported_total", `field="spaces",reason="${reason}"`)).toBe(1)
+			expect(d.geoSpaceOf).not.toHaveBeenCalled()
+			expect(d.readCard).not.toHaveBeenCalled()
+		},
+	)
+
+	it("spaces runtime emits unsupported_selection{unmapped_space} when no sampled Space is held", async () => {
+		const d = deps({held: []})
+		await runRoot("spaces", d, QUERY, {ids: [SPACE_A, SPACE_B]}, answer([space(SPACE_A), space(SPACE_B)]))
+		expect(metric("gaia_api_gateway_shadow_total", 'field="spaces",result="unsupported_selection"')).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_unsupported_total", 'field="spaces",reason="unmapped_space"')).toBe(1)
+		expect(d.readCard).not.toHaveBeenCalled()
+	})
+
+	const spaceCases: [string, string, Record<string, unknown>, string][] = [
+		[
+			"not_single_root: second root",
+			`query S($id: UUID!) { space(id: $id) { id } metas { id } }`,
+			{id: SPACE_A},
+			"not_single_root",
+		],
+		[
+			"not_single_root: aliased duplicate root",
+			`query S($id: UUID!) { a: space(id: $id) { id } b: space(id: $id) { id } }`,
+			{id: SPACE_A},
+			"not_single_root",
+		],
+		["not_single_root: wrong root", `{ spaces { id } }`, {}, "not_single_root"],
+		[
+			"not_single_root: non-query operation",
+			`mutation S($id: UUID!) { space(id: $id) { id } }`,
+			{id: SPACE_A},
+			"not_single_root",
+		],
+		["args: extra root argument", `query S($id: UUID!) { space(id: $id, first: 1) { id } }`, {id: SPACE_A}, "args"],
+		["args: missing id argument", `{ space { id } }`, {}, "args"],
+		["args: null id variable", `query S($id: UUID) { space(id: $id) { id } }`, {id: null}, "args"],
+		[
+			"args: argument on topic",
+			`query S($id: UUID!) { space(id: $id) { id topic(first: 1) { id name } } }`,
+			{id: SPACE_A},
+			"args",
+		],
+		[
+			"directives: operation directive",
+			`query S($id: UUID!) @cached { space(id: $id) { id } }`,
+			{id: SPACE_A},
+			"directives",
+		],
+		[
+			"directives: root field directive",
+			`query S($id: UUID!) { space(id: $id) @include(if: true) { id } }`,
+			{id: SPACE_A},
+			"directives",
+		],
+		[
+			"directives: Space field directive",
+			`query S($id: UUID!) { space(id: $id) { id @skip(if: false) } }`,
+			{id: SPACE_A},
+			"directives",
+		],
+		[
+			"directives: nested topic field directive",
+			`query S($id: UUID!) { space(id: $id) { id topic { id name @skip(if: false) } } }`,
+			{id: SPACE_A},
+			"directives",
+		],
+		[
+			"selection: unknown Space field",
+			`query S($id: UUID!) { space(id: $id) { id proposalsConnection { totalCount } } }`,
+			{id: SPACE_A},
+			"selection",
+		],
+		["selection: empty id argument without id selected", `{ space(id: "") { type } }`, {}, "selection"],
+		[
+			"selection: undefined fragment spread",
+			`query S($id: UUID!) { space(id: $id) { id ...Missing } }`,
+			{id: SPACE_A},
+			"selection",
+		],
+		[
+			"selection: fragment depth exceeded",
+			`query S($id: UUID!) { space(id: $id) { ...F0 } }\n${DEEP_FRAGMENTS}`,
+			{id: SPACE_A},
+			"selection",
+		],
+	]
+
+	it.each(spaceCases)(
+		"space planner emits unsupported_selection for %s without reading geo-db",
+		async (_label, query, variables, reason) => {
+			expect(analyzeSpaces(parse(query), null, variables, "space")).toEqual({ok: false, reason})
+			const d = deps()
+			await runRoot("space", d, query, variables, {data: {space: space(SPACE_A)}})
+			expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="unsupported_selection"')).toBe(1)
+			expect(metric("gaia_api_gateway_shadow_unsupported_total", `field="space",reason="${reason}"`)).toBe(1)
+			expect(d.geoSpaceOf).not.toHaveBeenCalled()
+			expect(d.readCard).not.toHaveBeenCalled()
+		},
+	)
+
+	it("space runtime emits unsupported_selection{unmapped_space} when the Space is not held", async () => {
+		const d = deps({held: []})
+		const q = `query S($id: UUID!) { space(id: $id) { id type } }`
+		await runRoot("space", d, q, {id: SPACE_A}, {data: {space: space(SPACE_A)}})
+		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="unsupported_selection"')).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_unsupported_total", 'field="space",reason="unmapped_space"')).toBe(1)
+		expect(d.readCard).not.toHaveBeenCalled()
 	})
 })
