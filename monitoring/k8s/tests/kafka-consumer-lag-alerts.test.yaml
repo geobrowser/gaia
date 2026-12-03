@@ -25,3 +25,161 @@ tests:
               description: |
                 Consumer group search-indexer-group has zero active members
                 for over 2 minutes. Consumer pods are likely down or scaled to 0.
+
+  - name: KafkaConsumerLagHigh fires at 1500 after 2m for a normal group
+    interval: 1m
+    input_series:
+      - series: 'kafka_consumergroup_lag{consumergroup="kg-indexer-group", topic="space.edits", partition="0"}'
+        values: '1500x10'
+      - series: 'kafka_consumergroup_current_offset{consumergroup="kg-indexer-group", topic="space.edits", partition="0"}'
+        values: '100x10'
+    alert_rule_test:
+      - {eval_time: 1m, alertname: KafkaConsumerLagHigh, exp_alerts: []}
+      - eval_time: 3m
+        alertname: KafkaConsumerLagHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              consumergroup: kg-indexer-group
+              topic: space.edits
+            exp_annotations:
+              summary: Kafka consumer group kg-indexer-group is lagging
+              description: |
+                Consumer group kg-indexer-group has lag 1500
+                messages on topic space.edits for over 2 minutes.
+      - {eval_time: 10m, alertname: KafkaConsumerLagCritical, exp_alerts: []}
+      - {eval_time: 10m, alertname: KafkaSearchIndexerScoresLagHigh, exp_alerts: []}
+
+  - name: KafkaConsumerLagHigh stays quiet at threshold boundary 1000
+    interval: 1m
+    input_series:
+      - series: 'kafka_consumergroup_lag{consumergroup="kg-indexer-group", topic="space.edits", partition="0"}'
+        values: '1000x10'
+      - series: 'kafka_consumergroup_current_offset{consumergroup="kg-indexer-group", topic="space.edits", partition="0"}'
+        values: '100x10'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: KafkaConsumerLagHigh, exp_alerts: []}
+
+  - name: Scores group does not fire KafkaConsumerLagHigh at 1500 for 30m and fires KafkaSearchIndexerScoresLagHigh after 2h
+    interval: 1m
+    input_series:
+      - series: 'kafka_consumergroup_lag{consumergroup="testnet-search-indexer-group-scores-v1", topic="curation.scores", partition="0"}'
+        values: '1500x130'
+      - series: 'kafka_consumergroup_current_offset{consumergroup="testnet-search-indexer-group-scores-v1", topic="curation.scores", partition="0"}'
+        values: '500x130'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: KafkaConsumerLagHigh, exp_alerts: []}
+      - {eval_time: 119m, alertname: KafkaSearchIndexerScoresLagHigh, exp_alerts: []}
+      - eval_time: 121m
+        alertname: KafkaSearchIndexerScoresLagHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              consumergroup: testnet-search-indexer-group-scores-v1
+              topic: curation.scores
+            exp_annotations:
+              summary: Kafka consumer group testnet-search-indexer-group-scores-v1 is lagging
+              description: |
+                Consumer group testnet-search-indexer-group-scores-v1 has lag 1500
+                messages on topic curation.scores for over 2 hours.
+      - {eval_time: 121m, alertname: KafkaConsumerLagHigh, exp_alerts: []}
+      - {eval_time: 121m, alertname: KafkaConsumerLagCritical, exp_alerts: []}
+
+  - name: KafkaSearchIndexerScoresLagHigh stays quiet at threshold boundary 1000 and for non-scores groups
+    interval: 1m
+    input_series:
+      - series: 'kafka_consumergroup_lag{consumergroup="testnet-search-indexer-group-scores-v1", topic="curation.scores", partition="0"}'
+        values: '1000x130'
+      - series: 'kafka_consumergroup_current_offset{consumergroup="testnet-search-indexer-group-scores-v1", topic="curation.scores", partition="0"}'
+        values: '500x130'
+      - series: 'kafka_consumergroup_lag{consumergroup="kg-indexer-group", topic="space.edits", partition="0"}'
+        values: '1500x130'
+      - series: 'kafka_consumergroup_current_offset{consumergroup="kg-indexer-group", topic="space.edits", partition="0"}'
+        values: '500x130'
+    alert_rule_test:
+      - {eval_time: 125m, alertname: KafkaSearchIndexerScoresLagHigh, exp_alerts: []}
+
+  - name: KafkaConsumerLagCritical fires above 10000 after 5m and stays quiet at 10000
+    interval: 1m
+    input_series:
+      - series: 'kafka_consumergroup_lag{consumergroup="kg-indexer-group", topic="space.edits", partition="0"}'
+        values: '15000x10'
+      - series: 'kafka_consumergroup_current_offset{consumergroup="kg-indexer-group", topic="space.edits", partition="0"}'
+        values: '100x10'
+      - series: 'kafka_consumergroup_lag{consumergroup="boundary-group", topic="space.edits", partition="0"}'
+        values: '10000x10'
+      - series: 'kafka_consumergroup_current_offset{consumergroup="boundary-group", topic="space.edits", partition="0"}'
+        values: '100x10'
+    alert_rule_test:
+      - {eval_time: 4m, alertname: KafkaConsumerLagCritical, exp_alerts: []}
+      - eval_time: 6m
+        alertname: KafkaConsumerLagCritical
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              consumergroup: kg-indexer-group
+              topic: space.edits
+            exp_annotations:
+              summary: Kafka consumer group kg-indexer-group is severely lagging
+              description: |
+                Consumer group kg-indexer-group has lag 15000
+                messages on topic space.edits for over 5 minutes —
+                consumer is falling behind faster than it can catch up.
+
+  - name: geo-chat-gateway groups fire none of the lag alerts
+    interval: 1m
+    input_series:
+      - series: 'kafka_consumergroup_lag{consumergroup="geo-chat-gateway-x", topic="chat.messages", partition="0"}'
+        values: '25000x130'
+      - series: 'kafka_consumergroup_current_offset{consumergroup="geo-chat-gateway-x", topic="chat.messages", partition="0"}'
+        values: '100x130'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: KafkaConsumerLagHigh, exp_alerts: []}
+      - {eval_time: 10m, alertname: KafkaConsumerLagCritical, exp_alerts: []}
+      - {eval_time: 125m, alertname: KafkaConsumerLagHigh, exp_alerts: []}
+      - {eval_time: 125m, alertname: KafkaSearchIndexerScoresLagHigh, exp_alerts: []}
+      - {eval_time: 125m, alertname: KafkaConsumerLagCritical, exp_alerts: []}
+
+  - name: Partitions with negative current_offset fire none of the lag alerts
+    interval: 1m
+    input_series:
+      - series: 'kafka_consumergroup_lag{consumergroup="kg-indexer-group", topic="space.edits", partition="0"}'
+        values: '25000x130'
+      - series: 'kafka_consumergroup_current_offset{consumergroup="kg-indexer-group", topic="space.edits", partition="0"}'
+        values: '-2x130'
+      - series: 'kafka_consumergroup_lag{consumergroup="testnet-search-indexer-group-scores-v1", topic="curation.scores", partition="0"}'
+        values: '25000x130'
+      - series: 'kafka_consumergroup_current_offset{consumergroup="testnet-search-indexer-group-scores-v1", topic="curation.scores", partition="0"}'
+        values: '-1x130'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: KafkaConsumerLagHigh, exp_alerts: []}
+      - {eval_time: 10m, alertname: KafkaConsumerLagCritical, exp_alerts: []}
+      - {eval_time: 125m, alertname: KafkaConsumerLagHigh, exp_alerts: []}
+      - {eval_time: 125m, alertname: KafkaSearchIndexerScoresLagHigh, exp_alerts: []}
+      - {eval_time: 125m, alertname: KafkaConsumerLagCritical, exp_alerts: []}
+
+  - name: Negative current_offset drops only that partition while healthy partitions still alert
+    interval: 1m
+    input_series:
+      - series: 'kafka_consumergroup_lag{consumergroup="kg-indexer-group", topic="space.edits", partition="0"}'
+        values: '25000x10'
+      - series: 'kafka_consumergroup_current_offset{consumergroup="kg-indexer-group", topic="space.edits", partition="0"}'
+        values: '-1x10'
+      - series: 'kafka_consumergroup_lag{consumergroup="kg-indexer-group", topic="space.edits", partition="1"}'
+        values: '1500x10'
+      - series: 'kafka_consumergroup_current_offset{consumergroup="kg-indexer-group", topic="space.edits", partition="1"}'
+        values: '500x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: KafkaConsumerLagHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              consumergroup: kg-indexer-group
+              topic: space.edits
+            exp_annotations:
+              summary: Kafka consumer group kg-indexer-group is lagging
+              description: |
+                Consumer group kg-indexer-group has lag 1500
+                messages on topic space.edits for over 2 minutes.
+      - {eval_time: 6m, alertname: KafkaConsumerLagCritical, exp_alerts: []}
