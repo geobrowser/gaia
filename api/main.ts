@@ -1220,6 +1220,7 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										relationFacets: geoDbCardConfig.relationFacets === true,
 										countOnly: geoDbCardConfig.countOnly === true,
 										createdAtPage: geoDbCardConfig.createdAtPage === true,
+										spacesOf: createSpacesOf(sharedGeoDb.geoSpaceOf.reverse, spaceTypeQuery(db)),
 										datatypes: geoDbCardConfig.datatypes === true,
 										gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
 										...(geoDbCardConfig.shadowPointReadTimeoutMs

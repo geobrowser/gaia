@@ -1627,6 +1627,8 @@ export type EntityShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	createdAtPage?: boolean
 	/** The reverse id map (geo-db id -> gaia id), for the createdAt page's rows. */
 	gaiaIdsOf?: GaiaIdsOf
+	/** Each geo-db Space as the gaia Space id and `type`, for a createdAt page node's `spacesIn`. Absent: such a page is not compared (skipped). */
+	spacesOf?: (geoSpaceIds: string[]) => Promise<Map<string, {id: string; type: "DAO" | "PERSONAL"}>>
 	/**
 	 * Read each single-Space card a second time asking its values' datatypes (`.args.datatypes = true`) and hold PostGraphile's
 	 * columns to them (`GEODB_DATATYPE_SHADOW`; datatypeShadow.ts). Needs geo-db 5f5ebe4736; an older serve refuses it, counted `datatype_unknown`.

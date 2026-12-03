@@ -155,4 +155,64 @@ describe("the entitiesConnection shadow with a createdAt range and order page", 
 		await run(deps(r), {errors: [{message: "x"}]})
 		expect(series("gaia_api_gateway_shadow_total", "result")).toEqual({})
 	})
+
+	describe("spacesIn with no orderBy (RecentDebateAgendas)", () => {
+		const AGENDAS = `query RecentDebateAgendas { entitiesConnection(first: 2, typeId: "${TYPE}", filter: {createdAt: {greaterThanOrEqualTo: "${T0}"}}) { nodes { id createdAt spacesIn { id type } } } }`
+		const SPACE_A = hex(0xa1)
+		const spaceDeps = (extra: Partial<EntityShadowDeps> = {}) => {
+			const base = deps(read(), {allGeoSpaces: async () => [SPACE], ...extra})
+			const geoDb = base.geoDb as unknown as Record<string, unknown>
+			geoDb.readHoldersOf = vi.fn(async () => [{entity: geoOf(hex(1)), space: SPACE_A}])
+			geoDb.readCards = vi.fn(async () => [{entity: geoOf(hex(1)), space: SPACE_A, prop: "p"}])
+			return {
+				...base,
+				spacesOf: async (ids: string[]) =>
+					new Map(ids.map((id) => [id, {id: hex(0xaa), type: "DAO" as const}])),
+			} as EntityShadowDeps
+		}
+		// PostGraphile's no-orderBy page is the first two ids ascending.
+		const page = (spaces: unknown[]) => ({
+			data: {
+				entitiesConnection: {
+					nodes: [
+						{id: hex(1), createdAt: String(T0 + 10), spacesIn: spaces},
+						{id: hex(2), createdAt: String(T0 + 20), spacesIn: []},
+					],
+				},
+			},
+		})
+
+		it("compares id order, createdAt and the Spaces, and counts a match", async () => {
+			await run(spaceDeps(), page([{id: hex(0xaa), type: "DAO"}]), AGENDAS)
+			expect(series("gaia_api_gateway_shadow_total", "result")).toEqual({match: 1})
+		})
+
+		it("counts a differing Space list as space_ids", async () => {
+			await run(spaceDeps(), page([{id: hex(0xaa), type: "PERSONAL"}]), AGENDAS)
+			await run(spaceDeps(), page([]), AGENDAS)
+			expect(series("gaia_api_gateway_shadow_total", "result")).toEqual({mismatch: 2})
+			expect(series("gaia_api_gateway_shadow_mismatch_total", "part")).toEqual({space_ids: 2})
+		})
+
+		it("counts the id order as ordered_page and a read that may be partial as unsupported truncated", async () => {
+			const swapped = page([{id: hex(0xaa), type: "DAO"}])
+			swapped.data.entitiesConnection.nodes.reverse()
+			await run(spaceDeps(), swapped, AGENDAS)
+			expect(series("gaia_api_gateway_shadow_mismatch_total", "part")).toMatchObject({ordered_page: 1})
+			__resetGatewayMetricsForTests()
+			const full = vi.fn(async () =>
+				Array.from({length: 5000}, (_, i) => ({
+					entity: geoOf(hex(i + 1)),
+					prop: CREATED_AT_PROPERTY,
+					raw: `instant:${T0 + i}.000000000`,
+				})),
+			)
+			const partial = {
+				...spaceDeps({gaiaIdsOf: async (ids: readonly string[]) => new Map(ids.map((id) => [id, geoOf(id)]))}),
+				geoDb: {...(spaceDeps().geoDb as object), readTypeCreatedAt: full},
+			} as unknown as EntityShadowDeps
+			await run(partial, page([]), AGENDAS)
+			expect(series("gaia_api_gateway_shadow_unsupported_total", "reason")).toEqual({truncated: 1})
+		})
+	})
 })
