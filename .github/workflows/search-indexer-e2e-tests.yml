@@ -49,6 +49,10 @@ env:
   KAFKA_BROKER: localhost:9092
   OPENSEARCH_URL: http://localhost:9200
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   e2e-tests:
     name: E2E Tests
