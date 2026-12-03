@@ -10,6 +10,8 @@
 #   GatewayServeLatencyHigh        served p99 over the 250 ms serve timeout, at least 20 served in 15m, per field
 #   GatewayReadSourceAutoReverted  runtime read-source switch latched a field back to Postgres (gaia_api_gateway_read_source_reverted == 1)
 #   GatewayShadowFailing           more than 10% of a field's compared shadow reads failed or mismatched over 1h, at least 30 compared, sustained 30m
+#   GatewayShadowFailedShareHigh   more than 1.5% of a field's compared shadow reads failed over 1h, at least 100 compared, sustained 30m
+#   GatewayShadowTimeoutShareHigh  more than 50% of a field's failed shadow reads were timeouts over 15m, at least 10 failed, sustained 5m
 #   GatewayShadowSlowerThanPostgres  geo-db shadow p99 over 2x the Postgres p99 for search or spaces, at least 100 compared in 1h
 #   GatewayOnWithoutResolver       any increase in gaia_api_gateway_on_without_resolver_total over 10m, per field (mode on with no serve resolver)
 #
@@ -122,6 +124,48 @@ spec:
               compared. Break it down with
               sum by (result) (increase(gaia_api_gateway_shadow_total{field="{{ $labels.field }}"}[1h])) and
               sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="{{ $labels.field }}"}[1h])).
+              RUNBOOK section 7.
+
+        - alert: GatewayShadowFailedShareHigh
+          expr: |
+            sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result="failed"}[1h]))
+              / sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[1h]))
+              > 0.015
+            and
+            sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[1h])) >= 100
+          for: 30m
+          labels:
+            severity: warning
+            service: api
+            namespace: gaia
+          annotations:
+            summary: More than 1.5% of compared {{ $labels.field }} shadow reads failed (1h, at least 100 compared)
+            description: >-
+              geo-db shadow reads for the field failed (not mismatched) in more than 1.5% of the comparisons
+              made in the last hour, sustained for 30m, with at least 100 compared. 1.5% is the Friday failed
+              bar; GatewayShadowFailing only fires above 10% of failed plus mismatch. Break it down with
+              sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="{{ $labels.field }}"}[1h])).
+              RUNBOOK section 7.
+
+        - alert: GatewayShadowTimeoutShareHigh
+          expr: |
+            sum by (field) (increase(gaia_api_gateway_shadow_failed_total{namespace="gaia", job="api", reason="timeout"}[15m]))
+              / sum by (field) (increase(gaia_api_gateway_shadow_failed_total{namespace="gaia", job="api"}[15m]))
+              > 0.5
+            and
+            sum by (field) (increase(gaia_api_gateway_shadow_failed_total{namespace="gaia", job="api"}[15m])) >= 10
+          for: 5m
+          labels:
+            severity: warning
+            service: api
+            namespace: gaia
+          annotations:
+            summary: More than half of {{ $labels.field }} shadow failures are timeouts (15m, at least 10 failed)
+            description: >-
+              More than 50% of the field's failed shadow reads in the last 15m were geo-db deadline
+              timeouts, with at least 10 failed. This also catches the timeout burst after an api roll.
+              Break it down with
+              sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="{{ $labels.field }}"}[15m])).
               RUNBOOK section 7.
 
         - alert: GatewayShadowSlowerThanPostgres

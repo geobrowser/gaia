@@ -68,6 +68,7 @@ const cardBuckets = new Map<string, number[]>()
 const cardSums = new Map<string, number>()
 const workerStarts = new Map<string, number>()
 const workerEnds = new Map<string, number>()
+const workerStartFailed = new Map<string, number>()
 const rowSkips = new Map<string, number>()
 
 const bump = (map: Map<string, number>, key: string) => map.set(key, (map.get(key) ?? 0) + 1)
@@ -169,6 +170,8 @@ export const recordRowSkipped = (reason: RowSkipReason, count = 1) =>
 	rowSkips.set(reason, (rowSkips.get(reason) ?? 0) + count)
 export const recordWorkerStart = (reason: WorkerStartReason) => bump(workerStarts, reason)
 export const recordWorkerEnd = (reason: WorkerEndReason) => bump(workerEnds, reason)
+/** A worker that ended before its handshake finished (no `ready` line); call beside `recordWorkerEnd`. */
+export const recordWorkerStartFailed = (reason: WorkerEndReason) => bump(workerStartFailed, reason)
 
 function observe(bucketMap: Map<string, number[]>, sumMap: Map<string, number>, seconds: number, outcome: string) {
 	const counts = bucketMap.get(outcome) ?? new Array<number>(LATENCY_BUCKETS_SECONDS.length + 1).fill(0)
@@ -294,6 +297,13 @@ export function renderGeoDbCardMetrics(): string {
 			workerEnds,
 		),
 		...counter(
+			"gaia_api_geodb_worker_start_failed_total",
+			"geodb-client pipe workers that ended before their handshake finished (never sent ready), by how they ended.",
+			"reason",
+			WORKER_END_REASONS,
+			workerStartFailed,
+		),
+		...counter(
 			"gaia_api_geodb_row_skipped_total",
 			"geo-db rows a reader skipped on purpose (a statement cell where an entity is needed), by reason.",
 			"reason",
@@ -371,6 +381,7 @@ export function __resetGeoDbMetricsForTests(): void {
 		cardSums,
 		workerStarts,
 		workerEnds,
+		workerStartFailed,
 		rowSkips,
 		stageBuckets,
 		stageSums,

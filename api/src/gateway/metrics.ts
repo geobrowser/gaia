@@ -111,7 +111,12 @@ export const SKIPPED_REASONS = [
 	"empty_probe_failed",
 	/** The sampled answer held a row the light shadow could not read (a missing or malformed id, or a card it cannot lower). */
 	"unreadable_row",
+	/** A search shadow's type-exclusion card read failed, so the comparison was skipped rather than counted failed. */
+	"type_filter_failed",
 ] as const
+/** Why an empty answer was not probed. Fixed set: it is a metric label. */
+export const EMPTY_SHAPES = ["paged", "first_zero", "backlink", "no_space", "too_many", "other"] as const
+export type EmptyShape = (typeof EMPTY_SHAPES)[number]
 export type SkippedReason = (typeof SKIPPED_REASONS)[number]
 
 /**
@@ -120,6 +125,7 @@ export type SkippedReason = (typeof SKIPPED_REASONS)[number]
  */
 export const UNCOMPARED_REASONS = [
 	"cross_space",
+	"feeder_lag",
 	"updated_at",
 	"nested_names",
 	"nested_entity",
@@ -248,7 +254,25 @@ const fields = new Set<string>()
 const results = new Map<string, number>()
 const unsupported = new Map<string, number>()
 const failed = new Map<string, number>()
+/**
+ * Why a property-order check left the page's order unverified (a bounded label of
+ * `gaia_api_gateway_shadow_order_check_skipped_total`). `derived_property`: the sort property is one geo-db never holds.
+ */
+export const ORDER_SKIP_CAUSES = [
+	"no_card_reader",
+	"fewer_than_two_ids",
+	"unordered_data_type",
+	"too_many_spaces",
+	"derived_property",
+	"budget",
+	"space_not_loaded",
+	"row_without_space",
+	"nothing_placed",
+] as const
+export type OrderSkipCause = (typeof ORDER_SKIP_CAUSES)[number]
+
 const uncompared = new Map<string, number>()
+const orderCheckSkipped = new Map<string, number>()
 const shapes = new Map<string, number>()
 const mismatchParts = new Map<string, number>()
 const requests = new Map<string, number>()
@@ -337,8 +361,12 @@ export function recordGatewayMismatchParts(field: string, parts: Iterable<Mismat
 }
 
 /** Counts a sampled operation for `field` that was not compared because the gateway already ran its most shadows at once. */
-export function recordGatewayShadowSkipped(field: string, reason: SkippedReason = "in_flight"): void {
-	bump(skipped, `${field}\t${reason}`)
+export function recordGatewayShadowSkipped(
+	field: string,
+	reason: SkippedReason = "in_flight",
+	shape: EmptyShape = "other",
+): void {
+	bump(skipped, reason === "empty_answer" ? `${field}\t${reason}\t${shape}` : `${field}\t${reason}`)
 }
 
 /** Counts an operation for a field set to "on" that has no serve resolver, so is answered by Postgres and shadowed. */
@@ -386,8 +414,13 @@ export function activateGatewayShadowStages(
  * timed-out one included); `compare` is the work the api does itself (parsing PostGraphile's answer, extracting and
  * comparing the ranked lists). `gaia_api_gateway_shadow_geodb_seconds` stays read plus compare.
  */
-export function observeGatewayShadowStage(field: string, stage: ShadowStage, seconds: number): void {
-	observe(stageLatency, `${field}\t${stage}`, seconds)
+export function observeGatewayShadowStage(
+	field: string,
+	stage: ShadowStage,
+	seconds: number,
+	scope: ReadScope = notedReadScope(),
+): void {
+	observe(stageLatency, `${field}\t${stage}\t${scope}`, seconds)
 }
 
 export function recordGatewayUnsupported(field: string, reason: UnsupportedReason): void {
@@ -396,6 +429,11 @@ export function recordGatewayUnsupported(field: string, reason: UnsupportedReaso
 
 export function recordGatewayUncompared(field: string, reason: UncomparedReason): void {
 	bump(uncompared, `${field}\t${reason}`)
+}
+
+/** A compared page whose named property order was not checked, and why (see ORDER_SKIP_CAUSES). */
+export function recordGatewayOrderCheckSkipped(field: string, cause: OrderSkipCause): void {
+	bump(orderCheckSkipped, `${field}\t${cause}`)
 }
 
 /**
@@ -449,14 +487,23 @@ export function renderGatewayMetrics(): string {
 	for (const field of fields)
 		lines.push(`gaia_api_gateway_shadow_requests_total{field="${field}"} ${requests.get(field) ?? 0}`)
 	lines.push(
-		"# HELP gaia_api_gateway_shadow_skipped_total Sampled operations not compared by root field and reason: in_flight (the gateway already ran GRAPHQL_GATEWAY_SHADOW_MAX_IN_FLIGHT shadows at once), pool_busy (the geo-db pool's queue was at GRAPHQL_GATEWAY_SHADOW_SHED_QUEUE, so the read was not sent), every_space_typeahead_cap (the per-pod cap on concurrent every-Space typeahead shadow searches was reached), or an answer with nothing to compare: response_unreadable, response_too_large, answer_errors, empty_answer, empty_probe_failed, unreadable_row.",
+		"# HELP gaia_api_gateway_shadow_skipped_total Sampled operations not compared by root field and reason: in_flight (the gateway already ran GRAPHQL_GATEWAY_SHADOW_MAX_IN_FLIGHT shadows at once), pool_busy (the geo-db pool's queue was at GRAPHQL_GATEWAY_SHADOW_SHED_QUEUE, so the read was not sent), every_space_typeahead_cap (the per-pod cap on concurrent every-Space typeahead shadow searches was reached), type_filter_failed (a search shadow's type-exclusion card read failed), or an answer with nothing to compare: response_unreadable, response_too_large, answer_errors, empty_answer, empty_probe_failed, unreadable_row.",
 		"# TYPE gaia_api_gateway_shadow_skipped_total counter",
 	)
 	for (const field of fields)
-		for (const reason of SKIPPED_REASONS)
+		for (const reason of SKIPPED_REASONS) {
+			if (reason === "empty_answer") {
+				// empty_answer also says why it was not probed; the other reasons have no shape.
+				for (const shape of EMPTY_SHAPES)
+					lines.push(
+						`gaia_api_gateway_shadow_skipped_total{field="${field}",reason="${reason}",shape="${shape}"} ${skipped.get(`${field}\t${reason}\t${shape}`) ?? 0}`,
+					)
+				continue
+			}
 			lines.push(
 				`gaia_api_gateway_shadow_skipped_total{field="${field}",reason="${reason}"} ${skipped.get(`${field}\t${reason}`) ?? 0}`,
 			)
+		}
 	for (const [name, help, map] of [
 		[
 			"gaia_api_gateway_shadow_postgres_seconds",
@@ -492,26 +539,27 @@ export function renderGatewayMetrics(): string {
 	{
 		const name = "gaia_api_gateway_shadow_stage_seconds"
 		lines.push(
-			`# HELP ${name} Time a sampled shadow run spent in one stage, by root field and stage: read (waiting on geo-db, a failed or timed-out read included) compare (the api's own parsing and comparison), or scoped_read (a relation read of one known Space, kept out of the geodb series because serving reads every Space). Under api CPU saturation both stages stretch, but a read that grows while geo-db's own latency does not points at the api, not geo-db. gaia_api_gateway_shadow_geodb_seconds is read plus compare.`,
+			`# HELP ${name} Time a sampled shadow run spent in one stage, by root field, stage and scope (one: the request or answer named the Spaces read; every: some read of the shadow covered every loaded Space; sum without (scope) for the whole series): read (waiting on geo-db, a failed or timed-out read included) compare (the api's own parsing and comparison), or scoped_read (a relation read of one known Space, kept out of the geodb series because serving reads every Space). Under api CPU saturation both stages stretch, but a read that grows while geo-db's own latency does not points at the api, not geo-db. gaia_api_gateway_shadow_geodb_seconds is read plus compare.`,
 			`# TYPE ${name} histogram`,
 		)
 		for (const [field, stages] of [...stageFields].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
-			for (const stage of stages) {
-				const histogram = stageLatency.get(`${field}\t${stage}`) ?? {
-					counts: new Array<number>(SHADOW_LATENCY_BUCKETS_SECONDS.length + 1).fill(0),
-					sum: 0,
+			for (const stage of stages)
+				for (const scope of READ_SCOPES) {
+					const histogram = stageLatency.get(`${field}\t${stage}\t${scope}`) ?? {
+						counts: new Array<number>(SHADOW_LATENCY_BUCKETS_SECONDS.length + 1).fill(0),
+						sum: 0,
+					}
+					const labels = `field="${field}",stage="${stage}",scope="${scope}"`
+					let cumulative = 0
+					SHADOW_LATENCY_BUCKETS_SECONDS.forEach((edge, i) => {
+						cumulative += histogram.counts[i] ?? 0
+						lines.push(`${name}_bucket{${labels},le="${edge}"} ${cumulative}`)
+					})
+					cumulative += histogram.counts[SHADOW_LATENCY_BUCKETS_SECONDS.length] ?? 0
+					lines.push(`${name}_bucket{${labels},le="+Inf"} ${cumulative}`)
+					lines.push(`${name}_sum{${labels}} ${histogram.sum}`)
+					lines.push(`${name}_count{${labels}} ${cumulative}`)
 				}
-				const labels = `field="${field}",stage="${stage}"`
-				let cumulative = 0
-				SHADOW_LATENCY_BUCKETS_SECONDS.forEach((edge, i) => {
-					cumulative += histogram.counts[i] ?? 0
-					lines.push(`${name}_bucket{${labels},le="${edge}"} ${cumulative}`)
-				})
-				cumulative += histogram.counts[SHADOW_LATENCY_BUCKETS_SECONDS.length] ?? 0
-				lines.push(`${name}_bucket{${labels},le="+Inf"} ${cumulative}`)
-				lines.push(`${name}_sum{${labels}} ${histogram.sum}`)
-				lines.push(`${name}_count{${labels}} ${cumulative}`)
-			}
 	}
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_failed_total Gateway shadow comparisons whose geo-db read failed (the failed result above), by root field, reason (timeout, client_failed, cooling_down or other) scope (one: the request or answer named the Spaces read; every: some read of the shadow covered every loaded Space) and error_code (a closed set of GeoDbError kinds, see geodb/failReason.ts errorCode; none when no code applies; never message text). sum without (scope, error_code) is the total.",
@@ -547,6 +595,15 @@ export function renderGatewayMetrics(): string {
 				`gaia_api_gateway_shadow_uncompared_total{field="${field}",reason="${reason}"} ${uncompared.get(`${field}\t${reason}`) ?? 0}`,
 			)
 	lines.push(
+		"# HELP gaia_api_gateway_shadow_order_check_skipped_total Compared pages that named a property order whose order check was skipped (so order_completeness stayed uncompared), by root field and cause: derived_property (a sort property geo-db never holds), fewer_than_two_ids, unordered_data_type, too_many_spaces, budget, space_not_loaded, row_without_space, nothing_placed (no pair of the page could be placed) or no_card_reader.",
+		"# TYPE gaia_api_gateway_shadow_order_check_skipped_total counter",
+	)
+	for (const field of fields)
+		for (const cause of ORDER_SKIP_CAUSES)
+			lines.push(
+				`gaia_api_gateway_shadow_order_check_skipped_total{field="${field}",cause="${cause}"} ${orderCheckSkipped.get(`${field}\t${cause}`) ?? 0}`,
+			)
+	lines.push(
 		"# HELP gaia_api_gateway_shadow_unsupported_shape_total Unsupported shadowed operations by root field, reason and argument shape (argument names and filter keys with their operators, no values).",
 		"# TYPE gaia_api_gateway_shadow_unsupported_shape_total counter",
 	)
@@ -565,6 +622,7 @@ export function __resetGatewayMetricsForTests(): void {
 	results.clear()
 	unsupported.clear()
 	uncompared.clear()
+	orderCheckSkipped.clear()
 	failed.clear()
 	shapes.clear()
 	mismatchParts.clear()

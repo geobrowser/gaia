@@ -58,7 +58,7 @@ type Plan = {
 	offset: number
 }
 
-const decline = (reason: string): ResolveResult => ({ok: false, reason})
+const decline = (reason: string, shape?: string): ResolveResult => ({ok: false, reason, ...(shape ? {shape} : {})})
 
 const ARGS = new Set(["spaceId", "spaceIds", "typeId", "typeIds", "first", "offset"])
 const given = (value: unknown) => value !== undefined && value !== null
@@ -401,7 +401,7 @@ export function createEntitiesConnectionResolver(deps: EntitiesConnectionServeDe
 		if (!deps.typeScan || !readTypeScan) return decline("not_enabled")
 		if (!gaiaIdsOf) return decline("legacy_id")
 		const ask = typeScanAsk(plan)
-		if (ask > MAX_TYPE_SCAN || plan.typeIds.length > MAX_TYPE_SCAN_TYPES) return decline("truncated")
+		if (ask > MAX_TYPE_SCAN || plan.typeIds.length > MAX_TYPE_SCAN_TYPES) return decline("truncated", "type_scan")
 		if (plan.spaceIds.length > MAX_LINE_SPACES) return decline("many_spaces")
 		if (plan.spaceIds.length > 1 && !deps.multiSpace) return decline("no_space")
 		const geoSpaceIds: string[] = []
@@ -416,7 +416,7 @@ export function createEntitiesConnectionResolver(deps: EntitiesConnectionServeDe
 			first: ask,
 		})
 		if (signal.aborted) return decline("timeout")
-		if (scanned.length >= ask) return decline("truncated")
+		if (scanned.length >= ask) return decline("truncated", "type_scan")
 		const gaia = await gaiaIdsOf(scanned)
 		if (signal.aborted) return decline("timeout")
 		const ids: string[] = []
@@ -435,7 +435,8 @@ export function createEntitiesConnectionResolver(deps: EntitiesConnectionServeDe
 		if (plan.node.fields.some((f) => f.name === "extra")) {
 			const geoOf = new Map(scanned.map((geo) => [gaia.get(geo) as string, geo]))
 			const nested = await nestedSpaces(deps, plan, page, geoOf, signal)
-			if ("reason" in nested) return decline(nested.reason)
+			if ("reason" in nested)
+				return decline(nested.reason, nested.reason === "truncated" ? "node_relations" : undefined)
 			perNode = nested.byNode
 		}
 		const nodes = page.map((id) =>

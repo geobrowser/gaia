@@ -14,6 +14,7 @@ import {
 	SEARCH_FAILURE_REASONS,
 	SEARCH_ORIGINS,
 	SEARCH_OUTCOMES,
+	SEARCH_SCOPES,
 	SEARCH_VERDICTS,
 	TOP1_NAME_RESULTS,
 	TOP1_RESULTS,
@@ -75,26 +76,29 @@ describe("search shadow metric labels are bounded", () => {
 		}
 		for (const field of ["search", "searchConnection"])
 			for (const origin of SEARCH_ORIGINS)
-				for (const [pg, geo] of Object.values(lists) as [string[], string[]][]) {
-					recordSearchComparison(
-						field,
-						pg,
-						geo,
-						{query: QUERY, postgresName: QUERY, geodbName: QUERY},
-						origin,
-					)
-					recordSearchComparison(
-						field,
-						pg,
-						geo,
-						{query: QUERY, postgresName: "other", geodbName: QUERY},
-						origin,
-					)
-					recordSearchComparison(field, pg, geo, undefined, origin)
-					for (const reason of SEARCH_FAILURE_REASONS) recordSearchFailure(field, reason, origin)
-				}
+				for (const scope of SEARCH_SCOPES)
+					for (const [pg, geo] of Object.values(lists) as [string[], string[]][]) {
+						recordSearchComparison(
+							field,
+							pg,
+							geo,
+							{query: QUERY, postgresName: QUERY, geodbName: QUERY},
+							origin,
+							scope,
+						)
+						recordSearchComparison(
+							field,
+							pg,
+							geo,
+							{query: QUERY, postgresName: "other", geodbName: QUERY},
+							origin,
+							scope,
+						)
+						recordSearchComparison(field, pg, geo, undefined, origin, scope)
+						for (const reason of SEARCH_FAILURE_REASONS) recordSearchFailure(field, reason, origin)
+					}
 		for (const field of ["search", "searchConnection"]) {
-			for (const r of TYPE_FILTER_RESULTS) recordTypeFilter(field, r)
+			for (const origin of SEARCH_ORIGINS) for (const r of TYPE_FILTER_RESULTS) recordTypeFilter(field, r, origin)
 			recordTop1Name(field, QUERY, QUERY)
 			recordTop1Name(field, QUERY, "other")
 			recordTop1Name(field, undefined, QUERY)
@@ -109,10 +113,15 @@ describe("search shadow metric labels are bounded", () => {
 				kind: ["top10", "recall_top20"],
 				bucket: OVERLAP_BUCKETS,
 			},
-			gaia_api_gateway_shadow_search_top1_total: {origin: SEARCH_ORIGINS, result: TOP1_RESULTS},
-			gaia_api_gateway_shadow_search_top1_name_total: {result: TOP1_NAME_RESULTS},
+			gaia_api_gateway_shadow_search_top1_total: {
+				origin: SEARCH_ORIGINS,
+				scope: SEARCH_SCOPES,
+				result: TOP1_RESULTS,
+			},
+			gaia_api_gateway_shadow_search_top1_name_total: {origin: SEARCH_ORIGINS, result: TOP1_NAME_RESULTS},
 			gaia_api_gateway_shadow_search_judged_total: {
 				origin: SEARCH_ORIGINS,
+				scope: SEARCH_SCOPES,
 				verdict: SEARCH_VERDICTS,
 				class: SEARCH_CLASSES,
 			},
@@ -121,7 +130,7 @@ describe("search shadow metric labels are bounded", () => {
 				source: ["postgres", "geodb"],
 				bucket: RESULT_COUNT_BUCKETS,
 			},
-			gaia_api_gateway_shadow_search_type_filter_total: {result: TYPE_FILTER_RESULTS},
+			gaia_api_gateway_shadow_search_type_filter_total: {origin: SEARCH_ORIGINS, result: TYPE_FILTER_RESULTS},
 			gaia_api_gateway_shadow_search_failed_total: {origin: SEARCH_ORIGINS, reason: SEARCH_FAILURE_REASONS},
 		}
 		expect([...all.keys()].sort()).toEqual(Object.keys(allowed).sort())

@@ -392,6 +392,72 @@ tests:
                 sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="entitiesConnection"}[1h])).
                 RUNBOOK section 7.
 
+  # GatewayShadowFailedShareHigh: failed / (match + mismatch + failed) over 1h above 1.5%, at least 100 compared, for 30m.
+  # entity: 10 compared a minute, 0.3 failed (3%) fires. relation: 0.1 failed of 10 (1%) is under the bar. space: all
+  # failed but 0.4 a minute (24 an hour) is under the floor of 100. metas: mismatches only, no failed, stays silent.
+  - name: shadow failed share fires per field above 1.5 percent with at least 100 compared
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="match"}'
+        values: '0+9.7x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="failed"}'
+        values: '0+0.3x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="relation", result="match"}'
+        values: '0+9.9x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="relation", result="failed"}'
+        values: '0+0.1x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="space", result="failed"}'
+        values: '0+0.4x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="metas", result="match"}'
+        values: '0+5x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="metas", result="mismatch"}'
+        values: '0+5x120'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: GatewayShadowFailedShareHigh, exp_alerts: []}
+      - eval_time: 90m
+        alertname: GatewayShadowFailedShareHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, service: api, namespace: gaia, field: entity}
+            exp_annotations:
+              summary: More than 1.5% of compared entity shadow reads failed (1h, at least 100 compared)
+              description: >-
+                geo-db shadow reads for the field failed (not mismatched) in more than 1.5% of the comparisons
+                made in the last hour, sustained for 30m, with at least 100 compared. 1.5% is the Friday failed
+                bar; GatewayShadowFailing only fires above 10% of failed plus mismatch. Break it down with
+                sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="entity"}[1h])).
+                RUNBOOK section 7.
+
+  # GatewayShadowTimeoutShareHigh: timeout share of failed over 15m above 50%, at least 10 failed in 15m, for 5m.
+  # search: 1 timeout and 0.5 client_failed a minute (67%, 22 failed) fires. entity: 0.2 timeout of 1.2 failed (17%) is
+  # silent. metas: all timeouts but 0.3 a minute (4 in 15m) is under the floor of 10.
+  - name: shadow timeout share fires per field above half of failures with at least 10 failed
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_shadow_failed_total{namespace="gaia", job="api", field="search", reason="timeout", scope="one", error_code="none"}'
+        values: '0+1x60'
+      - series: 'gaia_api_gateway_shadow_failed_total{namespace="gaia", job="api", field="search", reason="client_failed", scope="one", error_code="refused"}'
+        values: '0+0.5x60'
+      - series: 'gaia_api_gateway_shadow_failed_total{namespace="gaia", job="api", field="entity", reason="timeout", scope="every", error_code="none"}'
+        values: '0+0.2x60'
+      - series: 'gaia_api_gateway_shadow_failed_total{namespace="gaia", job="api", field="entity", reason="client_failed", scope="every", error_code="closed"}'
+        values: '0+1x60'
+      - series: 'gaia_api_gateway_shadow_failed_total{namespace="gaia", job="api", field="metas", reason="timeout", scope="one", error_code="none"}'
+        values: '0+0.3x60'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: GatewayShadowTimeoutShareHigh, exp_alerts: []}
+      - eval_time: 40m
+        alertname: GatewayShadowTimeoutShareHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, service: api, namespace: gaia, field: search}
+            exp_annotations:
+              summary: More than half of search shadow failures are timeouts (15m, at least 10 failed)
+              description: >-
+                More than 50% of the field's failed shadow reads in the last 15m were geo-db deadline
+                timeouts, with at least 10 failed. This also catches the timeout burst after an api roll.
+                Break it down with
+                sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="search"}[15m])).
+                RUNBOOK section 7.
+
   # GatewayOnWithoutResolver: fires on any increase in gaia_api_gateway_on_without_resolver_total over 10m,
   # per field, after 1m. Stays silent when flat (zero or non-zero) and clears once the 10m window is flat again.
   # metas: zero for 0m..5m (0x5 = 6 samples), increases by 1/m from 6m..16m, then flat at 11 from 17m..42m
