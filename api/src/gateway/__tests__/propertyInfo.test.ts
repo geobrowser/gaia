@@ -52,7 +52,8 @@ const judge = (items: PropertyInfoPg[], geo: GeoCardRow[], complete = true) =>
 describe("judgePropertyInfo", () => {
 	it("matches and settles when geo-db agrees on every field", () => {
 		const v = judge([pg()], agreeing())
-		expect(v).toMatchObject({read: true, mismatches: {}, settled: true})
+		expect(v).toMatchObject({read: true, settled: true})
+		expect(v.mismatches).toEqual({})
 	})
 
 	it("does not settle when the plan was incomplete", () => {
@@ -79,7 +80,7 @@ describe("judgePropertyInfo", () => {
 	it("matches a null field when geo-db holds none", () => {
 		const geo = agreeing().filter((r) => r.prop !== RENDERABLE_RELATION)
 		const v = judge([pg({renderableTypeId: null, renderableTypeName: null})], geo)
-		expect(v).toMatchObject({mismatches: {}})
+		expect(v.mismatches).toEqual({})
 	})
 
 	it("leaves a name unjudged when geo-db prints none", () => {
@@ -88,11 +89,14 @@ describe("judgePropertyInfo", () => {
 			[pg({renderableTypeId: undefined, renderableTypeName: undefined, format: undefined, isType: undefined})],
 			geo,
 		)
-		expect(v).toMatchObject({mismatches: {}, uncompared: ["cross_space"]})
+		expect(v.mismatches).toEqual({})
+		expect(v).toMatchObject({uncompared: ["cross_space"]})
 	})
 
 	it("reports a Property geo-db holds nothing of as uncompared, not mismatched", () => {
-		expect(judge([pg()], [])).toMatchObject({mismatches: {}, uncompared: ["no_statements"]})
+		const v = judge([pg()], [])
+		expect(v.mismatches).toEqual({})
+		expect(v).toMatchObject({uncompared: ["no_statements"]})
 	})
 })
 
