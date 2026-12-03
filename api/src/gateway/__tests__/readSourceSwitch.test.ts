@@ -1290,4 +1290,67 @@ describe("readSourceSwitch", () => {
 		expect(await ordRes.json()).toEqual({data: {entitiesOrderedByPropertyConnection: {totalCount: 7}}})
 		expect(ordResolver).toHaveBeenCalledTimes(1)
 	})
+
+	it("exports gaia_api_gateway_read_source_last_flip_timestamp_seconds from lastFlipAt and reverts", async () => {
+		const flipMetric = (): number | undefined => {
+			const match = renderReadSourceSwitchMetrics().match(
+				/^gaia_api_gateway_read_source_last_flip_timestamp_seconds (\d+)$/m,
+			)
+			return match ? Number(match[1]) : undefined
+		}
+
+		// Before any reload or activity, nothing is emitted.
+		expect(flipMetric()).toBeUndefined()
+
+		let now = Date.parse("2026-12-04T16:00:00Z")
+		writeConfig({fields: {entity: "shadow"}})
+		const sw = createReadSourceSwitch({
+			path: filePath,
+			defaults: new Map([["entity", "shadow"]]),
+			refreshMs: 1_000,
+			now: () => now,
+			autoRevert: {windowMs: 60_000, minSamples: 2, maxErrorRate: 0.25, maxLatencyMs: 250},
+		})
+
+		// ConfigMap without lastFlipAt or reverted emits 0 so Prometheus changes() catches the first flip.
+		await sw.refreshIfDue()
+		expect(flipMetric()).toBe(0)
+
+		// Manual flip stamps lastFlipAt -> gauge exports Unix seconds.
+		const flip1Iso = "2026-12-04T16:00:00Z"
+		writeConfig({fields: {entity: "on"}, lastFlipAt: flip1Iso}, 2_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(flipMetric()).toBe(Math.floor(Date.parse(flip1Iso) / 1000))
+
+		// Malformed lastFlipAt is ignored safely without failing reload or changing modes.
+		writeConfig({fields: {entity: "on"}, lastFlipAt: "not-a-timestamp"}, 4_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(sw.effectiveMode("entity")).toBe("on")
+		expect(flipMetric()).toBe(0)
+
+		// Shared reverted entry newer than lastFlipAt advances the gauge.
+		const revertIso = "2026-12-04T16:15:00Z"
+		writeConfig(
+			{fields: {entity: "on"}, lastFlipAt: flip1Iso, reverted: {entity: `${revertIso} error_rate`}},
+			6_000,
+		)
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(flipMetric()).toBe(Math.floor(Date.parse(revertIso) / 1000))
+
+		// Clearing reverted and stamping a newer lastFlipAt advances the gauge to the newer flip.
+		const flip2Iso = "2026-12-04T17:00:00Z"
+		writeConfig({fields: {entity: "on"}, lastFlipAt: flip2Iso}, 8_000)
+		now = Date.parse("2026-12-04T17:05:00Z")
+		await sw.refreshIfDue()
+		expect(flipMetric()).toBe(Math.floor(Date.parse(flip2Iso) / 1000))
+
+		// Local auto-revert trip updates the gauge immediately to the trip timestamp.
+		sw.recordOutcome("entity", {kind: "failure", latencyMs: 10})
+		sw.recordOutcome("entity", {kind: "failure", latencyMs: 10})
+		expect(sw.isReverted("entity")).toBe(true)
+		expect(flipMetric()).toBe(Math.floor(now / 1000))
+	})
 })

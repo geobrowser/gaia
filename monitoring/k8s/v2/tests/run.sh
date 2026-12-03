@@ -7,7 +7,7 @@
 # Finally lint-series.sh checks the geodb_* series, their label keys and the label values geodb-serve-alerts.yaml
 # selects against the golden copy (geodb-metrics-golden.txt) and the pinned values (geodb-label-values.txt).
 # lint-api-series.sh checks every gaia_api_* name the alert exprs select against the names api/src registers.
-# dashboard-check.sh validates geodb-serve-dashboard.yaml and geodb-relations-shadow-dashboard.yaml (JSON, promtool-parsed exprs, series lint).
+# dashboard-check.sh validates every dashboard ConfigMap found by glob (JSON, promtool-parsed exprs, geodb_ and gaia_api_ series lint).
 # workload-lint.sh checks the cronjob/deployment/statefulset/container/PVC/job names the alerts select against the v2 manifests.
 # annotation-labels-lint.sh fails an alert whose annotation uses $labels.k that the expr aggregates away.
 # feeder-stalled-lint.sh guards the per-consumer GeoDbFeeder*Stalled alerts against sibling drift.

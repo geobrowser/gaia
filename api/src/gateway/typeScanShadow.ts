@@ -22,9 +22,10 @@
 import {conformingId} from "../geodb/card"
 import {GeoDbError, MAX_LINE_SPACES, MAX_TYPE_SCAN, MAX_TYPE_SCAN_TYPES} from "../geodb/client"
 import {observeGeoDbRead} from "../geodb/metrics"
-import type {EntityShadowDeps} from "./entityShadow"
+import {type EntityShadowDeps, isReadExhausted} from "./entityShadow"
 import type {LightEntitiesPlan} from "./lightShadow"
 import type {UncomparedReason, UnsupportedReason} from "./metrics"
+import {recordShadowWouldBeReadBudget} from "./readBudgetWouldBe"
 
 export type TypeScanCheck =
 	| {result: "skip"}
@@ -106,6 +107,8 @@ export async function checkTypeScan(
 			reason: error instanceof GeoDbError ? error.reason : "error",
 			error: String(error),
 		})
+		// Counted failed as before; a size refusal is also counted under its own observe-only name.
+		if (isReadExhausted(error)) recordShadowWouldBeReadBudget(label, "type_scan")
 		return {result: "failed"}
 	}
 	const geoIds = typeScanWindow(scanned, shape)

@@ -274,11 +274,13 @@ export const ORDER_SKIP_CAUSES = [
 export type OrderSkipCause = (typeof ORDER_SKIP_CAUSES)[number]
 
 const uncompared = new Map<string, number>()
+const feederLagWouldUncompare = new Map<string, number>()
 const orderCheckSkipped = new Map<string, number>()
 const shapes = new Map<string, number>()
 const mismatchParts = new Map<string, number>()
 const requests = new Map<string, number>()
 const skipped = new Map<string, number>()
+const spacesFeederLagWouldUncompare = new Map<string, number>()
 const onWithoutResolver = new Map<string, number>()
 // gaia_api_gateway_requests_total: every operation the gateway routed to a field in mode shadow or on, whichever way it was answered.
 const fieldRequestFields = new Set<string>()
@@ -425,12 +427,28 @@ export function observeGatewayShadowStage(
 	observe(stageLatency, `${field}\t${stage}\t${scope}`, seconds)
 }
 
+/**
+ * The observe-only feeder-lag guard would have turned a space/spaces comparison's mismatch (only members or editors Postgres holds
+ * and geo-db lacks, while the feeder lagged >= 60 s) into `uncompared{feeder_lag}`. The mismatch is still counted as before.
+ */
+export function recordSpacesShadowFeederLagWouldUncompare(field: string): void {
+	bump(spacesFeederLagWouldUncompare, field)
+}
+
 export function recordGatewayUnsupported(field: string, reason: UnsupportedReason): void {
 	bump(unsupported, `${field}\t${reason}`)
 }
 
 export function recordGatewayUncompared(field: string, reason: UncomparedReason): void {
 	bump(uncompared, `${field}\t${reason}`)
+}
+
+/**
+ * The observe-only feeder-lag guard would have turned this operation's mismatch into `uncompared{feeder_lag}`. The
+ * mismatch itself is still counted as before; this is the separate series that says how many the guard would clear.
+ */
+export function recordGatewayFeederLagWouldUncompare(field: string): void {
+	bump(feederLagWouldUncompare, field)
 }
 
 /** A compared page whose named property order was not checked, and why (see ORDER_SKIP_CAUSES). */
@@ -579,6 +597,15 @@ export function renderGatewayMetrics(): string {
 						)
 				}
 	lines.push(
+		"# HELP gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total Space and spaces comparisons whose mismatch (only members or editors Postgres holds, while the feeder lagged >= 60 s) the observe-only feeder-lag guard would have counted uncompared{feeder_lag}; the mismatch is still counted as before.",
+		"# TYPE gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total counter",
+	)
+	for (const field of fields)
+		if (field === "space" || field === "spaces")
+			lines.push(
+				`gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total{field="${field}"} ${spacesFeederLagWouldUncompare.get(field) ?? 0}`,
+			)
+	lines.push(
 		"# HELP gaia_api_gateway_shadow_unsupported_total Shadowed operations whose selection geo-db cannot answer, by root field and reason.",
 		"# TYPE gaia_api_gateway_shadow_unsupported_total counter",
 	)
@@ -596,6 +623,14 @@ export function renderGatewayMetrics(): string {
 			lines.push(
 				`gaia_api_gateway_shadow_uncompared_total{field="${field}",reason="${reason}"} ${uncompared.get(`${field}\t${reason}`) ?? 0}`,
 			)
+	lines.push(
+		"# HELP gaia_api_gateway_shadow_feeder_lag_would_uncompare_total Shadowed operations whose mismatch (only statements Postgres holds, while the feeder lagged >= 60 s) the observe-only feeder-lag guard would have counted uncompared{feeder_lag}; the mismatch is still counted as before.",
+		"# TYPE gaia_api_gateway_shadow_feeder_lag_would_uncompare_total counter",
+	)
+	for (const field of fields)
+		lines.push(
+			`gaia_api_gateway_shadow_feeder_lag_would_uncompare_total{field="${field}"} ${feederLagWouldUncompare.get(field) ?? 0}`,
+		)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_order_check_skipped_total Compared pages that named a property order whose order check was skipped (so order_completeness stayed uncompared), by root field and cause: derived_property (a sort property geo-db never holds), fewer_than_two_ids, unordered_data_type, too_many_spaces, budget, space_not_loaded, row_without_space, nothing_placed (no pair of the page could be placed) or no_card_reader.",
 		"# TYPE gaia_api_gateway_shadow_order_check_skipped_total counter",
@@ -624,12 +659,14 @@ export function __resetGatewayMetricsForTests(): void {
 	results.clear()
 	unsupported.clear()
 	uncompared.clear()
+	feederLagWouldUncompare.clear()
 	orderCheckSkipped.clear()
 	failed.clear()
 	shapes.clear()
 	mismatchParts.clear()
 	requests.clear()
 	skipped.clear()
+	spacesFeederLagWouldUncompare.clear()
 	onWithoutResolver.clear()
 	fieldRequestFields.clear()
 	fieldRequests.clear()

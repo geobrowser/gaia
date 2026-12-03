@@ -341,3 +341,23 @@ spec:
               sum by (origin, scope, result) (increase(gaia_api_gateway_shadow_search_top1_total{field="{{ $labels.field }}"}[6h]))
               and gaia:search_top1_ratio:rate1h{field="{{ $labels.field }}"}.
               RUNBOOK section 7.
+
+    # Recording rules for read-source flips and the 24 h geodb roll-freeze window (ConfigMap geodb-read-source
+    # lastFlipAt / reverted.*, exported by api/src/gateway/readSourceSwitch.ts). Consumed by Grafana annotations
+    # and the freeze-window stat panel on geodb-serve-dashboard.yaml and geodb-gateway-scorecard-dashboard.yaml.
+    - name: geodb.read-source.recording
+      rules:
+        - record: geodb:read_source_last_flip_timestamp_seconds
+          expr: |
+            max(gaia_api_gateway_read_source_last_flip_timestamp_seconds{namespace="gaia", job="api"})
+
+        - record: geodb:read_source_roll_freeze_active
+          expr: |
+            (
+              (
+                max(gaia_api_gateway_read_source_last_flip_timestamp_seconds{namespace="gaia", job="api"}) > 0
+                and
+                (time() - max(gaia_api_gateway_read_source_last_flip_timestamp_seconds{namespace="gaia", job="api"})) < 86400
+              ) * 0 + 1
+            )
+            or vector(0)

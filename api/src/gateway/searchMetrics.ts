@@ -106,6 +106,14 @@ export function recordSearchFailure(
 	bump(`failure\t${field}\t${origin}\t${SEARCH_FAILURE_REASONS.includes(reason) ? reason : "error"}`)
 }
 
+/**
+ * A search shadow this pod's own bounded wait queue turned away (`queue_full`) or timed out in (`queue_timeout`). The
+ * shadow is still counted failed; this is the same event under its own name. Observe-only.
+ */
+export function recordSearchBackpressure(reason: "queue_full" | "queue_timeout"): void {
+	bump(`backpressure\t${reason}`)
+}
+
 export function recordTypeFilter(field: string, result: TypeFilterResult, origin: SearchOrigin = "organic"): void {
 	bump(`typefilter\t${field}\t${origin}\t${result}`)
 }
@@ -361,6 +369,12 @@ export function renderSearchMetrics(): string {
 			lines.push(
 				`gaia_api_gateway_shadow_search_failed_total{field="${f}",origin="${key.split("\t")[2]}",reason="${key.split("\t")[3]}"${build}} ${get(key)}`,
 			)
+	lines.push(
+		"# HELP gaia_api_search_shadow_backpressure_total Search shadows whose read this pod's own bounded wait queue refused (queue_full) or timed out in (queue_timeout). Still counted failed in the shadow series; observe-only.",
+		"# TYPE gaia_api_search_shadow_backpressure_total counter",
+	)
+	for (const r of ["queue_full", "queue_timeout"])
+		lines.push(`gaia_api_search_shadow_backpressure_total{reason="${r}"} ${get(`backpressure\t${r}`)}`)
 	return `${lines.join("\n")}\n`
 }
 
