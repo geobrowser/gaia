@@ -851,6 +851,32 @@ describe("governance membership read edge cases (membershipRowsOf, rolesOf, spac
 		})
 	})
 
+	it("governance holds only editor rows: governance wins for both roles, so the own card's members are not read (pins pickMembershipRows)", async () => {
+		// The keyed backfill writes every Postgres members and editors row as a grant, so a Space whose governance entity
+		// holds editors alone has no member row in Postgres either; the own card's members are stale, never missing data.
+		const store = govStore()
+		store.grant(EDITOR, M3)
+
+		const staleOwn = ownCard("DAO", [role(MEMBER, M1), role(MEMBER, M2), role(EDITOR, M3)])
+		const m = makeDeps(staleOwn, store.rows())
+
+		const rows = await membershipRowsOf(m.deps, GOV, A, staleOwn)
+		expect(rows).toEqual(store.rows())
+		expect(await rolesOf(m.deps, rows)).toEqual({member: [], editor: [M3]})
+		expect(await serve(m.deps)).toEqual({
+			ok: true,
+			data: {
+				space: {
+					id: A,
+					members: {totalCount: 0},
+					editors: {totalCount: 1},
+					membersList: [],
+					editorsList: [{memberSpaceId: M3}],
+				},
+			},
+		})
+	})
+
 	it("Space whose governance rows exist but all role rows are revoked must NOT fall back to the stale own card", async () => {
 		// Governance entity exists (holds non-role governance row), and all membership roles were revoked.
 		const store = govStore([{prop: NON_ROLE_GOV_PROP, raw: geoOf(M3)}])
