@@ -26,6 +26,50 @@ data:
         "from": "now-24h",
         "to": "now"
       },
+      "annotations": {
+        "list": [
+          {
+            "builtIn": 1,
+            "datasource": {
+              "type": "grafana",
+              "uid": "-- Grafana --"
+            },
+            "enable": true,
+            "hide": true,
+            "iconColor": "rgba(0, 211, 255, 1)",
+            "name": "Annotations & Alerts",
+            "type": "dashboard"
+          },
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "$datasource"
+            },
+            "enable": true,
+            "expr": "changes(geodb:read_source_last_flip_timestamp_seconds[2m]) > 0",
+            "iconColor": "rgba(255, 96, 96, 1)",
+            "name": "Read-source flip / revert",
+            "step": "1m",
+            "tagKeys": "",
+            "textFormat": "ConfigMap geodb-read-source lastFlipAt updated (24h geodb roll freeze starts)",
+            "titleFormat": "Read-source flip / revert"
+          },
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "$datasource"
+            },
+            "enable": true,
+            "expr": "sum by (field, reason) (increase(gaia_api_gateway_read_source_auto_revert_total{namespace=\"gaia\", job=\"api\"}[2m])) > 0",
+            "iconColor": "rgba(255, 152, 48, 1)",
+            "name": "Read-source auto-revert",
+            "step": "1m",
+            "tagKeys": "field,reason",
+            "textFormat": "{{field}} auto-reverted ({{reason}})",
+            "titleFormat": "Auto-revert: {{field}}"
+          }
+        ]
+      },
       "templating": {
         "list": [
           {
