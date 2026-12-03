@@ -95,8 +95,8 @@ beforeEach(() => {
 describe("organic geo-db-empty diagnostic log", () => {
 	const pg = ids(5)
 	const body = {data: {search: pg.map((id) => ({id}))}}
-	const emptyLines = (log: {info: {mock: {calls: unknown[][]}}}) =>
-		log.info.mock.calls.filter((c) => String(c[0]).includes("geo-db empty"))
+	const emptyLines = (log: {warn: {mock: {calls: unknown[][]}}}) =>
+		log.warn.mock.calls.filter((c) => String(c[0]).includes("geo-db empty"))
 
 	it("logs lengths and flags, never the query text, for an organic geodb_empty search", async () => {
 		const {shadows, log} = setup([])
