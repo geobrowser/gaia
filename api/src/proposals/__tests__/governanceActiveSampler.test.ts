@@ -28,6 +28,64 @@ describe("config", () => {
 	})
 })
 
+describe("off by default (#1947)", () => {
+	it.each([undefined, "", "   ", "0", "false", "off", "no", "2"])("reads %j as off", (flag) => {
+		const env = flag === undefined ? {} : {GEODB_GOVERNANCE_ACTIVE_SAMPLER: flag}
+		expect(readActiveSamplerConfig(env).enabled).toBe(false)
+	})
+	it.each(["1", "on", "true", " TRUE "])("reads %j as on", (flag) => {
+		expect(readActiveSamplerConfig({GEODB_GOVERNANCE_ACTIVE_SAMPLER: flag}).enabled).toBe(true)
+	})
+	it("never creates an interval or issues a read while off, even after time passes", async () => {
+		vi.useFakeTimers()
+		try {
+			const setIntervalSpy = vi.spyOn(globalThis, "setInterval")
+			const db = rows([["space1", "t1"]])
+			const shadow = {active: vi.fn()}
+			for (const env of [
+				{},
+				{GEODB_GOVERNANCE_ACTIVE_SAMPLER: "0"},
+				{GEODB_GOVERNANCE_ACTIVE_SAMPLER: "false"},
+			]) {
+				const stop = createActiveSampler({
+					config: {...readActiveSamplerConfig(env), intervalMs: 1},
+					db,
+					shadow,
+					log: {warn: vi.fn()},
+				}).start()
+				stop()
+			}
+			await vi.advanceTimersByTimeAsync(10_000)
+			expect(setIntervalSpy).not.toHaveBeenCalled()
+			expect(db.execute).not.toHaveBeenCalled()
+			expect(shadow.active).not.toHaveBeenCalled()
+		} finally {
+			vi.useRealTimers()
+			vi.restoreAllMocks()
+		}
+	})
+	it("does create the interval and read once on, so the off assertions above can fail", async () => {
+		vi.useFakeTimers()
+		try {
+			const setIntervalSpy = vi.spyOn(globalThis, "setInterval")
+			const db = rows([["space1", "t1"]])
+			const stop = createActiveSampler({
+				config: {...readActiveSamplerConfig({GEODB_GOVERNANCE_ACTIVE_SAMPLER: "1"}), intervalMs: 1000},
+				db,
+				shadow: {active: vi.fn()},
+				log: {warn: vi.fn()},
+			}).start()
+			await vi.advanceTimersByTimeAsync(1000)
+			stop()
+			expect(setIntervalSpy).toHaveBeenCalledTimes(1)
+			expect(db.execute).toHaveBeenCalled()
+		} finally {
+			vi.useRealTimers()
+			vi.restoreAllMocks()
+		}
+	})
+})
+
 describe("sampleActiveTargets", () => {
 	it("wraps to the start when the pivot is near the end", async () => {
 		const calls = [

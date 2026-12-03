@@ -2,7 +2,8 @@ import {readFileSync} from "node:fs"
 import {parse} from "graphql"
 import {beforeEach, describe, expect, it, vi} from "vitest"
 import {backlinkRowsFromGeoDbOutput, conformingId} from "../../geodb/card"
-import {analyzeBacklinks, BACKLINKS_LIMIT, createBacklinkTypesReader} from "../backlinksShadow"
+import {stripWhitespace} from "../../test-support/stripWhitespace"
+import {analyzeBacklinks, BACKLINKS_LIMIT, createBacklinkTypesReader, readBacklinkFilter} from "../backlinksShadow"
 import {createEntityShadow} from "../entityShadow"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
 import {createReadBudget} from "../readBudget"
@@ -175,6 +176,63 @@ describe("analyzeBacklinks", () => {
 	})
 })
 
+describe("backlinks filter id bound (MAX_FILTER_IDS = 50)", () => {
+	const uuid = (i: number) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`
+	const ids = (n: number) => Array.from({length: n}, (_, i) => uuid(i + 1))
+	const query = `query($id: UUID!, $types: [UUID!]) { entity(id: $id) { backlinksList(filter: {typeId: {in: $types}}) { fromEntity { id } } } }`
+
+	it("plans a typeId list of 50, and refuses 51 or none, with filter", () => {
+		const at = (n: number) => analyzeBacklinks(parse(query), null, {id: ENTITY, types: ids(n)})
+		const fifty = at(50)
+		expect(fifty.ok && fifty.plan.types).toHaveLength(50)
+		expect(at(51)).toEqual({ok: false, reason: "filter"})
+		expect(at(0)).toEqual({ok: false, reason: "filter"})
+	})
+
+	it("holds a filter of 50 ids exact, and one of 51 inexact with no ids taken", () => {
+		expect(readBacklinkFilter({typeId: {in: ids(50)}})).toMatchObject({exact: true, types: expect.any(Array)})
+		expect(readBacklinkFilter({typeId: {in: ids(50)}}).types).toHaveLength(50)
+		expect(readBacklinkFilter({typeId: {in: ids(51)}})).toEqual({spaces: null, types: null, exact: false})
+		expect(readBacklinkFilter({spaceId: {in: ids(51)}})).toEqual({spaces: null, types: null, exact: false})
+		expect(readBacklinkFilter({spaceId: {in: ids(50)}}).spaces).toHaveLength(50)
+	})
+})
+
+describe("geo-db's backlinks read at BACKLINKS_LIMIT", () => {
+	// PostGraphile's page is the fixture's (not full); geo-db also holds `extra` referrers it does not list.
+	const geoWith = (total: number) => {
+		const filler = Array.from({length: total - ROWS.length}, (_, i) =>
+			ref(`00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`, RELATED, i + 10),
+		).join("")
+		return setup({[geoSpace(SPACE)]: fixtureRefs() + filler})
+	}
+
+	it("below the limit the reverse check runs: an extra geo-db referrer is a mismatch", async () => {
+		const s = geoWith(BACKLINKS_LIMIT - 1)
+		await call(s.shadow as never, FIXTURE.request.variables, withRows(ROWS))
+		expect(results()).toEqual({mismatch: 1})
+		expect(uncompared().truncated).toBeUndefined()
+	})
+
+	it.each([BACKLINKS_LIMIT, BACKLINKS_LIMIT + 1])(
+		"at %i rows the answer is cut: truncated, not mismatch",
+		async (total) => {
+			const s = geoWith(total)
+			await call(s.shadow as never, FIXTURE.request.variables, withRows(ROWS))
+			expect(results()).toEqual({match: 1})
+			expect(uncompared()).toMatchObject({truncated: 1})
+		},
+	)
+
+	it("at the limit a row PostGraphile lists that geo-db's cut answer lacks is not a mismatch", async () => {
+		const s = geoWith(BACKLINKS_LIMIT)
+		const missing = {spaceId: SPACE, fromEntity: {id: "9b1f76ff-9711-404c-861e-59dc3fa7d037", name: "x"}}
+		await call(s.shadow as never, FIXTURE.request.variables, withRows([...ROWS, missing]))
+		expect(results()).toEqual({match: 1})
+		expect(uncompared()).toMatchObject({truncated: 1})
+	})
+})
+
 describe("the typed, paged backlinks page (EntityCommentReplyBacklinksPage)", () => {
 	const TYPED = `query($id: UUID!, $type: UUID!, $first: Int, $offset: Int) { entity(id: $id) { backlinksList(first: $first, offset: $offset, filter: {typeId: {is: $type}, fromEntity: {typeIds: {overlaps: []}}}) { fromEntity { id } } } }`
 	const TYPE = "8f151ba4-de20-4e3c-9cb4-99ddf96f48f1"
@@ -339,11 +397,11 @@ describe("entity shadow, backlinks", () => {
 		])
 		expect(execute).toHaveBeenCalledTimes(1)
 
-		const main = readFileSync(new URL("../../../main.ts", import.meta.url), "utf8")
-		const start = main.indexOf("createEntityShadow({")
+		const main = stripWhitespace(readFileSync(new URL("../../../main.ts", import.meta.url), "utf8"))
+		const start = main.indexOf(stripWhitespace("createEntityShadow({"))
 		expect(start).toBeGreaterThan(0)
-		const block = main.slice(start, main.indexOf("createPointReadShadows(", start))
-		expect(block).toContain("backlinkTypesOf: createBacklinkTypesReader(db)")
+		const block = main.slice(start, main.indexOf(stripWhitespace("createPointReadShadows("), start))
+		expect(block).toContain(stripWhitespace("backlinkTypesOf: createBacklinkTypesReader(db)"))
 	})
 
 	it("ignores the feeder's record columns only geo-db holds (Space topic, address, by-address)", async () => {

@@ -86,6 +86,7 @@ import {analyzeLightEntityMulti, type LightOutcome, noteUnsupported, runLightEnt
 import {
 	activateGatewayMetrics,
 	recordGatewayMismatchParts,
+	recordGatewayOrderCheckSkipped,
 	recordGatewayShadow,
 	recordGatewayShadowSkipped,
 	recordGatewayUncompared,
@@ -1627,6 +1628,8 @@ export type EntityShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	createdAtPage?: boolean
 	/** The reverse id map (geo-db id -> gaia id), for the createdAt page's rows. */
 	gaiaIdsOf?: GaiaIdsOf
+	/** Each geo-db Space as the gaia Space id and `type`, for a createdAt page node's `spacesIn`. Absent: such a page is not compared (skipped). */
+	spacesOf?: (geoSpaceIds: string[]) => Promise<Map<string, {id: string; type: "DAO" | "PERSONAL"}>>
 	/**
 	 * Read each single-Space card a second time asking its values' datatypes (`.args.datatypes = true`) and hold PostGraphile's
 	 * columns to them (`GEODB_DATATYPE_SHADOW`; datatypeShadow.ts). Needs geo-db 5f5ebe4736; an older serve refuses it, counted `datatype_unknown`.
@@ -1654,7 +1657,16 @@ export type EntityShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	propertyInfo?: boolean
 	/** Compare an unfiltered `allRelationsList { spaceId }` against geo-db's reference statements of the entity (`.args.relations = true`; `GEODB_RELATIONS_MEMBERSHIP_SHADOW`). */
 	relationsMembership?: boolean
+	/**
+	 * Seconds the feeder is behind Postgres, or null when that cannot be told (the feeder scaled to 0, a replay, a backlog). While it
+	 * is at least FEEDER_LAG_MIN_SECONDS, a card whose only difference is a statement Postgres holds and geo-db does not is reported
+	 * `uncompared{feeder_lag}` instead of a mismatch: the write has not reached geo-db yet. Absent: no guard.
+	 */
+	feederLagSeconds?: () => Promise<number | null>
 }
+
+/** A feeder lag under this is ordinary pipeline delay, not an outage the card diff should excuse. */
+export const FEEDER_LAG_MIN_SECONDS = 60
 
 export type CardCheck =
 	| {result: "failed"}
@@ -1691,12 +1703,34 @@ export function spacesToRead(
 /** What one wide read of an entity's cards found. */
 export type WideRead =
 	| {ok: true; rows: GeoRow[]; bySpace: Map<string, GeoRow[]>; scope: ReadScope; ms: number}
-	| {ok: false; result: "failed"; exhausted?: true}
+	| {ok: false; result: "failed"; exhausted?: true; refused?: true}
 	| {ok: false; result: "unsupported"; reason: UnsupportedReason}
 
-/** Whether geo-db refused a read for its read budget (`ResourceExhausted`): the card is too large for one read. */
+const SHED_REFUSAL = /\b(?:opening|claim \S+)$/
+const READ_BUDGET_REFUSAL = /\bResourceExhausted\b.*\brequested \d+ limit \d+\b/
+
+/**
+ * Whether geo-db refused a read for its read budget: the card is too large for one read. The refusal names the size and
+ * the limit (`refused: ResourceExhausted ResourceExhausted requested N limit M`). A `ResourceExhausted` with a stage
+ * (`opening`, `claim <class>`) or no diagnostics is the serve shedding load, not a card's size, so a narrower read would
+ * not help and stays a failure.
+ */
 export function isReadExhausted(error: unknown): boolean {
-	return error instanceof GeoDbError && error.reason === "client_failed" && /ResourceExhausted/.test(error.message)
+	return (
+		error instanceof GeoDbError &&
+		error.reason === "client_failed" &&
+		!SHED_REFUSAL.test(error.message) &&
+		READ_BUDGET_REFUSAL.test(error.message)
+	)
+}
+
+/**
+ * Whether a whole-card read failed in a way a narrower read may avoid: refused for its read budget, or past its timeout
+ * (a hub entity's card is slow to print, as it is too large to read). The caller retries property by property; if those
+ * time out too, the read stays failed.
+ */
+export function isReadTooBig(error: unknown): boolean {
+	return isReadExhausted(error) || (error instanceof GeoDbError && error.reason === "timeout")
 }
 
 /**
@@ -1705,6 +1739,17 @@ export function isReadExhausted(error: unknown): boolean {
  */
 export function holdsStatement(rows: readonly GeoRow[]): boolean {
 	return rows.some((row) => !ENTITY_TIME_PROPERTIES.has(row.prop))
+}
+
+/**
+ * The outcome of a read that did not succeed: a read geo-db refused for its size (`ResourceExhausted requested N limit M`)
+ * is `unsupported{read_budget}`, as no card was returned to judge; any other failure stays `failed`.
+ */
+export function unreadOutcome(
+	read: Extract<WideRead, {ok: false}>,
+): {result: "failed"} | {result: "unsupported"; reason: UnsupportedReason} {
+	if (read.result === "unsupported") return {result: "unsupported", reason: read.reason}
+	return read.refused ? {result: "unsupported", reason: "read_budget"} : {result: "failed"}
 }
 
 /**
@@ -1739,8 +1784,13 @@ export async function readWide(
 			const reason = error instanceof GeoDbError ? error.reason : "error"
 			if (reason === "unmapped_space") return {ok: false, result: "unsupported", reason: "unmapped_space"}
 			deps.log.warn(`${label} read failed`, {entityId, spaces, reason, error: String(error)})
-			return isReadExhausted(error)
-				? {ok: false, result: "failed", exhausted: true}
+			return isReadTooBig(error)
+				? {
+						ok: false,
+						result: "failed",
+						exhausted: true,
+						...(isReadExhausted(error) ? {refused: true as const} : {}),
+					}
 				: {ok: false, result: "failed"}
 		}
 	}
@@ -1772,8 +1822,13 @@ export async function readWide(
 				reason,
 				error: String(answer.error),
 			})
-			return isReadExhausted(answer.error)
-				? {ok: false, result: "failed", exhausted: true}
+			return isReadTooBig(answer.error)
+				? {
+						ok: false,
+						result: "failed",
+						exhausted: true,
+						...(isReadExhausted(answer.error) ? {refused: true as const} : {}),
+					}
 				: {ok: false, result: "failed"}
 		}
 		if (holdsStatement(answer.rows)) populated.push(answer.spaceId)
@@ -1919,6 +1974,8 @@ export async function readEverySpace(deps: EntityShadowDeps, entityId: string, l
 			reason,
 			error: String(error),
 		})
+		// A card past geo-db's read budget cannot be read whole here either: unsupported, not a failure of geo-db.
+		if (isReadExhausted(error)) return {ok: false, result: "unsupported", reason: "read_budget"}
 		return {ok: false, result: "failed"}
 	}
 	const asked = new Set(spaces)
@@ -2162,7 +2219,7 @@ export async function checkCard(
 		// every Space it has loaded (it prunes by presence) and must hold nothing either.
 		read = await readEverySpace(deps, entityId, label)
 	} else read = await readWide(deps, entityId, spaces, label)
-	if (!read.ok) return read.result === "failed" ? {result: "failed"} : {result: "unsupported", reason: read.reason}
+	if (!read.ok) return unreadOutcome(read)
 	const rows = read.rows
 	const diff = diffCards(statementsFromPostgres(postgres.values, postgres.relations), rows, {skipEmptyText: true})
 	// A comparison left `cross_space` by the Spaces it did not read is judged again against the card read across every
@@ -2195,25 +2252,40 @@ export async function checkCard(
 	if (datatypes?.mismatches.length) wrong.push("datatype")
 	if (facets?.uncompared && !uncompared.includes("relation_facets")) uncompared.push("relation_facets")
 	if (facets?.mismatches.length) wrong.push("relationFacets")
-	return {
-		result: isEmptyDiff(diff) && wrong.length === 0 ? "match" : "mismatch",
-		uncompared,
-		detail: {
-			entityId,
-			spaceId: plan.spaceId,
-			spaces: spaces.length,
-			...(datatypes?.mismatches.length ? {datatypeMismatches: datatypes.mismatches} : {}),
-			...(facets?.mismatches.length ? {relationFacets: facets.mismatches.slice(0, SAMPLE)} : {}),
-			onlyPostgres: diff.onlyPostgres.length,
-			onlyGeoDb: diff.onlyGeoDb.length,
-			skipped: diff.skipped,
-			derivedMismatches: wrong,
-			...(derived.typesDetail ? {typesDetail: derived.typesDetail} : {}),
-			samplePostgres: diff.onlyPostgres.slice(0, SAMPLE),
-			sampleGeoDb: diff.onlyGeoDb.slice(0, SAMPLE),
-			geoDbMs: read.ms,
-		},
+	// Only Postgres-side statements missing from geo-db, while the feeder lags: the write is in flight, not wrong. An entity
+	// Postgres last updated before the lag began cannot be in flight, so it still counts.
+	let lag: number | null = null
+	if (deps.feederLagSeconds && diff.onlyPostgres.length > 0 && diff.onlyGeoDb.length === 0 && wrong.length === 0) {
+		try {
+			lag = await deps.feederLagSeconds()
+		} catch {
+			lag = null
+		}
 	}
+	const inFlight =
+		lag !== null &&
+		lag >= FEEDER_LAG_MIN_SECONDS &&
+		(postgres.updatedAt == null || postgres.updatedAt >= Math.floor(Date.now() / 1000) - lag - TIME_LAG_SECONDS)
+	if (inFlight) uncompared.push("feeder_lag")
+	const result = (isEmptyDiff(diff) || inFlight) && wrong.length === 0 ? "match" : "mismatch"
+	const detail: Record<string, unknown> = {
+		entityId,
+		spaceId: plan.spaceId,
+		spaces: spaces.length,
+		...(datatypes?.mismatches.length ? {datatypeMismatches: datatypes.mismatches} : {}),
+		...(facets?.mismatches.length ? {relationFacets: facets.mismatches.slice(0, SAMPLE)} : {}),
+		onlyPostgres: diff.onlyPostgres.length,
+		onlyGeoDb: diff.onlyGeoDb.length,
+		skipped: diff.skipped,
+		derivedMismatches: wrong,
+		...(derived.typesDetail ? {typesDetail: derived.typesDetail} : {}),
+		samplePostgres: diff.onlyPostgres.slice(0, SAMPLE),
+		sampleGeoDb: diff.onlyGeoDb.slice(0, SAMPLE),
+		geoDbMs: read.ms,
+	}
+	// The mismatching parts, as the light path's detail lists them, so a breakdown query reads either path alike.
+	if (result === "mismatch") detail.parts = mismatchPartsOf(detail)
+	return {result, uncompared, detail}
 }
 
 /** Counts a light outcome under `field`, and logs a mismatch or failure. */
@@ -2224,7 +2296,7 @@ export function countLight(
 	context: Record<string, unknown>,
 ): void {
 	if (outcome.result === "skip") {
-		if (outcome.reason) recordGatewayShadowSkipped(field, outcome.reason)
+		recordGatewayShadowSkipped(field, outcome.reason ?? "answer_errors")
 		return
 	}
 	if (outcome.result === "failed") {
@@ -2242,6 +2314,7 @@ export function countLight(
 		return
 	}
 	for (const reason of new Set(outcome.uncompared)) recordGatewayUncompared(field, reason)
+	if (outcome.orderSkip) recordGatewayOrderCheckSkipped(field, outcome.orderSkip)
 	recordGatewayShadow(field, outcome.result)
 	if (outcome.result === "mismatch") recordGatewayMismatchParts(field, mismatchPartsOf(outcome.detail))
 	if (outcome.result === "mismatch")
@@ -2267,6 +2340,7 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 					try {
 						lightBody = await response.json()
 					} catch {
+						recordGatewayShadowSkipped(ENTITY_FIELD, "response_unreadable")
 						return
 					}
 					let outcome = await runLightEntitiesMulti(deps, light.plan, lightBody, "gateway entity shadow")
@@ -2312,6 +2386,7 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 					try {
 						backlinksBody = await response.json()
 					} catch {
+						recordGatewayShadowSkipped(ENTITY_FIELD, "response_unreadable")
 						return
 					}
 					countLight(
@@ -2334,6 +2409,7 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 			try {
 				body = await response.json()
 			} catch {
+				recordGatewayShadowSkipped(ENTITY_FIELD, "response_unreadable")
 				return
 			}
 			const postgres = extractPostgresCard(body, plan)
@@ -2341,6 +2417,19 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 				deps.log.info("gateway entity shadow skipped: PostGraphile answer not comparable", {
 					entityId: plan.entityId,
 				})
+				const root = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : null
+				const data =
+					root && root.errors === undefined && root.data && typeof root.data === "object"
+						? (root.data as Record<string, unknown>)
+						: null
+				recordGatewayShadowSkipped(
+					ENTITY_FIELD,
+					!data || !(plan.key in data)
+						? "answer_errors"
+						: data[plan.key] === null
+							? "empty_answer"
+							: "unreadable_row",
+				)
 				return
 			}
 			if (postgres.truncated) {

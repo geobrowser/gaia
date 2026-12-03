@@ -24,6 +24,15 @@ const series = (name: string) =>
 beforeEach(() => __resetGatewayMetricsForTests())
 
 describe("mismatchPartsOf", () => {
+	it("names the grouped-count and facet shadows' differences, not other", () => {
+		const differing = [{root: 0, postgres: 3, geoDb: 2}]
+		expect(mismatchPartsOf({relationsCount: true, roots: 1, differing})).toEqual(["relation_count"])
+		expect(mismatchPartsOf({relationsDistinctCount: true, roots: 1, differing})).toEqual(["relation_count"])
+		expect(mismatchPartsOf({relationFacets: true, roots: 1, differing})).toEqual(["relation_facets"])
+		// A matching operation carries no `differing`: nothing to name.
+		expect(mismatchPartsOf({relationsCount: true, roots: 1})).toEqual(["other"])
+	})
+
 	it("does not read a backlink-only operation as statements_missing (no double count)", () => {
 		// The shape lightShadow builds for a backlink row mismatch: `first` is the backlink check's detail
 		// (onlyPostgres / onlyGeoDb lists), `parts` already names it backlink_rows.
@@ -34,6 +43,34 @@ describe("mismatchPartsOf", () => {
 			parts: ["backlink_rows"],
 		}
 		expect(mismatchPartsOf(detail)).toEqual(["backlink_rows"])
+	})
+
+	it("names both a backlink_rows difference and a really absent statement, each once", () => {
+		// Two roots of one operation: one differs in backlink rows, the other lacks a statement geo-db should hold.
+		// lightShadow folds each root's parts into `parts`; `first` keeps the onlyPostgres list of the first root.
+		const detail = {
+			roots: 2,
+			mismatches: 2,
+			first: {onlyPostgres: [{id: "r1"}], onlyGeoDb: []},
+			parts: ["backlink_rows", "statements_missing"],
+		}
+		const parts = mismatchPartsOf(detail)
+		expect(parts).toEqual(["backlink_rows", "statements_missing"])
+		expect(parts.filter((p) => p === "backlink_rows")).toHaveLength(1)
+		expect(parts.filter((p) => p === "statements_missing")).toHaveLength(1)
+
+		// Neither part is swallowed when only one is named, and a statement-only detail does not gain backlink_rows.
+		expect(mismatchPartsOf({...detail, parts: ["statements_missing"]})).toEqual(["statements_missing"])
+		expect(mismatchPartsOf({...detail, parts: ["backlink_rows"]})).toEqual(["backlink_rows"])
+		expect(mismatchPartsOf({onlyPostgres: [{id: "r1"}]})).toEqual(["statements_missing"])
+
+		// Recorded as one count per part, not two for statements_missing.
+		activateGatewayMetrics("entities")
+		recordGatewayMismatchParts("entities", [...parts, ...parts])
+		expect(series("gaia_api_gateway_shadow_mismatch_total")).toEqual({
+			'field="entities",part="backlink_rows"': 1,
+			'field="entities",part="statements_missing"': 1,
+		})
 	})
 
 	it("names a totalCount-only entitiesConnection mismatch count_total, not other or statements_missing", () => {

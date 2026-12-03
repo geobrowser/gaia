@@ -1,0 +1,6 @@
+# Workload names an alert selects that no v2 manifest defines, one per line: `<label> <name> # why`.
+# workload-lint.py fails on an unjustified entry and on an entry that is no longer needed.
+#
+# geodb-migrate is a one-off store migration Job created by hand from the runbook YAML (geodb/RUNBOOK.md,
+# "metadata: {name: geodb-migrate, namespace: gaia}"), never applied from a manifest in the repo.
+job_name geodb-migrate.* # one-off Job created from the RUNBOOK.md snippet, so no manifest names it

@@ -1,19 +1,21 @@
-import {Kind, type OperationDefinitionNode} from "graphql"
+import {type FieldNode, Kind, type OperationDefinitionNode} from "graphql"
 import {conformingId, instantNanos} from "../geodb/card"
 import {GeoDbError, MAX_LINE_SPACES, MAX_PAGE} from "../geodb/client"
 import {ENTITIES_CONNECTION_FIELD} from "./entitiesConnectionShadow"
 import type {EntitiesServeDeps} from "./entitiesServe"
 import {argsOf, fieldsOf, isPlainField, parseOperation, responseKeyOf, Unsupported, uuidArg} from "./entityShadow"
 import type {ResolveResult} from "./gateway"
+import {type SpaceRow, spacesInOf} from "./spacesInRead"
 
 /**
  * The createdAt page of the `entitiesConnection` root: the typed connection narrowed by a createdAt range and paged in
  * createdAt order (the RecentDebateAgendas read and the explore feed's index pages):
  *
  *   entitiesConnection(typeId: T, first: n, after: c, offset: m, spaceId | spaceIds: {in},
- *                      filter: {createdAt: {greaterThan | greaterThanOrEqualTo | lessThan | lessThanOrEqualTo: "<seconds>"}},
+ *                      filter: {createdAt: {greaterThan | greaterThanOrEqualTo | lessThan | lessThanOrEqualTo: "<seconds>"}}
+ *                              (or the same terms as `and: [{createdAt: {..}}, {createdAt: {..}}]`),
  *                      orderBy: [CREATED_AT_ASC | CREATED_AT_DESC (, ID_ASC | ID_DESC)]) {
- *     nodes { id createdAt __typename }
+ *     nodes { id createdAt spacesIn { id type __typename } __typename }
  *     pageInfo { endCursor hasNextPage __typename }
  *     __typename
  *   }
@@ -30,6 +32,10 @@ import type {ResolveResult} from "./gateway"
  * - A cursor is `base64(JSON.stringify([<orderBy aliases>, [<created_at text>, <id as uuid>]]))` (graphile-build-pg
  *   `queryFromResolveDataFactory`: the order's aliases, then the order expressions' values for the row), `after` resumes
  *   strictly after that (created_at, id) pair, and `hasNextPage` is whether rows remain past `offset + first`.
+ * - `spacesIn { id type }` is the Spaces holding the node, in Space id order, read for the page's rows only (spacesInRead.ts,
+ *   the same read as the plain `entitiesConnection` serve). With no `orderBy` (RecentDebateAgendas) PostGraphile's order is the
+ *   primary key, id ascending (the cursor above is `primary_key_asc`), so the page is the first rows of the filtered set by gaia
+ *   id and only a read of the whole set can say which: a read that may hold more declines `truncated`.
  * - `startCursor`, `hasPreviousPage`, `edges` and `totalCount` decline: a previous-page figure and a total are other reads.
  *
  * Needs a store that reads an instant operand in a `where` term (geo-db bea6d50c97): an older one refuses the document,
@@ -39,7 +45,10 @@ import type {ResolveResult} from "./gateway"
 export type CreatedAtPlan = {
 	key: string
 	connectionFields: {key: string; name: "nodes" | "pageInfo" | "__typename"}[]
-	nodeFields: {key: string; name: "id" | "createdAt" | "__typename"}[]
+	nodeFields: (
+		| {key: string; name: "id" | "createdAt" | "__typename"}
+		| {key: string; name: "spacesIn"; leaves: {key: string; name: "id" | "type" | "__typename"}[]}
+	)[]
 	pageInfoFields: {key: string; name: "endCursor" | "hasNextPage" | "__typename"}[]
 	spaceIds: string[] | null
 	typeId: string
@@ -56,7 +65,9 @@ export type CreatedAtPlan = {
 	after: {seconds: number; id: string} | null
 }
 
-const decline = (reason: string): ResolveResult => ({ok: false, reason})
+const decline = (reason: string, shape?: string): ResolveResult => ({ok: false, reason, ...(shape ? {shape} : {})})
+const truncatedShape = (plan: CreatedAtPlan) =>
+	plan.gte !== null || plan.lt !== null ? "createdAt_range" : "createdAt_order"
 const given = (value: unknown) => value !== undefined && value !== null
 const ARGS = new Set(["spaceId", "spaceIds", "typeId", "typeIds", "first", "offset", "after", "filter", "orderBy"])
 const SECONDS = /^\d{10}$/
@@ -82,24 +93,36 @@ const seconds = (value: unknown): number => {
 	return Number(value)
 }
 
+/** The `createdAt` clauses of `filter`: the one `{createdAt: {..}}` object, or an `and` list of such objects (the live page's form). */
+function createdAtClauses(filter: unknown): Record<string, unknown>[] {
+	const object = record(filter)
+	if (!object || Object.keys(object).length !== 1) throw new Unsupported("filter")
+	if ("createdAt" in object) {
+		const clause = record(object.createdAt)
+		if (!clause) throw new Unsupported("filter")
+		return [clause]
+	}
+	// `and: [{createdAt: {greaterThan}}, {createdAt: {lessThanOrEqualTo}}]` is the same range as one clause holding both bounds.
+	if (!Array.isArray(object.and) || object.and.length === 0) throw new Unsupported("filter")
+	return object.and.flatMap((term) => createdAtClauses(term))
+}
+
 /** The createdAt bounds of `filter` as whole seconds `[gte, lt)`; at least one is required. */
 function rangeOf(filter: unknown): {gte: number | null; lt: number | null} {
-	const object = record(filter)
-	if (!object || Object.keys(object).length !== 1 || !("createdAt" in object)) throw new Unsupported("filter")
-	const clause = record(object.createdAt)
-	if (!clause) throw new Unsupported("filter")
 	let gte: number | null = null
 	let lt: number | null = null
 	let terms = 0
-	for (const [name, operand] of Object.entries(clause)) {
-		if (!given(operand)) continue
-		if (!(RANGE_OPERATORS as readonly string[]).includes(name)) throw new Unsupported("filter")
-		terms++
-		const s = seconds(operand)
-		if (name === "greaterThan") gte = Math.max(gte ?? 0, s + 1)
-		else if (name === "greaterThanOrEqualTo") gte = Math.max(gte ?? 0, s)
-		else if (name === "lessThan") lt = Math.min(lt ?? Number.POSITIVE_INFINITY, s)
-		else lt = Math.min(lt ?? Number.POSITIVE_INFINITY, s + 1)
+	for (const clause of createdAtClauses(filter)) {
+		for (const [name, operand] of Object.entries(clause)) {
+			if (!given(operand)) continue
+			if (!(RANGE_OPERATORS as readonly string[]).includes(name)) throw new Unsupported("filter")
+			terms++
+			const s = seconds(operand)
+			if (name === "greaterThan") gte = Math.max(gte ?? 0, s + 1)
+			else if (name === "greaterThanOrEqualTo") gte = Math.max(gte ?? 0, s)
+			else if (name === "lessThan") lt = Math.min(lt ?? Number.POSITIVE_INFINITY, s)
+			else lt = Math.min(lt ?? Number.POSITIVE_INFINITY, s + 1)
+		}
 	}
 	if (terms === 0) throw new Unsupported("filter")
 	return {gte, lt}
@@ -147,6 +170,23 @@ function decodeAfter(value: unknown, aliases: string[]): {seconds: number; id: s
 	const keys = parsed[parsed.length - 1]
 	if (!Array.isArray(keys) || keys.length !== 2) throw new Unsupported("args")
 	return {seconds: seconds(keys[0]), id: uuidArg(keys[1]).replaceAll("-", "").toLowerCase()}
+}
+
+/** `spacesIn { id type __typename }`: no arguments, no directives, only those leaves. */
+function planSpacesIn(
+	field: FieldNode,
+	parsed: ReturnType<typeof parseOperation>,
+): CreatedAtPlan["nodeFields"][number] {
+	if (field.arguments?.length || field.directives?.length || !field.selectionSet) throw new Unsupported("selection")
+	const leaves: {key: string; name: "id" | "type" | "__typename"}[] = []
+	for (const leaf of fieldsOf(field.selectionSet, parsed.fragments)) {
+		const name = leaf.name.value
+		if ((name !== "id" && name !== "type" && name !== "__typename") || !isPlainField(leaf))
+			throw new Unsupported("selection")
+		leaves.push({key: responseKeyOf(leaf), name})
+	}
+	if (leaves.length === 0) throw new Unsupported("selection")
+	return {key: responseKeyOf(field), name: "spacesIn", leaves}
 }
 
 /**
@@ -203,6 +243,10 @@ export function planCreatedAtServe(
 			nodes = true
 			for (const leaf of fieldsOf(field.selectionSet, parsed.fragments)) {
 				const leafName = leaf.name.value
+				if (leafName === "spacesIn") {
+					nodeFields.push(planSpacesIn(leaf, parsed))
+					continue
+				}
 				if ((leafName !== "id" && leafName !== "createdAt" && leafName !== "__typename") || !isPlainField(leaf))
 					throw new Unsupported("selection")
 				nodeFields.push({key: responseKeyOf(leaf), name: leafName})
@@ -243,11 +287,13 @@ export function planCreatedAtServe(
 }
 
 export type CreatedAtServeDeps = EntitiesServeDeps & {
+	/** Each geo-db Space as the gaia Space id and `type`, for a node's `spacesIn`. Absent: a page selecting it declines `not_enabled`. */
+	spacesOf?: (geoSpaceIds: string[]) => Promise<Map<string, SpaceRow>>
 	/** Every geo-db Space, for a page with no Space argument (GEODB_EVERY_SPACE_READS). Absent: such a page declines. */
 	allGeoSpaces?: () => Promise<string[]>
 }
 
-type Row = {id: string; seconds: number}
+type Row = {id: string; seconds: number; geo: string}
 
 const compareIds = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
 
@@ -278,7 +324,7 @@ export async function serveCreatedAt(
 	}
 	// The window and its lookahead row: whether anything follows the page.
 	const needed = plan.offset + plan.first + 1
-	if (needed > MAX_PAGE) return decline("truncated")
+	if (needed > MAX_PAGE) return decline("truncated", truncatedShape(plan))
 	// The cursor's own second stays in range (rows of it before the cursor's id are dropped below).
 	let gte = plan.gte
 	let lt = plan.lt
@@ -314,11 +360,11 @@ export async function serveCreatedAt(
 		const id = gaia.get(row.entity)
 		if (nanos === null) return decline("error")
 		if (!id) return decline("legacy_id")
-		rows.push({id: id.replaceAll("-", "").toLowerCase(), seconds: Number(nanos / 1_000_000_000n)})
+		rows.push({id: id.replaceAll("-", "").toLowerCase(), seconds: Number(nanos / 1_000_000_000n), geo: row.entity})
 	}
 	const sign = plan.order?.direction === "desc" ? -1 : 1
 	const idSign = plan.order?.idDirection === "desc" ? -1 : 1
-	const compare = (a: Row, b: Row) =>
+	const compare = (a: Pick<Row, "id" | "seconds">, b: Pick<Row, "id" | "seconds">) =>
 		plan.order ? sign * (a.seconds - b.seconds) || idSign * compareIds(a.id, b.id) : compareIds(a.id, b.id)
 	rows.sort(compare)
 	let kept = rows
@@ -330,19 +376,42 @@ export async function serveCreatedAt(
 	if (!full) hasNextPage = kept.length > plan.offset + plan.first
 	else {
 		// A full read may have more rows than it holds. The id order is not the read's order, so only the whole set serves it.
-		if (!plan.order) return decline("truncated")
+		if (!plan.order) return decline("truncated", truncatedShape(plan))
 		// The window and its lookahead must sit in whole equal-createdAt groups: the lookahead starts a later one.
 		const last = kept[needed - 1]
 		const next = kept[needed]
-		if (!last || !next || last.seconds === next.seconds) return decline("truncated")
+		if (!last || !next || last.seconds === next.seconds) return decline("truncated", truncatedShape(plan))
 		hasNextPage = true
 	}
 	const page = kept.slice(plan.offset, plan.offset + plan.first)
+	let spaces: Map<string, SpaceRow[]> | null = null
+	if (plan.nodeFields.some((f) => f.name === "spacesIn")) {
+		const read = await spacesInOf(
+			deps,
+			page.map((row) => row.geo),
+			signal,
+		)
+		if ("reason" in read) return decline(read.reason)
+		spaces = read.byGeo
+	}
 	const nodes = page.map((row) =>
 		Object.fromEntries(
 			plan.nodeFields.map((f) => [
 				f.key,
-				f.name === "id" ? row.id : f.name === "createdAt" ? String(row.seconds) : "Entity",
+				f.name === "id"
+					? row.id
+					: f.name === "createdAt"
+						? String(row.seconds)
+						: f.name === "spacesIn"
+							? (spaces?.get(row.geo) ?? []).map((space) =>
+									Object.fromEntries(
+										f.leaves.map((l) => [
+											l.key,
+											l.name === "id" ? space.id : l.name === "type" ? space.type : "Space",
+										]),
+									),
+								)
+							: "Entity",
 			]),
 		),
 	)

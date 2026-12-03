@@ -1,8 +1,10 @@
 import {spawn as nodeSpawn} from "node:child_process"
+import {EventEmitter} from "node:events"
 import {mkdtempSync, readFileSync, writeFileSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
-import {describe, expect, it} from "vitest"
+import {PassThrough, Writable} from "node:stream"
+import {afterEach, describe, expect, it, vi} from "vitest"
 import {READ_CALLERS, READ_CLASSES, readClassOf, withReadCaller} from "../caller"
 import {
 	cardDocument,
@@ -16,10 +18,11 @@ import {
 	holdersDocument,
 	isHoldersUnknownArgument,
 	MAX_TYPE_SCAN,
+	type SpawnPipe,
 	spacesOfDocument,
 	typeScanDocument,
 } from "../client"
-import type {GeoDbCardConfig} from "../config"
+import {type GeoDbCardConfig, readGeoDbCardConfig} from "../config"
 import {__resetGeoDbMetricsForTests, activateGeoDbMetrics, renderGeoDbCardMetrics} from "../metrics"
 
 const ENTITY = "073ff16be7fe4591a984c325d629d92d"
@@ -36,6 +39,8 @@ function fakePipe(
 		keepWarmMs?: number
 		grantTtlMs?: number
 		pipeTimed?: boolean
+		/** Pin the reconnect backoff window at a minute, so a test of "still backing off" never outlasts it. */
+		holdBackoff?: boolean
 	} = {},
 ) {
 	const dir = mkdtempSync(join(tmpdir(), "geodb-pipe-"))
@@ -77,6 +82,8 @@ ${body}
 		},
 		...(options.keepWarmMs ? {keepWarmMs: options.keepWarmMs} : {}),
 		...(options.grantTtlMs ? {grantTtlMs: options.grantTtlMs} : {}),
+		// The default backoff is full jitter from 250 ms, as little as 1 ms: a slow runner outlasts it mid-test.
+		...(options.holdBackoff ? {backoffBaseMs: 60_000, backoffCapMs: 60_000, random: () => 0.999} : {}),
 	})
 	return {client, starts: () => starts}
 }
@@ -139,6 +146,28 @@ lines((line) => {
 })
 
 describe("createPipeGeoDbClient", () => {
+	it("starts no worker and is not ready until warmUp, then is ready once a worker has handshaken", async () => {
+		const {client, starts} = fakePipe(`process.stdout.write("ready\\n")\nlines(() => frame("+", ""))`, {
+			poolSize: 2,
+		})
+		expect(client.isReady()).toBe(false)
+		await new Promise((r) => setTimeout(r, 100))
+		expect(starts()).toBe(0)
+		client.warmUp()
+		expect(starts()).toBe(2)
+		for (let i = 0; i < 50 && !client.isReady(); i++) await new Promise((r) => setTimeout(r, 20))
+		expect(client.isReady()).toBe(true)
+		client.close()
+	})
+
+	it("is not ready while its worker never handshakes", async () => {
+		const {client} = fakePipe(`lines(() => {})`, {poolSize: 1})
+		client.warmUp()
+		await new Promise((r) => setTimeout(r, 150))
+		expect(client.isReady()).toBe(false)
+		client.close()
+	})
+
 	it("keeps one worker across requests and parses the rows of the entity asked for", async () => {
 		const {client, starts} = fakePipe(`
 process.stdout.write("ready\\n")
@@ -250,6 +279,29 @@ lines((line) => {
 		expect(ends("recycled") - recycledBefore).toBeGreaterThanOrEqual(2)
 		expect(ends("dead_session") - deadBefore).toBe(0)
 		client.close()
+	})
+
+	it("counts a worker that never handshakes as a failed start, and a worker that did as none", async () => {
+		activateGeoDbMetrics()
+		const failed = () =>
+			Number(
+				/gaia_api_geodb_worker_start_failed_total\{reason="broken"\} (\d+)/.exec(renderGeoDbCardMetrics())?.[1],
+			)
+		const before = failed()
+		const bad = fakePipe(`process.stdout.write("boom\\n")\nlines(() => {})`, {poolSize: 1})
+		await expect(bad.client.readCard({geoSpaceId: SPACE, entityId: ENTITY})).rejects.toMatchObject({
+			reason: "client_failed",
+		})
+		bad.client.close()
+		expect(failed() - before).toBe(1)
+		const good = fakePipe(`process.stdout.write("ready\\n")\nlines(() => frame("-", "error: NotFound"))`, {
+			poolSize: 1,
+		})
+		await expect(good.client.readCard({geoSpaceId: SPACE, entityId: ENTITY})).rejects.toMatchObject({
+			reason: "client_failed",
+		})
+		good.client.close()
+		expect(failed() - before).toBe(1)
 	})
 
 	it("gives a slot whose worker died a fresh one before the next read needs it", async () => {
@@ -439,13 +491,16 @@ lines(() => frame("+", ""))
 					renderGeoDbCardMetrics(),
 				)?.[1],
 			)
+		// The counters are module state other tests also bump, so compare deltas; absolute values fail under shuffle.
 		const oneBefore = count("one")
 		const severalBefore = count("several")
+		const claimsBefore = count("relation_claims")
+		const spacesOfBefore = count("spaces_of")
 		await client.readRelationClaims?.({geoSpaceId: SPACE, entityId: ENTITY})
 		await client.readHoldersOf?.({geoSpaceIds: [SPACE, OTHER_SPACE], entityIds: [ENTITY]})
 		await client.readRelationSpaces?.({geoSpaceIds: [SPACE], entityIds: [ENTITY], typeId: PROP, toEntityId: SPACE})
-		expect(count("relation_claims")).toBe(1)
-		expect(count("spaces_of")).toBe(2)
+		expect(count("relation_claims") - (Number.isNaN(claimsBefore) ? 0 : claimsBefore)).toBe(1)
+		expect(count("spaces_of") - (Number.isNaN(spacesOfBefore) ? 0 : spacesOfBefore)).toBe(2)
 		expect(count("one")).toBe(oneBefore)
 		expect(count("several")).toBe(severalBefore)
 		client.close()
@@ -684,10 +739,13 @@ lines(() => process.exit(3))
 	})
 
 	it("backs off after a worker fails to start instead of starting one per request", async () => {
-		const {client, starts} = fakePipe(`
+		const {client, starts} = fakePipe(
+			`
 console.error("--binding b: connect: ConnectionRefused")
 process.exit(1)
-`)
+`,
+			{holdBackoff: true},
+		)
 		await expect(client.readCard({geoSpaceId: SPACE, entityId: ENTITY})).rejects.toMatchObject({
 			reason: "client_failed",
 			message: expect.stringContaining("ConnectionRefused"),
@@ -718,7 +776,7 @@ lines(() => {})
 	})
 
 	it("still backs off after a worker exits or answers wrongly before ready", async () => {
-		const {client, starts} = fakePipe(`process.stdout.write("garbage\\n")\nprocess.exit(1)`)
+		const {client, starts} = fakePipe(`process.stdout.write("garbage\\n")\nprocess.exit(1)`, {holdBackoff: true})
 		await expect(client.readCard({geoSpaceId: SPACE, entityId: ENTITY})).rejects.toMatchObject({
 			reason: "client_failed",
 		})
@@ -732,7 +790,7 @@ lines(() => {})
 	})
 
 	it("reports the pool's load: workers busy, reads waiting", async () => {
-		const {client} = fakePipe(`process.stdout.write("ready\\n")\nlines(() => {})`, {poolSize: 2, timeoutMs: 5000})
+		const {client} = fakePipe(`process.stdout.write("ready\\n")\nlines(() => {})`, {poolSize: 2, timeoutMs: 200})
 		expect(client.load()).toEqual({slots: 2, busy: 0, queued: 0})
 		const reads = [1, 2, 3, 4, 5].map(() => client.readCard({geoSpaceId: SPACE, entityId: ENTITY}).catch(() => {}))
 		expect(client.load()).toEqual({slots: 2, busy: 2, queued: 3})
@@ -889,6 +947,163 @@ lines((line) => {
 			expect(rows).toEqual([{prop: PROP, raw: id(7)}])
 			const m = /gaia_api_geodb_queue_wait_seconds_count\{class="shadow"\} (\d+)/.exec(renderGeoDbCardMetrics())
 			expect(Number(m?.[1])).toBe(1)
+			client.close()
+		})
+
+		function controlledPipePool(options: {poolSize: number; timeoutMs?: number}) {
+			const started: string[] = []
+			const workers: Array<{
+				stdout: PassThrough
+				inFlight: string | null
+				ready: boolean
+			}> = []
+
+			const spawn: SpawnPipe = () => {
+				const stdout = new PassThrough()
+				const emitter = new EventEmitter()
+				const worker = {stdout, inFlight: null as string | null, ready: false}
+				workers.push(worker)
+				let buf = ""
+				const stdin = new Writable({
+					write(chunk, _encoding, cb) {
+						buf += chunk.toString("utf8")
+						for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
+							const line = buf.slice(0, i)
+							buf = buf.slice(i + 1)
+							const entity = /id = "([0-9a-f]{32})"/.exec(line)?.[1]
+							if (entity) {
+								started.push(entity)
+								worker.inFlight = entity
+							}
+						}
+						cb()
+					},
+				})
+				return {
+					stdin,
+					stdout,
+					stderr: null,
+					kill: () => true,
+					on: (event, listener) => emitter.on(event, listener),
+				}
+			}
+
+			const client = createPipeGeoDbClient(
+				{
+					mode: "on",
+					clientBin: "fake",
+					keyPath: "k",
+					bindingPath: "b",
+					spaceMapPath: "",
+					timeoutMs: options.timeoutMs ?? 10_000,
+					poolSize: options.poolSize,
+				},
+				{spawn, keepWarmMs: 60_000},
+			)
+
+			const reply = (worker: (typeof workers)[number]) => {
+				const entity = worker.inFlight
+				if (!entity) return
+				worker.inFlight = null
+				const body = `${[PROP, entity, "stmt", entity, "1"].join("\t")}\n`
+				worker.stdout.write(`+${Buffer.byteLength(body)}\n${body}`)
+			}
+
+			const drain = async () => {
+				for (const w of workers) {
+					if (!w.ready) {
+						w.ready = true
+						w.stdout.write("ready\n")
+					}
+				}
+				while (workers.some((w) => w.inFlight !== null)) {
+					for (const w of workers) {
+						if (w.inFlight !== null) reply(w)
+					}
+					await new Promise((r) => setImmediate(r))
+				}
+			}
+
+			return {client, started, drain}
+		}
+
+		it("starts all 5 serve reads before the 9th shadow read under a 200-shadow flood on a pool of 8", async () => {
+			const {client, started, drain} = controlledPipePool({poolSize: 8})
+			const shadowId = (n: number) => `1${n.toString(16).padStart(31, "0")}`
+			const serveId = (n: number) => `2${n.toString(16).padStart(31, "0")}`
+
+			const shadowReads = Array.from({length: 200}, (_, i) =>
+				withReadCaller("governance_shadow", () =>
+					client.readCard({geoSpaceId: SPACE, entityId: shadowId(i + 1)}),
+				),
+			)
+			const serveReads = Array.from({length: 5}, (_, i) =>
+				withReadCaller("serve", () => client.readCard({geoSpaceId: SPACE, entityId: serveId(i + 1)})),
+			)
+
+			expect(client.load()).toEqual({slots: 8, busy: 8, queued: 197})
+			await drain()
+			const [shadowAnswers, serveAnswers] = await Promise.all([Promise.all(shadowReads), Promise.all(serveReads)])
+
+			expect(shadowAnswers).toHaveLength(200)
+			expect(serveAnswers).toHaveLength(5)
+			shadowAnswers.forEach((rows, i) => {
+				expect(rows).toEqual([{prop: PROP, raw: shadowId(i + 1)}])
+			})
+			serveAnswers.forEach((rows, i) => {
+				expect(rows).toEqual([{prop: PROP, raw: serveId(i + 1)}])
+			})
+
+			expect(started).toHaveLength(205)
+			// The first 8 shadow reads took the 8 idle slots; once any worker frees up, all 5 serve reads start before the 9th shadow read.
+			const ninthShadowAt = started.indexOf(shadowId(9))
+			expect(ninthShadowAt).toBe(13)
+			for (let i = 1; i <= 5; i++) {
+				expect(started.indexOf(serveId(i))).toBeLessThan(ninthShadowAt)
+			}
+			expect(started.slice(8, 13)).toEqual([serveId(1), serveId(2), serveId(3), serveId(4), serveId(5)])
+			client.close()
+		})
+
+		it("gives waiting shadow reads a bounded wait under a sustained serve flood on a pool of 8", async () => {
+			const {client, started, drain} = controlledPipePool({poolSize: 8})
+			const shadowId = (n: number) => `3${n.toString(16).padStart(31, "0")}`
+			const serveId = (n: number) => `4${n.toString(16).padStart(31, "0")}`
+
+			// Occupy all 8 pool slots first.
+			const initialServe = Array.from({length: 8}, (_, i) =>
+				withReadCaller("serve", () => client.readCard({geoSpaceId: SPACE, entityId: serveId(i + 1)})),
+			)
+			// Queue 3 shadow reads, followed by 32 more serve reads.
+			const shadowReads = Array.from({length: 3}, (_, i) =>
+				withReadCaller("governance_shadow", () =>
+					client.readCard({geoSpaceId: SPACE, entityId: shadowId(i + 1)}),
+				),
+			)
+			const moreServe = Array.from({length: 32}, (_, i) =>
+				withReadCaller("serve", () => client.readCard({geoSpaceId: SPACE, entityId: serveId(i + 9)})),
+			)
+
+			expect(client.load()).toEqual({slots: 8, busy: 8, queued: 35})
+			await drain()
+			const [initialAnswers, shadowAnswers, moreAnswers] = await Promise.all([
+				Promise.all(initialServe),
+				Promise.all(shadowReads),
+				Promise.all(moreServe),
+			])
+
+			expect(initialAnswers).toHaveLength(8)
+			expect(moreAnswers).toHaveLength(32)
+			shadowAnswers.forEach((rows, i) => {
+				expect(rows).toEqual([{prop: PROP, raw: shadowId(i + 1)}])
+			})
+
+			// After the 8 in-flight reads, one hand-out in every 8 (SHADOW_EVERY) goes to a waiting shadow read.
+			const queuedStarts = started.slice(8)
+			expect(queuedStarts).toHaveLength(35)
+			expect(queuedStarts.indexOf(shadowId(1))).toBe(7)
+			expect(queuedStarts.indexOf(shadowId(2))).toBe(15)
+			expect(queuedStarts.indexOf(shadowId(3))).toBe(23)
 			client.close()
 		})
 	})
@@ -1888,6 +2103,276 @@ lines(() => frame("-", "refused: DefiniteRefusal ResourceExhausted"))
 	})
 })
 
+describe("first_byte vs answer stage split (#1934)", () => {
+	afterEach(() => {
+		vi.restoreAllMocks()
+	})
+
+	function stubClockPipe(options: {backoffBaseMs?: number; backoffCapMs?: number} = {}) {
+		let clock = 1000
+		vi.spyOn(performance, "now").mockImplementation(() => clock)
+
+		type Worker = {
+			stdout: PassThrough
+			emitter: EventEmitter
+			lines: string[]
+		}
+		const workers: Worker[] = []
+
+		const spawn: SpawnPipe = () => {
+			const stdout = new PassThrough()
+			const emitter = new EventEmitter()
+			const worker: Worker = {stdout, emitter, lines: []}
+			workers.push(worker)
+			let buf = ""
+			const stdin = new Writable({
+				write(chunk, _encoding, cb) {
+					buf += chunk.toString("utf8")
+					for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
+						worker.lines.push(buf.slice(0, i))
+						buf = buf.slice(i + 1)
+					}
+					cb()
+				},
+			})
+			return {
+				stdin,
+				stdout,
+				stderr: null,
+				kill: () => true,
+				on: (event, listener) => emitter.on(event, listener),
+			}
+		}
+
+		const client = createPipeGeoDbClient(
+			{
+				mode: "on",
+				clientBin: "fake",
+				keyPath: "k",
+				bindingPath: "b",
+				spaceMapPath: "",
+				timeoutMs: 10_000,
+				poolSize: 1,
+			},
+			{
+				spawn,
+				keepWarmMs: 60_000,
+				backoffBaseMs: options.backoffBaseMs ?? 0,
+				backoffCapMs: options.backoffCapMs ?? 0,
+			},
+		)
+
+		const tick = () => new Promise<void>((r) => setImmediate(r))
+		const setClock = (ms: number) => {
+			clock = ms
+		}
+
+		return {client, workers, setClock, tick}
+	}
+
+	const stageMetric = (kind: "count" | "sum", stage: string, shape: string) =>
+		Number(
+			new RegExp(
+				`gaia_api_geodb_read_stage_seconds_${kind}\\{stage="${stage}",shape="${shape}"\\} ([0-9.e-]+)`,
+			).exec(renderGeoDbCardMetrics())?.[1],
+		)
+
+	const stageBucket = (stage: string, shape: string, le: string) =>
+		Number(
+			new RegExp(
+				`gaia_api_geodb_read_stage_seconds_bucket\\{stage="${stage}",shape="${shape}",le="${le.replace("+", "\\+")}"\\} (\\d+)`,
+			).exec(renderGeoDbCardMetrics())?.[1],
+		)
+
+	it("observes exact first_byte (t1) and answer (t2) deltas per shape without cross-shape bleed", async () => {
+		__resetGeoDbMetricsForTests()
+		activateGeoDbMetrics()
+		const {client, workers, setClock, tick} = stubClockPipe()
+
+		// Shape "one": sent at 1000, first byte at 1040 (+40 ms), middle chunk at 1100, last byte at 1200 (+200 ms).
+		setClock(1000)
+		const p1 = client.readCard({geoSpaceId: SPACE, entityId: ENTITY})
+		const w = workers[0]
+		expect(w).toBeDefined()
+		w?.stdout.write("ready\n")
+		await tick()
+
+		setClock(1040)
+		w?.stdout.write("+2\n")
+		await tick()
+
+		setClock(1100)
+		w?.stdout.write("a")
+		await tick()
+
+		setClock(1200)
+		w?.stdout.write("b")
+		await p1
+
+		expect(stageMetric("count", "first_byte", "one")).toBe(1)
+		expect(stageMetric("sum", "first_byte", "one")).toBeCloseTo(0.04, 9)
+		expect(stageBucket("first_byte", "one", "0.025")).toBe(0)
+		expect(stageBucket("first_byte", "one", "0.05")).toBe(1)
+
+		expect(stageMetric("count", "answer", "one")).toBe(1)
+		expect(stageMetric("sum", "answer", "one")).toBeCloseTo(0.2, 9)
+		expect(stageBucket("answer", "one", "0.1")).toBe(0)
+		expect(stageBucket("answer", "one", "0.25")).toBe(1)
+
+		// Transfer share is answer - first_byte = 160 ms.
+		expect(stageMetric("sum", "answer", "one") - stageMetric("sum", "first_byte", "one")).toBeCloseTo(0.16, 9)
+		expect(stageMetric("count", "first_byte", "several")).toBe(0)
+		expect(stageMetric("count", "answer", "several")).toBe(0)
+
+		// Shape "several": sent at 2000, first byte at 2015 (+15 ms), last byte at 2095 (+95 ms).
+		setClock(2000)
+		const p2 = client.readCardSpaces?.({geoSpaceIds: [SPACE, OTHER_SPACE], entityId: ENTITY})
+		await tick()
+
+		setClock(2015)
+		w?.stdout.write("+2\n")
+		await tick()
+
+		setClock(2095)
+		w?.stdout.write("cd")
+		await p2
+
+		expect(stageMetric("count", "first_byte", "several")).toBe(1)
+		expect(stageMetric("sum", "first_byte", "several")).toBeCloseTo(0.015, 9)
+		expect(stageMetric("count", "answer", "several")).toBe(1)
+		expect(stageMetric("sum", "answer", "several")).toBeCloseTo(0.095, 9)
+		expect(stageMetric("sum", "answer", "several") - stageMetric("sum", "first_byte", "several")).toBeCloseTo(
+			0.08,
+			9,
+		)
+		// Shape "one" untouched.
+		expect(stageMetric("count", "first_byte", "one")).toBe(1)
+		expect(stageMetric("count", "answer", "one")).toBe(1)
+		client.close()
+	})
+
+	it("records zero transfer share (answer === first_byte) on a zero-byte reply", async () => {
+		__resetGeoDbMetricsForTests()
+		activateGeoDbMetrics()
+		const {client, workers, setClock, tick} = stubClockPipe()
+
+		setClock(1000)
+		const p = client.readCard({geoSpaceId: SPACE, entityId: ENTITY})
+		const w = workers[0]
+		w?.stdout.write("ready\n")
+		await tick()
+
+		setClock(1035)
+		w?.stdout.write("+0\n")
+		expect(await p).toEqual([])
+
+		expect(stageMetric("count", "first_byte", "one")).toBe(1)
+		expect(stageMetric("sum", "first_byte", "one")).toBeCloseTo(0.035, 9)
+		expect(stageMetric("count", "answer", "one")).toBe(1)
+		expect(stageMetric("sum", "answer", "one")).toBeCloseTo(0.035, 9)
+		expect(stageMetric("sum", "answer", "one") - stageMetric("sum", "first_byte", "one")).toBeCloseTo(0, 9)
+		expect(stageMetric("count", "wire", "one")).toBe(0)
+		client.close()
+	})
+
+	it("records neither first_byte nor answer when the pipe closes mid-stream", async () => {
+		__resetGeoDbMetricsForTests()
+		activateGeoDbMetrics()
+		const {client, workers, setClock, tick} = stubClockPipe()
+
+		setClock(1000)
+		const p = client.readCard({geoSpaceId: SPACE, entityId: ENTITY})
+		// Attempt 1: partial reply then mid-stream exit.
+		workers[0]?.stdout.write("ready\n")
+		await tick()
+		setClock(1040)
+		workers[0]?.stdout.write("+10\npart")
+		await tick()
+		setClock(1060)
+		workers[0]?.emitter.emit("exit", 1, null)
+		await tick()
+
+		// Attempt 2 (automatic retry on fresh worker): also closes mid-stream.
+		workers[1]?.stdout.write("ready\n")
+		await tick()
+		setClock(1120)
+		workers[1]?.stdout.write("+10\npart")
+		await tick()
+		setClock(1140)
+		workers[1]?.emitter.emit("exit", 1, null)
+
+		await expect(p).rejects.toMatchObject({reason: "client_failed", code: "poison_request"})
+		for (const stage of ["wait", "wire", "first_byte", "answer", "parse"]) {
+			expect(stageMetric("count", stage, "one")).toBe(0)
+			expect(stageMetric("sum", stage, "one")).toBe(0)
+		}
+		client.close()
+	})
+
+	it("records neither first_byte nor answer on a refusal frame delivered in chunks", async () => {
+		__resetGeoDbMetricsForTests()
+		activateGeoDbMetrics()
+		const {client, workers, setClock, tick} = stubClockPipe()
+
+		setClock(1000)
+		const p = client.readCard({geoSpaceId: SPACE, entityId: ENTITY})
+		const w = workers[0]
+		w?.stdout.write("ready\n")
+		await tick()
+
+		const msg = "refused: NotFound"
+		setClock(1025)
+		w?.stdout.write(`-${Buffer.byteLength(msg)}\n`)
+		await tick()
+		setClock(1050)
+		w?.stdout.write(msg)
+
+		await expect(p).rejects.toMatchObject({reason: "client_failed"})
+		for (const stage of ["wait", "wire", "first_byte", "answer", "parse"]) {
+			expect(stageMetric("count", stage, "one")).toBe(0)
+			expect(stageMetric("sum", stage, "one")).toBe(0)
+		}
+		client.close()
+	})
+
+	it("resets firstByteAt when a mid-stream exit retries on a fresh worker, avoiding a negative first_byte delta", async () => {
+		__resetGeoDbMetricsForTests()
+		activateGeoDbMetrics()
+		const {client, workers, setClock, tick} = stubClockPipe()
+
+		setClock(1000)
+		const p = client.readCard({geoSpaceId: SPACE, entityId: ENTITY})
+		workers[0]?.stdout.write("ready\n")
+		await tick()
+
+		// Attempt 1 delivers a first byte at 1050, then dies mid-stream at 1060.
+		setClock(1050)
+		workers[0]?.stdout.write("+10\npart")
+		await tick()
+		setClock(1060)
+		workers[0]?.emitter.emit("exit", 1, null)
+		await tick()
+
+		// Attempt 2 starts on a fresh worker at 1200, delivers first byte at 1230 (+30 ms) and last at 1290 (+90 ms).
+		setClock(1200)
+		workers[1]?.stdout.write("ready\n")
+		await tick()
+		setClock(1230)
+		workers[1]?.stdout.write("+2\n")
+		await tick()
+		setClock(1290)
+		workers[1]?.stdout.write("ab")
+		await p
+
+		expect(stageMetric("count", "first_byte", "one")).toBe(1)
+		expect(stageMetric("sum", "first_byte", "one")).toBeCloseTo(0.03, 9)
+		expect(stageMetric("count", "answer", "one")).toBe(1)
+		expect(stageMetric("sum", "answer", "one")).toBeCloseTo(0.09, 9)
+		expect(stageMetric("sum", "answer", "one") - stageMetric("sum", "first_byte", "one")).toBeCloseTo(0.06, 9)
+		client.close()
+	})
+})
+
 describe("createSpaceMap reverse", () => {
 	it("lists the gaia Spaces each geo-db Space belongs to", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "space-map-"))
@@ -1900,5 +2385,182 @@ describe("createSpaceMap reverse", () => {
 		expect(back.get(SPACE)?.sort()).toEqual([PROP, ENTITY].sort())
 		expect(back.get(OTHER_SPACE)).toEqual([OTHER_SPACE])
 		expect((await createSpaceMap("").reverse()).size).toBe(0)
+	})
+})
+
+describe("timed pipe lines default off and unknown-timed replies", () => {
+	const EDIT = "00000000000040008000000000000001"
+	const INSTANT = "1700000000000000001"
+	const VERSION_AT_ROW = `9\t${"ab".repeat(16)}\t${INSTANT}\t${EDIT}\t-\t[${OTHER_SPACE}]\t-\t${"cd".repeat(8)}\n`
+	const VERSION_ROW = `${SPACE}\t${VERSION_AT_ROW}`
+	const CARD_ROW = `${[PROP, "Golden", "stmt", ENTITY, "1"].join("\t")}\n`
+	const MULTI_ROW = `${[PROP, "Golden", `${SPACE}:stmt`, ENTITY, "1"].join("\t")}\n`
+
+	function capturingPipe(
+		config: GeoDbCardConfig,
+		replyFor: (rawLine: Buffer, startIndex: number) => string,
+		options: {keepWarmMs?: number} = {},
+	) {
+		const sent: Buffer[] = []
+		let starts = 0
+		const spawn: SpawnPipe = () => {
+			starts++
+			const startIndex = starts
+			const stdout = new PassThrough()
+			const emitter = new EventEmitter()
+			let pending = Buffer.alloc(0)
+			const stdin = new Writable({
+				write(chunk, _encoding, cb) {
+					const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+					pending = pending.length === 0 ? buf : Buffer.concat([pending, buf])
+					for (let nl = pending.indexOf(0x0a); nl >= 0; nl = pending.indexOf(0x0a)) {
+						const line = pending.subarray(0, nl + 1)
+						pending = pending.subarray(nl + 1)
+						sent.push(Buffer.from(line))
+						const reply = replyFor(line, startIndex)
+						queueMicrotask(() => stdout.write(reply))
+					}
+					cb()
+				},
+			})
+			queueMicrotask(() => stdout.write("ready\n"))
+			return {
+				stdin,
+				stdout,
+				stderr: null,
+				kill: () => true,
+				on: (event, listener) => emitter.on(event, listener),
+			}
+		}
+		const client = createPipeGeoDbClient(config, {
+			spawn,
+			keepWarmMs: options.keepWarmMs ?? 60_000,
+		})
+		return {client, sent, starts: () => starts}
+	}
+
+	const okFrame = (body: string) => `+${Buffer.byteLength(body)}\n${body}`
+	const errFrame = (body: string) => `-${Buffer.byteLength(body)}\n${body}`
+
+	it("emits byte-identical pre-#1965 request lines when GEODB_PIPE_TIMED is unset", async () => {
+		const config = {...readGeoDbCardConfig({}), poolSize: 1, timeoutMs: 2000}
+		expect(config.pipeTimed).toBe(false)
+
+		const replies = [
+			okFrame(CARD_ROW),
+			okFrame(MULTI_ROW),
+			okFrame(MULTI_ROW),
+			okFrame(CARD_ROW),
+			okFrame(`${VERSION_ROW}total: 1\n`),
+			okFrame(VERSION_AT_ROW),
+			okFrame(VERSION_AT_ROW),
+		]
+		let index = 0
+		const {client, sent} = capturingPipe(config, () => replies[index++] ?? okFrame(""))
+
+		await client.readCard({geoSpaceId: SPACE, entityId: ENTITY})
+		await client.readCardSpaces?.({geoSpaceIds: [SPACE, OTHER_SPACE], entityId: ENTITY})
+		await client.readCardSpaces?.({geoSpaceIds: "every", entityId: ENTITY})
+		await client.readCardAt?.({geoSpaceId: SPACE, entityId: ENTITY, seq: 7})
+		await client.readEntityVersions?.({entityId: ENTITY, first: 5})
+		await client.readVersionAt?.({geoSpaceId: SPACE, instantNs: INSTANT})
+		await client.readVersionOfEdit?.({geoSpaceId: SPACE, editId: EDIT})
+
+		const expectedLines = [
+			`${SPACE}\t.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${ENTITY}" } } } }\n`,
+			`${SPACE},${OTHER_SPACE}\t.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${ENTITY}" } } } }\n`,
+			`*\t.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${ENTITY}" } } } }\n`,
+			`${SPACE}@7\t.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${ENTITY}" } } } }\n`,
+			`entity-versions\t${ENTITY}\t5\n`,
+			`version-at\t${SPACE}\tt:${INSTANT}\n`,
+			`version-of-edit\t${SPACE}\t${EDIT}\n`,
+		]
+		expect(sent).toHaveLength(expectedLines.length)
+		for (let i = 0; i < expectedLines.length; i++) {
+			expect(sent[i]).toEqual(Buffer.from(expectedLines[i] as string, "utf8"))
+		}
+		client.close()
+	})
+
+	it.each([undefined, "", "0", "off", "false", "OFF", "False"])(
+		"never sends timed\\t when GEODB_PIPE_TIMED is %j",
+		async (rawEnv) => {
+			const env = rawEnv === undefined ? {} : {GEODB_PIPE_TIMED: rawEnv}
+			const config = {...readGeoDbCardConfig(env), poolSize: 1, timeoutMs: 2000}
+			expect(config.pipeTimed).toBe(false)
+
+			const {client, sent} = capturingPipe(config, () => okFrame(CARD_ROW))
+			await client.readCard({geoSpaceId: SPACE, entityId: ENTITY})
+
+			const golden = Buffer.from(
+				`${SPACE}\t.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${ENTITY}" } } } }\n`,
+				"utf8",
+			)
+			expect(sent).toEqual([golden])
+			client.close()
+		},
+	)
+
+	it("with GEODB_PIPE_TIMED enabled, prefixes timed\\t and tolerates a plain untimed server reply without recording wire stage", async () => {
+		const config = {...readGeoDbCardConfig({GEODB_PIPE_TIMED: "1"}), poolSize: 1, timeoutMs: 2000}
+		expect(config.pipeTimed).toBe(true)
+
+		activateGeoDbMetrics()
+		const wireCount = () =>
+			Number(
+				/gaia_api_geodb_read_stage_seconds_count\{stage="wire",shape="one"\} (\d+)/.exec(
+					renderGeoDbCardMetrics(),
+				)?.[1],
+			)
+		const before = wireCount()
+
+		// Server/pipe replies with a plain untimed `+<n>\n` frame (no `rt_us=<n>`).
+		const {client, sent, starts} = capturingPipe(config, () => okFrame(CARD_ROW))
+
+		expect(await client.readCard({geoSpaceId: SPACE, entityId: ENTITY})).toEqual([{prop: PROP, raw: "Golden"}])
+		expect(await client.readCard({geoSpaceId: SPACE, entityId: ENTITY})).toEqual([{prop: PROP, raw: "Golden"}])
+
+		const goldenTimed = Buffer.from(
+			`timed\t${SPACE}\t.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${ENTITY}" } } } }\n`,
+			"utf8",
+		)
+		expect(sent).toEqual([goldenTimed, goldenTimed])
+		expect(starts()).toBe(1)
+		expect(wireCount()).toBe(before)
+		client.close()
+	})
+
+	it("with GEODB_PIPE_TIMED enabled, tolerates an old pipe refusing timed\\t without retry loop or pool backoff", async () => {
+		const config = {...readGeoDbCardConfig({GEODB_PIPE_TIMED: "true"}), poolSize: 1, timeoutMs: 2000}
+		const {client, starts} = capturingPipe(config, (_line, startIndex) =>
+			startIndex === 1 ? errFrame("refused: DefiniteRefusal MalformedLine") : okFrame(CARD_ROW),
+		)
+
+		await expect(client.readCard({geoSpaceId: SPACE, entityId: ENTITY})).rejects.toMatchObject({
+			reason: "client_failed",
+			message: expect.stringContaining("MalformedLine"),
+		})
+		// Refusal did not trigger a retry on the first request.
+		expect(starts()).toBe(1)
+		// Refusal did not put the pool into backoff; the next request immediately starts a fresh worker.
+		expect(await client.readCard({geoSpaceId: SPACE, entityId: ENTITY})).toEqual([{prop: PROP, raw: "Golden"}])
+		expect(starts()).toBe(2)
+		client.close()
+	})
+
+	it("keeps keep-warm lines untimed even when GEODB_PIPE_TIMED is enabled", async () => {
+		const config = {...readGeoDbCardConfig({GEODB_PIPE_TIMED: "on"}), poolSize: 1, timeoutMs: 2000}
+		const {client, sent} = capturingPipe(config, () => okFrame(""), {keepWarmMs: 40})
+
+		await client.readCard({geoSpaceId: SPACE, entityId: ENTITY})
+		await new Promise((r) => setTimeout(r, 150))
+
+		expect(sent.length).toBeGreaterThanOrEqual(2)
+		expect(sent[0]?.subarray(0, 6).toString("utf8")).toBe("timed\t")
+		const expectedKeepWarm = Buffer.from(`${SPACE}\t${cardDocument("0123456789ab4def8123456789abcdef")}\n`, "utf8")
+		for (const line of sent.slice(1)) {
+			expect(line).toEqual(expectedKeepWarm)
+		}
+		client.close()
 	})
 })

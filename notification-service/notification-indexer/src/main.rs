@@ -1614,21 +1614,21 @@ async fn async_main() -> Result<(), IndexerError> {
 /// the Kafka message timestamp, which can be recent even for old blocks if the
 /// Kafka topic was recently (re)populated.
 fn is_block_too_old(block_created_at: u64, min_age_secs: u64) -> bool {
-    if min_age_secs == 0 {
-        return false;
-    }
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    is_block_too_old_at(now_secs, block_created_at, min_age_secs)
+}
+
+/// Pure form of [`is_block_too_old`] with the clock passed in.
+fn is_block_too_old_at(now_secs: u64, block_created_at: u64, min_age_secs: u64) -> bool {
+    if min_age_secs == 0 {
+        return false;
+    }
     block_created_at > 0 && now_secs.saturating_sub(block_created_at) > min_age_secs
 }
 
-/// Wait for the kg-indexer to process blocks up to (at least) the message's block.
-///
-/// Polls `lookup_latest_block()` until `latest_kg_block >= msg_block + delay`,
-/// or until `timeout_secs` elapses. Handles Anvil/dev environments where blocks
-/// may not advance without transactions.
 /// Classify a storage error for `write_retry`: only SQLSTATE 22/23 data errors
 /// are permanent (see `write_retry::classify_sqlx`).
 fn classify_storage(error: &StorageError) -> ErrorClass {
@@ -1696,6 +1696,11 @@ async fn halt_consumer(
     write_retry::halt().await
 }
 
+/// Wait for the kg-indexer to process blocks up to (at least) the message's block.
+///
+/// Polls `lookup_latest_block()` until `latest_kg_block >= msg_block + delay`,
+/// or until `timeout_secs` elapses. Handles Anvil/dev environments where blocks
+/// may not advance without transactions.
 async fn wait_for_kg_catchup(storage: &Storage, msg_block: u64, delay: u64, timeout_secs: u64) {
     let target = msg_block.saturating_add(delay);
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
@@ -1842,5 +1847,108 @@ async fn enrich_payload(
                 vt.entity_name = storage.lookup_entity_name(eid, space_id).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod block_age_tests {
+    use super::is_block_too_old_at;
+
+    const NOW: u64 = 1_800_000_000;
+
+    #[test]
+    fn min_age_zero_disables_the_check() {
+        assert!(!is_block_too_old_at(NOW, 1, 0));
+        assert!(!is_block_too_old_at(NOW, 0, 0));
+        assert!(!is_block_too_old_at(NOW, u64::MAX, 0));
+    }
+
+    #[test]
+    fn unknown_created_at_is_never_too_old() {
+        assert!(!is_block_too_old_at(NOW, 0, 60));
+        assert!(!is_block_too_old_at(u64::MAX, 0, 1));
+    }
+
+    #[test]
+    fn boundary_is_strictly_greater_than_min_age() {
+        assert!(!is_block_too_old_at(NOW, NOW - 60, 60));
+        assert!(is_block_too_old_at(NOW, NOW - 61, 60));
+        assert!(!is_block_too_old_at(NOW, NOW - 59, 60));
+    }
+
+    #[test]
+    fn block_in_the_future_saturates_to_not_old() {
+        assert!(!is_block_too_old_at(NOW, NOW + 1, 60));
+        assert!(!is_block_too_old_at(NOW, u64::MAX, 1));
+    }
+
+    #[test]
+    fn extreme_values() {
+        assert!(is_block_too_old_at(u64::MAX, 1, u64::MAX - 2));
+        assert!(!is_block_too_old_at(u64::MAX, 1, u64::MAX - 1));
+        assert!(!is_block_too_old_at(u64::MAX, 1, u64::MAX));
+    }
+}
+
+#[cfg(test)]
+mod classify_storage_tests {
+    use std::borrow::Cow;
+    use std::fmt;
+
+    use super::{classify_storage, ErrorClass, StorageError};
+
+    #[derive(Debug)]
+    struct FakeDbError(Option<&'static str>);
+
+    impl fmt::Display for FakeDbError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "fake database error")
+        }
+    }
+
+    impl std::error::Error for FakeDbError {}
+
+    impl sqlx::error::DatabaseError for FakeDbError {
+        fn message(&self) -> &str {
+            "fake database error"
+        }
+        fn code(&self) -> Option<Cow<'_, str>> {
+            self.0.map(Cow::Borrowed)
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    fn db(code: Option<&'static str>) -> StorageError {
+        StorageError::Database(sqlx::Error::Database(Box::new(FakeDbError(code))))
+    }
+
+    #[test]
+    fn webhooks_file_error_is_transient() {
+        let e = StorageError::WebhooksFile("missing".into());
+        assert_eq!(classify_storage(&e), ErrorClass::Transient);
+    }
+
+    #[test]
+    fn data_and_integrity_sqlstates_are_permanent() {
+        assert_eq!(classify_storage(&db(Some("22001"))), ErrorClass::Permanent);
+        assert_eq!(classify_storage(&db(Some("23505"))), ErrorClass::Permanent);
+    }
+
+    #[test]
+    fn serialization_connection_and_missing_sqlstates_are_transient() {
+        assert_eq!(classify_storage(&db(Some("40001"))), ErrorClass::Transient);
+        assert_eq!(classify_storage(&db(Some("08006"))), ErrorClass::Transient);
+        assert_eq!(classify_storage(&db(None)), ErrorClass::Transient);
     }
 }

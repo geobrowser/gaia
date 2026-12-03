@@ -325,4 +325,69 @@ describe("createServeBreaker", () => {
 		for (let i = 0; i < 100; i++) breaker.failure("client_failed")
 		expect(breaker.admit()).toBe("closed")
 	})
+
+	describe("half-open probe", () => {
+		const openIt = (b: ReturnType<typeof createServeBreaker>) => {
+			for (let i = 0; i < 3; i++) b.failure("client_failed")
+		}
+
+		it("admits exactly one of 20 concurrent requests as the probe once the window has passed", () => {
+			const {clock, breaker} = make()
+			openIt(breaker)
+			clock.t = 1_000
+			const admissions = Array.from({length: 20}, () => breaker.admit())
+			expect(admissions.filter((a) => a === "probe")).toHaveLength(1)
+			expect(admissions.filter((a) => a === "open")).toHaveLength(19)
+		})
+
+		it("a failed probe re-opens for a fresh window counted from the failure, not the original deadline", () => {
+			const {clock, breaker} = make()
+			openIt(breaker)
+			clock.t = 1_000
+			expect(breaker.admit()).toBe("probe")
+			clock.t = 1_800
+			breaker.failure("timeout")
+			// the first window ended at 1_000; the fresh (doubled) one runs 1_800 to 3_800
+			clock.t = 1_801
+			expect(breaker.admit()).toBe("open")
+			clock.t = 3_799
+			expect(breaker.admit()).toBe("open")
+			clock.t = 3_800
+			expect(breaker.admit()).toBe("probe")
+			expect(Array.from({length: 5}, () => breaker.admit())).toEqual(Array(5).fill("open"))
+		})
+
+		it("one success closes it and resets the failure count and the cooldown level", () => {
+			const {clock, breaker} = make()
+			openIt(breaker)
+			clock.t = 1_000
+			expect(breaker.admit()).toBe("probe")
+			breaker.failure("client_failed")
+			clock.t = 3_000
+			expect(breaker.admit()).toBe("probe")
+			breaker.success()
+			expect(Array.from({length: 20}, () => breaker.admit())).toEqual(Array(20).fill("closed"))
+			// failure count restarted: two failures do not trip a threshold of 3
+			breaker.failure("client_failed")
+			breaker.failure("client_failed")
+			expect(breaker.admit()).toBe("closed")
+			breaker.failure("client_failed")
+			expect(breaker.admit()).toBe("open")
+			// cooldown level restarted: the base window, not the doubled one
+			clock.t = 3_000 + 999
+			expect(breaker.admit()).toBe("open")
+			clock.t = 3_000 + 1_000
+			expect(breaker.admit()).toBe("probe")
+		})
+
+		it("a single failure after a closing success does not re-trip", () => {
+			const {clock, breaker} = make()
+			openIt(breaker)
+			clock.t = 1_000
+			expect(breaker.admit()).toBe("probe")
+			breaker.success()
+			breaker.failure("client_failed")
+			expect(breaker.admit()).toBe("closed")
+		})
+	})
 })

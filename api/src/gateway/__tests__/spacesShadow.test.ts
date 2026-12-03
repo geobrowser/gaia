@@ -54,7 +54,8 @@ const space = (id: string, name: string | null = "Alpha") => ({
 const metric = (name: string, labels: string) => {
 	const line = renderGatewayMetrics()
 		.split("\n")
-		.find((l) => l.startsWith(`${name}{${labels}}`))
+		// Later labels (geodb_build) may follow the ones asked for.
+		.find((l) => l.startsWith(`${name}{${labels}}`) || l.startsWith(`${name}{${labels},`))
 	return Number(line?.split(" ").pop())
 }
 
@@ -202,6 +203,24 @@ describe("createSpacesShadow", () => {
 		expect(logged).not.toContain("Beta")
 	})
 
+	it("never logs the geo-db title it holds, across many mismatches", async () => {
+		const d = deps({name: "GeoSideTitle"})
+		for (let i = 0; i < 20; i++) await run(d, QUERY, answer([space(SPACE_A, null)]))
+		expect(d.log.warn).toHaveBeenCalled()
+		const logged = JSON.stringify(d.log.warn.mock.calls) + JSON.stringify(d.log.info.mock.calls)
+		for (const title of ["GeoSideTitle", "Alpha"]) expect(logged).not.toContain(title)
+		// Only the Space id (a public chain id) and counts appear.
+		for (const call of d.log.warn.mock.calls) expect(call[1]).toMatchObject({spaceIds: SPACE_A})
+	})
+
+	// No per-minute cap exists on mismatch log lines (spacesShadow.ts logs once per mismatching request; volume is
+	// bounded only by the shadow sample rate). This pins that fact: when a cap lands, change this test with it.
+	it("logs one warn line per mismatching request today (no per-minute log cap)", async () => {
+		const d = deps({name: "Beta"})
+		for (let i = 0; i < 30; i++) await run(d, QUERY, answer([space(SPACE_A, null)]))
+		expect(d.log.warn).toHaveBeenCalledTimes(30)
+	})
+
 	it("counts an unsupported selection with its reason and never reads geo-db", async () => {
 		const d = deps()
 		await run(d, `{ spaces { id wat } }`, answer([]))
@@ -233,6 +252,15 @@ describe("space(id)", () => {
 			response: new Response(JSON.stringify(body), {headers: {"content-type": "application/json"}}),
 		})
 	}
+
+	it("logs a space(id) mismatch with the Space id and counts only, never a title", async () => {
+		const d = deps({name: "GeoSideTitle"})
+		await run(d, SQ, {data: {space: space(SPACE_A, null)}})
+		expect(d.log.warn).toHaveBeenCalledTimes(1)
+		expect(d.log.warn.mock.calls[0]?.[1]).toMatchObject({spaceIds: SPACE_A})
+		const logged = JSON.stringify(d.log.warn.mock.calls)
+		for (const title of ["GeoSideTitle"]) expect(logged).not.toContain(title)
+	})
 
 	it("plans one Space with no page-completeness parts, and refuses other args or roots", () => {
 		const a = analyzeSpaces(parse(SQ), null, {id: SPACE_A}, "space")
@@ -405,6 +433,26 @@ describe("space / spaces settings comparison (type, address, topicId)", () => {
 		expect(metric("gaia_api_gateway_shadow_uncompared_total", 'field="space",reason="space_settings"')).toBe(1)
 	})
 
+	it("leaves a selection with updatedAt on space or spaces unsupported, so no Postgres time is ever judged a mismatch", async () => {
+		const q1 = `query S($id: UUID!) { space(id: $id) { id type address topicId updatedAt } }`
+		await runOne(makeSettingsDeps({kind: EOA}), q1, {
+			data: {space: {id: SPACE_A, type: "PERSONAL", address: ADDRESS, topicId: TOPIC_GAIA, updatedAt: "1"}},
+		})
+		const q2 = `query L($ids: [UUID!]!) { spaces(filter: {id: {in: $ids}}) { id updatedAt } }`
+		await createSpacesShadow(makeSettingsDeps({kind: EOA}))({
+			classification: {operationName: null, operationType: "query", rootFields: ["spaces"]},
+			params: {query: q2, operationName: null, variables: {ids: [SPACE_A]}},
+			document: parse(q2),
+			response: new Response(JSON.stringify({data: {spaces: [{id: SPACE_A, updatedAt: "9999999999"}]}}), {
+				headers: {"content-type": "application/json"},
+			}),
+		})
+		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="unsupported_selection"')).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_total", 'field="spaces",result="unsupported_selection"')).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="mismatch"')).toBe(0)
+		expect(metric("gaia_api_gateway_shadow_total", 'field="spaces",result="mismatch"')).toBe(0)
+	})
+
 	it("also compares type, address and topicId on spaces list root", async () => {
 		const d = makeSettingsDeps({kind: DAO})
 		const q = `query L($ids: [UUID!]!) { spaces(filter: {id: {in: $ids}}) { id type address topicId } }`
@@ -479,6 +527,25 @@ describe("createMetasShadow with a derived reader", () => {
 		expect(JSON.stringify(behind.log.warn.mock.calls)).not.toContain("abc")
 		await run({w: "7:other"}, [row("w", "abc", "7")])
 		expect(result("mismatch")).toBe(2)
+	})
+
+	it("treats a mirror one block ahead as freshness only and one block behind as a mismatch, past 2^53 too", async () => {
+		await run({w: "8:other"}, [row("w", "abc", "7")])
+		expect(result("match")).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_uncompared_total", 'field="metas",reason="mirror_newer"')).toBe(1)
+		await run({w: "6:abc"}, [row("w", "abc", "7")])
+		expect(result("mismatch")).toBe(1)
+		// Blocks above Number.MAX_SAFE_INTEGER still compare exactly (BigInt), so a one-block gap is not rounded away.
+		await run({w: "9007199254740992:abc"}, [row("w", "abc", "9007199254740993")])
+		expect(result("mismatch")).toBe(2)
+		await run({w: "9007199254740993:abc"}, [row("w", "abc", "9007199254740992")])
+		expect(metric("gaia_api_gateway_shadow_uncompared_total", 'field="metas",reason="mirror_newer"')).toBe(2)
+	})
+
+	it("cannot judge a differing cursor without Postgres's block: freshness only, never a mismatch", async () => {
+		await run({w: "7:other"}, [{id: "w", cursor: "abc"}], `{ metas { nodes { id cursor } } }`)
+		expect(result("mismatch")).toBe(0)
+		expect(metric("gaia_api_gateway_shadow_uncompared_total", 'field="metas",reason="mirror_newer"')).toBe(1)
 	})
 
 	it("counts an unmirrored row, a malformed value and a failed read apart", async () => {
@@ -776,6 +843,81 @@ describe("space / spaces members, editors and voting settings", () => {
 		expect(peak).toBeLessThanOrEqual(4)
 		expect(peak).toBeGreaterThanOrEqual(2)
 	})
+	it("starts all six reads of Space 1 before any read of Space 3 under the cap of 4", async () => {
+		const SPACE_3 = "9c4f1e2a8b7d4e65a3c2f10987654321"
+		const PAGE_B = "8e92dc7a2dc44aff937981e67f9876f0"
+		const PAGE_C = "9fa3ed8b3ed54b00a48a92f780a98701"
+		const spaces = [
+			{index: 1, id: SPACE_A, pageId: PAGE_A},
+			{index: 2, id: SPACE_B, pageId: PAGE_B},
+			{index: 3, id: SPACE_3, pageId: PAGE_C},
+		] as const
+		const d = make({roles, keyed: roles, voting: votingRows()})
+		const spaceByRead = new Map<string, number>()
+		for (const s of spaces) {
+			const geoSpaceId = `geo-${s.id}`
+			spaceByRead.set(`${geoSpaceId}:${conformingId("entity", s.id)}`, s.index)
+			spaceByRead.set(`${geoSpaceId}:${conformingId("entity", s.pageId)}`, s.index)
+			spaceByRead.set(`${GOV}:${conformingId("entity", s.id)}`, s.index)
+			spaceByRead.set(`${GOV}:${recordEntityId(SPACE_VOTING_KIND, [idPart(s.id)])}`, s.index)
+			spaceByRead.set(`${GOV}:${recordEntityId(SPACE_ADDRESS_KIND, [idPart(s.id)])}`, s.index)
+			spaceByRead.set(`${GOV}:${recordEntityId(SPACE_TOPIC_KIND, [idPart(s.id)])}`, s.index)
+		}
+		const startedBySpace: number[] = []
+		const pending: (() => void)[] = []
+		let inFlight = 0
+		let peak = 0
+		const geoDb = {
+			readCard: async ({geoSpaceId, entityId}: {geoSpaceId: string; entityId: string}): Promise<GeoCardRow[]> => {
+				const which = spaceByRead.get(`${geoSpaceId}:${entityId}`)
+				if (!which) throw new Error(`unexpected readCard(${geoSpaceId}, ${entityId})`)
+				startedBySpace.push(which)
+				inFlight++
+				peak = Math.max(peak, inFlight)
+				try {
+					await new Promise<void>((resolve) => pending.push(resolve))
+					return []
+				} finally {
+					inFlight--
+				}
+			},
+		} as never
+		const geoSpaceOf = vi.fn(async (id: string) => (spaces.some((s) => s.id === id) ? `geo-${id}` : null))
+		const q = `query S { spaces { id type topicId address membersList { memberSpaceId } spaceVotingSetting { quorum } page { id name } } }`
+		const a = analyze(q)
+		if (!a.ok) throw new Error("no plan")
+		const rows = spaces.map((s) => ({
+			id: s.id,
+			type: "DAO",
+			topicId: null,
+			address: null,
+			membersList: [{memberSpaceId: M2}, {memberSpaceId: M1}],
+			spaceVotingSetting: {quorum: "2"},
+			page: {id: s.pageId, name: "Alpha"},
+		}))
+		const drainMicrotasks = async () => {
+			for (let i = 0; i < 10; i++) await Promise.resolve()
+		}
+		const done = runSpaces({...d, geoSpaceOf, geoDb}, a.plan, {data: {spaces: rows}})
+		await drainMicrotasks()
+		// The initial 4 in-flight reads all belong to Space 1; the cap never holds Space 1 back behind later Spaces.
+		expect(pending).toHaveLength(4)
+		expect(startedBySpace).toEqual([1, 1, 1, 1])
+		while (pending.length > 0) {
+			pending.shift()?.()
+			await drainMicrotasks()
+		}
+		const outcome = await done
+		expect(outcome.result).not.toBe("failed")
+		expect(peak).toBe(4)
+		expect(startedBySpace).toHaveLength(18)
+		expect(startedBySpace.filter((s) => s === 1)).toHaveLength(6)
+		expect(startedBySpace.filter((s) => s === 2)).toHaveLength(6)
+		expect(startedBySpace.filter((s) => s === 3)).toHaveLength(6)
+		// Every read of Space 1 starts before any read of Space 3 (and in Space order across all three Spaces).
+		expect(startedBySpace.lastIndexOf(1)).toBeLessThan(startedBySpace.indexOf(3))
+		expect(startedBySpace).toEqual([1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3])
+	})
 	const capQuery = `query S { spaces { id type topicId address membersList { memberSpaceId } spaceVotingSetting { quorum } page { id name } } }`
 	const capRows = () =>
 		[1, 2, 3].map(() => ({
@@ -859,10 +1001,12 @@ describe("space / spaces members, editors and voting settings", () => {
 	})
 	it("records the cards and idmap stage series for space and spaces, and no read/compare stage", async () => {
 		createSpacesShadow(make())
-		expect(renderGatewayMetrics()).toContain('shadow_stage_seconds_count{field="spaces",stage="idmap"} 0')
+		expect(renderGatewayMetrics()).toContain(
+			'shadow_stage_seconds_count{field="spaces",stage="idmap",scope="one"} 0',
+		)
 		await run(make({roles, keyed: roles, voting: votingRows()}), served())
-		expect(metric("gaia_api_gateway_shadow_stage_seconds_count", 'field="space",stage="cards"')).toBe(1)
-		expect(metric("gaia_api_gateway_shadow_stage_seconds_count", 'field="space",stage="idmap"')).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_stage_seconds_count", 'field="space",stage="cards",scope="one"')).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_stage_seconds_count", 'field="space",stage="idmap",scope="one"')).toBe(1)
 		expect(renderGatewayMetrics()).not.toContain('field="space",stage="read"')
 	})
 })
@@ -1080,6 +1224,170 @@ describe("spacesShadow governance membership read edge cases", () => {
 		expect(part("space", "space_members")).toBe(1)
 		expect(d.log.warn.mock.calls[0]?.[1]).toMatchObject({membersMissingInGeoDb: 1, membersExtraInGeoDb: 0})
 	})
+
+	it("compares per-Space members, editors and voting when the role holder lives in another Space and a Space has zero editors", async () => {
+		const EOA = conformingId("entity", "09d28123-178f-5828-b85a-81979389c746")
+		const entityA = conformingId("entity", SPACE_A)
+		const entityB = conformingId("entity", SPACE_B)
+		const votingA = recordEntityId(SPACE_VOTING_KIND, [idPart(SPACE_A)])
+		const votingRowsA: GeoCardRow[] = [
+			{prop: SPACE_VOTING_COLUMNS.space, raw: entityRef(SPACE_A)},
+			{prop: SPACE_VOTING_COLUMNS.partial, raw: "50"},
+			{prop: SPACE_VOTING_COLUMNS.universal, raw: "60"},
+			{prop: SPACE_VOTING_COLUMNS.flat, raw: "3"},
+			{prop: SPACE_VOTING_COLUMNS.quorum, raw: "2"},
+			{prop: SPACE_VOTING_COLUMNS.duration, raw: "86400"},
+			{prop: SPACE_VOTING_COLUMNS.disableFastPath, raw: "false"},
+			{prop: SPACE_VOTING_COLUMNS.grace, raw: "7"},
+		]
+		// SPACE_A's own card is frozen pre-switch (still holds revoked M3 as member/editor, lacks role holder SPACE_B).
+		// Role holder SPACE_B lives in its own Space whose own card holds references back to SPACE_A.
+		const ownBySpace: Record<string, GeoCardRow[]> = {
+			[`geo-${SPACE_A}`]: [
+				{prop: KIND, raw: DAO},
+				{prop: MEMBER, raw: geoOf(M3)},
+				{prop: EDITOR, raw: geoOf(M3)},
+			],
+			[`geo-${SPACE_B}`]: [
+				{prop: KIND, raw: EOA},
+				{prop: MEMBER, raw: geoOf(SPACE_A)},
+				{prop: EDITOR, raw: geoOf(SPACE_A)},
+			],
+		}
+		// Governance holds the authoritative per-Space keyed rows: SPACE_A has SPACE_B as member and zero editors;
+		// SPACE_B has M1 as member and M2 as editor.
+		const govByEntity: Record<string, GeoCardRow[]> = {
+			[entityA]: [{prop: MEMBER, raw: geoOf(SPACE_B)}],
+			[entityB]: [
+				{prop: MEMBER, raw: geoOf(M1)},
+				{prop: EDITOR, raw: geoOf(M2)},
+			],
+			[votingA]: votingRowsA,
+		}
+		const known = [SPACE_A, SPACE_B, M1, M2, M3]
+		const byGeo = new Map(known.map((g) => [geoOf(g), g]))
+		const makeMulti = (heldSpaces: string[] = [SPACE_A, SPACE_B]) => {
+			const held = new Set(heldSpaces)
+			const readCard = vi.fn(
+				async ({geoSpaceId, entityId}: {geoSpaceId: string; entityId: string}): Promise<GeoCardRow[]> =>
+					geoSpaceId === GOV ? (govByEntity[entityId] ?? []) : (ownBySpace[geoSpaceId] ?? []),
+			)
+			return {
+				geoDb: {readCard} as never,
+				geoSpaceOf: vi.fn(async (id: string) => (held.has(id) ? `geo-${id}` : null)),
+				systemSpaceOf: vi.fn(async () => GOV),
+				gaiaIdsOf: vi.fn(async (ids: readonly string[]) => {
+					const out = new Map<string, string>()
+					for (const id of ids) {
+						const gaia = byGeo.get(id)
+						if (gaia) out.set(id, gaia)
+					}
+					return out
+				}),
+				log: {info: vi.fn(), warn: vi.fn()},
+				readCard,
+			}
+		}
+
+		const FULL_SPACE_Q = `query S($id: UUID!) { space(id: $id) { id type members { totalCount } editors { totalCount } membersList { memberSpaceId } editorsList { memberSpaceId } spaceVotingSetting { flatSupportThreshold quorum } } }`
+		const FULL_SPACES_Q = `query L($ids: [UUID!]!) { spaces(filter: {id: {in: $ids}}) { id type members { totalCount } editors { totalCount } membersList { memberSpaceId } editorsList { memberSpaceId } spaceVotingSetting { flatSupportThreshold quorum } } }`
+		const spaceABody = {
+			id: SPACE_A,
+			type: "DAO",
+			members: {totalCount: 1},
+			editors: {totalCount: 0},
+			membersList: [{memberSpaceId: SPACE_B}],
+			editorsList: [],
+			spaceVotingSetting: {flatSupportThreshold: "3", quorum: "2"},
+		}
+		const spaceBBody = {
+			id: SPACE_B,
+			type: "PERSONAL",
+			members: {totalCount: 1},
+			editors: {totalCount: 1},
+			membersList: [{memberSpaceId: M1}],
+			editorsList: [{memberSpaceId: M2}],
+			spaceVotingSetting: null,
+		}
+
+		// 1. Single `space(id)` shadow matches SPACE_A with role holder SPACE_B and zero editors, without reading SPACE_B's own Space.
+		const d1 = makeMulti()
+		await createSpaceShadow(d1)({
+			classification: {operationName: null, operationType: "query", rootFields: ["space"]},
+			params: {query: FULL_SPACE_Q, operationName: null, variables: {id: SPACE_A}},
+			document: parse(FULL_SPACE_Q),
+			response: new Response(JSON.stringify({data: {space: spaceABody}}), {
+				headers: {"content-type": "application/json"},
+			}),
+		})
+		expect(result("space", "match")).toBe(1)
+		expect(part("space", "space_members")).toBe(0)
+		expect(part("space", "space_editors")).toBe(0)
+		expect(part("space", "space_voting")).toBe(0)
+		expect(unc("space", "space_members")).toBe(0)
+		expect(unc("space", "space_settings")).toBe(0)
+		expect(d1.readCard).toHaveBeenCalledWith({geoSpaceId: GOV, entityId: entityA})
+		expect(d1.readCard).not.toHaveBeenCalledWith(expect.objectContaining({geoSpaceId: `geo-${SPACE_B}`}))
+
+		// 2. Single `space(id)` shadow still matches when the role holder Space is not mapped in geoSpaceOf.
+		const dUnmappedHolder = makeMulti([SPACE_A])
+		await createSpaceShadow(dUnmappedHolder)({
+			classification: {operationName: null, operationType: "query", rootFields: ["space"]},
+			params: {query: FULL_SPACE_Q, operationName: null, variables: {id: SPACE_A}},
+			document: parse(FULL_SPACE_Q),
+			response: new Response(JSON.stringify({data: {space: spaceABody}}), {
+				headers: {"content-type": "application/json"},
+			}),
+		})
+		expect(result("space", "match")).toBe(2)
+		expect(unc("space", "space_not_held")).toBe(0)
+		expect(unc("space", "space_members")).toBe(0)
+
+		// 3. Multi-Space `spaces` shadow matches both SPACE_A (zero editors, cross-Space member SPACE_B) and SPACE_B together.
+		const d2 = makeMulti()
+		await createSpacesShadow(d2)({
+			classification: {operationName: null, operationType: "query", rootFields: ["spaces"]},
+			params: {query: FULL_SPACES_Q, operationName: null, variables: {ids: [SPACE_A, SPACE_B]}},
+			document: parse(FULL_SPACES_Q),
+			response: new Response(JSON.stringify({data: {spaces: [spaceABody, spaceBBody]}}), {
+				headers: {"content-type": "application/json"},
+			}),
+		})
+		expect(result("spaces", "match")).toBe(1)
+		expect(part("spaces", "space_members")).toBe(0)
+		expect(part("spaces", "space_editors")).toBe(0)
+		expect(part("spaces", "space_voting")).toBe(0)
+		expect(unc("spaces", "space_members")).toBe(0)
+		expect(unc("spaces", "space_settings")).toBe(0)
+
+		// 4. When PostGraphile reports an editor on the zero-editor Space, the mismatch is flagged on SPACE_A only.
+		const d3 = makeMulti()
+		await createSpacesShadow(d3)({
+			classification: {operationName: null, operationType: "query", rootFields: ["spaces"]},
+			params: {query: FULL_SPACES_Q, operationName: null, variables: {ids: [SPACE_A, SPACE_B]}},
+			document: parse(FULL_SPACES_Q),
+			response: new Response(
+				JSON.stringify({
+					data: {
+						spaces: [
+							{...spaceABody, editors: {totalCount: 1}, editorsList: [{memberSpaceId: M3}]},
+							spaceBBody,
+						],
+					},
+				}),
+				{headers: {"content-type": "application/json"}},
+			),
+		})
+		expect(result("spaces", "mismatch")).toBe(1)
+		expect(part("spaces", "space_editors")).toBe(1)
+		expect(part("spaces", "space_members")).toBe(0)
+		expect(d3.log.warn.mock.calls[0]?.[1]).toMatchObject({
+			spaceIds: SPACE_A,
+			editorsMismatch: 2,
+			editorsMissingInGeoDb: 1,
+			editorsExtraInGeoDb: 0,
+		})
+	})
 })
 
 describe("page / topic selected without id", () => {
@@ -1153,5 +1461,592 @@ describe("page / topic selected without id", () => {
 		)
 		expect(out).toMatchObject({result: "match", uncompared: expect.arrayContaining(["nested_entity"])})
 		expect(out.result === "match" && out.detail.namesCompared).toBe(0)
+	})
+})
+
+describe("concurrent shadow reads when idmap rejects while cards succeed", () => {
+	const GOV = "ab".repeat(16)
+	const KIND = conformingId("entity", "88b3d6ad-288c-529c-a212-0e1c24819185")
+	const DAO = conformingId("entity", "afd76215-db11-5cba-81b9-e7f77f865805")
+	const [MEMBER, EDITOR] = SPACE_MEMBERSHIP_PROPERTIES
+	const M1 = "11111111111141118111111111111111"
+	const M2 = "22222222222242228222222222222222"
+	const TOPIC_GEO = "0d4f1a2b3c4d4e5f8a6b7c8d9e0f1a2b"
+	const TOPIC_GAIA = "7e57c0de7e57c0de7e57c0de7e57c0de"
+	const geoOf = (g: string) => `geo${g.slice(3)}`
+	const votingRec = recordEntityId(SPACE_VOTING_KIND, [idPart(SPACE_A)])
+	const topicRec = recordEntityId(SPACE_TOPIC_KIND, [idPart(SPACE_A)])
+
+	const deferred = <T>() => {
+		let resolve!: (value: T) => void
+		let reject!: (reason?: unknown) => void
+		const promise = new Promise<T>((res, rej) => {
+			resolve = res
+			reject = rej
+		})
+		return {promise, resolve, reject}
+	}
+
+	const trackUnhandled = async (fn: () => Promise<void>) => {
+		const unhandled: unknown[] = []
+		const onUnhandled = (reason: unknown) => unhandled.push(reason)
+		process.on("unhandledRejection", onUnhandled)
+		try {
+			await fn()
+			// Flush pending microtasks and one macrotask turn so any detached rejected promise surfaces.
+			for (let i = 0; i < 5; i++) await Promise.resolve()
+			await new Promise((r) => setTimeout(r, 0))
+			expect(unhandled).toEqual([])
+		} finally {
+			process.off("unhandledRejection", onUnhandled)
+		}
+	}
+
+	const resultCount = (field: "space" | "spaces", r: string) =>
+		metric("gaia_api_gateway_shadow_total", `field="${field}",result="${r}"`)
+	const stageCount = (field: "space" | "spaces", stage: "cards" | "idmap") =>
+		metric("gaia_api_gateway_shadow_stage_seconds_count", `field="${field}",stage="${stage}"`)
+	const stageSum = (field: "space" | "spaces", stage: "cards" | "idmap") =>
+		metric("gaia_api_gateway_shadow_stage_seconds_sum", `field="${field}",stage="${stage}"`)
+
+	it("space root: cards succeed and gaiaIdsOf (idmap) rejects -> one failed record, both stages timed, no unhandled rejection", async () => {
+		await trackUnhandled(async () => {
+			let now = 1000
+			const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => now)
+			try {
+				const votingGate = deferred<GeoCardRow[]>()
+				const pageGate = deferred<GeoCardRow[]>()
+				const readCard = vi.fn(async ({geoSpaceId, entityId}: {geoSpaceId: string; entityId: string}) => {
+					now += 12
+					if (geoSpaceId === GOV && entityId === conformingId("entity", SPACE_A))
+						return [
+							{prop: MEMBER, raw: geoOf(M1)},
+							{prop: EDITOR, raw: geoOf(M2)},
+						]
+					if (geoSpaceId === GOV && entityId === votingRec) return votingGate.promise
+					if (entityId === conformingId("entity", SPACE_A)) return [{prop: KIND, raw: DAO}]
+					return pageGate.promise
+				})
+				const geoSpaceOf = vi.fn(async (id: string) => {
+					now += 5
+					return id === SPACE_A ? `geo-${id}` : null
+				})
+				const gaiaIdsOf = vi.fn(async () => {
+					now += 25
+					throw new Error("idmap unavailable")
+				})
+				const log = {info: vi.fn(), warn: vi.fn()}
+				const q = `query S($id: UUID!) { space(id: $id) { id membersList { memberSpaceId } spaceVotingSetting { quorum } page { id name } } }`
+				const body = {
+					data: {
+						space: {
+							id: SPACE_A,
+							membersList: [{memberSpaceId: M1}],
+							spaceVotingSetting: {quorum: "2"},
+							page: {id: PAGE_A, name: "Alpha"},
+						},
+					},
+				}
+
+				await createSpaceShadow({
+					geoDb: {readCard} as never,
+					geoSpaceOf,
+					systemSpaceOf: vi.fn(async () => GOV),
+					gaiaIdsOf,
+					log,
+				})({
+					classification: {operationName: null, operationType: "query", rootFields: ["space"]},
+					params: {query: q, operationName: null, variables: {id: SPACE_A}},
+					document: parse(q),
+					response: new Response(JSON.stringify(body), {headers: {"content-type": "application/json"}}),
+				})
+
+				// Settle sibling prefetched card reads after the run has already failed: one resolves, one rejects.
+				votingGate.resolve([])
+				pageGate.reject(new Error("late page card failure"))
+
+				expect(resultCount("space", "failed")).toBe(1)
+				expect(resultCount("space", "match")).toBe(0)
+				expect(resultCount("space", "mismatch")).toBe(0)
+				expect(resultCount("space", "unsupported_selection")).toBe(0)
+				expect(
+					metric(
+						"gaia_api_gateway_shadow_failed_total",
+						'field="space",reason="other",scope="one",error_code="none"',
+					),
+				).toBe(1)
+				expect(stageCount("space", "cards")).toBe(1)
+				expect(stageCount("space", "idmap")).toBe(1)
+				expect(stageSum("space", "cards")).toBeGreaterThan(0)
+				expect(stageSum("space", "idmap")).toBeGreaterThanOrEqual(0.025)
+				expect(log.warn).toHaveBeenCalledTimes(1)
+				expect(log.warn.mock.calls[0]?.[0]).toBe("gateway space shadow errored")
+			} finally {
+				perfSpy.mockRestore()
+			}
+		})
+	})
+
+	it("spaces root: Space 1 cards succeed while Space 2 geoSpaceOf (idmap) rejects -> one failed record, no match/mismatch, no unhandled rejection", async () => {
+		await trackUnhandled(async () => {
+			let now = 2000
+			const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => now)
+			try {
+				const readCard = vi.fn(async ({geoSpaceId, entityId}: {geoSpaceId: string; entityId: string}) => {
+					now += 10
+					if (geoSpaceId === GOV && entityId === conformingId("entity", SPACE_A))
+						return [{prop: MEMBER, raw: geoOf(M1)}]
+					if (entityId === conformingId("entity", SPACE_A)) return [{prop: KIND, raw: DAO}]
+					return cardRows("Alpha")
+				})
+				const geoSpaceOf = vi.fn(async (id: string) => {
+					now += 15
+					if (id === SPACE_B) throw new Error("space map rejected")
+					return `geo-${id}`
+				})
+				const gaiaIdsOf = vi.fn(async (ids: readonly string[]) => {
+					now += 5
+					return new Map(ids.map((i) => [i, M1]))
+				})
+				const log = {info: vi.fn(), warn: vi.fn()}
+				const q = `query L($ids: [UUID!]!) { spaces(filter: {id: {in: $ids}}) { id membersList { memberSpaceId } page { id name } } }`
+				const body = {
+					data: {
+						spaces: [
+							{id: SPACE_A, membersList: [{memberSpaceId: M1}], page: {id: PAGE_A, name: "Alpha"}},
+							{id: SPACE_B, membersList: [{memberSpaceId: M1}], page: {id: PAGE_A, name: "Alpha"}},
+						],
+					},
+				}
+
+				await createSpacesShadow({
+					geoDb: {readCard} as never,
+					geoSpaceOf,
+					systemSpaceOf: vi.fn(async () => GOV),
+					gaiaIdsOf,
+					log,
+				})({
+					classification: {operationName: null, operationType: "query", rootFields: ["spaces"]},
+					params: {query: q, operationName: null, variables: {ids: [SPACE_A, SPACE_B]}},
+					document: parse(q),
+					response: new Response(JSON.stringify(body), {headers: {"content-type": "application/json"}}),
+				})
+
+				expect(resultCount("spaces", "failed")).toBe(1)
+				expect(resultCount("spaces", "match")).toBe(0)
+				expect(resultCount("spaces", "mismatch")).toBe(0)
+				expect(stageCount("spaces", "cards")).toBe(1)
+				expect(stageCount("spaces", "idmap")).toBe(1)
+				expect(stageSum("spaces", "cards")).toBeGreaterThan(0)
+				expect(stageSum("spaces", "idmap")).toBeGreaterThanOrEqual(0.015)
+				expect(log.warn).toHaveBeenCalledTimes(1)
+				expect(log.warn.mock.calls[0]?.[0]).toBe("gateway spaces shadow errored")
+			} finally {
+				perfSpy.mockRestore()
+			}
+		})
+	})
+
+	it("spaces root: Space 1 idmap rejects while Space 2 concurrent card reads settle later -> one failed record, no unhandled rejection", async () => {
+		await trackUnhandled(async () => {
+			let now = 3000
+			const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => now)
+			try {
+				const space2Card = deferred<GeoCardRow[]>()
+				const space2Page = deferred<GeoCardRow[]>()
+				const readCard = vi.fn(async ({entityId}: {geoSpaceId: string; entityId: string}) => {
+					now += 8
+					if (entityId === conformingId("entity", SPACE_B)) return space2Card.promise
+					return space2Page.promise
+				})
+				const geoSpaceOf = vi.fn(async (id: string) => {
+					now += 20
+					if (id === SPACE_A) throw new Error("first space idmap failed")
+					return `geo-${id}`
+				})
+				const log = {info: vi.fn(), warn: vi.fn()}
+				const q = `query L($ids: [UUID!]!) { spaces(filter: {id: {in: $ids}}) { id type page { id name } } }`
+				const body = {
+					data: {
+						spaces: [
+							{id: SPACE_A, type: "DAO", page: {id: PAGE_A, name: "Alpha"}},
+							{id: SPACE_B, type: "DAO", page: {id: PAGE_A, name: "Alpha"}},
+						],
+					},
+				}
+
+				await createSpacesShadow({
+					geoDb: {readCard} as never,
+					geoSpaceOf,
+					log,
+				})({
+					classification: {operationName: null, operationType: "query", rootFields: ["spaces"]},
+					params: {query: q, operationName: null, variables: {ids: [SPACE_A, SPACE_B]}},
+					document: parse(q),
+					response: new Response(JSON.stringify(body), {headers: {"content-type": "application/json"}}),
+				})
+
+				// Space 2's prefetched reads finish after runSpaces already returned failed (one resolves, one rejects).
+				space2Card.resolve([{prop: KIND, raw: DAO}])
+				space2Page.reject(new Error("detached space 2 page failure"))
+
+				expect(resultCount("spaces", "failed")).toBe(1)
+				expect(resultCount("spaces", "match")).toBe(0)
+				expect(resultCount("spaces", "mismatch")).toBe(0)
+				expect(stageCount("spaces", "cards")).toBe(1)
+				expect(stageCount("spaces", "idmap")).toBe(1)
+				expect(stageSum("spaces", "idmap")).toBeGreaterThanOrEqual(0.02)
+			} finally {
+				perfSpy.mockRestore()
+			}
+		})
+	})
+
+	it("spaces root: Space 1 throws a non-unmapped read error while Space 2's keyed and voting reads reject later -> one failed record, no unhandled rejection", async () => {
+		await trackUnhandled(async () => {
+			const space2Keyed = deferred<GeoCardRow[]>()
+			const space2Voting = deferred<GeoCardRow[]>()
+			const space2Own = deferred<GeoCardRow[]>()
+			const votingRecB = recordEntityId(SPACE_VOTING_KIND, [idPart(SPACE_B)])
+			const readCard = vi.fn(async ({geoSpaceId, entityId}: {geoSpaceId: string; entityId: string}) => {
+				if (entityId === conformingId("entity", SPACE_A) && geoSpaceId !== GOV)
+					throw new Error("space 1 card read failed")
+				if (geoSpaceId === GOV && entityId === conformingId("entity", SPACE_B)) return space2Keyed.promise
+				if (geoSpaceId === GOV && entityId === votingRecB) return space2Voting.promise
+				return space2Own.promise
+			})
+			const log = {info: vi.fn(), warn: vi.fn()}
+			const q = `query L($ids: [UUID!]!) { spaces(filter: {id: {in: $ids}}) { id membersList { memberSpaceId } spaceVotingSetting { quorum } } }`
+			const row = (id: string) => ({id, membersList: [{memberSpaceId: M1}], spaceVotingSetting: {quorum: "2"}})
+
+			await createSpacesShadow({
+				geoDb: {readCard} as never,
+				geoSpaceOf: vi.fn(async (id: string) => `geo-${id}`),
+				systemSpaceOf: vi.fn(async () => GOV),
+				gaiaIdsOf: vi.fn(async (ids: readonly string[]) => new Map(ids.map((i) => [i, M1]))),
+				log,
+			})({
+				classification: {operationName: null, operationType: "query", rootFields: ["spaces"]},
+				params: {query: q, operationName: null, variables: {ids: [SPACE_A, SPACE_B]}},
+				document: parse(q),
+				response: new Response(JSON.stringify({data: {spaces: [row(SPACE_A), row(SPACE_B)]}}), {
+					headers: {"content-type": "application/json"},
+				}),
+			})
+
+			// Space 2's prefetched reads settle after the run has already failed on Space 1; nobody awaits them.
+			space2Keyed.reject(new Error("detached space 2 keyed failure"))
+			space2Voting.reject(new Error("detached space 2 voting failure"))
+			space2Own.reject(new Error("detached space 2 own card failure"))
+
+			expect(resultCount("spaces", "failed")).toBe(1)
+			expect(resultCount("spaces", "match")).toBe(0)
+			expect(resultCount("spaces", "mismatch")).toBe(0)
+			expect(log.warn).toHaveBeenCalledTimes(1)
+			expect(log.warn.mock.calls[0]?.[0]).toBe("gateway spaces shadow errored")
+		})
+	})
+
+	it("space root: topicId card read succeeds and reverse idmap rejects -> one failed record with idmap and cards stages", async () => {
+		await trackUnhandled(async () => {
+			let now = 4000
+			const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => now)
+			try {
+				const readCard = vi.fn(async ({geoSpaceId, entityId}: {geoSpaceId: string; entityId: string}) => {
+					now += 10
+					if (geoSpaceId === GOV && entityId === topicRec)
+						return [
+							{prop: SPACE_TOPIC_COLUMNS.space, raw: entityRef(SPACE_A)},
+							{prop: SPACE_TOPIC_COLUMNS.topic, raw: TOPIC_GEO},
+						]
+					return cardRows("Alpha")
+				})
+				const geoSpaceOf = vi.fn(async (id: string) => {
+					now += 5
+					return id === SPACE_A ? `geo-${id}` : null
+				})
+				const gaiaIdsOf = vi.fn(async () => {
+					now += 30
+					throw new Error("reverse idmap timeout")
+				})
+				const log = {info: vi.fn(), warn: vi.fn()}
+				const q = `query S($id: UUID!) { space(id: $id) { id topicId page { id name } } }`
+				const body = {
+					data: {
+						space: {id: SPACE_A, topicId: TOPIC_GAIA, page: {id: PAGE_A, name: "Alpha"}},
+					},
+				}
+
+				await createSpaceShadow({
+					geoDb: {readCard} as never,
+					geoSpaceOf,
+					systemSpaceOf: vi.fn(async () => GOV),
+					gaiaIdsOf,
+					log,
+				})({
+					classification: {operationName: null, operationType: "query", rootFields: ["space"]},
+					params: {query: q, operationName: null, variables: {id: SPACE_A}},
+					document: parse(q),
+					response: new Response(JSON.stringify(body), {headers: {"content-type": "application/json"}}),
+				})
+
+				expect(resultCount("space", "failed")).toBe(1)
+				expect(resultCount("space", "match")).toBe(0)
+				expect(resultCount("space", "mismatch")).toBe(0)
+				expect(stageCount("space", "cards")).toBe(1)
+				expect(stageCount("space", "idmap")).toBe(1)
+				expect(stageSum("space", "cards")).toBeGreaterThan(0)
+				expect(stageSum("space", "idmap")).toBeGreaterThanOrEqual(0.03)
+			} finally {
+				perfSpy.mockRestore()
+			}
+		})
+	})
+})
+
+describe("page name without id when two Spaces share a name", () => {
+	const PAGE_GEO_A = "1c2d3e4f5a6b4c7d8e9f0a1b2c3d4e5f"
+	const PAGE_GEO_B = "2c2d3e4f5a6b4c7d8e9f0a1b2c3d4e5f"
+	const PAGE_GAIA_B = "9d81cb691cb349ee826870d56f8765ef"
+	const Q = `query S($ids: [UUID!]!) { spaces(filter: {id: {in: $ids}}) { id page { name } } }`
+	const plan = () => {
+		const a = analyze(Q)
+		if (!a.ok) throw new Error("no plan")
+		return a.plan
+	}
+	/** geo-db's page name per Space; each Space has exactly one Space-typed entity. */
+	const make = (names: {a: string; b: string}) => {
+		const readCard = vi.fn(async ({entityId}: {entityId: string}) =>
+			cardRows(entityId === conformingId("entity", PAGE_GAIA_B) ? names.b : names.a),
+		)
+		return {
+			geoDb: {
+				readCard,
+				readTypeScan: vi.fn(async ({geoSpaceIds}: {geoSpaceIds: string[]}) => [
+					geoSpaceIds[0] === `geo-${SPACE_A}` ? PAGE_GEO_A : PAGE_GEO_B,
+				]),
+			} as never,
+			geoSpaceOf: vi.fn(async (id: string) => `geo-${id}`),
+			systemSpaceOf: vi.fn(async () => null),
+			gaiaIdsOf: vi.fn(
+				async (ids: readonly string[]) => new Map(ids.map((i) => [i, i === PAGE_GEO_B ? PAGE_GAIA_B : PAGE_A])),
+			),
+			log: {info: vi.fn(), warn: vi.fn()},
+		}
+	}
+	const rows = (order: string[]) => answer(order.map((id) => ({id, page: {name: "Alpha"}})))
+
+	it("matches whichever order the answer lists the Spaces in, with no mismatch on tie order alone", async () => {
+		for (const order of [
+			[SPACE_A, SPACE_B],
+			[SPACE_B, SPACE_A],
+		]) {
+			const out = await runSpaces(make({a: "Alpha", b: "Alpha"}), plan(), rows(order))
+			expect(out).toMatchObject({result: "match", detail: {namesCompared: 2, nameMismatch: 0}})
+		}
+	})
+
+	it("pairs each Space with its own page: a null name on one is one mismatch, a different name only inconclusive, in either order", async () => {
+		for (const order of [
+			[SPACE_A, SPACE_B],
+			[SPACE_B, SPACE_A],
+		]) {
+			const nullOnB = answer(order.map((id) => ({id, page: {name: id === SPACE_B ? null : "Alpha"}})))
+			expect(await runSpaces(make({a: "Alpha", b: "Alpha"}), plan(), nullOnB)).toMatchObject({
+				result: "mismatch",
+				spaceIds: [SPACE_B],
+				detail: {namesCompared: 2, nameMismatch: 1, nameInconclusive: 0},
+			})
+			const other = await runSpaces(make({a: "Alpha", b: "Beta"}), plan(), rows(order))
+			expect(other).toMatchObject({
+				result: "match",
+				detail: {namesCompared: 2, nameMismatch: 0, nameInconclusive: 1},
+			})
+		}
+	})
+})
+
+describe("unsupported_selection reason table (spaces and space)", () => {
+	// Fragment chain of depth 10 (> MAX_FRAGMENT_DEPTH = 8) to exercise fieldsOf's depth guard.
+	const DEEP_FRAGMENTS = [
+		"fragment F0 on Space { ...F1 }",
+		"fragment F1 on Space { ...F2 }",
+		"fragment F2 on Space { ...F3 }",
+		"fragment F3 on Space { ...F4 }",
+		"fragment F4 on Space { ...F5 }",
+		"fragment F5 on Space { ...F6 }",
+		"fragment F6 on Space { ...F7 }",
+		"fragment F7 on Space { ...F8 }",
+		"fragment F8 on Space { ...F9 }",
+		"fragment F9 on Space { id }",
+	].join("\n")
+
+	const runRoot = async (
+		field: "spaces" | "space",
+		d: ReturnType<typeof deps>,
+		query: string,
+		variables: Record<string, unknown>,
+		body: unknown,
+	) => {
+		const shadow = field === "spaces" ? createSpacesShadow(d) : createSpaceShadow(d)
+		await shadow({
+			classification: {operationName: null, operationType: "query", rootFields: [field]},
+			params: {query, operationName: null, variables},
+			document: parse(query),
+			response: new Response(JSON.stringify(body), {headers: {"content-type": "application/json"}}),
+		})
+	}
+
+	const spacesCases: [string, string, Record<string, unknown>, string][] = [
+		["not_single_root: second root", `{ spaces { id } metas { id } }`, {}, "not_single_root"],
+		["not_single_root: aliased duplicate root", `{ a: spaces { id } b: spaces { id } }`, {}, "not_single_root"],
+		["not_single_root: wrong root", `{ space(id: "${SPACE_A}") { id } }`, {}, "not_single_root"],
+		["not_single_root: non-query operation", `mutation { spaces { id } }`, {}, "not_single_root"],
+		["args: unknown root argument", `{ spaces(condition: {}) { id } }`, {}, "args"],
+		["args: argument on id", `{ spaces { id(x: 1) } }`, {}, "args"],
+		["args: argument on setting scalar", `{ spaces { id type(x: 1) } }`, {}, "args"],
+		["args: argument on page", `{ spaces { id page(first: 1) { id name } } }`, {}, "args"],
+		["directives: operation directive", `query Q @cached { spaces { id } }`, {}, "directives"],
+		["directives: root field directive", `{ spaces @include(if: true) { id } }`, {}, "directives"],
+		["directives: Space field directive", `{ spaces { id @skip(if: false) } }`, {}, "directives"],
+		[
+			"directives: nested page field directive",
+			`{ spaces { id page { id name @include(if: true) } } }`,
+			{},
+			"directives",
+		],
+		[
+			"directives: spaceVotingSetting subfield directive",
+			`{ spaces { id spaceVotingSetting { quorum @skip(if: false) } } }`,
+			{},
+			"directives",
+		],
+		[
+			"directives: members subfield directive",
+			`{ spaces { id members { totalCount @skip(if: false) } } }`,
+			{},
+			"directives",
+		],
+		["selection: unknown Space field", `{ spaces { id proposalsConnection { totalCount } } }`, {}, "selection"],
+		["selection: id omitted", `{ spaces { type } }`, {}, "selection"],
+		["selection: undefined fragment spread", `{ spaces { id ...Missing } }`, {}, "selection"],
+		["selection: fragment depth exceeded", `{ spaces { ...F0 } }\n${DEEP_FRAGMENTS}`, {}, "selection"],
+	]
+
+	it.each(spacesCases)(
+		"spaces planner emits unsupported_selection for %s without reading geo-db",
+		async (_label, query, variables, reason) => {
+			expect(analyzeSpaces(parse(query), null, variables, "spaces")).toEqual({ok: false, reason})
+			const d = deps()
+			await runRoot("spaces", d, query, variables, answer([space(SPACE_A)]))
+			expect(metric("gaia_api_gateway_shadow_total", 'field="spaces",result="unsupported_selection"')).toBe(1)
+			expect(metric("gaia_api_gateway_shadow_unsupported_total", `field="spaces",reason="${reason}"`)).toBe(1)
+			expect(d.geoSpaceOf).not.toHaveBeenCalled()
+			expect(d.readCard).not.toHaveBeenCalled()
+		},
+	)
+
+	it("spaces runtime emits unsupported_selection{unmapped_space} when no sampled Space is held", async () => {
+		const d = deps({held: []})
+		await runRoot("spaces", d, QUERY, {ids: [SPACE_A, SPACE_B]}, answer([space(SPACE_A), space(SPACE_B)]))
+		expect(metric("gaia_api_gateway_shadow_total", 'field="spaces",result="unsupported_selection"')).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_unsupported_total", 'field="spaces",reason="unmapped_space"')).toBe(1)
+		expect(d.readCard).not.toHaveBeenCalled()
+	})
+
+	const spaceCases: [string, string, Record<string, unknown>, string][] = [
+		[
+			"not_single_root: second root",
+			`query S($id: UUID!) { space(id: $id) { id } metas { id } }`,
+			{id: SPACE_A},
+			"not_single_root",
+		],
+		[
+			"not_single_root: aliased duplicate root",
+			`query S($id: UUID!) { a: space(id: $id) { id } b: space(id: $id) { id } }`,
+			{id: SPACE_A},
+			"not_single_root",
+		],
+		["not_single_root: wrong root", `{ spaces { id } }`, {}, "not_single_root"],
+		[
+			"not_single_root: non-query operation",
+			`mutation S($id: UUID!) { space(id: $id) { id } }`,
+			{id: SPACE_A},
+			"not_single_root",
+		],
+		["args: extra root argument", `query S($id: UUID!) { space(id: $id, first: 1) { id } }`, {id: SPACE_A}, "args"],
+		["args: missing id argument", `{ space { id } }`, {}, "args"],
+		["args: null id variable", `query S($id: UUID) { space(id: $id) { id } }`, {id: null}, "args"],
+		[
+			"args: argument on topic",
+			`query S($id: UUID!) { space(id: $id) { id topic(first: 1) { id name } } }`,
+			{id: SPACE_A},
+			"args",
+		],
+		[
+			"directives: operation directive",
+			`query S($id: UUID!) @cached { space(id: $id) { id } }`,
+			{id: SPACE_A},
+			"directives",
+		],
+		[
+			"directives: root field directive",
+			`query S($id: UUID!) { space(id: $id) @include(if: true) { id } }`,
+			{id: SPACE_A},
+			"directives",
+		],
+		[
+			"directives: Space field directive",
+			`query S($id: UUID!) { space(id: $id) { id @skip(if: false) } }`,
+			{id: SPACE_A},
+			"directives",
+		],
+		[
+			"directives: nested topic field directive",
+			`query S($id: UUID!) { space(id: $id) { id topic { id name @skip(if: false) } } }`,
+			{id: SPACE_A},
+			"directives",
+		],
+		[
+			"selection: unknown Space field",
+			`query S($id: UUID!) { space(id: $id) { id proposalsConnection { totalCount } } }`,
+			{id: SPACE_A},
+			"selection",
+		],
+		["selection: empty id argument without id selected", `{ space(id: "") { type } }`, {}, "selection"],
+		[
+			"selection: undefined fragment spread",
+			`query S($id: UUID!) { space(id: $id) { id ...Missing } }`,
+			{id: SPACE_A},
+			"selection",
+		],
+		[
+			"selection: fragment depth exceeded",
+			`query S($id: UUID!) { space(id: $id) { ...F0 } }\n${DEEP_FRAGMENTS}`,
+			{id: SPACE_A},
+			"selection",
+		],
+	]
+
+	it.each(spaceCases)(
+		"space planner emits unsupported_selection for %s without reading geo-db",
+		async (_label, query, variables, reason) => {
+			expect(analyzeSpaces(parse(query), null, variables, "space")).toEqual({ok: false, reason})
+			const d = deps()
+			await runRoot("space", d, query, variables, {data: {space: space(SPACE_A)}})
+			expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="unsupported_selection"')).toBe(1)
+			expect(metric("gaia_api_gateway_shadow_unsupported_total", `field="space",reason="${reason}"`)).toBe(1)
+			expect(d.geoSpaceOf).not.toHaveBeenCalled()
+			expect(d.readCard).not.toHaveBeenCalled()
+		},
+	)
+
+	it("space runtime emits unsupported_selection{unmapped_space} when the Space is not held", async () => {
+		const d = deps({held: []})
+		const q = `query S($id: UUID!) { space(id: $id) { id type } }`
+		await runRoot("space", d, q, {id: SPACE_A}, {data: {space: space(SPACE_A)}})
+		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="unsupported_selection"')).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_unsupported_total", 'field="space",reason="unmapped_space"')).toBe(1)
+		expect(d.readCard).not.toHaveBeenCalled()
 	})
 })

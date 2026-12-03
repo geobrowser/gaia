@@ -605,3 +605,68 @@ async fn drain_join_set(
         collect_outcome(result, delivered_count, failed_count);
     }
 }
+
+#[cfg(test)]
+mod collect_outcome_tests {
+    use super::*;
+
+    fn spawn_outcomes(join_set: &mut JoinSet<DeliveryOutcome>, panic_too: bool) {
+        join_set.spawn(async { DeliveryOutcome::Delivered });
+        join_set.spawn(async { DeliveryOutcome::Delivered });
+        join_set.spawn(async { DeliveryOutcome::Failed });
+        join_set.spawn(async { DeliveryOutcome::Retried });
+        join_set.spawn(async { DeliveryOutcome::Error });
+        if panic_too {
+            join_set.spawn(async { panic!("delivery task panicked on purpose") });
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_join_set_counts_only_delivered_and_failed() {
+        let mut join_set = JoinSet::new();
+        spawn_outcomes(&mut join_set, false);
+        let (mut delivered, mut failed) = (0, 0);
+        drain_join_set(&mut join_set, &mut delivered, &mut failed).await;
+        assert_eq!((delivered, failed), (2, 1));
+        assert!(join_set.is_empty());
+    }
+
+    // A panicked task is counted as an Error metric only: it does not reach
+    // `failed_count`. Pinned here as current behaviour, not endorsed.
+    #[tokio::test]
+    async fn panicked_task_does_not_increment_failed_count() {
+        let mut join_set = JoinSet::new();
+        spawn_outcomes(&mut join_set, true);
+        let (mut delivered, mut failed) = (0, 0);
+        drain_join_set(&mut join_set, &mut delivered, &mut failed).await;
+        assert_eq!((delivered, failed), (2, 1));
+        assert!(join_set.is_empty());
+    }
+
+    #[tokio::test]
+    async fn drain_completed_collects_finished_tasks_without_blocking() {
+        let mut join_set = JoinSet::new();
+        spawn_outcomes(&mut join_set, true);
+        let (mut delivered, mut failed) = (0, 0);
+        // Tasks run on the runtime's workers; yield until every one has finished.
+        for _ in 0..200 {
+            drain_completed(&mut join_set, &mut delivered, &mut failed);
+            if join_set.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(join_set.is_empty());
+        assert_eq!((delivered, failed), (2, 1));
+    }
+
+    #[test]
+    fn collect_outcome_direct_cases() {
+        let (mut delivered, mut failed) = (0, 0);
+        collect_outcome(Ok(DeliveryOutcome::Delivered), &mut delivered, &mut failed);
+        collect_outcome(Ok(DeliveryOutcome::Failed), &mut delivered, &mut failed);
+        collect_outcome(Ok(DeliveryOutcome::Retried), &mut delivered, &mut failed);
+        collect_outcome(Ok(DeliveryOutcome::Error), &mut delivered, &mut failed);
+        assert_eq!((delivered, failed), (1, 1));
+    }
+}

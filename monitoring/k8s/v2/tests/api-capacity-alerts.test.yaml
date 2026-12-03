@@ -60,6 +60,41 @@ tests:
     alert_rule_test:
       - {eval_time: 30m, alertname: ApiHpaAtMaxReplicas, exp_alerts: []}
 
+  # Api5xxRateHigh: > 0.02 for 10m. Sustained 3% fires, 1.5% stays quiet, a 5m spike never reaches the `for`.
+  - name: api 5xx ratio above 2% for 15m fires
+    interval: 1m
+    input_series:
+      - series: 'api:gateway_5xx_ratio:rate5m'
+        values: '0.03x30'
+    alert_rule_test:
+      - {eval_time: 8m, alertname: Api5xxRateHigh, exp_alerts: []}
+      - eval_time: 20m
+        alertname: Api5xxRateHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+            exp_annotations:
+              summary: API 5xx rate above 2%
+              description: More than 2% of gateway responses for the API have been 5xx for 10 minutes.
+
+  - name: api 5xx ratio below 2% stays silent
+    interval: 1m
+    input_series:
+      - series: 'api:gateway_5xx_ratio:rate5m'
+        values: '0.015x30'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: Api5xxRateHigh, exp_alerts: []}
+
+  - name: a 5m 5xx spike stays silent
+    interval: 1m
+    input_series:
+      - series: 'api:gateway_5xx_ratio:rate5m'
+        values: '0.05x5 0.001x25'
+    alert_rule_test:
+      - {eval_time: 6m, alertname: Api5xxRateHigh, exp_alerts: []}
+      - {eval_time: 15m, alertname: Api5xxRateHigh, exp_alerts: []}
+
   # (a) Envoy Gateway scrape target up and both api:gateway_* series present while api has traffic -> quiet.
   - name: gateway metrics present with api traffic stays silent
     interval: 1m
@@ -202,3 +237,87 @@ tests:
                 monitoring/envoy-gateway-proxy-metrics and the httproute/gaia/api/rule/* cluster name in
                 monitoring/k8s/v2/gateway-metrics.yaml.
       - {eval_time: 17m, alertname: ApiGatewayMetricsMissing, exp_alerts: []}
+
+  # Handshake failures sustained for the 10m `for`: fires; none: silent.
+  - name: geodb worker handshake failures fire after 10m
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_worker_start_failed_total{namespace="gaia", job="api", reason="exit", pod="api-a"}'
+        values: '0+1x30'
+      - series: 'gaia_api_geodb_worker_start_failed_total{namespace="gaia", job="api", reason="broken", pod="api-b"}'
+        values: '0x30'
+    alert_rule_test:
+      - {eval_time: 5m, alertname: ApiGeoDbWorkerHandshakeFailing, exp_alerts: []}
+      - eval_time: 20m
+        alertname: ApiGeoDbWorkerHandshakeFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+            exp_annotations:
+              summary: geodb-client workers are failing their handshake
+              description: >-
+                API geodb-client workers ended before handshaking for 10 minutes. Break it down with
+                sum by (reason) (rate(gaia_api_geodb_worker_start_failed_total[10m])): exit means the process died,
+                broken means it printed something other than ready, timeout means a read's timer killed a worker still
+                starting. Pods stay out of the Service until the geo-db readiness wait passes.
+
+  - name: no handshake failures stays silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_worker_start_failed_total{namespace="gaia", job="api", reason="exit", pod="api-a"}'
+        values: '0x30'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: ApiGeoDbWorkerHandshakeFailing, exp_alerts: []}
+
+  # A pod flipping ready/not-ready every few minutes fires; one clean roll (not ready, then ready) does not.
+  - name: a flapping api pod fires, one roll does not
+    interval: 1m
+    input_series:
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-flap"}'
+        values: '1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-roll"}'
+        values: '0 0 0 1x27'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ApiReadinessFlapping
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              pod: api-flap
+            exp_annotations:
+              summary: An API pod's readiness is flapping
+              description: >-
+                Pod api-flap changed its ready condition four or more times in 30 minutes. Check its
+                /health/readiness reasons and gaia_api_geodb_worker_start_failed_total.
+
+  # Three ready flips in 30m is under the `>= 4` line: silent. (The flapping case above has 29 flips.)
+  - name: three readiness flips in 30m stay silent
+    interval: 1m
+    input_series:
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-three"}'
+        values: '1x5 0x5 1x5 0x20'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: ApiReadinessFlapping, exp_alerts: []}
+      - {eval_time: 25m, alertname: ApiReadinessFlapping, exp_alerts: []}
+
+  # Exactly four flips (1 0 1 0 1) in 30m is the boundary: the fourth lands at 24m and it fires after the 5m `for`.
+  - name: four readiness flips in 30m fire
+    interval: 1m
+    input_series:
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-four"}'
+        values: '1x5 0x5 1x5 0x5 1x20'
+    alert_rule_test:
+      - eval_time: 32m
+        alertname: ApiReadinessFlapping
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              pod: api-four
+            exp_annotations:
+              summary: An API pod's readiness is flapping
+              description: >-
+                Pod api-four changed its ready condition four or more times in 30 minutes. Check its
+                /health/readiness reasons and gaia_api_geodb_worker_start_failed_total.

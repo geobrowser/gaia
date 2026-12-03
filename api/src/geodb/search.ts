@@ -112,6 +112,8 @@ export type GeoDbSearchClient = {
 		 * second search that rides along with a request's main one, so a request never takes two queue places.
 		 */
 		optional?: boolean
+		/** Called when an `optional` search was answered empty because every slot was busy, so the caller can tell that from no hits. */
+		onOptionalSkipped?: () => void
 	}): Promise<SearchHit[]>
 }
 
@@ -135,6 +137,11 @@ const defaultRun: RunSearch = (config, args, timeoutMs) =>
 			{timeout: timeoutMs, maxBuffer: MAX_OUTPUT_BYTES, killSignal: "SIGKILL"},
 			(error, stdout, stderr) => {
 				if (!error) return resolve(stdout)
+				if ((error as {code?: string}).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+					return reject(
+						new GeoDbError("client_failed", `geo-db search output exceeded ${MAX_OUTPUT_BYTES} bytes`),
+					)
+				}
 				const killed = (error as {killed?: boolean}).killed === true
 				const detail = (stdout.trim() || stderr.trim() || String(error)).slice(0, 300)
 				reject(
@@ -146,13 +153,14 @@ const defaultRun: RunSearch = (config, args, timeoutMs) =>
 		)
 	})
 
-const LEXICAL_DEFINITE_REFUSAL = /^refused: DefiniteRefusal\b/
+const LEXICAL_DEFINITE_REFUSAL = /^refused: DefiniteRefusal DefiniteRefusal\b/
 
 /**
  * Whether a lexical search was refused by the serve for the request itself (`geodb-client search` prints
  * `refused: DefiniteRefusal DefiniteRefusal`): a query text the pin's typeahead will not take (65 to 250 code points, or
- * one that folds under 2). The request's own answer, so not a read failure. Another `client_failed` (a missing tool, a
- * typed refusal such as `refused: invalid_argument ...`) and a timeout stay failures.
+ * one that folds under 2). The request's own answer, so not a read failure. Matched as the code `DefiniteRefusal` itself:
+ * another code of the category (`refused: DefiniteRefusal TopKLimitExceeded`) is not the typeahead refusal. Another
+ * `client_failed` (a missing tool, a typed refusal such as `refused: invalid_argument ...`) and a timeout stay failures.
  */
 export function lexicalDefiniteRefusal(error: unknown): boolean {
 	return (
@@ -298,7 +306,10 @@ export function createCliGeoDbSearchClient(
 		everySpace,
 		prop,
 		optional,
+		onOptionalSkipped,
 	}) => {
+		// Same tick as the slot check below (nothing awaits in between), so this is exactly the case it skips.
+		if (optional === true && inFlight >= maxConcurrent) onOptionalSkipped?.()
 		if (prop !== undefined && !HEX32.test(prop))
 			throw new GeoDbError("bad_request", "property id must be 32 hex digits")
 		const bound = everySpace ? MAX_EVERY_SPACE_SEARCH : MAX_LISTED_SPACES

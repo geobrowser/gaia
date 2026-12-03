@@ -21,6 +21,7 @@ const SEARCH_METRIC_FAMILIES = [
 	"gaia_api_gateway_shadow_search_total",
 	"gaia_api_gateway_shadow_search_overlap_total",
 	"gaia_api_gateway_shadow_search_top1_total",
+	"gaia_api_gateway_shadow_search_top1_rank_total",
 	"gaia_api_gateway_shadow_search_top1_name_total",
 	"gaia_api_gateway_shadow_search_judged_total",
 	"gaia_api_gateway_shadow_search_results_total",

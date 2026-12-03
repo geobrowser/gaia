@@ -1,7 +1,16 @@
 import {describe, expect, it} from "vitest"
-import type {GeoDbSearchClient, SearchHit} from "../../geodb/search"
+import type {GeoDbCardConfig} from "../../geodb/config"
+import {createCliGeoDbSearchClient, type GeoDbSearchClient, type SearchHit} from "../../geodb/search"
 import {NAME_PROPERTY} from "../entityShadow"
-import {capBm25Text, MAX_BM25_WORDS, rankAsServed} from "../searchShadow"
+import {__resetSearchCallMetricsForTests, renderSearchCallMetrics} from "../searchCallMetrics"
+import {
+	capBm25Text,
+	exactLegApplies,
+	MAX_BM25_WORDS,
+	MAX_EXACT_LEG_WORDS,
+	rankAsServed,
+	TIE_KEYS_DEADLINE_MS,
+} from "../searchShadow"
 
 const id = (n: number) => `${String(n).padStart(8, "0")}00004000800000000000${String(n).padStart(4, "0")}`
 const A = id(1)
@@ -154,6 +163,86 @@ describe("rankAsServed exact-case name first", () => {
 		expect(await rankAsServed(search, {...args, text: "Rock\u2019n\u2019Roll"})).toEqual([A, B])
 		expect(await rankAsServed(search, {...args, text: "rock\u2019n\u2019roll"})).toEqual([B, A])
 	})
+
+	// Non-ASCII accented capitals: PG's name_raw uses `apostrophe_folded_keyword` (no lowercase, no asciifolding);
+	// exact term matches code points verbatim (10x boost), while `case_insensitive: true` folds 1-to-1 Unicode case
+	// (É <-> é). Aligned with PG: both are exact-name hits and the exact-case hit leads regardless of score.
+	it("accented capitals: exact-case non-ASCII name beats differently-cased same-name hit", async () => {
+		const search = scored([hit(A, 135, "Caf\u00e9"), hit(B, 129, "caf\u00e9")])
+		const tieKeys = keys({[A]: {score: 0.9, id: "a"}, [B]: {score: 0.1, id: "b"}})
+		expect(await rankAsServed(search, {...args, text: "caf\u00e9"}, {tieKeys})).toEqual([B, A])
+
+		const searchUpper = scored([hit(A, 135, "\u00e9clair"), hit(B, 129, "\u00c9clair")])
+		expect(await rankAsServed(searchUpper, {...args, text: "\u00c9clair"}, {tieKeys})).toEqual([B, A])
+	})
+
+	// Turkish dotted/dotless I: PG's `name_raw` `case_insensitive: true` uses Lucene's locale-independent 1-to-1
+	// Unicode simple case mapping (İ U+0130 -> i, ı U+0131 -> I), so query "İstanbul" matches "istanbul" and query
+	// "ışık" matches "Işık" case-insensitively (with the exact-case hit winning via 10x boost).
+	// Divergence: JS `toLowerCase()` in `foldName` maps "İ" -> "i\u0307" (2 code units) and leaves "ı" != "i", so
+	// neither pair shares `exact = 1`; the exact-case hit still ranks first, but the other form drops to non-exact.
+	it("Turkish dotted/dotless I: exact-case leads; cross-form does not share the exact tier under JS toLowerCase", async () => {
+		const tieKeys = keys({[A]: {score: 0.9, id: "a"}, [B]: {score: 0.1, id: "b"}, [C]: {score: 0.5, id: "c"}})
+		const dotted = scored([hit(A, 135, "\u0130stanbul"), hit(B, 129, "istanbul"), hit(C, 130, "Istanbul")])
+		// "istanbul" (exact=1, cased=1) > "Istanbul" (exact=1, cased=0) > "İstanbul" (exact=0, non-exact)
+		expect(await rankAsServed(dotted, {...args, text: "istanbul"}, {tieKeys})).toEqual([B, C, A])
+		// Querying "İstanbul" gives "İstanbul" exact=1, cased=1; "istanbul" and "Istanbul" are non-exact
+		expect(await rankAsServed(dotted, {...args, text: "\u0130stanbul"}, {tieKeys})).toEqual([A, C, B])
+
+		const dotless = scored([hit(A, 135, "I\u015f\u0131k"), hit(B, 129, "\u0131\u015f\u0131k")])
+		expect(await rankAsServed(dotless, {...args, text: "\u0131\u015f\u0131k"}, {tieKeys})).toEqual([B, A])
+		expect(await rankAsServed(dotless, {...args, text: "I\u015f\u0131k"}, {tieKeys})).toEqual([A, B])
+	})
+
+	// German sharp s: the exact-name fold is geo-db's NFKC_Casefold (`foldName`), so `ß` (U+00DF), capital `ẞ`
+	// (U+1E9E) and `ss`/`SS` all fold to the same name. Among equal folds the exact-case hit still goes first.
+	it("German sharp s: exact-case beats ß/ẞ and Straße/straße; ß folds to SS like geo-db", async () => {
+		const tieKeys = keys({[A]: {score: 0.9, id: "a"}, [B]: {score: 0.1, id: "b"}, [C]: {score: 0.8, id: "c"}})
+		const sharp = scored([hit(A, 135, "STRA\u1e9eE"), hit(B, 129, "stra\u00dfe"), hit(C, 134, "Stra\u00dfe")])
+		expect(await rankAsServed(sharp, {...args, text: "stra\u00dfe"}, {tieKeys})).toEqual([B, A, C])
+		expect(await rankAsServed(sharp, {...args, text: "Stra\u00dfe"}, {tieKeys})).toEqual([C, A, B])
+
+		// "STRASSE" is an exact-name match against "Straße" (NFKC_Casefold folds ß to ss), so the higher score wins the tie
+		const ssVsSharp = scored([hit(A, 140, "STRASSE"), hit(B, 129, "Stra\u00dfe"), hit(C, 135, "stra\u00dfe")])
+		expect(await rankAsServed(ssVsSharp, {...args, text: "Stra\u00dfe"}, {tieKeys})).toEqual([B, A, C])
+	})
+
+	// Leading/trailing whitespace: PG trims the query (`opensearch.ts` / `graphqlSearchOpenSearchPlugin.ts`), while
+	// `name_raw` uses `apostrophe_folded_keyword` with NO trim filter, so a stored name with surrounding spaces never
+	// matches `name_raw` (neither exact nor case-insensitive).
+	// Aligned when exact untrimmed name exists ("apple" beats " apple " because `foldApostrophes` does not trim).
+	// Divergence: `foldName` trims, so " apple " gets `exact = 1, cased = 0` and competes on score with "Apple"
+	// (in PG "Apple" matches `name_raw` case-insensitively while " apple " misses `name_raw` entirely).
+	it("leading/trailing whitespace: exact untrimmed name beats padded name; padded name still shares exact=1 tier", async () => {
+		const tieKeys = keys({[A]: {score: 0.9, id: "a"}, [B]: {score: 0.1, id: "b"}})
+		const paddedVsExact = scored([hit(A, 135, "  apple  "), hit(B, 129, "apple")])
+		expect(await rankAsServed(paddedVsExact, {...args, text: "apple"}, {tieKeys})).toEqual([B, A])
+
+		// Divergence from PG: both "  apple  " and "Apple" have exact=1, cased=0, so score breaks the tie.
+		const paddedVsCased = scored([hit(A, 135, "  apple  "), hit(B, 129, "Apple")])
+		expect(await rankAsServed(paddedVsCased, {...args, text: "apple"}, {tieKeys})).toEqual([A, B])
+	})
+
+	// NFC vs NFD: PG's `name_raw` has NO Unicode normalizer (`apostrophe_folded_keyword` only folds apostrophes),
+	// so NFC "caf\u00e9" and NFD "cafe\u0301" are distinct terms in OpenSearch and never match each other on `name_raw`.
+	// Aligned when both forms exist: `foldApostrophes` does not normalize, so the query's own form gets `cased = 1`
+	// and beats the other form.
+	// Divergence: `foldName` applies NFKC, so the other normalization form still gets `exact = 1, cased = 0` and
+	// competes on score with a differently-cased NFC hit (which in PG gets the `name_raw` case-insensitive boost).
+	it("NFC vs NFD: exact normalization form beats the other form; other form still shares exact=1 tier", async () => {
+		const nfc = "caf\u00e9"
+		const nfd = "cafe\u0301"
+		const nfcUpper = "Caf\u00e9"
+		const tieKeys = keys({[A]: {score: 0.9, id: "a"}, [B]: {score: 0.1, id: "b"}})
+
+		const both = scored([hit(A, 135, nfd), hit(B, 129, nfc)])
+		expect(await rankAsServed(both, {...args, text: nfc}, {tieKeys})).toEqual([B, A])
+		expect(await rankAsServed(both, {...args, text: nfd}, {tieKeys})).toEqual([A, B])
+
+		// Divergence from PG: for NFC query, NFD "cafe\u0301" gets exact=1, cased=0 (same tier as NFC "Caf\u00e9").
+		const nfdVsUpperNfc = scored([hit(A, 135, nfd), hit(B, 129, nfcUpper)])
+		expect(await rankAsServed(nfdVsUpperNfc, {...args, text: nfc}, {tieKeys})).toEqual([A, B])
+	})
 })
 
 describe("rankAsServed exact-name leg", () => {
@@ -254,13 +343,13 @@ describe("rankAsServed global score among non-exact hits", () => {
 	const q = {...args, text: "amazon web"}
 
 	it("amazon web: a 4 bm25 gap loses to a 0.76 against 0.04 global score", async () => {
-		const search = scored([hit(A, 168.4, "Amazon Web Services"), hit(B, 164.4, "Amazon Web Services (AWS)")])
+		const search = scored([hit(A, 168.4, "Amazon Web Services"), hit(B, 164.4, "Amazon Web Platform")])
 		const tieKeys = keys({[A]: {score: 0.04, id: "a"}, [B]: {score: 0.76, id: "b"}})
 		expect(await rankAsServed(search, q, {tieKeys})).toEqual([B, A])
 	})
 
 	it("keeps bm25 order when the gap is bigger than the global-score swing", async () => {
-		const search = scored([hit(A, 200, "Amazon Web Services"), hit(B, 100, "Amazon Web Services (AWS)")])
+		const search = scored([hit(A, 200, "Amazon Web Services"), hit(B, 100, "Amazon Web Platform")])
 		const tieKeys = keys({[A]: {score: 0, id: "a"}, [B]: {score: 1, id: "b"}})
 		expect(await rankAsServed(search, q, {tieKeys})).toEqual([A, B])
 	})
@@ -269,6 +358,179 @@ describe("rankAsServed global score among non-exact hits", () => {
 		const search = scored([hit(C, 300, "Amazon Web Services"), hit(A, 120, "amazon web")])
 		const tieKeys = keys({[A]: {score: 0, id: "a"}, [C]: {score: 1, id: "c"}})
 		expect(await rankAsServed(search, q, {tieKeys})).toEqual([A, C])
+	})
+})
+
+describe("rankAsServed non-exact rerank clamp and default-score boundaries", () => {
+	// Postgres's function_score (opensearch.ts buildScoreBoostScript) defaults missing scores to
+	// DEFAULT_AVERAGE_SCORE (0.08), clamps to [MIN_SCORE_THRESHOLD (0), MAX_SCORE_THRESHOLD (1)],
+	// and adds (clamped + 1) * 75 to the text score, breaking ties by entity id ascending.
+	// All non-exact hits below share the same token count and query coverage ("Amazon Web Services" /
+	// "Amazon Web Platform" / "Amazon Web Networks") so the non-exact coverage/length terms cancel.
+	const q = {...args, text: "amazon web"}
+
+	it("clamps global scores above 1.0 to 1.0 once, tying 1.0 and capping the swing at 75 points", async () => {
+		// Equal bm25: 3.5 and 1.0 both clamp to 1.0 (+150), so entity id ascending breaks the tie.
+		const tied = scored([hit(A, 120, "Amazon Web Services"), hit(B, 120, "Amazon Web Platform")])
+		expect(
+			await rankAsServed(tied, q, {
+				tieKeys: keys({[A]: {score: 3.5, id: "0002"}, [B]: {score: 1.0, id: "0001"}}),
+			}),
+		).toEqual([B, A])
+		expect(
+			await rankAsServed(tied, q, {
+				tieKeys: keys({[A]: {score: 3.5, id: "0001"}, [B]: {score: 1.0, id: "0002"}}),
+			}),
+		).toEqual([A, B])
+
+		// With score=3.5 clamped to 1.0 (+150), a 1-point higher bm25 at score=1.0 still wins (251 > 250).
+		const overClamp = scored([hit(A, 100, "Amazon Web Services"), hit(B, 101, "Amazon Web Platform")])
+		expect(
+			await rankAsServed(overClamp, q, {
+				tieKeys: keys({[A]: {score: 3.5, id: "0001"}, [B]: {score: 1.0, id: "0002"}}),
+			}),
+		).toEqual([B, A])
+
+		// Full 75-point swing between clamped 1.0 (+150) and 0 (+75): beats a 74-point bm25 deficit, loses to 76.
+		const swingWin = scored([hit(A, 174, "Amazon Web Services"), hit(B, 100, "Amazon Web Platform")])
+		expect(
+			await rankAsServed(swingWin, q, {
+				tieKeys: keys({[A]: {score: 0, id: "0001"}, [B]: {score: 3.5, id: "0002"}}),
+			}),
+		).toEqual([B, A])
+
+		const swingLose = scored([hit(A, 176, "Amazon Web Services"), hit(B, 100, "Amazon Web Platform")])
+		expect(
+			await rankAsServed(swingLose, q, {
+				tieKeys: keys({[A]: {score: 0, id: "0001"}, [B]: {score: 3.5, id: "0002"}}),
+			}),
+		).toEqual([A, B])
+	})
+
+	it("scores an explicit 0 as (0 + 1) * 75 (not unscored 0.08), and clamps negative scores to 0", async () => {
+		// score=0 (+75) trails a missing score (0.08 -> +81) by 6 points: loses across a 5-point bm25 lead, wins at 7.
+		const losesToUnscored = scored([hit(A, 105, "Amazon Web Services"), hit(B, 100, "Amazon Web Platform")])
+		expect(
+			await rankAsServed(losesToUnscored, q, {
+				tieKeys: keys({[A]: {score: 0, id: "0001"}}),
+			}),
+		).toEqual([B, A])
+
+		const beatsUnscored = scored([hit(A, 107, "Amazon Web Services"), hit(B, 100, "Amazon Web Platform")])
+		expect(
+			await rankAsServed(beatsUnscored, q, {
+				tieKeys: keys({[A]: {score: 0, id: "0001"}}),
+			}),
+		).toEqual([A, B])
+
+		// Negative score clamps to 0, tying an explicit 0 and breaking by entity id ascending.
+		const negVsZero = scored([hit(A, 100, "Amazon Web Services"), hit(B, 100, "Amazon Web Platform")])
+		expect(
+			await rankAsServed(negVsZero, q, {
+				tieKeys: keys({[A]: {score: -0.5, id: "0002"}, [B]: {score: 0, id: "0001"}}),
+			}),
+		).toEqual([B, A])
+		expect(
+			await rankAsServed(negVsZero, q, {
+				tieKeys: keys({[A]: {score: -0.5, id: "0001"}, [B]: {score: 0, id: "0002"}}),
+			}),
+		).toEqual([A, B])
+	})
+
+	it("defaults a missing or NaN global score to 0.08, between 0 and 0.1, and ties an explicit 0.08 by id", async () => {
+		// Absent from tieKeys map: ranks strictly between 0 (+75) and 0.1 (+82.5) at equal bm25.
+		const three = scored([
+			hit(A, 100, "Amazon Web Services"),
+			hit(B, 100, "Amazon Web Platform"),
+			hit(C, 100, "Amazon Web Networks"),
+		])
+		expect(
+			await rankAsServed(three, q, {
+				tieKeys: keys({[A]: {score: 0, id: "0001"}, [C]: {score: 0.1, id: "0003"}}),
+			}),
+		).toEqual([C, B, A])
+
+		// Present with NaN (as createTieKeys returns when no global_scores row exists): ties explicit 0.08 by id.
+		const pair = scored([hit(A, 100, "Amazon Web Services"), hit(B, 100, "Amazon Web Platform")])
+		expect(
+			await rankAsServed(pair, q, {
+				tieKeys: keys({[A]: {score: Number.NaN, id: "0002"}, [B]: {score: 0.08, id: "0001"}}),
+			}),
+		).toEqual([B, A])
+		expect(
+			await rankAsServed(pair, q, {
+				tieKeys: keys({[A]: {score: Number.NaN, id: "0001"}, [B]: {score: 0.08, id: "0002"}}),
+			}),
+		).toEqual([A, B])
+	})
+
+	it("breaks exact bm25 + boost sum ties across different bm25 and global scores by entity id ascending", async () => {
+		// Clamped boundary tie: A = 175 + (0 + 1) * 75 = 250, B = 100 + (clamp(4.2) + 1) * 75 = 250.
+		const clampedTie = scored([hit(A, 175, "Amazon Web Services"), hit(B, 100, "Amazon Web Platform")])
+		expect(
+			await rankAsServed(clampedTie, q, {
+				tieKeys: keys({[A]: {score: 0, id: "0002"}, [B]: {score: 4.2, id: "0001"}}),
+			}),
+		).toEqual([B, A])
+		expect(
+			await rankAsServed(clampedTie, q, {
+				tieKeys: keys({[A]: {score: 0, id: "0001"}, [B]: {score: 4.2, id: "0002"}}),
+			}),
+		).toEqual([A, B])
+
+		// Interior tie: A = 150 + (0 + 1) * 75 = 225, B = 120 + (0.4 + 1) * 75 = 225.
+		const interiorTie = scored([hit(A, 150, "Amazon Web Services"), hit(B, 120, "Amazon Web Platform")])
+		expect(
+			await rankAsServed(interiorTie, q, {
+				tieKeys: keys({[A]: {score: 0, id: "0002"}, [B]: {score: 0.4, id: "0001"}}),
+			}),
+		).toEqual([B, A])
+		expect(
+			await rankAsServed(interiorTie, q, {
+				tieKeys: keys({[A]: {score: 0, id: "0001"}, [B]: {score: 0.4, id: "0002"}}),
+			}),
+		).toEqual([A, B])
+
+		// Same interior tie among exact-name hits (#1966): A = 150 + 75 = 225, B = 120 + 105 = 225.
+		const exactTie = scored([hit(A, 150, "amazon web"), hit(B, 120, "amazon web")])
+		expect(
+			await rankAsServed(exactTie, q, {
+				tieKeys: keys({[A]: {score: 0, id: "0002"}, [B]: {score: 0.4, id: "0001"}}),
+			}),
+		).toEqual([B, A])
+		expect(
+			await rankAsServed(exactTie, q, {
+				tieKeys: keys({[A]: {score: 0, id: "0001"}, [B]: {score: 0.4, id: "0002"}}),
+			}),
+		).toEqual([A, B])
+	})
+})
+
+describe("rankAsServed non-exact hits: name coverage and length", () => {
+	// geo-db's bm25 sums every matched statement, so a long description repeating the words can outscore the short name
+	// Postgres leads with. Among non-exact hits the rerank adds a coverage bonus and a log length penalty (fitted).
+	const q = {...args, text: "amazon web"}
+	const tieKeys = keys({[A]: {score: 0.4, id: "a"}, [B]: {score: 0.4, id: "b"}, [C]: {score: 0.4, id: "c"}})
+
+	it("leads with the short name over a long text with a higher bm25", async () => {
+		const long = "Amazon Web Services announced a new region and a long list of products for customers"
+		const search = scored([hit(A, 220, long), hit(B, 40, "Amazon Web Services")])
+		expect(await rankAsServed(search, q, {tieKeys})).toEqual([B, A])
+	})
+
+	it("leads with the hit holding every query word over a partial match with a higher bm25", async () => {
+		const search = scored([hit(A, 90, "Amazon Prime"), hit(B, 60, "Amazon Web Services")])
+		expect(await rankAsServed(search, q, {tieKeys})).toEqual([B, A])
+	})
+
+	it("ignores stopwords and a plural s when measuring coverage", async () => {
+		const search = scored([hit(A, 60, "Amazon Prime"), hit(B, 50, "Web of Amazons")])
+		expect(await rankAsServed(search, {...args, text: "the amazon web"}, {tieKeys})).toEqual([B, A])
+	})
+
+	it("keeps the bm25 order for hits of equal coverage and length when global scores tie", async () => {
+		const search = scored([hit(A, 50, "Amazon Web Services"), hit(B, 80, "Amazon Web Platform")])
+		expect(await rankAsServed(search, q, {tieKeys})).toEqual([B, A])
 	})
 })
 
@@ -289,7 +551,7 @@ describe("rankAsServed scoped to one Space, non-exact hits", () => {
 	}
 
 	it("re-ranks by the Space-local score, not the global one, and tells the read the Space", async () => {
-		const search = scored([hit(A, 168.4, "Amazon Web Services"), hit(B, 164.4, "Amazon Web Services (AWS)")])
+		const search = scored([hit(A, 168.4, "Amazon Web Services"), hit(B, 164.4, "Amazon Web Platform")])
 		// global favours A, local favours B by 0.76 (57 points) against a 4 bm25 gap
 		const {tieKeys, asked} = local({[A]: 0.04, [B]: 0.8}, {[A]: 1, [B]: 0})
 		expect(await rankAsServed(search, q, {tieKeys})).toEqual([B, A])
@@ -299,14 +561,14 @@ describe("rankAsServed scoped to one Space, non-exact hits", () => {
 	})
 
 	it("keeps bm25 order across a gap bigger than the local-score swing", async () => {
-		const search = scored([hit(A, 200, "Amazon Web Services"), hit(B, 100, "Amazon Web Services (AWS)")])
+		const search = scored([hit(A, 200, "Amazon Web Services"), hit(B, 100, "Amazon Web Platform")])
 		const {tieKeys} = local({[A]: 0, [B]: 1})
 		expect(await rankAsServed(search, q, {tieKeys})).toEqual([A, B])
 	})
 
 	it("treats a hit with no local score as 0.08, like Postgres's missing entity_space_score", async () => {
 		// C unscored (0.08 -> 81 points) beats A at local 0 (75 points) by 6 points, which beats a 4 point bm25 lead
-		const search = scored([hit(A, 168.4, "Amazon Web Services"), hit(C, 164.4, "Amazon Web Services (AWS)")])
+		const search = scored([hit(A, 168.4, "Amazon Web Services"), hit(C, 164.4, "Amazon Web Platform")])
 		const {tieKeys} = local({[A]: 0})
 		expect(await rankAsServed(search, q, {tieKeys})).toEqual([C, A])
 		// but below a real local score of 0.05 (78.75 points) it still trails
@@ -315,8 +577,44 @@ describe("rankAsServed scoped to one Space, non-exact hits", () => {
 	})
 
 	it("breaks an equal local sum by entity id ascending", async () => {
-		const search = scored([hit(B, 160, "Amazon Web Services"), hit(A, 160, "Amazon Web Services (AWS)")])
+		const search = scored([hit(B, 160, "Amazon Web Services"), hit(A, 160, "Amazon Web Platform")])
 		const {tieKeys} = local({[A]: 0.5, [B]: 0.5})
+		expect(await rankAsServed(search, q, {tieKeys})).toEqual([A, B])
+	})
+
+	it("a local score of exactly 0 is a real row, not a missing one: it trails an unscored hit only by the 0.08 gap", async () => {
+		const search = scored([hit(A, 200, "Amazon Web Services"), hit(C, 164.4, "Amazon Web Platform")])
+		// A at local 0 against C unscored (0.08): the 6 point boost gap does not cover a 35 point bm25 lead
+		const {tieKeys} = local({[A]: 0})
+		expect(await rankAsServed(search, q, {tieKeys})).toEqual([A, C])
+	})
+
+	it("ignores a hit's global score when it has no local row: it takes 0.08, not its global score", async () => {
+		const search = scored([hit(A, 168.4, "Amazon Web Services"), hit(B, 164.4, "Amazon Web Platform")])
+		// A's global score is 1 (it would lead by 4 bm25 + 70 points) but it has no local row; B has local 0.5
+		const {tieKeys, asked} = local({[B]: 0.5}, {[A]: 1, [B]: 0})
+		expect(await rankAsServed(search, q, {tieKeys})).toEqual([B, A])
+		expect(asked).toEqual([space])
+	})
+
+	it("ranks by bm25 alone when no hit has a local row, all of them taking the same 0.08", async () => {
+		const search = scored([hit(B, 160, "Amazon Web Services"), hit(A, 170, "Amazon Web Platform")])
+		const {tieKeys} = local({})
+		// B has the lower id but the lower bm25: equal local boosts fall through to bm25, not to the id
+		expect(await rankAsServed(search, q, {tieKeys})).toEqual([A, B])
+	})
+
+	it("equal local scores leave bm25 to decide, and the id only breaks an equal sum", async () => {
+		const bm25 = scored([hit(B, 170, "Amazon Web Services"), hit(A, 160, "Amazon Web Platform")])
+		const {tieKeys} = local({[A]: 0.5, [B]: 0.5})
+		expect(await rankAsServed(bm25, q, {tieKeys})).toEqual([B, A])
+		const tied = scored([hit(B, 160, "Amazon Web Services"), hit(A, 160, "Amazon Web Platform")])
+		expect(await rankAsServed(tied, q, {tieKeys})).toEqual([A, B])
+	})
+
+	it("clamps a local score above 1 like the global one, so 1.4 and 1 tie and the id decides", async () => {
+		const search = scored([hit(B, 160, "Amazon Web Services"), hit(A, 160, "Amazon Web Platform")])
+		const {tieKeys} = local({[A]: 1, [B]: 1.4})
 		expect(await rankAsServed(search, q, {tieKeys})).toEqual([A, B])
 	})
 
@@ -357,10 +655,11 @@ describe("rankAsServed long-query bm25 cap", () => {
 		)
 	})
 
-	it("keeps the exact-name leg on the whole text, so a title still finds its entity by Name", async () => {
+	it("keeps the exact-name leg on the whole text up to its own bound, so a title still finds its entity by Name", async () => {
 		const {calls, search} = seen()
-		await rankAsServed(search, {...args, text: long})
-		expect(calls.find((c) => c.mode === "exact")?.text).toBe(long)
+		const twelve = Array.from({length: 12}, (_, i) => `word${i}`).join(" ")
+		await rankAsServed(search, {...args, text: twelve})
+		expect(calls.find((c) => c.mode === "exact")?.text).toBe(twelve)
 	})
 
 	it("leaves a query of 10 words or fewer untouched", async () => {
@@ -411,5 +710,323 @@ describe("capBm25Text boundaries and separators", () => {
 		expect(capBm25Text(tenComma)).toBe(tenComma)
 		expect(capBm25Text(twelveComma)).toBe(words(MAX_BM25_WORDS).join(" "))
 		expect(capBm25Text(twelveMixed)).toBe(words(MAX_BM25_WORDS).join(" "))
+	})
+})
+
+describe("rankAsServed tie-keys deadline", () => {
+	const slow = async (ids: string[]) => {
+		await new Promise((r) => setTimeout(r, 300))
+		// Would reorder to [B, C, A] if it arrived in time.
+		return new Map(ids.map((i, n) => [i, {score: n === 1 ? 0.9 : 0.1, id: `id${n}`}]))
+	}
+
+	it("keeps geo-db's order when the shadow's deadline passes, so the shadow scores what serving returns", async () => {
+		__resetSearchCallMetricsForTests()
+		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
+		const started = Date.now()
+		expect(await rankAsServed(search, args, {tieKeys: slow, tieKeysDeadlineMs: 30, tieKeysPath: "shadow"})).toEqual(
+			[A, B, C],
+		)
+		expect(Date.now() - started).toBeLessThan(250)
+		expect(renderSearchCallMetrics()).toContain('gaia_api_search_tie_keys_timeout_total{path="shadow"} 1')
+	})
+
+	it("serving has the same deadline and falls back to geo-db's order, counted under path=serve", async () => {
+		__resetSearchCallMetricsForTests()
+		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
+		const started = Date.now()
+		expect(await rankAsServed(search, args, {tieKeys: slow, tieKeysDeadlineMs: 30})).toEqual([A, B, C])
+		expect(Date.now() - started).toBeLessThan(250)
+		const out = renderSearchCallMetrics()
+		expect(out).toContain('gaia_api_search_tie_keys_timeout_total{path="serve"} 1')
+		expect(out).toContain('gaia_api_search_tie_keys_timeout_total{path="shadow"} 0')
+	})
+
+	it("defaults to the 400 ms deadline on both paths", async () => {
+		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
+		const tieKeys = async () => {
+			await new Promise((r) => setTimeout(r, TIE_KEYS_DEADLINE_MS + 150))
+			return new Map<string, {score: number; id: string}>()
+		}
+		expect(await rankAsServed(search, args, {tieKeys})).toEqual([A, B, C])
+		expect(await rankAsServed(search, args, {tieKeys, tieKeysPath: "shadow"})).toEqual([A, B, C])
+	})
+
+	it("a failed read still keeps geo-db's order", async () => {
+		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
+		const tieKeys = async () => Promise.reject(new Error("boom"))
+		expect(await rankAsServed(search, args, {tieKeys, tieKeysDeadlineMs: 500})).toEqual([A, B, C])
+	})
+
+	it("uses keys that arrive inside the deadline, and counts no timeout", async () => {
+		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
+		const tieKeys = keys({[A]: {score: 0.1, id: "a"}, [B]: {score: 0.9, id: "b"}, [C]: {score: 0.5, id: "c"}})
+		expect(await rankAsServed(search, args, {tieKeys, tieKeysDeadlineMs: 500})).toEqual([B, C, A])
+	})
+})
+
+describe("rankAsServed non-exact hits: coverage from the entity name", () => {
+	// A description that repeats the query words is matched text, not name: Postgres's name clauses carry the coverage bonus,
+	// so coverage and the length penalty are measured on the entity's Name (when it can be read), not on every matched text.
+	const q = {...args, text: "amazon web"}
+	const tieKeys = keys({[A]: {score: 0.4, id: "a"}, [B]: {score: 0.4, id: "b"}})
+	const search = () =>
+		scored([
+			{entity: A, score: 100, texts: ["Acme Corp", "amazon web tools"]},
+			{entity: B, score: 40, texts: ["Amazon Web Services"]},
+		])
+	const nameOf = (m: Record<string, string>) => async (ids: string[]) =>
+		new Map(ids.filter((i) => m[i] !== undefined).map((i) => [i, m[i] as string]))
+
+	it("measures coverage on the Name, so a description that repeats the words does not lead", async () => {
+		const names = nameOf({[A]: "Acme Corp", [B]: "Amazon Web Services"})
+		expect(await rankAsServed(search(), q, {tieKeys, names})).toEqual([B, A])
+	})
+
+	it("keeps the matched-text coverage when no Names are read", async () => {
+		expect(await rankAsServed(search(), q, {tieKeys})).toEqual([A, B])
+	})
+
+	it("keeps the matched-text coverage when the Name read fails or lacks the hit", async () => {
+		const failing = async () => {
+			throw new Error("cards down")
+		}
+		expect(await rankAsServed(search(), q, {tieKeys, names: failing})).toEqual([A, B])
+		expect(await rankAsServed(search(), q, {tieKeys, names: nameOf({})})).toEqual([A, B])
+	})
+
+	it("reads the Names once, for the non-exact hits being reranked, and never for an exact-name hit", async () => {
+		const asked: string[][] = []
+		const names = async (ids: string[]) => {
+			asked.push(ids)
+			return new Map<string, string>()
+		}
+		const s = scored([
+			{entity: C, score: 300, texts: ["amazon web"]},
+			{entity: A, score: 100, texts: ["Acme Corp"]},
+			{entity: B, score: 40, texts: ["Amazon Web Services"]},
+		])
+		await rankAsServed(s, q, {
+			tieKeys: keys({[A]: {score: 0.4, id: "a"}, [B]: {score: 0.4, id: "b"}, [C]: {score: 0.4, id: "c"}}),
+			names,
+		})
+		expect(asked).toEqual([[A, B]])
+	})
+})
+
+describe("exact-name leg word bound", () => {
+	const words = (n: number) => Array.from({length: n}, (_, i) => `w${i}`).join(" ")
+	const spy = (exact: SearchHit[]) => {
+		const calls: {mode?: string; text: string}[] = []
+		const search: GeoDbSearchClient = {
+			searchLexical: async () => [],
+			searchLexicalScored: async (a) => {
+				calls.push({mode: a.mode, text: a.text})
+				return a.mode === "exact" ? exact : [hit(B, 42, "other")]
+			},
+		}
+		return {search, calls}
+	}
+
+	it("runs the leg up to MAX_EXACT_LEG_WORDS and skips it above", () => {
+		expect(exactLegApplies(words(MAX_EXACT_LEG_WORDS))).toBe(true)
+		expect(exactLegApplies(words(MAX_EXACT_LEG_WORDS + 1))).toBe(false)
+		expect(exactLegApplies(`  ${words(MAX_EXACT_LEG_WORDS)},  `)).toBe(true)
+	})
+
+	it.each([
+		["space", " "],
+		["comma", ","],
+		["semicolon", ";"],
+		["pipe", "|"],
+		["tab", "\t"],
+		["mixed", ",;|"],
+	])("counts words split by %s the same way: 12 run the leg, 13 skip it", (_name, sep) => {
+		const n = (k: number) => Array.from({length: k}, (_, i) => `w${i + 1}`).join(sep)
+		expect(exactLegApplies(n(MAX_EXACT_LEG_WORDS))).toBe(true)
+		expect(exactLegApplies(n(MAX_EXACT_LEG_WORDS + 1))).toBe(false)
+		expect(exactLegApplies(`${sep}${n(MAX_EXACT_LEG_WORDS)}${sep}`)).toBe(true)
+	})
+
+	it("a text under the bm25 cap keeps the same string, internal comma included", () => {
+		const text = "w1, w2 w3 w4 w5 w6 w7 w8 w9 w10"
+		expect(capBm25Text(text)).toBe(text)
+	})
+
+	it("a text at the bound still finds its exact-name hit", async () => {
+		const text = words(MAX_EXACT_LEG_WORDS)
+		const {search, calls} = spy([hit(A, 5, text)])
+		expect(await rankAsServed(search, {...args, text})).toEqual([A, B])
+		expect(calls.map((c) => c.mode)).toEqual(["bm25", "exact"])
+	})
+
+	it("a text over the bound makes no typeahead call and answers bm25's order, never an exact hit", async () => {
+		const text = words(MAX_EXACT_LEG_WORDS + 1)
+		const {search, calls} = spy([hit(A, 5, text)])
+		expect(await rankAsServed(search, {...args, text})).toEqual([B])
+		expect(calls.filter((c) => c.mode === "exact" && c.text === text)).toEqual([])
+		expect(calls[0]?.text).toBe(capBm25Text(text))
+	})
+
+	it("does not take a typeaheadLeg slot when skipped", async () => {
+		let slots = 0
+		const {search} = spy([])
+		await rankAsServed(
+			search,
+			{...args, text: words(20)},
+			{
+				typeaheadLeg: (run) => {
+					slots++
+					return run()
+				},
+			},
+		)
+		// only the final-token fallback (window short) may use the slot, never the exact leg
+		expect(slots).toBeLessThanOrEqual(1)
+	})
+	it("every-Space search with identical ties: the tie-key read gets no Space, so only global scores break the tie", async () => {
+		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
+		const asked: (string | undefined)[] = []
+		const tieKeys = async (ids: string[], scope?: string) => {
+			asked.push(scope)
+			// a Space-local read would favour C, the global score favours A then B
+			const score = (i: string) => (scope ? (i === C ? 1 : 0.1) : i === A ? 0.9 : i === B ? 0.5 : 0.2)
+			return new Map(ids.map((i) => [i, {score: score(i), id: i}]))
+		}
+		expect(await rankAsServed(search, {...args, everySpace: true}, {tieKeys})).toEqual([A, B, C])
+		expect(await rankAsServed(search, args, {tieKeys})).toEqual([A, B, C])
+		expect(asked).toEqual([undefined, undefined])
+		expect(asked.every((s) => s === undefined)).toBe(true)
+	})
+})
+
+describe("rankAsServed slot accounting against the real search queue", () => {
+	const cardConfig: GeoDbCardConfig = {
+		mode: "shadow",
+		clientBin: "geodb-client",
+		keyPath: "/k",
+		bindingPath: "/b",
+		spaceMapPath: "/m",
+		timeoutMs: 500,
+		poolSize: 2,
+	}
+	type Call = {mode: string; settle: (outcome: "ok" | "throw") => void}
+	// A client whose geo-db runs never finish until the test settles them, so slots stay held.
+	const heldClient = (maxConcurrent: number, maxQueue: number) => {
+		const calls: Call[] = []
+		const client = createCliGeoDbSearchClient(cardConfig, {
+			run: (_config, cliArgs) =>
+				new Promise<string>((resolve, reject) => {
+					const mode = cliArgs[cliArgs.indexOf("--mode") + 1] ?? ""
+					calls.push({
+						mode,
+						settle: (outcome) => (outcome === "ok" ? resolve("") : reject(new Error("run failed"))),
+					})
+				}),
+			maxConcurrent,
+			maxQueue,
+			queueTimeoutMs: 5000,
+		})
+		return {client, calls}
+	}
+	const request = (client: GeoDbSearchClient, text: string) => rankAsServed(client, {...args, text})
+
+	it("five concurrent requests against a cap of 4 take one place each: the exact legs never queue", async () => {
+		// Room for exactly the three bm25 searches that cannot start. If an exact-name leg took a queue place too,
+		// the queue would fill early and a later request's bm25 would be rejected as queue_full.
+		const {client, calls} = heldClient(4, 3)
+		const results = ["a", "b", "c", "d", "e"].map((text) =>
+			request(client, text).then(
+				(r) => ({r}),
+				(error) => ({error}),
+			),
+		)
+		await Promise.resolve()
+
+		// Requests a and b took two slots each (bm25, then the exact leg on a free slot); c, d, e queued bm25 only.
+		expect(calls.map((c) => c.mode)).toEqual(["bm25", "exact", "bm25", "exact"])
+
+		// Drain: each freed slot starts one queued bm25, never a typeahead.
+		for (let round = 0; round < 6; round++) {
+			for (const call of [...calls]) call.settle("ok")
+			await new Promise((resolve) => setTimeout(resolve, 0))
+		}
+		const settled = await Promise.all(results)
+
+		expect(settled.every((s) => "r" in s)).toBe(true)
+		expect(calls.filter((c) => c.mode === "bm25")).toHaveLength(5)
+		expect(calls.filter((c) => c.mode === "exact")).toHaveLength(2)
+	})
+
+	it("releases the slot when a search throws, so the next queued request still runs", async () => {
+		const {client, calls} = heldClient(1, 2)
+		const first = request(client, "a").then(
+			(r) => ({r}),
+			(error) => ({error}),
+		)
+		const second = request(client, "b").then(
+			(r) => ({r}),
+			(error) => ({error}),
+		)
+		await Promise.resolve()
+		expect(calls.map((c) => c.mode)).toEqual(["bm25"]) // the one slot is held; b's bm25 waits, both exact legs skip
+
+		calls[0]?.settle("throw")
+		const firstOutcome = await first
+		expect("error" in firstOutcome).toBe(true)
+		await new Promise((resolve) => setTimeout(resolve, 0))
+		expect(calls.map((c) => c.mode)).toEqual(["bm25", "bm25"]) // the freed slot went to b's bm25, not an exact leg
+
+		calls[1]?.settle("ok")
+		expect("r" in (await second)).toBe(true)
+
+		// Nothing is left held: a fresh request starts at once with both of its searches.
+		const third = request(client, "c")
+		await Promise.resolve()
+		expect(calls.map((c) => c.mode)).toEqual(["bm25", "bm25", "bm25"])
+		calls[2]?.settle("ok")
+		await third
+	})
+})
+
+describe("rankAsServed non-exact rerank: coverage rules", () => {
+	// Equal bm25 and equal global score everywhere, so only coverage and length decide. On a tie the key id decides,
+	// and `first` (the "wrong" one) gets the smaller key id, so a rule that stops separating the hits shows as a swap.
+	const tieKeys = keys({[A]: {score: 0.4, id: "a"}, [B]: {score: 0.4, id: "b"}})
+	const run = (text: string, first: SearchHit, second: SearchHit) =>
+		rankAsServed(scored([first, second]), {...args, text}, {tieKeys})
+	const multi = (entity: string, texts: string[]): SearchHit => ({entity, score: 40, texts})
+
+	it("a query of only stopwords falls back to all its tokens instead of scoring every hit zero coverage", async () => {
+		// With the fallback "the of rings" covers the query (200 - 40 ln 4); without it both cover 0 and the shorter text wins.
+		expect(await run("the of", hit(A, 40, "zzz"), hit(B, 40, "the of rings"))).toEqual([B, A])
+	})
+
+	it("drops stopwords from the wanted tokens when the query has content words", async () => {
+		// "the" is dropped, so "apple" alone is wanted: A covers it fully, B (which only has "the") covers nothing.
+		expect(await run("the apple", hit(A, 40, "the pear"), hit(B, 40, "apple pie"))).toEqual([B, A])
+	})
+
+	it("strips a trailing s from a token longer than 3 characters, on the query and the text alike", async () => {
+		expect(await run("dogs", hit(A, 40, "cat park"), hit(B, 40, "dog park"))).toEqual([B, A])
+		expect(await run("dog", hit(A, 40, "cat park"), hit(B, 40, "dogs park"))).toEqual([B, A])
+	})
+
+	it("leaves a 3-character token ending in s alone (bus is not bu)", async () => {
+		expect(await run("bus", hit(A, 40, "bu lane"), hit(B, 40, "bus lane"))).toEqual([B, A])
+	})
+
+	it("at equal coverage the hit's shortest covering text sets its length, so the shorter name leads", async () => {
+		// B's first text is long, its second short: its length is the short one (2 tokens) and beats A's 3.
+		const out = await run(
+			"red apple",
+			multi(A, ["red apple extra"]),
+			multi(B, ["apple red with a long tail of words", "apple red"]),
+		)
+		expect(out).toEqual([B, A])
+	})
+
+	it("at equal coverage and length neither hit is preferred: the key id order decides", async () => {
+		expect(await run("red apple", hit(A, 40, "apple red x"), hit(B, 40, "red apple y"))).toEqual([A, B])
 	})
 })

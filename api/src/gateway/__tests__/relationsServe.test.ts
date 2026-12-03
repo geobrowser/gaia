@@ -303,6 +303,58 @@ describe("narrowed reads: no hub whole-card read", () => {
 		expect(calls.filter((a) => a.property !== NAME).every((a) => a.names === true)).toBe(true)
 	})
 
+	describe("more rows of the asked Types than the page", () => {
+		const targets = ["a", "b", "c", "d"].map((d) => `${d}d4f1a2b3c4d4e5f8a6b7c8d9e0f1a2b`)
+		const many: GeoCardRow[] = [
+			...targets.map((raw) => ({prop: TYPE, raw})),
+			{prop: OTHER, raw: "a literal"},
+			{prop: OTHER, raw: T1},
+		]
+		const CONN = (first: number) =>
+			`{ relationsConnection(filter: {fromEntityId: {is: "${FROM}"}, spaceId: {is: "${SPACE}"}, typeId: {is: "${TYPE}"}}, first: ${first}) { nodes { toEntityId } totalCount pageInfo { hasNextPage hasPreviousPage } } }`
+		const serve = (first: number) => {
+			const readCard = vi.fn(async () => many)
+			const readCards = vi.fn(async ({entityIds, property}: {entityIds: string[]; property?: string}) =>
+				many.filter((r) => !property || r.prop === property).map((r) => ({...r, entity: entityIds[0]})),
+			)
+			const deps: RelationsServeDeps = {
+				geoDb: {readCard, readCards} as unknown as RelationsServeDeps["geoDb"],
+				geoSpaceOf: async (s) => s,
+				gaiaIdsOf: identity,
+			}
+			const ctx: ResolveContext = {
+				...context(CONN(first)),
+				classification: {operationName: null, operationType: "query", rootFields: ["relationsConnection"]},
+			}
+			return {run: () => createRelationsResolver(deps, "relationsConnection")(ctx), readCard, readCards}
+		}
+
+		it("declines `truncated` rather than serving a short page with a wrong totalCount or hasNextPage", async () => {
+			const {run, readCard, readCards} = serve(2)
+			expect(await run()).toEqual({ok: false, reason: "truncated"})
+			expect(readCards).toHaveBeenCalledTimes(1)
+			expect(readCard).not.toHaveBeenCalled()
+		})
+
+		it("declines at exactly `first` rows, since the page may have been cut", async () => {
+			expect(await serve(4).run()).toEqual({ok: false, reason: "truncated"})
+		})
+
+		it("serves a slice one short of `first` whole, with totalCount its length and no next page", async () => {
+			const out = await serve(5).run()
+			expect(out).toEqual({
+				ok: true,
+				data: {
+					relationsConnection: {
+						nodes: targets.map((toEntityId) => ({toEntityId})),
+						totalCount: 4,
+						pageInfo: {hasNextPage: false, hasPreviousPage: false},
+					},
+				},
+			})
+		})
+	})
+
 	it("decides an entity with none of the Types from its whole card, as before", async () => {
 		const {deps, readCard} = makeWide()
 		readCard.mockImplementation(async (args: {relations?: boolean}) =>
@@ -311,6 +363,109 @@ describe("narrowed reads: no hub whole-card read", () => {
 		deps.geoDb = {readCard} as unknown as RelationsServeDeps["geoDb"]
 		expect(await createRelationsResolver(deps)(context(Q))).toEqual({ok: true, data: {relations: []}})
 		expect(wholeCard(readCard.mock.calls)).toHaveLength(1)
+	})
+})
+
+describe("narrowed reads: the asked Types against the whole-card answer", () => {
+	const OTHER = "6f151ba4de204e3c9cb499ddf96f48f1"
+	const TYPE_3 = "5f151ba4de204e3c9cb499ddf96f48f1"
+	// Not a v4 id (its version nibble is 1): geo-db holds it under its conformed id.
+	const LEGACY = "0123456789ab1def0123456789abcdef"
+	const T3 = "2d4f1a2b3c4d4e5f8a6b7c8d9e0f1a2b"
+	const T4 = "3d4f1a2b3c4d4e5f8a6b7c8d9e0f1a2b"
+	const REFERENCE_RAW = /^[0-9a-f]{32}$/
+	const askTypes = (...types: string[]) => Q.replace(`"${TYPE}", "${TYPE_2}"`, types.map((t) => `"${t}"`).join(", "))
+	/** A client honouring `property` and `relations` over `hub`, as geo-db does; counts each kind of read. */
+	const client = (hub: GeoCardRow[]) => {
+		const readCard = vi.fn(async (args: {relations?: boolean}) =>
+			args.relations ? hub.filter((r) => REFERENCE_RAW.test(r.raw)) : hub,
+		)
+		const readCards = vi.fn(async ({entityIds, property}: {entityIds: string[]; property?: string}) =>
+			hub.filter((r) => !property || r.prop === property).map((r) => ({...r, entity: entityIds[0]})),
+		)
+		const deps: RelationsServeDeps = {
+			geoDb: {readCard, readCards} as unknown as RelationsServeDeps["geoDb"],
+			geoSpaceOf: async (s) => s,
+			gaiaIdsOf: identity,
+		}
+		return {deps, readCard, readCards}
+	}
+	/** The answer the whole card gives: a client without `readCards` and with `relations` ignored reads the entire hub. */
+	const wholeCardAnswer = async (hub: GeoCardRow[], query: string) => {
+		const readCard = vi.fn(async (_args: unknown) => hub)
+		const deps: RelationsServeDeps = {
+			geoDb: {readCard} as unknown as RelationsServeDeps["geoDb"],
+			geoSpaceOf: async (s) => s,
+			gaiaIdsOf: identity,
+		}
+		return createRelationsResolver(deps)(context(query))
+	}
+
+	it("a Type with no row on the hub adds a read but not a statement; the answer is the whole card's", async () => {
+		const hub: GeoCardRow[] = [
+			{prop: TYPE, raw: T1},
+			{prop: OTHER, raw: T2},
+			{prop: OTHER, raw: "a literal"},
+		]
+		const {deps, readCard, readCards} = client(hub)
+		const out = await createRelationsResolver(deps)(context(Q))
+		expect(out).toEqual(await wholeCardAnswer(hub, Q))
+		expect(out).toMatchObject({ok: true, data: {relations: [{typeId: TYPE, toEntityId: T1}]}})
+		expect(readCard).not.toHaveBeenCalled()
+		expect(readCards.mock.calls.map(([a]) => (a as {property?: string}).property).sort()).toEqual(
+			[TYPE, TYPE_2].sort(),
+		)
+	})
+
+	it("every asked Type empty on the hub falls back to one whole-card read and serves none", async () => {
+		const hub: GeoCardRow[] = [{prop: OTHER, raw: T1}]
+		const {deps, readCard, readCards} = client(hub)
+		const out = await createRelationsResolver(deps)(context(Q))
+		expect(out).toEqual(await wholeCardAnswer(hub, Q))
+		expect(out).toEqual({ok: true, data: {relations: []}})
+		expect(readCards).toHaveBeenCalledTimes(2)
+		expect(readCard).toHaveBeenCalledTimes(1)
+		expect(readCard.mock.calls[0]?.[0]).not.toHaveProperty("relations")
+		expect(readCard.mock.calls[0]?.[0]).not.toHaveProperty("property")
+	})
+
+	it("three Types asked together are three property reads and the whole card's answer", async () => {
+		const hub: GeoCardRow[] = [
+			{prop: TYPE, raw: T1},
+			{prop: TYPE_2, raw: T2},
+			{prop: TYPE_3, raw: T3},
+			{prop: OTHER, raw: T4},
+			{prop: OTHER, raw: "a literal"},
+		]
+		const q = askTypes(TYPE, TYPE_2, TYPE_3)
+		const {deps, readCard, readCards} = client(hub)
+		const out = await createRelationsResolver(deps)(context(q))
+		expect(out).toEqual(await wholeCardAnswer(hub, q))
+		expect(out).toMatchObject({
+			ok: true,
+			data: {relations: [{toEntityId: T1}, {toEntityId: T2}, {toEntityId: T3}]},
+		})
+		expect(readCard).not.toHaveBeenCalled()
+		expect(readCards.mock.calls.map(([a]) => (a as {property?: string}).property).sort()).toEqual(
+			[TYPE, TYPE_2, TYPE_3].sort(),
+		)
+	})
+
+	it("reads a Type given as a legacy (non-v4) id by its conformed id, as the whole card matches it", async () => {
+		const conformed = conformingId("entity", LEGACY)
+		expect(conformed).not.toBe(LEGACY)
+		const hub: GeoCardRow[] = [
+			{prop: conformed, raw: T1},
+			{prop: OTHER, raw: T2},
+		]
+		const q = askTypes(LEGACY)
+		const {deps, readCard, readCards} = client(hub)
+		const out = await createRelationsResolver(deps)(context(q))
+		expect(out).toEqual(await wholeCardAnswer(hub, q))
+		expect(out).toMatchObject({ok: true, data: {relations: [{toEntityId: T1}]}})
+		expect(readCard).not.toHaveBeenCalled()
+		expect(readCards).toHaveBeenCalledTimes(1)
+		expect(readCards.mock.calls[0]?.[0]).toMatchObject({property: conformed})
 	})
 })
 

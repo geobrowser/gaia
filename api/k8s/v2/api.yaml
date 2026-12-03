@@ -380,6 +380,13 @@ spec:
               value: "engine"
             - name: GEODB_SEARCH_TIMEOUT_MS
               value: "6000"
+            # Per-pod bounds on the geo-db search client (geodb/search.ts), which only the search shadow and the (off)
+            # search serve resolver use. The 2 / 150 ms defaults shed a request's third leg as failed{overloaded} (about 3 to
+            # 8% of search outcomes); 4 slots and a 1 s wait keep it queued. geo-db carries ~1.2 search calls/s fleet-wide.
+            - name: GEODB_SEARCH_MAX_CONCURRENT
+              value: "4"
+            - name: GEODB_SEARCH_QUEUE_TIMEOUT_MS
+              value: "1000"
             # Serve `search` / `searchConnection` from geo-db (gateway/searchServe.ts) once their GRAPHQL_GATEWAY_FIELDS mode is
             # "on" too. Explicitly off; the resolver declines not_enabled and PostGraphile answers.
             - name: GEODB_SEARCH_SERVE
