@@ -12,6 +12,7 @@
 #   GatewayShadowFailing           more than 10% of a field's compared shadow reads failed or mismatched over 1h, at least 30 compared, sustained 30m
 #   GatewayShadowFailedShareHigh   more than 1.5% of a field's compared shadow reads failed over 1h, at least 100 compared, sustained 30m
 #   GatewayShadowTimeoutShareHigh  more than 50% of a field's failed shadow reads were timeouts over 15m, at least 10 failed, sustained 5m
+#   GatewayShadowMismatchRateHigh  more than 0.1% of a field's compared shadow reads mismatched over 6h, at least 1000 compared, sustained 30m (top part in annotation)
 #   GatewayOnWithoutResolver       any increase in gaia_api_gateway_on_without_resolver_total over 10m, per field (mode on with no serve resolver)
 #
 # GatewayShadowFailing reads gaia_api_gateway_shadow_total{field,result}, the shadow path, not the served one.
@@ -165,6 +166,33 @@ spec:
               timeouts, with at least 10 failed. This also catches the timeout burst after an api roll.
               Break it down with
               sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="{{ $labels.field }}"}[15m])).
+              RUNBOOK section 7.
+
+        - alert: GatewayShadowMismatchRateHigh
+          expr: |
+            sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result="mismatch"}[6h]))
+              / sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[6h]))
+              > 0.001
+            and
+            sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[6h])) >= 1000
+          for: 30m
+          labels:
+            severity: warning
+            service: api
+            namespace: gaia
+          annotations:
+            top_part: '{{ with printf `topk(1, sum by (part) (increase(gaia_api_gateway_shadow_mismatch_total{namespace="gaia", job="api", field="%s"}[6h])) > 0)` .Labels.field | query }}{{ with . | first }}{{ .Labels.part }}{{ end }}{{ else }}none{{ end }}'
+            summary: >-
+              More than 0.1% of compared {{ $labels.field }} shadow reads mismatched over 6h
+              (top part: {{ with printf `topk(1, sum by (part) (increase(gaia_api_gateway_shadow_mismatch_total{namespace="gaia", job="api", field="%s"}[6h])) > 0)` .Labels.field | query }}{{ with . | first }}{{ .Labels.part }}{{ end }}{{ else }}none{{ end }})
+            description: >-
+              geo-db shadow reads for {{ $labels.field }} mismatched Postgres in more than 0.1% of
+              compared reads over the last 6h (at least 1000 compared, sustained 30m), breaching the
+              0.100% mismatch-rate bar outside GatewayShadowFailing's 10% threshold. Top mismatch part:
+              {{ with printf `topk(1, sum by (part) (increase(gaia_api_gateway_shadow_mismatch_total{namespace="gaia", job="api", field="%s"}[6h])) > 0)` .Labels.field | query }}{{ with . | first }}{{ .Labels.part }}{{ end }}{{ else }}none{{ end }}.
+              Break it down with
+              sum by (part) (increase(gaia_api_gateway_shadow_mismatch_total{field="{{ $labels.field }}"}[6h])) and
+              sum by (result) (increase(gaia_api_gateway_shadow_total{field="{{ $labels.field }}"}[6h])).
               RUNBOOK section 7.
 
         - alert: GatewayOnWithoutResolver
