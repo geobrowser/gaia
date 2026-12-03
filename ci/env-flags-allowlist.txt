@@ -101,3 +101,4 @@ GEODB_ENTITY_LISTS_SERVE default off: the entity resolver declines membership-on
 GEODB_READY_HOLD_MS geodb-feeder ready-gate hold between two serve answers; code default 3000 (0 disables)
 GEODB_WAIT_READY_TIMEOUT_MS geodb-feeder ready-gate timeout; code default 300000
 GEODB_GOVERNANCE_SHADOW_LIST_PER_S  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
+GEODB_READY_WAIT_MS api readiness waits this long for the first geo-db pipe worker; code default 30000 (0 disables), no manifest change

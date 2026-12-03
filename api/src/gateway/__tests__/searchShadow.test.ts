@@ -95,8 +95,8 @@ beforeEach(() => {
 describe("organic geo-db-empty diagnostic log", () => {
 	const pg = ids(5)
 	const body = {data: {search: pg.map((id) => ({id}))}}
-	const emptyLines = (log: {info: {mock: {calls: unknown[][]}}}) =>
-		log.info.mock.calls.filter((c) => String(c[0]).includes("geo-db empty"))
+	const emptyLines = (log: {warn: {mock: {calls: unknown[][]}}}) =>
+		log.warn.mock.calls.filter((c) => String(c[0]).includes("geo-db empty"))
 
 	it("logs lengths and flags, never the query text, for an organic geodb_empty search", async () => {
 		const {shadows, log} = setup([])
@@ -124,6 +124,28 @@ describe("organic geo-db-empty diagnostic log", () => {
 			spaceScoped: false,
 			tokenCount: 2,
 			lastTokenLength: 8,
+		})
+	})
+
+	it("splits top1 and judged by scope: a spaceId search is one, an unscoped search is every", async () => {
+		const pg = ids(10)
+		const hits = pg.map(geo)
+		const body = {data: {search: pg.map((id) => ({id}))}}
+		const scoped = setup(hits)
+		await run(scoped.shadows, "search", SEARCH, body, {q: "ada", spaceId: SPACE})
+		const unscoped = setup(hits)
+		await run(unscoped.shadows, "search", SEARCH, body, {q: "ada", spaceId: null})
+		const bad = setup(ids(60).slice(40, 50).map(geo))
+		await run(bad.shadows, "search", SEARCH, body, {q: "ada", spaceId: null})
+		expect(metric("gaia_api_gateway_shadow_search_top1_total")).toEqual({
+			"field=search,origin=organic,scope=one,result=same": 1,
+			"field=search,origin=organic,scope=every,result=same": 1,
+			"field=search,origin=organic,scope=every,result=different": 1,
+		})
+		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
+			"field=search,origin=organic,scope=one,verdict=ok,class=none": 1,
+			"field=search,origin=organic,scope=every,verdict=ok,class=none": 1,
+			"field=search,origin=organic,scope=every,verdict=degraded,class=other": 1,
 		})
 	})
 
@@ -163,7 +185,7 @@ describe("origin label (probe or organic)", () => {
 			await run(setup(pg.map(geo)).shadows, field, query, body, undefined, true)
 			for (const name of families) expect(originsOf(name)).toEqual(new Set(["probe"]))
 			expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
-				[`field=${field},origin=probe,verdict=ok,class=none`]: 1,
+				[`field=${field},origin=probe,scope=one,verdict=ok,class=none`]: 1,
 			})
 		},
 	)
@@ -184,11 +206,43 @@ describe("origin label (probe or organic)", () => {
 			run(setup(new GeoDbError("timeout", "slow")).shadows, "search", SEARCH, body, undefined, true),
 		)
 		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
-			"field=search,origin=probe,verdict=ok,class=none": 1,
-			"field=search,origin=organic,verdict=ok,class=none": 2,
+			"field=search,origin=probe,scope=one,verdict=ok,class=none": 1,
+			"field=search,origin=organic,scope=one,verdict=ok,class=none": 2,
 		})
 		expect(metric("gaia_api_gateway_shadow_search_failed_total")).toEqual({
 			"field=search,origin=probe,reason=timeout": 1,
+		})
+	})
+
+	it("records searchConnection top1 and degraded under origin=probe while organic empty runs leave organic top1 and judged at zero", async () => {
+		const pg = ids(10)
+		const connBody = (list: string[]) => ({data: {searchConnection: {nodes: list.map((id) => ({id}))}}})
+		// Probe compared: one same-top1 ok, one disjoint degraded.
+		await run(setup(pg.map(geo)).shadows, "searchConnection", CONNECTION, connBody(pg), undefined, true)
+		await run(
+			setup(ids(60).slice(40, 50).map(geo)).shadows,
+			"searchConnection",
+			CONNECTION,
+			connBody(pg),
+			undefined,
+			true,
+		)
+		// Organic empty outcomes (both_empty and geodb_empty): counted in outcome total only, never top1 or judged.
+		await run(setup([]).shadows, "searchConnection", CONNECTION, connBody([]))
+		await run(setup([]).shadows, "searchConnection", CONNECTION, connBody(pg))
+
+		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({
+			"field=searchConnection,origin=probe,outcome=compared": 2,
+			"field=searchConnection,origin=organic,outcome=both_empty": 1,
+			"field=searchConnection,origin=organic,outcome=geodb_empty": 1,
+		})
+		expect(metric("gaia_api_gateway_shadow_search_top1_total")).toEqual({
+			"field=searchConnection,origin=probe,result=same": 1,
+			"field=searchConnection,origin=probe,result=different": 1,
+		})
+		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
+			"field=searchConnection,origin=probe,verdict=ok,class=none": 1,
+			"field=searchConnection,origin=probe,verdict=degraded,class=other": 1,
 		})
 	})
 
@@ -472,7 +526,7 @@ describe("degraded search names and sampling", () => {
 		const {shadows, log} = shadowWith([nameRow(geo(ids(60)[40] as string), "Shisir Khanal")])
 		await run(shadows, "search", SEARCH, body("busy morning!"), q)
 		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
-			"field=search,origin=organic,verdict=ok_exact,class=fuzzy_candidate": 1,
+			"field=search,origin=organic,scope=one,verdict=ok_exact,class=fuzzy_candidate": 1,
 		})
 		expect(log.warn).not.toHaveBeenCalled()
 	})
@@ -481,7 +535,7 @@ describe("degraded search names and sampling", () => {
 		const {shadows, log} = shadowWith([nameRow(geo(ids(60)[40] as string), "Someone else")])
 		for (let i = 0; i < 51; i++) await run(shadows, "search", SEARCH, body("Chima"), q)
 		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
-			"field=search,origin=organic,verdict=degraded,class=fuzzy_candidate": 51,
+			"field=search,origin=organic,scope=one,verdict=degraded,class=fuzzy_candidate": 51,
 		})
 		expect(log.warn).toHaveBeenCalledTimes(2)
 		expect(log.warn).toHaveBeenCalledWith(
@@ -499,7 +553,7 @@ describe("degraded search names and sampling", () => {
 		const {shadows} = shadowWith(new GeoDbError("timeout", "slow"))
 		await run(shadows, "search", SEARCH, {data: {search: pg.map((id) => ({id}))}}, q)
 		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
-			"field=search,origin=organic,verdict=degraded,class=other": 1,
+			"field=search,origin=organic,scope=one,verdict=degraded,class=other": 1,
 		})
 	})
 })
@@ -534,7 +588,7 @@ describe("search shadow", () => {
 			"field=search,origin=organic,kind=recall_top20,bucket=50-99": 1,
 		})
 		expect(metric("gaia_api_gateway_shadow_search_top1_total")).toEqual({
-			"field=search,origin=organic,result=same": 1,
+			"field=search,origin=organic,scope=one,result=same": 1,
 		})
 		expect(metric("gaia_api_gateway_shadow_search_results_total")).toEqual({
 			"field=search,origin=organic,source=postgres,bucket=10-19": 1,
@@ -557,9 +611,10 @@ describe("search shadow", () => {
 						"proposal_uuid",
 						"other",
 					])
-						expect(text).toContain(
-							`gaia_api_gateway_shadow_search_judged_total{field="${field}",origin="${origin}",verdict="${verdict}",class="${cls}"} 0`,
-						)
+						for (const scope of ["one", "every"])
+							expect(text).toContain(
+								`gaia_api_gateway_shadow_search_judged_total{field="${field}",origin="${origin}",scope="${scope}",verdict="${verdict}",class="${cls}"} 0`,
+							)
 		expect(text).toContain(
 			'gaia_api_gateway_shadow_search_total{field="searchConnection",origin="probe",outcome="compared"} 0',
 		)
@@ -570,19 +625,19 @@ describe("search shadow", () => {
 		const bad = setup(ids(60).slice(40, 50).map(geo))
 		await run(bad.shadows, "search", SEARCH, {data: {search: pg.map((id) => ({id}))}})
 		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
-			"field=search,origin=organic,verdict=degraded,class=other": 1,
+			"field=search,origin=organic,scope=one,verdict=degraded,class=other": 1,
 		})
 		const good = setup(pg.map(geo))
 		await run(good.shadows, "searchConnection", CONNECTION, {
 			data: {searchConnection: {nodes: pg.map((id) => ({id}))}},
 		})
 		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toMatchObject({
-			"field=searchConnection,origin=organic,verdict=ok,class=none": 1,
+			"field=searchConnection,origin=organic,scope=one,verdict=ok,class=none": 1,
 		})
 		const empty = setup([])
 		await run(empty.shadows, "search", SEARCH, {data: {search: [{id: pg[0]}]}})
 		expect(metric("gaia_api_gateway_shadow_search_judged_total")).not.toHaveProperty(
-			"field=search,origin=organic,verdict=ok,class=none",
+			"field=search,origin=organic,scope=one,verdict=ok,class=none",
 		)
 	})
 
@@ -2017,7 +2072,7 @@ describe("top1 by normalized name", () => {
 		])
 		await go(s)
 		expect(metric("gaia_api_gateway_shadow_search_top1_total")).toEqual({
-			"field=search,origin=organic,result=different": 1,
+			"field=search,origin=organic,scope=one,result=different": 1,
 		})
 		expect(nameMetric()).toEqual({"field=search,result=same": 1})
 		const compared = s.log.info.mock.calls.find(([m]) => String(m).includes("compared"))

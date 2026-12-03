@@ -2,7 +2,13 @@ import {parse} from "graphql"
 import {afterEach, beforeEach, describe, expect, it, vi} from "vitest"
 import {typeCountFromGeoDbOutput} from "../../geodb/card"
 import {GeoDbError, typeCountDocument} from "../../geodb/client"
-import {COUNT_WHERE_GUARD, checkCountOnly, isCountRefusal, totalCountsOf} from "../countOnlyShadow"
+import {
+	__resetCountOnlyShadowLogLimiterForTests,
+	COUNT_WHERE_GUARD,
+	checkCountOnly,
+	isCountRefusal,
+	totalCountsOf,
+} from "../countOnlyShadow"
 import {createEntitiesConnectionShadow} from "../entitiesConnectionShadow"
 import type {EntityShadowDeps} from "../entityShadow"
 import {analyzeCountOnly, type CountOnlyPlan} from "../lightShadow"
@@ -519,6 +525,7 @@ describe("checkCountOnly client_failed lowered-document log", () => {
 	let nowMs = 1_700_000_000_000
 
 	beforeEach(() => {
+		__resetCountOnlyShadowLogLimiterForTests()
 		vi.useFakeTimers()
 		nowMs += 120_000
 		vi.setSystemTime(nowMs)

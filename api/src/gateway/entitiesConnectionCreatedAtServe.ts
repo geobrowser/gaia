@@ -12,7 +12,8 @@ import {type SpaceRow, spacesInOf} from "./spacesInRead"
  * createdAt order (the RecentDebateAgendas read and the explore feed's index pages):
  *
  *   entitiesConnection(typeId: T, first: n, after: c, offset: m, spaceId | spaceIds: {in},
- *                      filter: {createdAt: {greaterThan | greaterThanOrEqualTo | lessThan | lessThanOrEqualTo: "<seconds>"}},
+ *                      filter: {createdAt: {greaterThan | greaterThanOrEqualTo | lessThan | lessThanOrEqualTo: "<seconds>"}}
+ *                              (or the same terms as `and: [{createdAt: {..}}, {createdAt: {..}}]`),
  *                      orderBy: [CREATED_AT_ASC | CREATED_AT_DESC (, ID_ASC | ID_DESC)]) {
  *     nodes { id createdAt spacesIn { id type __typename } __typename }
  *     pageInfo { endCursor hasNextPage __typename }
@@ -90,24 +91,36 @@ const seconds = (value: unknown): number => {
 	return Number(value)
 }
 
+/** The `createdAt` clauses of `filter`: the one `{createdAt: {..}}` object, or an `and` list of such objects (the live page's form). */
+function createdAtClauses(filter: unknown): Record<string, unknown>[] {
+	const object = record(filter)
+	if (!object || Object.keys(object).length !== 1) throw new Unsupported("filter")
+	if ("createdAt" in object) {
+		const clause = record(object.createdAt)
+		if (!clause) throw new Unsupported("filter")
+		return [clause]
+	}
+	// `and: [{createdAt: {greaterThan}}, {createdAt: {lessThanOrEqualTo}}]` is the same range as one clause holding both bounds.
+	if (!Array.isArray(object.and) || object.and.length === 0) throw new Unsupported("filter")
+	return object.and.flatMap((term) => createdAtClauses(term))
+}
+
 /** The createdAt bounds of `filter` as whole seconds `[gte, lt)`; at least one is required. */
 function rangeOf(filter: unknown): {gte: number | null; lt: number | null} {
-	const object = record(filter)
-	if (!object || Object.keys(object).length !== 1 || !("createdAt" in object)) throw new Unsupported("filter")
-	const clause = record(object.createdAt)
-	if (!clause) throw new Unsupported("filter")
 	let gte: number | null = null
 	let lt: number | null = null
 	let terms = 0
-	for (const [name, operand] of Object.entries(clause)) {
-		if (!given(operand)) continue
-		if (!(RANGE_OPERATORS as readonly string[]).includes(name)) throw new Unsupported("filter")
-		terms++
-		const s = seconds(operand)
-		if (name === "greaterThan") gte = Math.max(gte ?? 0, s + 1)
-		else if (name === "greaterThanOrEqualTo") gte = Math.max(gte ?? 0, s)
-		else if (name === "lessThan") lt = Math.min(lt ?? Number.POSITIVE_INFINITY, s)
-		else lt = Math.min(lt ?? Number.POSITIVE_INFINITY, s + 1)
+	for (const clause of createdAtClauses(filter)) {
+		for (const [name, operand] of Object.entries(clause)) {
+			if (!given(operand)) continue
+			if (!(RANGE_OPERATORS as readonly string[]).includes(name)) throw new Unsupported("filter")
+			terms++
+			const s = seconds(operand)
+			if (name === "greaterThan") gte = Math.max(gte ?? 0, s + 1)
+			else if (name === "greaterThanOrEqualTo") gte = Math.max(gte ?? 0, s)
+			else if (name === "lessThan") lt = Math.min(lt ?? Number.POSITIVE_INFINITY, s)
+			else lt = Math.min(lt ?? Number.POSITIVE_INFINITY, s + 1)
+		}
 	}
 	if (terms === 0) throw new Unsupported("filter")
 	return {gte, lt}

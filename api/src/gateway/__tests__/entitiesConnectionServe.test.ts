@@ -335,6 +335,47 @@ describe("entitiesConnection totalCount-only serve (topic page counters)", () =>
 		expect(every.readTypeCount).toHaveBeenCalledWith({geoSpaceIds: "every", typeId: TYPE})
 	})
 
+	it("declines `timeout` when the signal aborted during the count read, and returns no partial data", async () => {
+		const abort = new AbortController()
+		const {deps, readTypeCount} = makeCount(5)
+		readTypeCount.mockImplementation(async () => {
+			abort.abort()
+			return {members: 5, scanned: 5, complete: true}
+		})
+		const result = await createEntitiesConnectionResolver(deps)({...countContext(COUNT), signal: abort.signal})
+		expect(result).toEqual({ok: false, reason: "timeout"})
+		// The first root's read hit the abort, so the second root was never read and nothing was assembled.
+		expect(readTypeCount).toHaveBeenCalledTimes(1)
+	})
+
+	it("declines `error` when the count reader throws a non-geo-db error, and the fallback counter says error", async () => {
+		const {deps, readTypeCount} = makeCount(5)
+		readTypeCount.mockRejectedValue(new Error("boom"))
+		expect(await createEntitiesConnectionResolver(deps)(countContext(COUNT))).toEqual({ok: false, reason: "error"})
+		expect(readTypeCount).toHaveBeenCalledTimes(1)
+
+		__resetServeMetricsForTests()
+		const delegate = vi.fn(async () => new Response("pg"))
+		const config = readGatewayConfig({GRAPHQL_GATEWAY: "on", GRAPHQL_GATEWAY_FIELDS: "entitiesConnection=on"})
+		const run = createGateway({
+			config,
+			delegate,
+			resolvers: new Map([["entitiesConnection", createEntitiesConnectionResolver(deps)]]),
+		})
+		const response = await run(
+			new Request("http://api/graphql", {
+				method: "POST",
+				headers: {"content-type": "application/json"},
+				body: JSON.stringify({query: COUNT}),
+			}),
+			{},
+		)
+		expect(await response.text()).toBe("pg")
+		const metrics = renderServeMetrics()
+		expect(metrics).toContain('gaia_api_gateway_serve_fallback_total{field="entitiesConnection",reason="error"} 1')
+		expect(metrics).not.toContain('reason="timeout"} 1')
+	})
+
 	it("still declines a totalCount beside nodes (page form) and leaves nodes-only pages to the type scan", async () => {
 		const mixed = `{ entitiesConnection(spaceId: "${SPACE}", typeId: "${TYPE}", first: 10) { totalCount nodes { id } } }`
 		expect(await createEntitiesConnectionResolver(makeCount(1).deps)(countContext(mixed))).toEqual({
