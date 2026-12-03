@@ -2199,6 +2199,7 @@ export async function checkCard(
 			onlyGeoDb: diff.onlyGeoDb.length,
 			skipped: diff.skipped,
 			derivedMismatches: wrong,
+			...(derived.typesDetail ? {typesDetail: derived.typesDetail} : {}),
 			samplePostgres: diff.onlyPostgres.slice(0, SAMPLE),
 			sampleGeoDb: diff.onlyGeoDb.slice(0, SAMPLE),
 			geoDbMs: read.ms,
