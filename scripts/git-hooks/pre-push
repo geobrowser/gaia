@@ -16,6 +16,11 @@
 # Changed crates are the workspace members (Cargo.toml [workspace].members) that own a
 # changed file. A change to the root Cargo.toml, Cargo.lock or rust-toolchain.toml lints
 # the whole workspace. GAIA_CLIPPY_ALL=1 always lints the whole workspace.
+#
+# It also runs the api's own `bun run format:check` and `bun run lint` (the pinned biome in
+# api/node_modules, as the API Check workflow does) when a pushed file is under api/. An
+# unpinned `bunx @biomejs/biome` is newer than CI's and misses real diffs. GAIA_SKIP_API_BIOME=1
+# skips this step.
 
 set -euo pipefail
 
@@ -38,6 +43,18 @@ while read -r local_ref local_sha _remote_ref remote_sha; do
 done
 
 [ -n "${changed//[$'\n']/}" ] || exit 0
+
+if [ "${GAIA_SKIP_API_BIOME:-0}" != "1" ] && printf '%s\n' "$changed" | grep -q '^api/'; then
+  if [ ! -d api/node_modules ]; then
+    echo "pre-push biome: api/node_modules is missing; run: (cd api && bun install --frozen-lockfile)" >&2
+    exit 1
+  fi
+  echo "pre-push biome: bun run format:check && bun run lint (api/, pinned biome)" >&2
+  if ! (cd api && bun run format:check && bun run lint); then
+    echo "pre-push biome: failed (see the file list above); fix with: (cd api && bun run format && bun run lint:fix). Skip once with GAIA_SKIP_API_BIOME=1." >&2
+    exit 1
+  fi
+fi
 
 channel="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
 [ -n "$channel" ] || { echo "pre-push clippy: no channel in rust-toolchain.toml" >&2; exit 1; }
