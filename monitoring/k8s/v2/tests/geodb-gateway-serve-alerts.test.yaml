@@ -430,25 +430,42 @@ tests:
                 sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="entitiesConnection"}[1h])).
                 RUNBOOK section 7.
 
-  # GatewayShadowFailedShareHigh: failed / (match + mismatch + failed) over 1h above 1.5%, at least 100 compared, for 30m.
-  # entity: 10 compared a minute, 0.3 failed (3%) fires. relation: 0.1 failed of 10 (1%) is under the bar. space: all
-  # failed but 0.4 a minute (24 an hour) is under the floor of 100. metas: mismatches only, no failed, stays silent.
-  - name: shadow failed share fires per field above 1.5 percent with at least 100 compared
+  # GatewayShadowFailedShareHigh: failed / (match + mismatch + failed) over 1h above 1% (12-04 scorecard bar),
+  # at least 100 compared, for 30m, only for fields staying in shadow (excluded when served_total increases in 15m).
+  # entity: 10 compared/m, 0.12 failed (1.2% > 1%), served_total flat at 0 (shadow) -> fires.
+  # relation: 0.09 failed of 10 (0.9% < 1%) -> under the bar, silent.
+  # entities: 0.1 failed of 10 (exact 1.0%, not > 1%) -> silent.
+  # space: all failed but 0.4/m (24/h) -> under the floor of 100, silent.
+  # metas: mismatches only, no failed -> silent.
+  # relations: 0.3 failed of 10 (3% > 1%), but served_total is rising (mode on) -> excluded, silent.
+  - name: shadow failed share fires per shadow-only field above 1 percent with at least 100 compared
     interval: 1m
     input_series:
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="match"}'
-        values: '0+9.7x120'
+        values: '0+9.88x120'
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="failed"}'
-        values: '0+0.3x120'
+        values: '0+0.12x120'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="entity", source="geodb"}'
+        values: '0x120'
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="relation", result="match"}'
-        values: '0+9.9x120'
+        values: '0+9.91x120'
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="relation", result="failed"}'
+        values: '0+0.09x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entities", result="match"}'
+        values: '0+9.9x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entities", result="failed"}'
         values: '0+0.1x120'
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="space", result="failed"}'
         values: '0+0.4x120'
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="metas", result="match"}'
         values: '0+5x120'
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="metas", result="mismatch"}'
+        values: '0+5x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="relations", result="match"}'
+        values: '0+9.7x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="relations", result="failed"}'
+        values: '0+0.3x120'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="relations", source="geodb"}'
         values: '0+5x120'
     alert_rule_test:
       - {eval_time: 20m, alertname: GatewayShadowFailedShareHigh, exp_alerts: []}
@@ -457,11 +474,12 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, service: api, namespace: gaia, field: entity}
             exp_annotations:
-              summary: More than 1.5% of compared entity shadow reads failed (1h, at least 100 compared)
+              summary: More than 1% of compared entity shadow reads failed (1h, at least 100 compared)
               description: >-
-                geo-db shadow reads for the field failed (not mismatched) in more than 1.5% of the comparisons
-                made in the last hour, sustained for 30m, with at least 100 compared. 1.5% is the Friday failed
-                bar; GatewayShadowFailing only fires above 10% of failed plus mismatch. Break it down with
+                geo-db shadow reads for the field failed (not mismatched) in more than 1% of the comparisons
+                made in the last hour, sustained for 30m, with at least 100 compared. 1% is the 12-04 scorecard
+                failed bar; GatewayShadowFailing only fires above 10% of failed plus mismatch. Fields actively
+                serving (mode on) are excluded. Break it down with
                 sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="entity"}[1h])).
                 RUNBOOK section 7.
 
@@ -578,13 +596,16 @@ tests:
                 mode off or on does not alert. RUNBOOK section 7.
 
   # GatewayShadowMismatchRateHigh: per-field mismatch share > 0.1% of compared (match|mismatch|failed) over 6h,
-  # with >= 1000 compared, sustained 30m, annotated with the top mismatch part via a second annotation query.
-  # entity: 5 compared/m across two pods, 0.01 mismatch/m (0.2% > 0.1%), 1800 compared in 6h -> fires with top_part statements_missing.
+  # with >= 1000 compared, sustained 30m, only for fields staying in shadow (excluded when served_total rises
+  # in 15m), annotated with the top mismatch part via a second annotation query.
+  # entity: 5 compared/m across two pods, 0.01 mismatch/m (0.2% > 0.1%), 1800 compared in 6h, served_total flat at 0 -> fires with top_part statements_missing.
   # entitiesConnection: 5 compared/m, 0.02 mismatch/m (0.4% > 0.1%) with no mismatch_total parts -> fires with top_part none.
   # relation: 5 compared/m, 0.004 mismatch/m (0.08% <= 0.1%) -> stays silent.
+  # metas: 5 compared/m, 0.005 mismatch/m (exact 0.1%, not > 0.1%) -> stays silent.
+  # relations: 5 compared/m, 0.02 mismatch/m (0.4% > 0.1%), but served_total rising (mode on) -> excluded, silent.
   # space: 2 compared/m (720 in 6h < 1000), 0.1 mismatch/m (5%), plus 100/m refused_busy and unsupported_selection -> under floor, silent.
   # search: 5 compared/m, 0.5 failed/m (10% failed), 0 mismatch/m -> silent (failures are not mismatches).
-  - name: shadow mismatch rate above 0.1 percent over 6h fires with top part annotation and ignores low volume or failures
+  - name: shadow mismatch rate above 0.1 percent over 6h fires for shadow-only fields with top part annotation and ignores low volume, failures, or served fields
     interval: 1m
     input_series:
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="match", pod="api-0"}'
@@ -595,6 +616,8 @@ tests:
         values: '0+0.005x420'
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="mismatch", pod="api-1"}'
         values: '0+0.005x420'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="entity", source="geodb", pod="api-0"}'
+        values: '0x420'
       - series: 'gaia_api_gateway_shadow_mismatch_total{namespace="gaia", job="api", field="entity", part="statements_missing", pod="api-0"}'
         values: '0+0.004x420'
       - series: 'gaia_api_gateway_shadow_mismatch_total{namespace="gaia", job="api", field="entity", part="statements_missing", pod="api-1"}'
@@ -609,6 +632,16 @@ tests:
         values: '0+4.996x420'
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="relation", result="mismatch", pod="api-0"}'
         values: '0+0.004x420'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="metas", result="match", pod="api-0"}'
+        values: '0+4.995x420'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="metas", result="mismatch", pod="api-0"}'
+        values: '0+0.005x420'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="relations", result="match", pod="api-0"}'
+        values: '0+4.98x420'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="relations", result="mismatch", pod="api-0"}'
+        values: '0+0.02x420'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="relations", source="geodb", pod="api-0"}'
+        values: '0+5x420'
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="space", result="match", pod="api-0"}'
         values: '0+1.9x420'
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="space", result="mismatch", pod="api-0"}'
@@ -635,7 +668,8 @@ tests:
               description: >-
                 geo-db shadow reads for entity mismatched Postgres in more than 0.1% of
                 compared reads over the last 6h (at least 1000 compared, sustained 30m), breaching the
-                0.100% mismatch-rate bar outside GatewayShadowFailing's 10% threshold. Top mismatch part:
+                12-04 scorecard 0.100% mismatch-rate bar outside GatewayShadowFailing's 10% threshold.
+                Fields actively serving (mode on) are excluded. Top mismatch part:
                 statements_missing.
                 Break it down with
                 sum by (part) (increase(gaia_api_gateway_shadow_mismatch_total{field="entity"}[6h])) and
@@ -648,7 +682,8 @@ tests:
               description: >-
                 geo-db shadow reads for entitiesConnection mismatched Postgres in more than 0.1% of
                 compared reads over the last 6h (at least 1000 compared, sustained 30m), breaching the
-                0.100% mismatch-rate bar outside GatewayShadowFailing's 10% threshold. Top mismatch part:
+                12-04 scorecard 0.100% mismatch-rate bar outside GatewayShadowFailing's 10% threshold.
+                Fields actively serving (mode on) are excluded. Top mismatch part:
                 none.
                 Break it down with
                 sum by (part) (increase(gaia_api_gateway_shadow_mismatch_total{field="entitiesConnection"}[6h])) and

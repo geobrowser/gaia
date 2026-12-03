@@ -1,0 +1,67 @@
+# Recording rules for the per-field gateway shadow scorecard, so dashboards and scorecard scripts share one
+# definition instead of rebuilding failed%, mismatch%, failure reasons and p99 ratios on every read. The source
+# series are not changed. The file is named *-alerts.yaml only because deploy-monitoring-rules.yml applies that
+# glob; it holds recording rules and no alerts.
+#
+#   gaia:gateway_shadow_compared:rate1h            match + mismatch rate per second, per field
+#   gaia:gateway_shadow_failed_ratio:rate1h        failed / (match + mismatch + failed), per field (0..1)
+#   gaia:gateway_shadow_mismatch_ratio:rate1h      mismatch / (match + mismatch), per field (0..1)
+#   gaia:gateway_shadow_failed_by_reason:rate1h    gaia_api_gateway_shadow_failed_total rate by field and reason
+#   gaia:gateway_shadow_geodb_p99_seconds:1h       geo-db shadow p99 latency in seconds, per field (pooled across scope)
+#   gaia:gateway_shadow_postgres_p99_seconds:1h    Postgres shadow p99 latency in seconds, per field
+#   gaia:gateway_shadow_p99_ratio:1h               geo-db p99 / Postgres p99, per field
+#
+# Definitions match geodb-gateway-scorecard-dashboard.yaml and the per-field Friday scorecard read:
+#   - unsupported_selection, refused_busy, both_empty and postgres_empty are excluded from compared and failed ratios.
+#   - Ratios and quantiles guard against zero denominators / zero observation counts so quiet zero-initialized fields
+#     produce no sample rather than NaN.
+#   - All series are raw (roll minutes are not excluded; see geodb/RUNBOOK.md for roll-excluded scorecard windows).
+#
+# Tests: monitoring/k8s/v2/tests/run.sh.
+#
+# Applied by .github/workflows/deploy-monitoring-rules.yml on merge to main.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: geodb-gateway-scorecard-recording
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: geodb.gateway-scorecard
+      rules:
+        - record: gaia:gateway_shadow_compared:rate1h
+          expr: |
+            sum by (field) (rate(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch"}[1h]))
+
+        - record: gaia:gateway_shadow_failed_ratio:rate1h
+          expr: |
+            sum by (field) (rate(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result="failed"}[1h]))
+              / (sum by (field) (rate(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[1h])) > 0)
+
+        - record: gaia:gateway_shadow_mismatch_ratio:rate1h
+          expr: |
+            sum by (field) (rate(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result="mismatch"}[1h]))
+              / (sum by (field) (rate(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch"}[1h])) > 0)
+
+        - record: gaia:gateway_shadow_failed_by_reason:rate1h
+          expr: |
+            sum by (field, reason) (rate(gaia_api_gateway_shadow_failed_total{namespace="gaia", job="api"}[1h]))
+
+        - record: gaia:gateway_shadow_geodb_p99_seconds:1h
+          expr: |
+            histogram_quantile(0.99, sum by (field, le) (rate(gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api"}[1h])))
+            and
+            sum by (field) (rate(gaia_api_gateway_shadow_geodb_seconds_count{namespace="gaia", job="api"}[1h])) > 0
+
+        - record: gaia:gateway_shadow_postgres_p99_seconds:1h
+          expr: |
+            histogram_quantile(0.99, sum by (field, le) (rate(gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api"}[1h])))
+            and
+            sum by (field) (rate(gaia_api_gateway_shadow_postgres_seconds_count{namespace="gaia", job="api"}[1h])) > 0
+
+        - record: gaia:gateway_shadow_p99_ratio:1h
+          expr: |
+            gaia:gateway_shadow_geodb_p99_seconds:1h
+              / (gaia:gateway_shadow_postgres_p99_seconds:1h > 0)
