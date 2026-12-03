@@ -783,13 +783,13 @@ describe("shadow stage seconds (read vs compare)", () => {
 	const sum = (field: string, stage: string) => {
 		const line = renderGatewayMetrics()
 			.split("\n")
-			.find((l) => l.startsWith(`gaia_api_gateway_shadow_stage_seconds_sum{field="${field}",stage="${stage}"}`))
+			.find((l) => l.startsWith(`gaia_api_gateway_shadow_stage_seconds_sum{field="${field}",stage="${stage}",scope="one"}`))
 		return line === undefined ? undefined : Number(line.split(" ").pop())
 	}
 	const count = (field: string, stage: string) => {
 		const line = renderGatewayMetrics()
 			.split("\n")
-			.find((l) => l.startsWith(`gaia_api_gateway_shadow_stage_seconds_count{field="${field}",stage="${stage}"}`))
+			.find((l) => l.startsWith(`gaia_api_gateway_shadow_stage_seconds_count{field="${field}",stage="${stage}",scope="one"}`))
 		return line === undefined ? undefined : Number(line.split(" ").pop())
 	}
 
@@ -1682,7 +1682,7 @@ describe("every_space typeahead concurrency cap", () => {
 		expect(value("gaia_api_gateway_shadow_geodb_seconds_sum")).toBeGreaterThanOrEqual(0.39)
 		const stage = renderGatewayMetrics()
 			.split("\n")
-			.find((l) => l.startsWith('gaia_api_gateway_shadow_stage_seconds_sum{field="search",stage="read"}'))
+			.find((l) => l.startsWith('gaia_api_gateway_shadow_stage_seconds_sum{field="search",stage="read",scope="one"}'))
 		expect(Number(stage?.split(" ").pop())).toBeGreaterThanOrEqual(0.39)
 	})
 
