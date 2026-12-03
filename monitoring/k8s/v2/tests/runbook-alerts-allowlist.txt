@@ -23,8 +23,6 @@ ApiGeoDbCardShadowDiffs # geodb-card-alerts: baseline undocumented alert pending
 GeoDbApiServeFallbackHigh # geodb-serve-fallback-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbClaimsShort # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbDeliveryWorkerLeaseLost # geodb-serve-fallback-alerts: baseline undocumented alert pending RUNBOOK row
-GeoDbDerivedImageNotUsed # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
-GeoDbDerivedRefusedCap # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbDerivedViewFailures # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbFeederDeleteRelationPredatesWindow # geodb-feeder-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbFeederEditMetaStalled # geodb-feeder-alerts: baseline undocumented alert pending RUNBOOK row
