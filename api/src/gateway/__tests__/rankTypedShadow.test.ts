@@ -242,6 +242,31 @@ describe("checkOp and the observer", () => {
 		)
 	})
 
+	it("neutral in count mode (the live setting): no budget token is spent and no geo-db read happens", async () => {
+		const r = reader([row(1, 3)])
+		const spent: number[] = []
+		const counting = {
+			tryAcquire: (n: number) => {
+				spent.push(n)
+				return true
+			},
+		}
+		const observer = createRankTypedObserver({config: {...config, mode: "count"}, reader: r, budget: counting, log})
+		const classified = await classifyRequestWithDocument(
+			new Request("http://api/graphql", {
+				method: "POST",
+				headers: {"content-type": "application/json"},
+				body: JSON.stringify({query: query('first: 1, after: "c"')}),
+			}),
+		)
+		expect(observer.inspect(classified)).toBe(false)
+		expect(spent).toEqual([])
+		expect(r.scan).not.toHaveBeenCalled()
+		expect(r.get).not.toHaveBeenCalled()
+		expect(metric("gaia_api_ranking_score_orders_total{").filter((l) => !l.endsWith(" 0"))).toHaveLength(1)
+		expect(renderRankTypedMetrics()).not.toContain("rank_typed_shadow")
+	})
+
 	it("is inert when off, and counts only in count mode", async () => {
 		const r = reader([row(1, 3)])
 		const classified = async (q: string) =>
