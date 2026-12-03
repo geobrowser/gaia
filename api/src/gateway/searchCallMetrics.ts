@@ -26,6 +26,9 @@ export type FallbackOutcome = (typeof FALLBACK_OUTCOMES)[number]
 export const CARD_EXCLUDE_HIT_TTL_MS = 5_000
 /** Upper bound on tracked `(scope, id)` keys per pod so memory stays bounded under bursty search load. */
 export const CARD_EXCLUDE_HIT_MAX_ENTRIES = 20_000
+/** Same measurement over a 60 s window: ids only, a bounded per-pod set, nothing cached. */
+export const CARD_EXCLUDE_HIT_TTL_60_MS = 60_000
+export const CARD_EXCLUDE_HIT_MAX_ENTRIES_60 = 100_000
 export const CARD_EXCLUDE_HIT_RESULTS = ["hit", "miss"] as const
 export type CardExcludeHitResult = (typeof CARD_EXCLUDE_HIT_RESULTS)[number]
 
@@ -35,6 +38,8 @@ const fallback = new Map<FallbackOutcome, number>()
 const cardExcludeHitIds = new Map<CardExcludeHitResult, number>()
 /** Maps `${scopeKey}\t${entityId}` to its fixed-TTL expiration timestamp in ms; insertion order is expiration order. */
 const cardExcludeSeen = new Map<string, number>()
+const cardExcludeHitIds60 = new Map<CardExcludeHitResult, number>()
+const cardExcludeSeen60 = new Map<string, number>()
 
 export function observeSearchCall(call: SearchCall, seconds: number): void {
 	const h = calls.get(call) ?? {counts: new Array<number>(SEARCH_CALL_BUCKETS_SECONDS.length + 1).fill(0), sum: 0}
@@ -79,23 +84,44 @@ export function recordCardExcludeHitIds(
 	maxEntries = CARD_EXCLUDE_HIT_MAX_ENTRIES,
 ): void {
 	if (entityIds.length === 0) return
-	for (const [key, expiresAt] of cardExcludeSeen) {
-		if (expiresAt > now) break
-		cardExcludeSeen.delete(key)
-	}
 	const scopeKey = scope === "every" ? "*" : scope.join(",")
+	trackSeen(cardExcludeSeen, cardExcludeHitIds, scopeKey, entityIds, now, ttlMs, maxEntries)
+	trackSeen(
+		cardExcludeSeen60,
+		cardExcludeHitIds60,
+		scopeKey,
+		entityIds,
+		now,
+		CARD_EXCLUDE_HIT_TTL_60_MS,
+		CARD_EXCLUDE_HIT_MAX_ENTRIES_60,
+	)
+}
+
+function trackSeen(
+	seen: Map<string, number>,
+	counts: Map<CardExcludeHitResult, number>,
+	scopeKey: string,
+	entityIds: readonly string[],
+	now: number,
+	ttlMs: number,
+	maxEntries: number,
+): void {
+	for (const [key, expiresAt] of seen) {
+		if (expiresAt > now) break
+		seen.delete(key)
+	}
 	for (const id of entityIds) {
 		const key = `${scopeKey}\t${id}`
-		const expiresAt = cardExcludeSeen.get(key)
+		const expiresAt = seen.get(key)
 		if (expiresAt !== undefined && expiresAt > now) {
-			cardExcludeHitIds.set("hit", (cardExcludeHitIds.get("hit") ?? 0) + 1)
+			counts.set("hit", (counts.get("hit") ?? 0) + 1)
 		} else {
-			cardExcludeHitIds.set("miss", (cardExcludeHitIds.get("miss") ?? 0) + 1)
-			if (expiresAt !== undefined) cardExcludeSeen.delete(key)
-			cardExcludeSeen.set(key, now + ttlMs)
-			if (cardExcludeSeen.size > maxEntries) {
-				const oldest = cardExcludeSeen.keys().next().value
-				if (oldest !== undefined) cardExcludeSeen.delete(oldest)
+			counts.set("miss", (counts.get("miss") ?? 0) + 1)
+			if (expiresAt !== undefined) seen.delete(key)
+			seen.set(key, now + ttlMs)
+			if (seen.size > maxEntries) {
+				const oldest = seen.keys().next().value
+				if (oldest !== undefined) seen.delete(oldest)
 			}
 		}
 	}
@@ -138,6 +164,12 @@ export function renderSearchCallMetrics(): string {
 	)
 	for (const r of CARD_EXCLUDE_HIT_RESULTS)
 		lines.push(`gaia_api_search_card_exclude_hit_ids_total{result="${r}"} ${cardExcludeHitIds.get(r) ?? 0}`)
+	lines.push(
+		"# HELP gaia_api_search_card_exclude_hit_ids_60s_total Same as gaia_api_search_card_exclude_hit_ids_total over a 60 s window (ids only, nothing cached): the projected hit rate of a 60 s per-id card cache.",
+		"# TYPE gaia_api_search_card_exclude_hit_ids_60s_total counter",
+	)
+	for (const r of CARD_EXCLUDE_HIT_RESULTS)
+		lines.push(`gaia_api_search_card_exclude_hit_ids_60s_total{result="${r}"} ${cardExcludeHitIds60.get(r) ?? 0}`)
 	return `${lines.join("\n")}\n`
 }
 
@@ -148,4 +180,6 @@ export function __resetSearchCallMetricsForTests(): void {
 	tieKeysTimeouts.clear()
 	cardExcludeHitIds.clear()
 	cardExcludeSeen.clear()
+	cardExcludeHitIds60.clear()
+	cardExcludeSeen60.clear()
 }
