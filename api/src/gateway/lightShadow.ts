@@ -530,8 +530,16 @@ function planLightList(
 	let rows: PlannedColumns
 	let nodesKey: string | null = null
 	let relationCount: RelationCountPlan | undefined
+	// The light path reads across every Space; a relation's `toSpaceId` / `verified` are judged against facet claims in
+	// one Space only (the card path), so a row that asks for them leaves them uncompared rather than silently dropped.
+	const askedFacets = (set: SelectionSetNode) =>
+		kind === "relations" &&
+		fieldsOf(set, fragments, 0, [], directiveVars).some(
+			(c) => c.name.value === "toSpaceId" || c.name.value === "verified",
+		)
 	if (!connection) {
 		rows = planColumns(field.selectionSet, fragments, spec, uncompared, undefined, directiveVars)
+		if (askedFacets(field.selectionSet)) uncompared.add("relation_facets")
 	} else {
 		let planned: PlannedColumns | null = null
 		for (const child of fieldsOf(field.selectionSet, fragments, 0, [], directiveVars)) {
@@ -550,6 +558,7 @@ function planLightList(
 			else if (childName === "nodes" && child.selectionSet && !child.arguments?.length && !planned) {
 				nodesKey = responseKeyOf(child)
 				planned = planColumns(child.selectionSet, fragments, spec, uncompared, undefined, directiveVars)
+				if (askedFacets(child.selectionSet)) uncompared.add("relation_facets")
 			} else refuse("selection")
 		}
 		if (!planned) return refuse("selection")
