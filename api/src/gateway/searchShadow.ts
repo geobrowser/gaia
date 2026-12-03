@@ -110,6 +110,19 @@ export const SERVE_MIN_ASK = 30
 /** Most hits one geo-db search returns. */
 export const SERVE_MAX_ASK = 100
 
+/**
+ * Most words of a query the bm25 call is asked for. geo-db's bm25 costs about 45 ms a query word (live 73e7093303: 1 word
+ * 150 ms, 10 words 530 ms, 25 words 1.5 s), so a title-length query is the 2 s tail of `search`. Ten words pick out the
+ * entity; the exact-name leg still gets the whole text.
+ */
+export const MAX_BM25_WORDS = 10
+
+/** The first `MAX_BM25_WORDS` words of `text`, or `text` itself when it has no more. */
+export const capBm25Text = (text: string): string => {
+	const words = text.split(/\s+/u).filter((w) => w.length > 0)
+	return words.length <= MAX_BM25_WORDS ? text : words.slice(0, MAX_BM25_WORDS).join(" ")
+}
+
 /** The query's last word, when it can be searched alone. */
 export const finalToken = (text: string): string | null => {
 	const words = text.split(/[\s,;|]+/u).filter((w) => w.length > 0)
@@ -310,7 +323,7 @@ export async function rankAsServed(
 		// queues, so a request holds one place in the pod's search queue, not two. A failed or skipped leg adds nothing.
 		const bm25Search = timedSearchCall(
 			"bm25",
-			() => search.searchLexicalScored?.({...base, text, mode: "bm25"}) ?? Promise.resolve([]),
+			() => search.searchLexicalScored?.({...base, text: capBm25Text(text), mode: "bm25"}) ?? Promise.resolve([]),
 		)
 		const exactLeg = leg(() =>
 			timedSearchCall(
@@ -330,7 +343,10 @@ export async function rankAsServed(
 		const [scored, exact] = await Promise.all([bm25Search, exactLeg])
 		if (hooks.aborted?.()) return null
 		bm25 = await orderLikePostgres(mergeExact(scored, exact), text, first, tieKeys)
-	} else bm25 = await timedSearchCall("bm25", () => search.searchLexical({...base, text, mode: "bm25"}))
+	} else
+		bm25 = await timedSearchCall("bm25", () =>
+			search.searchLexical({...base, text: capBm25Text(text), mode: "bm25"}),
+		)
 	if (hooks.aborted?.()) return null
 	const hits = await keep(bm25, first)
 	const token = finalToken(text)
