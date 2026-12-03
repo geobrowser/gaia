@@ -419,7 +419,7 @@ describe("RUNBOOK section 7 mismatch parts table", () => {
 			runbook.indexOf("- Upgrading geo-db"),
 		)
 		const stale = [...section.matchAll(/^\s*\| `([a-z_]+)` \|/gm)]
-			.map((m) => m[1])
+			.map((m) => m[1] as string)
 			.filter((part) => !known.has(part))
 		expect(stale).toEqual([])
 	})
