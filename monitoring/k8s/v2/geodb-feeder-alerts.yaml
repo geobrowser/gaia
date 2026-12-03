@@ -88,7 +88,10 @@ spec:
               trip this once.
 
         - alert: GeoDbFeederMembershipStalled
-          expr: sum(geodb_feeder_membership_consumer_lag{namespace="gaia", job="geodb-feeder"}) > 0
+          # Waiting and not moving: every handled space.membership message bumps membership_events_total; a retried failure does not.
+          expr: |
+            sum(geodb_feeder_membership_consumer_lag{namespace="gaia", job="geodb-feeder"}) > 0
+            unless sum(increase(geodb_feeder_membership_events_total{namespace="gaia", job="geodb-feeder"}[30m])) > 0
           for: 30m
           labels:
             severity: warning

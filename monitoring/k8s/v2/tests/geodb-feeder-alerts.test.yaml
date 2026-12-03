@@ -463,3 +463,65 @@ tests:
                 The replica lags the topic. Shadow comparisons will show only_postgres rows for recent
                 edits until it catches up. A first catch-up from the start of the topic is expected to
                 trip this once.
+
+  - name: membership stalled, lag with no events applied for 30m fires and clears when lag drops
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_membership_consumer_lag{namespace="gaia", job="geodb-feeder", partition="0"}'
+        values: '5x60 0x20'
+      - series: 'geodb_feeder_membership_events_total{namespace="gaia", job="geodb-feeder", outcome="applied"}'
+        values: '10x80'
+    alert_rule_test:
+      - {eval_time: 29m, alertname: GeoDbFeederMembershipStalled, exp_alerts: []}
+      - eval_time: 30m
+        alertname: GeoDbFeederMembershipStalled
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: The geo-db feeder's membership consumer has applied nothing for 30m
+              description: >-
+                space.membership messages are waiting. Membership retries a failing message forever: with
+                GEODB_RECORD_KEYS a ResourceExhausted founding the governance system Space holds the partition
+                rather than skipping the family (geodb/RUNBOOK.md 2c-bis). Read the feeder log for the repeating
+                error; if founded is at the serve config's spaces, raise the cap (RUNBOOK 2d).
+      - {eval_time: 65m, alertname: GeoDbFeederMembershipStalled, exp_alerts: []}
+
+  - name: membership stalled, lag while events are being applied stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_membership_consumer_lag{namespace="gaia", job="geodb-feeder", partition="0"}'
+        values: '5x60'
+      - series: 'geodb_feeder_membership_events_total{namespace="gaia", job="geodb-feeder", outcome="applied"}'
+        values: '0+1x60'
+    alert_rule_test:
+      - {eval_time: 40m, alertname: GeoDbFeederMembershipStalled, exp_alerts: []}
+      - {eval_time: 55m, alertname: GeoDbFeederMembershipStalled, exp_alerts: []}
+
+  - name: membership stalled, zero lag with flat events counter stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_membership_consumer_lag{namespace="gaia", job="geodb-feeder", partition="0"}'
+        values: '0x60'
+      - series: 'geodb_feeder_membership_events_total{namespace="gaia", job="geodb-feeder", outcome="applied"}'
+        values: '10x60'
+    alert_rule_test:
+      - {eval_time: 45m, alertname: GeoDbFeederMembershipStalled, exp_alerts: []}
+
+  - name: membership stalled, lag with absent events series fires after 30m
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_membership_consumer_lag{namespace="gaia", job="geodb-feeder", partition="0"}'
+        values: '3x60'
+    alert_rule_test:
+      - {eval_time: 29m, alertname: GeoDbFeederMembershipStalled, exp_alerts: []}
+      - eval_time: 30m
+        alertname: GeoDbFeederMembershipStalled
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: The geo-db feeder's membership consumer has applied nothing for 30m
+              description: >-
+                space.membership messages are waiting. Membership retries a failing message forever: with
+                GEODB_RECORD_KEYS a ResourceExhausted founding the governance system Space holds the partition
+                rather than skipping the family (geodb/RUNBOOK.md 2c-bis). Read the feeder log for the repeating
+                error; if founded is at the serve config's spaces, raise the cap (RUNBOOK 2d).
