@@ -262,8 +262,16 @@ class TieKeysTimeout extends Error {}
 /** The Name read outlived its deadline (as opposed to rejecting by itself). */
 class NamesTimeout extends Error {}
 
-/** How long the non-exact rerank waits for the hits' Names: a late read leaves coverage on the matched texts. */
-export const NAMES_DEADLINE_MS = 400
+/**
+ * `NAMES_DEADLINE_MS`: how long the non-exact rerank waits for the hits' Names (a late read leaves coverage on the matched
+ * texts). 0, unset or invalid (the default) means no deadline: the Name read is awaited as before and nothing is counted.
+ */
+export function readNamesDeadlineMs(env: Record<string, string | undefined>): number {
+	const raw = env.NAMES_DEADLINE_MS?.trim()
+	if (!raw) return 0
+	const n = Number(raw)
+	return Number.isInteger(n) && n > 0 && n <= 60_000 ? n : 0
+}
 
 /**
  * What one `rankAsServed` did, for a log line that must say whether the ranking ran. Enums and counts only.
@@ -497,7 +505,7 @@ export async function rankAsServed(
 		tieKeysDeadlineMs?: number
 		/** Who is ranking, for the timeout counter's `path` label. Default serve. */
 		tieKeysPath?: TieKeysPath
-		/** Test override of `NAMES_DEADLINE_MS`. */
+		/** Names deadline in ms; default `NAMES_DEADLINE_MS` (0 = off). */
 		namesDeadlineMs?: number
 		/** Reads Names for the non-exact rerank's coverage; absent or failing, coverage comes from the matched texts. */
 		names?: NameReader
@@ -526,14 +534,13 @@ export async function rankAsServed(
 				hooks.tieKeysPath ?? "serve",
 			)
 		})
+	const namesDeadlineMs = hooks.namesDeadlineMs ?? readNamesDeadlineMs(process.env)
 	const names: NameReader | undefined =
 		hooks.names &&
-		((ids) =>
-			withNamesDeadline(
-				timedSearchCall("names", () => hooks.names?.(ids) as ReturnType<NameReader>),
-				hooks.namesDeadlineMs ?? NAMES_DEADLINE_MS,
-				hooks.tieKeysPath ?? "serve",
-			))
+		((ids) => {
+			const read = timedSearchCall("names", () => hooks.names?.(ids) as ReturnType<NameReader>)
+			return namesDeadlineMs > 0 ? withNamesDeadline(read, namesDeadlineMs, hooks.tieKeysPath ?? "serve") : read
+		})
 	let bm25: string[]
 	if (search.searchLexicalScored) {
 		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())

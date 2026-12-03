@@ -558,6 +558,13 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 		validate: isIntIn(1, 60_000),
 	},
 	{
+		name: "NAMES_DEADLINE_MS",
+		reader: "gateway/searchShadow.ts",
+		kind: "shadow",
+		recognised: "integer in [0, 60000] (default 0 = no deadline)",
+		validate: isIntIn(0, 60_000),
+	},
+	{
 		name: "GEODB_SEARCH_TYPE_FILTER",
 		reader: "main.ts",
 		kind: "shadow",
