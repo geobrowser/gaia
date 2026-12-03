@@ -73,6 +73,7 @@ import {
 } from "./metrics"
 import {
 	recordCardExcludeHitIds,
+	recordNamesTimeout,
 	recordTieKeysTimeout,
 	recordTypeaheadFallback,
 	type SearchCall,
@@ -255,16 +256,21 @@ export const TIE_KEYS_DEADLINE_MS = 400
 
 /** The tie-keys read outlived its deadline (as opposed to rejecting by itself). */
 class TieKeysTimeout extends Error {}
+/** The Name read outlived its deadline (as opposed to rejecting by itself). */
+class NamesTimeout extends Error {}
+
+/** How long the non-exact rerank waits for the hits' Names: a late read leaves coverage on the matched texts. */
+export const NAMES_DEADLINE_MS = 400
 
 /**
  * What one `rankAsServed` did, for a log line that must say whether the ranking ran. Enums and counts only.
  *   tieKeys: ok (read), timeout (deadline missed, geo-db order kept), failed (rejected, geo-db order kept), none (no rerank needed or no reader).
- *   names: ok / failed (the non-exact rerank's Name read), none (not attempted).
+ *   names: ok / timeout (deadline missed, matched-text coverage kept) / failed (the non-exact rerank's Name read), none (not attempted).
  *   exactLeg: ran (answered), skipped (every search slot was busy), failed (rejected), off (text too long, or the client reports no scores).
  */
 export type RankTrace = {
 	tieKeys: "ok" | "timeout" | "failed" | "none"
-	names: "ok" | "failed" | "none"
+	names: "ok" | "timeout" | "failed" | "none"
 	exactLeg: "ran" | "skipped" | "failed" | "off"
 	/** Hits whose matched text is the query itself, after the exact leg was merged in. */
 	exactCount: number
@@ -291,6 +297,19 @@ function withTieKeysDeadline<T>(
 			signal.aborted = true
 			recordTieKeysTimeout(path)
 			reject(new TieKeysTimeout(`tie keys took longer than ${ms} ms`))
+		}, ms)
+	})
+	// The read keeps running after the deadline; its late rejection must not go unhandled.
+	read.catch(() => {})
+	return Promise.race([read, late]).finally(() => clearTimeout(timer))
+}
+
+function withNamesDeadline<T>(read: Promise<T>, ms: number, path: TieKeysPath): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined
+	const late = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => {
+			recordNamesTimeout(path)
+			reject(new NamesTimeout(`names took longer than ${ms} ms`))
 		}, ms)
 	})
 	// The read keeps running after the deadline; its late rejection must not go unhandled.
@@ -366,9 +385,9 @@ export async function orderLikePostgres(
 				try {
 					nameOf = await names(restRun.map((r) => r.hit.entity))
 					if (trace) trace.names = "ok"
-				} catch {
+				} catch (error) {
 					nameOf = new Map()
-					if (trace) trace.names = "failed"
+					if (trace) trace.names = error instanceof NamesTimeout ? "timeout" : "failed"
 				}
 			}
 			if (keys) {
@@ -475,6 +494,8 @@ export async function rankAsServed(
 		tieKeysDeadlineMs?: number
 		/** Who is ranking, for the timeout counter's `path` label. Default serve. */
 		tieKeysPath?: TieKeysPath
+		/** Test override of `NAMES_DEADLINE_MS`. */
+		namesDeadlineMs?: number
 		/** Reads Names for the non-exact rerank's coverage; absent or failing, coverage comes from the matched texts. */
 		names?: NameReader
 		/** Filled with what this ranking did (see RankTrace); serve leaves it out. */
@@ -503,7 +524,13 @@ export async function rankAsServed(
 			)
 		})
 	const names: NameReader | undefined =
-		hooks.names && ((ids) => timedSearchCall("names", () => hooks.names?.(ids) as ReturnType<NameReader>))
+		hooks.names &&
+		((ids) =>
+			withNamesDeadline(
+				timedSearchCall("names", () => hooks.names?.(ids) as ReturnType<NameReader>),
+				hooks.namesDeadlineMs ?? NAMES_DEADLINE_MS,
+				hooks.tieKeysPath ?? "serve",
+			))
 	let bm25: string[]
 	if (search.searchLexicalScored) {
 		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())
