@@ -1122,8 +1122,8 @@ if (sharedGeoDb) {
 	}
 }
 // Feeder lag in seconds from the applied-block row (GEODB_APPLIED_BLOCK=1) against public.edit_versions:
-// shared by the entity and point-read card shadows so Postgres-only diffs during a feeder outage (>= 60 s)
-// count as uncompared{feeder_lag} instead of false mismatches.
+// shared by the entity and point-read card shadows. Observe-only: a Postgres-only diff during a feeder outage (>= 60 s)
+// still counts as a mismatch; gaia_api_gateway_shadow_feeder_lag_would_uncompare_total counts those the guard would clear.
 const entityShadowFeederLag =
 	gatewayShadowsAny &&
 	sharedGeoDb &&
@@ -1157,7 +1157,7 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										...sharedGeoDb,
 										log,
 										budget: wideReadBudget,
-										feederLagSeconds: entityShadowFeederLag,
+										feederLagObserve: entityShadowFeederLag,
 										multiSpace: geoDbCardConfig.multiSpaceReads === true,
 										backlinks: geoDbCardConfig.backlinkReads === true,
 										...(geoDbCardConfig.backlinkReads === true
@@ -1192,7 +1192,7 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							...sharedGeoDb,
 							log,
 							budget: wideReadBudget,
-							feederLagSeconds: entityShadowFeederLag,
+							feederLagObserve: entityShadowFeederLag,
 							multiSpace: geoDbCardConfig.multiSpaceReads === true,
 							backlinks: geoDbCardConfig.backlinkReads === true,
 							...(geoDbCardConfig.backlinkReads === true
