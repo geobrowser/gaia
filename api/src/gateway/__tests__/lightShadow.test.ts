@@ -776,6 +776,56 @@ describe("entities with the light selection", () => {
 		expect(results()).toEqual({mismatch: 1})
 	})
 
+	describe("an entity geo-db holds no statement about in the filter Space", () => {
+		const bareWith = (text: string | null) => {
+			const bare = clone(ENTITY)
+			bare.name = null as never
+			bare.description = null as never
+			bare.values.nodes =
+				text === null
+					? []
+					: [{spaceId: SPACE_B, property: {id: NAME, name: "Name"}, text, datetime: null} as never]
+			bare.lightRels.nodes = []
+			bare.heavyRels.nodes = []
+			return bare
+		}
+		const run = (entities: Entity[]) =>
+			call(
+				setup({}).points.get("entities") as never,
+				// The values carry their Space, as the frontend's queries select it.
+				withArgs(`spaceIds: {in: ["${SPACE_B}"]}`).replace(
+					"values(first: 50) {\n      nodes {",
+					"values(first: 50) {\n      nodes {\n        spaceId",
+				),
+				{},
+				{data: {entities}},
+			)
+
+		it("is uncompared, not a mismatch, when geo-db skipped rows for the card (an empty-text value)", async () => {
+			await run([bareWith("")])
+			expect(results()).toEqual({match: 1})
+			expect(uncompared()).toMatchObject({skipped_rows_only: 1})
+		})
+
+		it("stays a mismatch when geo-db skipped nothing", async () => {
+			await run([bareWith(null)])
+			expect(results()).toEqual({mismatch: 1})
+			expect(uncompared().skipped_rows_only).toBeUndefined()
+		})
+
+		it("stays a mismatch when a real value sits beside the empty-text one", async () => {
+			const both = bareWith("")
+			both.values.nodes.push({
+				spaceId: SPACE_B,
+				property: {id: NAME, name: "Name"},
+				text: "real",
+				datetime: null,
+			} as never)
+			await run([both])
+			expect(results()).toEqual({mismatch: 1})
+		})
+	})
+
 	describe("widening a cross_space comparison (GEODB_CROSS_SPACE_HOLDERS_SHADOW)", () => {
 		// The query names Space A, selects a relation row in A and neither spaceIds nor description. The Name is held in A
 		// (the first comparison settles) or in B (loaded, outside the read: the first comparison is cross_space).

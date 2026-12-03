@@ -128,6 +128,8 @@ export const UNCOMPARED_REASONS = [
 	"no_statements",
 	/** PostGraphile lists the entity in the asked-for Space only through derived properties, which geo-db never holds. */
 	"derived_only",
+	/** PostGraphile lists the entity in the asked-for Space, geo-db holds no statement about it there, and geo-db skipped rows for the card on purpose (empty-text values): membership is not settled either way. */
+	"skipped_rows_only",
 	/** A backlinks referrer listed by PostGraphile without a relation type that Postgres reaches solely through derived relation types (`DERIVED_PROPERTIES`), which geo-db never holds. */
 	"derived_referrer_skipped",
 	/** Vote and ranking scores PostGraphile reads from Postgres (`upvotes`, `commentScore`, `rankingScore` ..); geo-db holds none of them. */
