@@ -918,7 +918,10 @@ describe("entities with the light selection", () => {
 		expect(viaVariable.ok).toBe(true)
 		const plain = analyzeLightEntities(parse(withArgs(base)), null, {})
 		expect(plain.ok && plain.plan.uncompared).not.toContain("order_completeness")
-		for (const order of ["BACKLINKS_COUNT_DESC", "[]", "[ID_ASC, ID_ASC, ID_ASC, ID_ASC, ID_ASC]"])
+		// An empty list orders nothing, like null (serving accepts it too): planned, no order claim.
+		const empty = analyzeLightEntities(parse(withArgs(`${base}, orderBy: []`)), null, {})
+		expect(empty.ok && empty.plan.uncompared).not.toContain("order_completeness")
+		for (const order of ["BACKLINKS_COUNT_DESC", "[ID_ASC, ID_ASC, ID_ASC, ID_ASC, ID_ASC]"])
 			expect(analyzeLightEntities(parse(withArgs(`${base}, orderBy: ${order}`)), null, {})).toEqual({
 				ok: false,
 				reason: "args",
