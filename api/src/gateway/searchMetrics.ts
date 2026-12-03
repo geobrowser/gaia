@@ -14,6 +14,12 @@ export const RESULT_COUNT_BUCKETS = ["0", "1-4", "5-9", "10-19", "20+"] as const
 export const SEARCH_OUTCOMES = ["compared", "both_empty", "postgres_empty", "geodb_empty"] as const
 export const TOP1_RESULTS = ["same", "different"] as const
 /**
+ * Where PostGraphile's first result sits in geo-db's list (the first GEODB_LIMIT ids), 1-based. A near miss (2, 3) is a
+ * ranking-weight difference; `absent` is a candidate-set difference.
+ */
+export const TOP1_RANK_BUCKETS = ["1", "2", "3", "4-5", "6-20", "absent"] as const
+export type Top1RankBucket = (typeof TOP1_RANK_BUCKETS)[number]
+/**
  * Second top1 measure, beside the id bar: the first results carry the same normalized name. `unresolved` is a name
  * that could not be read for either side (no card reader, a failed read, an entity with no Name).
  */
@@ -103,6 +109,10 @@ export function recordSearchFailure(
 export function recordTypeFilter(field: string, result: TypeFilterResult, origin: SearchOrigin = "organic"): void {
 	bump(`typefilter\t${field}\t${origin}\t${result}`)
 }
+
+/** `rank` is 1-based, or undefined when PostGraphile's first result is not in geo-db's list. */
+export const top1RankBucket = (rank: number | undefined): Top1RankBucket =>
+	rank === undefined ? "absent" : rank <= 1 ? "1" : rank === 2 ? "2" : rank === 3 ? "3" : rank <= 5 ? "4-5" : "6-20"
 
 export const overlapBucket = (ratio: number): OverlapBucket =>
 	ratio >= 1 ? "100" : ratio >= 0.5 ? "50-99" : ratio > 0 ? "1-49" : "0"
@@ -231,6 +241,8 @@ export function recordSearchComparison(
 		bump(`overlap\t${field}\t${origin}\ttop10\t${overlapBucket(verdict.top10Overlap ?? 0)}`)
 		bump(`overlap\t${field}\t${origin}\trecall_top20\t${overlapBucket(verdict.recallInGeoDb ?? 0)}`)
 		bump(`top1\t${field}\t${origin}\t${scope}\t${verdict.top1Same ? "same" : "different"}`)
+		const at = geodb.slice(0, GEODB_LIMIT).indexOf(postgres[0] as string)
+		bump(`top1rank\t${field}\t${origin}\t${scope}\t${top1RankBucket(at < 0 ? undefined : at + 1)}`)
 		bump(`judged\t${field}\t${origin}\t${scope}\t${verdict.verdict ?? "degraded"}\t${verdict.class ?? "other"}`)
 	}
 	return verdict
@@ -285,6 +297,17 @@ export function renderSearchMetrics(): string {
 				for (const r of TOP1_RESULTS)
 					lines.push(
 						`gaia_api_gateway_shadow_search_top1_total{field="${f}",origin="${g}",scope="${sc}",result="${r}"${build}} ${get(`top1\t${f}\t${g}\t${sc}\t${r}`)}`,
+					)
+	lines.push(
+		"# HELP gaia_api_gateway_shadow_search_top1_rank_total Compared searches by where PostGraphile's first result sits in geo-db's list (1, 2, 3, 4-5, 6-20, or absent from geo-db's first twenty), by origin and scope. Sums to top1_total; a near miss is a ranking-weight difference, absent a candidate-set one.",
+		"# TYPE gaia_api_gateway_shadow_search_top1_rank_total counter",
+	)
+	for (const f of fields)
+		for (const g of SEARCH_ORIGINS)
+			for (const sc of SEARCH_SCOPES)
+				for (const b of TOP1_RANK_BUCKETS)
+					lines.push(
+						`gaia_api_gateway_shadow_search_top1_rank_total{field="${f}",origin="${g}",scope="${sc}",bucket="${b}"${build}} ${get(`top1rank\t${f}\t${g}\t${sc}\t${b}`)}`,
 					)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_top1_name_total Compared searches whose first results carry the same normalized name (case-folded, whitespace collapsed) on both sides, by origin (probe|organic), beside top1_total's same-id bar; unresolved when a name could not be read.",

@@ -41,7 +41,7 @@ const SPACE = "22222222222242228222222222222222"
 const PROFILE_ENTITY = "11111111111141118111111111111111"
 
 /** A fake `geodb-client pipe` run through the client's spawn seam. */
-function fakePipe(body: string, timeoutMs = 2000) {
+function fakePipe(body: string, timeoutMs = 2000, holdBackoff = false) {
 	const dir = mkdtempSync(join(tmpdir(), "geodb-failreason-"))
 	const script = join(dir, "fake.mjs")
 	writeFileSync(
@@ -73,6 +73,9 @@ ${body}
 	}
 	return createPipeGeoDbClient(config, {
 		spawn: () => nodeSpawn(process.execPath, [script], {stdio: ["pipe", "pipe", "pipe"]}) as never,
+		// A test that needs the second read to land in the backoff pins the window at its ceiling: the default
+		// full jitter draws as little as 1 ms, which a slow runner outlasts (the read then counts failed).
+		...(holdBackoff ? {backoffBaseMs: 60_000, backoffCapMs: 60_000, random: () => 0.999} : {}),
 	})
 }
 
@@ -159,7 +162,7 @@ describe("the pool notes why a read failed", () => {
 	})
 
 	it("cooling_down: the second read lands in the backoff after a worker that never started", async () => {
-		const client = fakePipe(NEVER_READY)
+		const client = fakePipe(NEVER_READY, 2000, true)
 		await read(client).catch(() => {})
 		expect(await notedAfter(client)).toBe("cooling_down")
 		client.close()
@@ -368,7 +371,7 @@ describe("gaia_api_gateway_shadow_failed_total", () => {
 	})
 
 	it("cooling_down", async () => {
-		const client = fakePipe(NEVER_READY)
+		const client = fakePipe(NEVER_READY, 2000, true)
 		await read(client).catch(() => {})
 		await runShadowOver(client)
 		// A read the pool never tried is not a failed shadow: it counts unsupported_selection / cooling_down instead.

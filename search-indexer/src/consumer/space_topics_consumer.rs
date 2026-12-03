@@ -337,64 +337,75 @@ impl SpaceTopicsConsumer {
         &self,
         msg: &rdkafka::message::BorrowedMessage<'_>,
     ) -> Result<Option<PendingSpaceTopicMessage>, IngestError> {
-        let payload = match msg.payload() {
-            Some(p) => p,
-            None => {
-                warn!("Received space topics message with empty payload");
-                return Ok(None);
-            }
-        };
-
         let event_type = get_event_type(msg);
+        parse_payload(event_type.as_deref(), msg.payload())
+    }
+}
 
-        match event_type.as_deref() {
-            Some("TOPIC_REMOVED") => {
-                let removed = HermesTopicRemoved::decode(payload).map_err(|e| {
-                    IngestError::parse(format!("Failed to decode HermesTopicRemoved: {}", e))
-                })?;
-                let event = match decode_space_topic_event(
-                    &removed.space_id,
-                    &removed.topic_id,
-                    SpaceTopicEventKind::Removed,
-                )? {
-                    Some(e) => e,
-                    None => return Ok(None),
-                };
-                debug!(
-                    space_id = %event.space_id,
-                    topic_entity_id = %event.topic_entity_id,
-                    "Parsed HermesTopicRemoved"
-                );
-                Ok(Some(PendingSpaceTopicMessage {
-                    events: vec![event],
-                }))
-            }
-            Some("TOPIC_DECLARED") | None => {
-                let declared = HermesTopicDeclared::decode(payload).map_err(|e| {
-                    IngestError::parse(format!("Failed to decode HermesTopicDeclared: {}", e))
-                })?;
-                let event = match decode_space_topic_event(
-                    &declared.space_id,
-                    &declared.topic_id,
-                    SpaceTopicEventKind::Declared,
-                )? {
-                    Some(e) => e,
-                    None => return Ok(None),
-                };
-                debug!(
-                    space_id = %event.space_id,
-                    topic_entity_id = %event.topic_entity_id,
-                    "Parsed HermesTopicDeclared"
-                );
-                Ok(Some(PendingSpaceTopicMessage {
-                    events: vec![event],
-                }))
-            }
-            Some(other) => Err(IngestError::parse(format!(
-                "Unknown space.topics event-type header: {}",
-                other
-            ))),
+/// Pure decision over the `event-type` header value and the payload bytes.
+///
+/// Returns `Ok(None)` for an empty payload or an id of the wrong length (the
+/// message is skipped), and `Err` for an unknown header or an undecodable
+/// payload.
+fn parse_payload(
+    event_type: Option<&str>,
+    payload: Option<&[u8]>,
+) -> Result<Option<PendingSpaceTopicMessage>, IngestError> {
+    let payload = match payload {
+        Some(p) => p,
+        None => {
+            warn!("Received space topics message with empty payload");
+            return Ok(None);
         }
+    };
+
+    match event_type {
+        Some("TOPIC_REMOVED") => {
+            let removed = HermesTopicRemoved::decode(payload).map_err(|e| {
+                IngestError::parse(format!("Failed to decode HermesTopicRemoved: {}", e))
+            })?;
+            let event = match decode_space_topic_event(
+                &removed.space_id,
+                &removed.topic_id,
+                SpaceTopicEventKind::Removed,
+            )? {
+                Some(e) => e,
+                None => return Ok(None),
+            };
+            debug!(
+                space_id = %event.space_id,
+                topic_entity_id = %event.topic_entity_id,
+                "Parsed HermesTopicRemoved"
+            );
+            Ok(Some(PendingSpaceTopicMessage {
+                events: vec![event],
+            }))
+        }
+        Some("TOPIC_DECLARED") | None => {
+            let declared = HermesTopicDeclared::decode(payload).map_err(|e| {
+                IngestError::parse(format!("Failed to decode HermesTopicDeclared: {}", e))
+            })?;
+            let event = match decode_space_topic_event(
+                &declared.space_id,
+                &declared.topic_id,
+                SpaceTopicEventKind::Declared,
+            )? {
+                Some(e) => e,
+                None => return Ok(None),
+            };
+            debug!(
+                space_id = %event.space_id,
+                topic_entity_id = %event.topic_entity_id,
+                "Parsed HermesTopicDeclared"
+            );
+            Ok(Some(PendingSpaceTopicMessage {
+                events: vec![event],
+            }))
+        }
+        Some(other) => Err(IngestError::parse(format!(
+            "Unknown space.topics event-type header: {}",
+            other
+        ))),
     }
 }
 
@@ -451,10 +462,124 @@ fn decode_space_topic_event(
 mod tests {
     use super::*;
 
+    fn declared(space: &[u8], topic: &[u8]) -> Vec<u8> {
+        HermesTopicDeclared {
+            space_id: space.to_vec(),
+            topic_id: topic.to_vec(),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
+    fn removed(space: &[u8], topic: &[u8]) -> Vec<u8> {
+        HermesTopicRemoved {
+            space_id: space.to_vec(),
+            topic_id: topic.to_vec(),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
+    const SPACE: [u8; 16] = [1; 16];
+    const TOPIC: [u8; 16] = [2; 16];
+
+    fn only_event(r: Result<Option<PendingSpaceTopicMessage>, IngestError>) -> SpaceTopicEvent {
+        let msg = r.expect("parse ok").expect("message kept");
+        assert_eq!(msg.events.len(), 1);
+        msg.events.into_iter().next().unwrap()
+    }
+
     #[test]
     fn test_constants() {
         assert_eq!(SpaceTopicsConsumer::SPACE_TOPICS_TOPIC, "space.topics");
         assert_eq!(SpaceTopicsConsumer::DEFAULT_BATCH_SIZE, 10);
         assert_eq!(SpaceTopicsConsumer::DEFAULT_BATCH_TIMEOUT_MS, 1000);
+    }
+
+    #[test]
+    fn declared_header_yields_declared_event() {
+        let p = declared(&SPACE, &TOPIC);
+        let e = only_event(parse_payload(Some("TOPIC_DECLARED"), Some(&p)));
+        assert_eq!(e.space_id, Uuid::from_bytes(SPACE));
+        assert_eq!(e.topic_entity_id, Uuid::from_bytes(TOPIC));
+        assert!(matches!(e.kind, SpaceTopicEventKind::Declared));
+    }
+
+    #[test]
+    fn missing_header_is_treated_as_declared() {
+        let p = declared(&SPACE, &TOPIC);
+        let e = only_event(parse_payload(None, Some(&p)));
+        assert!(matches!(e.kind, SpaceTopicEventKind::Declared));
+    }
+
+    #[test]
+    fn removed_header_yields_removed_event() {
+        let p = removed(&SPACE, &TOPIC);
+        let e = only_event(parse_payload(Some("TOPIC_REMOVED"), Some(&p)));
+        assert_eq!(e.space_id, Uuid::from_bytes(SPACE));
+        assert_eq!(e.topic_entity_id, Uuid::from_bytes(TOPIC));
+        assert!(matches!(e.kind, SpaceTopicEventKind::Removed));
+    }
+
+    #[test]
+    fn unknown_header_is_an_error_even_with_a_valid_payload() {
+        let p = declared(&SPACE, &TOPIC);
+        assert!(parse_payload(Some("TOPIC_RENAMED"), Some(&p)).is_err());
+        assert!(parse_payload(Some(""), Some(&p)).is_err());
+        // Header values are case sensitive.
+        assert!(parse_payload(Some("topic_declared"), Some(&p)).is_err());
+    }
+
+    #[test]
+    fn empty_payload_is_skipped_for_every_header() {
+        for h in [
+            None,
+            Some("TOPIC_DECLARED"),
+            Some("TOPIC_REMOVED"),
+            Some("bogus"),
+        ] {
+            assert!(parse_payload(h, None).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn undecodable_bytes_are_an_error() {
+        // Field 1, wire type 2 (length-delimited), claims 100 bytes, has none.
+        let bad = [0x0a, 0x64];
+        assert!(parse_payload(Some("TOPIC_DECLARED"), Some(&bad)).is_err());
+        assert!(parse_payload(Some("TOPIC_REMOVED"), Some(&bad)).is_err());
+        assert!(parse_payload(None, Some(&bad)).is_err());
+    }
+
+    #[test]
+    fn wrong_message_with_a_valid_wire_shape_gives_no_event() {
+        // A zero-length payload decodes as an empty message: ids are empty
+        // (length 0, not 16), so the message is skipped rather than erroring.
+        assert!(parse_payload(Some("TOPIC_DECLARED"), Some(&[]))
+            .unwrap()
+            .is_none());
+        assert!(parse_payload(Some("TOPIC_REMOVED"), Some(&[]))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn bad_id_lengths_are_skipped_not_errors() {
+        for (space, topic) in [
+            (vec![1u8; 15], vec![2u8; 16]),
+            (vec![1u8; 17], vec![2u8; 16]),
+            (vec![1u8; 16], vec![2u8; 15]),
+            (vec![1u8; 16], vec![2u8; 17]),
+            (vec![], vec![]),
+        ] {
+            let d = declared(&space, &topic);
+            let r = removed(&space, &topic);
+            assert!(parse_payload(Some("TOPIC_DECLARED"), Some(&d))
+                .unwrap()
+                .is_none());
+            assert!(parse_payload(Some("TOPIC_REMOVED"), Some(&r))
+                .unwrap()
+                .is_none());
+        }
     }
 }

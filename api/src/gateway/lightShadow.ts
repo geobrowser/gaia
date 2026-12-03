@@ -82,6 +82,7 @@ import {
 	type WideRead,
 	widenCrossSpace,
 } from "./entityShadow"
+import type {ShadowCaller} from "./gateway"
 import {
 	type MismatchPart,
 	type OrderSkipCause,
@@ -305,6 +306,7 @@ export function noteUnsupported(
 	operationName: string | null,
 	variables: Record<string, unknown> = {},
 	cause?: string,
+	caller?: ShadowCaller,
 ): void {
 	try {
 		let shape = shapeOfRoot(document, operationName, variables, field)
@@ -342,6 +344,8 @@ export function noteUnsupported(
 			operationName,
 			shape,
 			...(cause ? {cause} : {}),
+			clientIp: caller?.clientIp ?? null,
+			userAgent: caller?.userAgent ?? null,
 			roots,
 			query: redactedQuery(operation),
 		})
@@ -1851,7 +1855,7 @@ function onlyDerivedIn(light: LightCard, spaces: string[], emptyTextToo = false)
 }
 
 /** Most (Space, property) reads one narrowed light read makes. */
-const MAX_NARROWED_READS = 12
+export const MAX_NARROWED_READS = 12
 
 /**
  * The selected properties of a light answer, read alone in each Space (`.args.property`, one read each), for an entity whose

@@ -38,11 +38,12 @@ import {createSmartWallet, executeProposal, type SmartWallet, uuidToBytes16, ver
 import {runGeoDbTwin} from "./geodb-twin/twin.js"
 import {
 	castMembershipVote,
+	type DaoSpaceResolver,
 	isEligibleToVote,
+	makeDaoSpaceResolver,
 	type ProposalTally,
 	readChainTimeSeconds,
 	readProposalTally,
-	resolveDaoSpaceAddress,
 } from "./membership.js"
 import {flush, TelemetryLive} from "./telemetry.js"
 
@@ -533,11 +534,10 @@ function readTallyWithRetry(
  * the fiber until the global 270s run timeout, stalling every other space.
  */
 function resolveDaoSpaceAddressWithRetry(
-	wallet: SmartWallet,
-	spaceRegistryAddress: Address,
+	resolveDaoSpace: DaoSpaceResolver,
 	daoSpaceId: Hex,
 ): Effect.Effect<Address, InfraError> {
-	return resolveDaoSpaceAddress(wallet, spaceRegistryAddress, daoSpaceId).pipe(
+	return resolveDaoSpace(daoSpaceId).pipe(
 		Effect.timeoutFail({
 			duration: Duration.seconds(30),
 			onTimeout: () =>
@@ -623,8 +623,11 @@ export function processSpaceMembership(
 	botSpaceId: Hex,
 	spaceRegistryAddress: Address,
 	nowSeconds: bigint,
+	// One resolver per run (see main) so a space's address is read from the registry once
+	// per run; the default is a fresh resolver, i.e. once per call.
+	resolveDaoSpace: DaoSpaceResolver = makeDaoSpaceResolver(wallet, spaceRegistryAddress),
 ): Effect.Effect<MembershipOutcome[], InfraError> {
-	return resolveDaoSpaceAddressWithRetry(wallet, spaceRegistryAddress, uuidToBytes16(spaceId)).pipe(
+	return resolveDaoSpaceAddressWithRetry(resolveDaoSpace, uuidToBytes16(spaceId)).pipe(
 		Effect.flatMap((daoSpaceAddress) =>
 			Effect.forEach(
 				requests,
@@ -816,6 +819,7 @@ const main = Effect.gen(function* () {
 			return {admitted: 0, skipped: 0, reverted: 0, revertedUnexpected: 0, failed: 0, total: 0, spaces: 0}
 		}
 
+		const resolveDaoSpace = makeDaoSpaceResolver(botWallet, config.spaceRegistryAddress)
 		const results: MembershipSpaceResult[] = yield* Effect.forEach(
 			[...bySpace.entries()],
 			([spaceId, spaceRequests]) =>
@@ -826,6 +830,7 @@ const main = Effect.gen(function* () {
 					config.membershipBotSpaceId,
 					config.spaceRegistryAddress,
 					chainNow,
+					resolveDaoSpace,
 				).pipe(
 					Effect.map((outcomes) => ({status: "ok" as const, spaceId, outcomes})),
 					// Catch InfraError at the space level so one space failing

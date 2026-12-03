@@ -1,0 +1,1337 @@
+# Grafana dashboard for the geo-db read replica's feeder (geodb/, geodb-feeder/).
+# Covers freshness (geodb:feeder_behind_seconds, applied age), consumer_running and serve_up,
+# edits and per-consumer lag (all 11 optional consumers), events applied per consumer,
+# dead letters by kind, chunk/checkpoint failures, container restarts and memory headroom.
+# Alerts: ./geodb-feeder-alerts.yaml and ./geodb-freshness-alerts.yaml.
+# Loaded by the Grafana sidecar via the grafana_dashboard label. Checked by tests/dashboard-check.sh (run.sh).
+#   kubectl apply -f monitoring/k8s/v2/geodb-feeder-dashboard.yaml
+apiVersion: v1
+data:
+  geodb-feeder.json: |-
+    {
+      "id": null,
+      "uid": "geodb-feeder",
+      "title": "geo-db feeder: lag, freshness and health",
+      "tags": [
+        "geodb",
+        "feeder",
+        "observability"
+      ],
+      "timezone": "browser",
+      "schemaVersion": 39,
+      "version": 1,
+      "refresh": "1m",
+      "time": {
+        "from": "now-24h",
+        "to": "now"
+      },
+      "templating": {
+        "list": [
+          {
+            "name": "datasource",
+            "type": "datasource",
+            "query": "prometheus",
+            "current": {
+              "selected": true,
+              "text": "Prometheus",
+              "value": "Prometheus"
+            }
+          }
+        ]
+      },
+      "panels": [
+        {
+          "type": "row",
+          "title": "Feeder health and freshness",
+          "id": 1,
+          "gridPos": {
+            "h": 1,
+            "w": 24,
+            "x": 0,
+            "y": 0
+          },
+          "collapsed": false,
+          "panels": []
+        },
+        {
+          "type": "stat",
+          "title": "Serve up",
+          "description": "geodb_feeder_serve_up: 1 when the feeder can reach geodb-serve; 0 means serve is down or refusing. Alert: GeoDbFeederDown.",
+          "id": 2,
+          "gridPos": {
+            "h": 5,
+            "w": 4,
+            "x": 0,
+            "y": 1
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "min(geodb_feeder_serve_up{namespace=\"gaia\", job=\"geodb-feeder\"}) or vector(0)",
+              "refId": "A",
+              "instant": true
+            }
+          ],
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            },
+            "colorMode": "background",
+            "graphMode": "none",
+            "textMode": "value"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "decimals": 0,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "red",
+                    "value": null
+                  },
+                  {
+                    "color": "green",
+                    "value": 1
+                  }
+                ]
+              },
+              "mappings": [
+                {
+                  "type": "value",
+                  "options": {
+                    "0": {
+                      "text": "DOWN"
+                    },
+                    "1": {
+                      "text": "up"
+                    }
+                  }
+                }
+              ]
+            },
+            "overrides": []
+          }
+        },
+        {
+          "type": "stat",
+          "title": "Consumer running",
+          "description": "geodb_feeder_consumer_running: 1 when the edits Kafka consumer is running; 0 means Kafka credentials, ACL, or connection failure. Alert: GeoDbFeederDown.",
+          "id": 3,
+          "gridPos": {
+            "h": 5,
+            "w": 4,
+            "x": 4,
+            "y": 1
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "min(geodb_feeder_consumer_running{namespace=\"gaia\", job=\"geodb-feeder\"}) or vector(0)",
+              "refId": "A",
+              "instant": true
+            }
+          ],
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            },
+            "colorMode": "background",
+            "graphMode": "none",
+            "textMode": "value"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "decimals": 0,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "red",
+                    "value": null
+                  },
+                  {
+                    "color": "green",
+                    "value": 1
+                  }
+                ]
+              },
+              "mappings": [
+                {
+                  "type": "value",
+                  "options": {
+                    "0": {
+                      "text": "STOPPED"
+                    },
+                    "1": {
+                      "text": "running"
+                    }
+                  }
+                }
+              ]
+            },
+            "overrides": []
+          }
+        },
+        {
+          "type": "stat",
+          "title": "Behind Postgres",
+          "description": "geodb:feeder_behind_seconds: age of the newest applied edits message while any partition has lag > 0, else 0. Alerts: GeoDbBehindPostgres (>120s), GeoDbBehindPostgresCritical (>600s).",
+          "id": 4,
+          "gridPos": {
+            "h": 5,
+            "w": 4,
+            "x": 8,
+            "y": 1
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "max(geodb:feeder_behind_seconds) or vector(0)",
+              "refId": "A",
+              "instant": true
+            }
+          ],
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            },
+            "colorMode": "background",
+            "graphMode": "none",
+            "textMode": "value"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "decimals": 0,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "orange",
+                    "value": 120
+                  },
+                  {
+                    "color": "red",
+                    "value": 600
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          }
+        },
+        {
+          "type": "stat",
+          "title": "Applied age",
+          "description": "Seconds since geodb_feeder_last_applied_timestamp_seconds. Unbounded when the topic is idle; alerts gate on consumer_lag > 0 (GeoDbFeederAppliedAgeHigh >120s, GeoDbFeederStalled >900s).",
+          "id": 5,
+          "gridPos": {
+            "h": 5,
+            "w": 4,
+            "x": 12,
+            "y": 1
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "(time() - max(geodb_feeder_last_applied_timestamp_seconds{namespace=\"gaia\", job=\"geodb-feeder\"})) or vector(0)",
+              "refId": "A",
+              "instant": true
+            }
+          ],
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            },
+            "colorMode": "background",
+            "graphMode": "none",
+            "textMode": "value"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "decimals": 0,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "orange",
+                    "value": 120
+                  },
+                  {
+                    "color": "red",
+                    "value": 900
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          }
+        },
+        {
+          "type": "stat",
+          "title": "Dead letters (24h)",
+          "description": "Increase of geodb_feeder_dead_letters_total across all kinds over 24h. Alerts: GeoDbFeederDeadLetters (>0), GeoDbFeederDeadLettersGrowing (>10 in 30m).",
+          "id": 6,
+          "gridPos": {
+            "h": 5,
+            "w": 4,
+            "x": 16,
+            "y": 1
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(increase(geodb_feeder_dead_letters_total{namespace=\"gaia\", job=\"geodb-feeder\"}[24h])) or vector(0)",
+              "refId": "A",
+              "instant": true
+            }
+          ],
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            },
+            "colorMode": "background",
+            "graphMode": "none",
+            "textMode": "value"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "decimals": 0,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "orange",
+                    "value": 1
+                  },
+                  {
+                    "color": "red",
+                    "value": 11
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          }
+        },
+        {
+          "type": "stat",
+          "title": "Feeder restarts (24h)",
+          "description": "Increase of kube_pod_container_status_restarts_total for geodb-feeder pods over 24h. Alert: GeoDbFeederContainerRestarts.",
+          "id": 7,
+          "gridPos": {
+            "h": 5,
+            "w": 4,
+            "x": 20,
+            "y": 1
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(increase(kube_pod_container_status_restarts_total{namespace=\"gaia\", pod=~\"geodb-feeder-.*\"}[24h])) or vector(0)",
+              "refId": "A",
+              "instant": true
+            }
+          ],
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            },
+            "colorMode": "background",
+            "graphMode": "none",
+            "textMode": "value"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "decimals": 0,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "orange",
+                    "value": 1
+                  },
+                  {
+                    "color": "red",
+                    "value": 3
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Behind Postgres (seconds)",
+          "description": "geodb:feeder_behind_seconds recording rule from geodb-freshness-alerts.yaml (0 when no partition has lag > 0). Alerts: GeoDbBehindPostgres (>120s), GeoDbBehindPostgresCritical (>600s).",
+          "id": 8,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 6
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "geodb:feeder_behind_seconds",
+              "refId": "A",
+              "legendFormat": "behind Postgres"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "lastNotNull",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Applied age (seconds)",
+          "description": "Age of the last applied edits message (time() - geodb_feeder_last_applied_timestamp_seconds). Gated on lag > 0 in GeoDbFeederAppliedAgeHigh (>120s) and GeoDbFeederStalled (>900s).",
+          "id": 9,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 6
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "time() - max(geodb_feeder_last_applied_timestamp_seconds{namespace=\"gaia\", job=\"geodb-feeder\"})",
+              "refId": "A",
+              "legendFormat": "applied age"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "lastNotNull",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Consumer running, serve up and start failures",
+          "description": "geodb_feeder_serve_up, geodb_feeder_consumer_running, sts/geodb ready replicas, and geodb_feeder_consumer_start_failed by optional consumer. Alerts: GeoDbFeederDown, GeoDbFeederConsumerStartFailed.",
+          "id": 10,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 14
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "min(geodb_feeder_serve_up{namespace=\"gaia\", job=\"geodb-feeder\"})",
+              "refId": "A",
+              "legendFormat": "serve_up"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "min(geodb_feeder_consumer_running{namespace=\"gaia\", job=\"geodb-feeder\"})",
+              "refId": "B",
+              "legendFormat": "consumer_running"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(kube_statefulset_status_replicas_ready{namespace=\"gaia\", statefulset=\"geodb\"})",
+              "refId": "C",
+              "legendFormat": "sts/geodb ready"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "max by (consumer) (geodb_feeder_consumer_start_failed{namespace=\"gaia\", job=\"geodb-feeder\", consumer!=\"\"})",
+              "refId": "D",
+              "legendFormat": "start_failed {{consumer}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "lastNotNull",
+                "min"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Edits consumer lag",
+          "description": "geodb_feeder_consumer_lag on the edits topic. Alert: GeoDbFeederLagHigh (>5000 for 30m).",
+          "id": 11,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 14
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(geodb_feeder_consumer_lag{namespace=\"gaia\", job=\"geodb-feeder\"})",
+              "refId": "A",
+              "legendFormat": "edits lag"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "lastNotNull",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "row",
+          "title": "Per-consumer lag and applied events",
+          "id": 12,
+          "gridPos": {
+            "h": 1,
+            "w": 24,
+            "x": 0,
+            "y": 22
+          },
+          "collapsed": false,
+          "panels": []
+        },
+        {
+          "type": "timeseries",
+          "title": "Per-consumer lag (optional consumers)",
+          "description": "Consumer lag across all 11 optional consumers (membership, votes, proposal votes/actions/versions/status, subspaces, space voting settings/topics/addresses, ranks). Alerts: GeoDbFeeder*Stalled.",
+          "id": 13,
+          "gridPos": {
+            "h": 10,
+            "w": 12,
+            "x": 0,
+            "y": 23
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(geodb_feeder_membership_consumer_lag{namespace=\"gaia\", job=\"geodb-feeder\"})",
+              "refId": "A",
+              "legendFormat": "membership"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(geodb_feeder_votes_consumer_lag{namespace=\"gaia\", job=\"geodb-feeder\"})",
+              "refId": "B",
+              "legendFormat": "votes"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(geodb_feeder_proposal_votes_consumer_lag{namespace=\"gaia\", job=\"geodb-feeder\"})",
+              "refId": "C",
+              "legendFormat": "proposal_votes"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(geodb_feeder_proposal_actions_consumer_lag{namespace=\"gaia\", job=\"geodb-feeder\"})",
+              "refId": "D",
+              "legendFormat": "proposal_actions"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(geodb_feeder_proposal_versions_consumer_lag{namespace=\"gaia\", job=\"geodb-feeder\"})",
+              "refId": "E",
+              "legendFormat": "proposal_versions"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(geodb_feeder_proposal_status_consumer_lag{namespace=\"gaia\", job=\"geodb-feeder\"})",
+              "refId": "F",
+              "legendFormat": "proposal_status"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(geodb_feeder_subspaces_consumer_lag{namespace=\"gaia\", job=\"geodb-feeder\"})",
+              "refId": "G",
+              "legendFormat": "subspaces"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(geodb_feeder_space_voting_settings_consumer_lag{namespace=\"gaia\", job=\"geodb-feeder\"})",
+              "refId": "H",
+              "legendFormat": "space_voting_settings"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(geodb_feeder_space_topics_consumer_lag{namespace=\"gaia\", job=\"geodb-feeder\"})",
+              "refId": "I",
+              "legendFormat": "space_topics"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(geodb_feeder_space_addresses_consumer_lag{namespace=\"gaia\", job=\"geodb-feeder\"})",
+              "refId": "J",
+              "legendFormat": "space_addresses"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(geodb_feeder_ranks_consumer_lag{namespace=\"gaia\", job=\"geodb-feeder\"})",
+              "refId": "K",
+              "legendFormat": "ranks"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "lastNotNull",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Events applied per consumer",
+          "description": "Rate of handled/applied events per optional consumer (votes, proposal votes/actions/versions/status, subspaces, space voting settings/topics/addresses, ranks).",
+          "id": 14,
+          "gridPos": {
+            "h": 10,
+            "w": 12,
+            "x": 12,
+            "y": 23
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(rate(geodb_feeder_vote_events_total{namespace=\"gaia\", job=\"geodb-feeder\"}[$__rate_interval]))",
+              "refId": "A",
+              "legendFormat": "votes"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(rate(geodb_feeder_proposal_vote_events_total{namespace=\"gaia\", job=\"geodb-feeder\"}[$__rate_interval]))",
+              "refId": "B",
+              "legendFormat": "proposal_votes"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(rate(geodb_feeder_proposal_action_events_total{namespace=\"gaia\", job=\"geodb-feeder\"}[$__rate_interval]))",
+              "refId": "C",
+              "legendFormat": "proposal_actions"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(rate(geodb_feeder_proposal_version_events_total{namespace=\"gaia\", job=\"geodb-feeder\"}[$__rate_interval]))",
+              "refId": "D",
+              "legendFormat": "proposal_versions"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(rate(geodb_feeder_proposal_status_events_total{namespace=\"gaia\", job=\"geodb-feeder\"}[$__rate_interval]))",
+              "refId": "E",
+              "legendFormat": "proposal_status"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(rate(geodb_feeder_subspace_events_total{namespace=\"gaia\", job=\"geodb-feeder\"}[$__rate_interval]))",
+              "refId": "F",
+              "legendFormat": "subspaces"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(rate(geodb_feeder_space_voting_settings_events_total{namespace=\"gaia\", job=\"geodb-feeder\"}[$__rate_interval]))",
+              "refId": "G",
+              "legendFormat": "space_voting_settings"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(rate(geodb_feeder_space_topics_events_total{namespace=\"gaia\", job=\"geodb-feeder\"}[$__rate_interval]))",
+              "refId": "H",
+              "legendFormat": "space_topics"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(rate(geodb_feeder_space_addresses_events_total{namespace=\"gaia\", job=\"geodb-feeder\"}[$__rate_interval]))",
+              "refId": "I",
+              "legendFormat": "space_addresses"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(rate(geodb_feeder_ranks_events_total{namespace=\"gaia\", job=\"geodb-feeder\"}[$__rate_interval]))",
+              "refId": "J",
+              "legendFormat": "ranks"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "mean",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "row",
+          "title": "Dead letters, errors and container health",
+          "id": 15,
+          "gridPos": {
+            "h": 1,
+            "w": 24,
+            "x": 0,
+            "y": 33
+          },
+          "collapsed": false,
+          "panels": []
+        },
+        {
+          "type": "timeseries",
+          "title": "Dead letters by kind",
+          "description": "Increase of geodb_feeder_dead_letters_total per interval, by kind (intent, message, space_cap). Alerts: GeoDbFeederDeadLetters, GeoDbFeederDeadLettersGrowing.",
+          "id": 16,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 34
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum by (kind) (increase(geodb_feeder_dead_letters_total{namespace=\"gaia\", job=\"geodb-feeder\"}[$__rate_interval]))",
+              "refId": "A",
+              "legendFormat": "{{kind}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "drawStyle": "bars",
+                "lineWidth": 1,
+                "fillOpacity": 40,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "sum",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Chunk errors and checkpoint put failures",
+          "description": "Increase of geodb_feeder_chunks_total{result=~\"retry|pool_refused|dead_letter\"} and geodb_feeder_applied_block_puts_total{result=\"failed\"}. Alert: GeoDbFeederStalledBehindReadyServe.",
+          "id": 17,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 34
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum by (result) (increase(geodb_feeder_chunks_total{namespace=\"gaia\", job=\"geodb-feeder\", result=~\"retry|pool_refused|dead_letter\"}[$__rate_interval]))",
+              "refId": "A",
+              "legendFormat": "chunk {{result}}"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(increase(geodb_feeder_applied_block_puts_total{namespace=\"gaia\", job=\"geodb-feeder\", result=\"failed\"}[$__rate_interval]))",
+              "refId": "B",
+              "legendFormat": "checkpoint put failed"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "drawStyle": "bars",
+                "lineWidth": 1,
+                "fillOpacity": 40,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "sum",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Container restarts",
+          "description": "Increase of kube_pod_container_status_restarts_total for geodb-feeder pods per interval, by pod and container. Alert: GeoDbFeederContainerRestarts.",
+          "id": 18,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 42
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum by (pod, container) (increase(kube_pod_container_status_restarts_total{namespace=\"gaia\", pod=~\"geodb-feeder-.*\"}[$__rate_interval]))",
+              "refId": "A",
+              "legendFormat": "{{pod}} / {{container}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "drawStyle": "bars",
+                "lineWidth": 1,
+                "fillOpacity": 40,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "sum",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Memory headroom (% of limit)",
+          "description": "Feeder container working set over its memory limit (container_memory_working_set_bytes / kube_pod_container_resource_limits). Alert: GeoDbFeederMemoryHeadroom (>90% for 15m).",
+          "id": 19,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 42
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "max by (namespace, pod) (container_memory_working_set_bytes{namespace=\"gaia\", container=\"feeder\", pod=~\"geodb-feeder-.*\"}) / max by (namespace, pod) (kube_pod_container_resource_limits{namespace=\"gaia\", container=\"feeder\", pod=~\"geodb-feeder-.*\", resource=\"memory\"})",
+              "refId": "A",
+              "legendFormat": "{{pod}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "min": 0,
+              "max": 1,
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "lastNotNull",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "row",
+          "title": "Translator drops",
+          "id": 20,
+          "gridPos": {
+            "h": 1,
+            "w": 24,
+            "x": 0,
+            "y": 50
+          },
+          "collapsed": false,
+          "panels": []
+        },
+        {
+          "type": "timeseries",
+          "title": "deleteRelation-predates-window (1h increase)",
+          "description": "1h increase of geodb_feeder_translate_total{counter=\"deleteRelation-predates-window\"}. Alert: GeoDbFeederDeleteRelationPredatesWindow (>5 in 1h, info).",
+          "id": 21,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 51
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum(increase(geodb_feeder_translate_total{namespace=\"gaia\", job=\"geodb-feeder\", counter=\"deleteRelation-predates-window\"}[1h]))",
+              "refId": "A",
+              "legendFormat": "deleteRelation-predates-window (1h)"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "yellow",
+                    "value": 5
+                  }
+                ]
+              },
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 15,
+                "showPoints": "never",
+                "thresholdsStyle": {
+                  "mode": "dashed"
+                }
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "lastNotNull",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Translator predates-window counters by type",
+          "description": "Increase of geodb_feeder_translate_total{counter=~\".*-predates-window\"} per interval.",
+          "id": 22,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 51
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum by (counter) (increase(geodb_feeder_translate_total{namespace=\"gaia\", job=\"geodb-feeder\", counter=~\".*-predates-window\"}[$__rate_interval]))",
+              "refId": "A",
+              "legendFormat": "{{counter}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "drawStyle": "bars",
+                "lineWidth": 1,
+                "fillOpacity": 40,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "sum",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        }
+      ]
+    }
+kind: ConfigMap
+metadata:
+  labels:
+    app: kube-prometheus-stack-grafana
+    grafana_dashboard: "1"
+    release: kube-prometheus-stack
+  name: geodb-feeder-dashboard
+  namespace: monitoring

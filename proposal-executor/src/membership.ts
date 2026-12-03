@@ -132,16 +132,13 @@ export function encodeVoteData(proposalIdHex: Hex, proposalVersion: number, vote
 /**
  * Resolve a DAO space's on-chain contract address via SpaceRegistry.spaceIdToAddress.
  * The vote-tally getters live on the per-space DAOSpace contract, not the registry, so
- * this must be resolved before reading the tally. Resolve once per space (cache per run).
+ * this must be resolved before reading the tally.
+ *
+ * This helper performs a readContract() on EVERY call and does no caching. To resolve
+ * once per space per run, build a resolver with makeDaoSpaceResolver() and reuse it.
  *
  * A zero address means the space is unregistered (misconfiguration) — surfaced as an
  * InfraError so the space is skipped and retried next cycle.
- *
- * TODO(caching): this helper always performs a readContract() despite the "cache per run"
- * note above — caching is the caller's responsibility today, which is easy to get wrong once
- * a future orchestrator reuses this module. Either (a) add a memoizing wrapper here, e.g.
- * makeDaoSpaceResolver(wallet, registryAddr) returning a fn backed by an internal
- * Map<Hex, Address>, or (b) reword the docstring to state explicitly that callers must cache.
  */
 export function resolveDaoSpaceAddress(
 	wallet: SmartWallet,
@@ -174,6 +171,33 @@ export function resolveDaoSpaceAddress(
 				}),
 		})
 	})
+}
+
+/** A memoizing DAO space address lookup; see makeDaoSpaceResolver. */
+export type DaoSpaceResolver = (daoSpaceId: Hex) => Effect.Effect<Address, InfraError>
+
+/**
+ * Build a per-run resolver that memoizes successful SpaceRegistry lookups, keyed by the
+ * lowercased space id. Only a resolved, non-zero address is cached: a zero address
+ * (unregistered) or an InfraError is NOT cached, so the next call retries the read.
+ * `resolve` is injectable for tests and defaults to resolveDaoSpaceAddress.
+ */
+export function makeDaoSpaceResolver(
+	wallet: SmartWallet,
+	spaceRegistryAddress: Address,
+	resolve: typeof resolveDaoSpaceAddress = resolveDaoSpaceAddress,
+): DaoSpaceResolver {
+	const cache = new Map<string, Address>()
+	return (daoSpaceId) => {
+		const key = daoSpaceId.toLowerCase()
+		return Effect.suspend(() => {
+			const hit = cache.get(key)
+			if (hit !== undefined) return Effect.succeed(hit)
+			return resolve(wallet, spaceRegistryAddress, daoSpaceId).pipe(
+				Effect.tap((address) => Effect.sync(() => cache.set(key, address))),
+			)
+		})
+	}
 }
 
 // ---------------------------------------------------------------------------
