@@ -636,3 +636,59 @@ describe("totalCount-only serve declines a count with a reference-term where unt
 		expect((await run(plain)).out).toEqual({ok: true, data: {a: {totalCount: 5}}})
 	})
 })
+
+describe("a declined count-only shape falls back to PostGraphile through the gateway with its reason", () => {
+	beforeEach(() => {
+		COUNT_WHERE_GUARD.declined = true
+		__resetServeMetricsForTests()
+	})
+	const REL = "5f151ba4de204e3c9cb499ddf96f48f1"
+	const TARGET = "6f151ba4de204e3c9cb499ddf96f48f1"
+	const withWhere = `{entitiesConnection(spaceId: "${SPACE}", filter: {and: [{typeIds: {overlaps: ["${TYPE}"]}}, {relations: {some: {typeId: {is: "${REL}"}, toEntityId: {in: ["${TARGET}"]}}}}]}) { totalCount }}`
+	const plain = `{entitiesConnection(spaceId: "${SPACE}", filter: {typeIds: {overlaps: ["${TYPE}"]}}) { totalCount }}`
+	const post = (query: string) =>
+		new Request("http://api/graphql", {
+			method: "POST",
+			headers: {"content-type": "application/json"},
+			body: JSON.stringify({query}),
+		})
+	const gateway = () => {
+		const readTypeCount = vi.fn(async (_a: unknown) => ({members: 5, scanned: 5, complete: true}))
+		const delegate = vi.fn(async () => new Response("pg"))
+		const resolver = createEntitiesConnectionResolver({
+			geoDb: {readTypeCount} as unknown as EntitiesServeDeps["geoDb"],
+			geoSpaceOf: async (s: string) => s,
+			gaiaIdsOf: identity,
+			typeScan: true,
+			multiSpace: true,
+			countOnly: true,
+		})
+		const config = readGatewayConfig({GRAPHQL_GATEWAY: "on", GRAPHQL_GATEWAY_FIELDS: "entitiesConnection=on"})
+		return {
+			readTypeCount,
+			delegate,
+			run: createGateway({config, delegate, resolvers: new Map([["entitiesConnection", resolver]])}),
+		}
+	}
+
+	it("sends a count with a reference-term where to PostgreSQL and counts reason count_where_declined", async () => {
+		const {readTypeCount, delegate, run} = gateway()
+		const response = await run(post(withWhere), {})
+		expect(await response.text()).toBe("pg")
+		expect(delegate).toHaveBeenCalledTimes(1)
+		expect(readTypeCount).not.toHaveBeenCalled()
+		expect(renderServeMetrics()).toContain(
+			'gaia_api_gateway_serve_fallback_total{field="entitiesConnection",reason="count_where_declined"} 1',
+		)
+	})
+
+	it("still serves a count-only read without a where from geo-db, with no fallback recorded", async () => {
+		const {readTypeCount, delegate, run} = gateway()
+		const response = await run(post(plain), {})
+		expect(response.headers.get("x-gaia-source")).toBe("geodb")
+		expect(await response.json()).toEqual({data: {entitiesConnection: {totalCount: 5}}})
+		expect(delegate).not.toHaveBeenCalled()
+		expect(readTypeCount).toHaveBeenCalledTimes(1)
+		expect(renderServeMetrics()).not.toContain('reason="count_where_declined"} 1')
+	})
+})

@@ -533,3 +533,43 @@ describe("count with a reference-term where is declined until geo-db's count fix
 		expect(read).toHaveBeenCalledTimes(1)
 	})
 })
+
+describe("the entitiesConnection shadow while count-with-where is declined", () => {
+	const series = (prefix: string) =>
+		Object.fromEntries(
+			renderGatewayMetrics()
+				.split("\n")
+				.filter((l) => l.startsWith(`${prefix}{`) && !l.endsWith(" 0"))
+				.map((l) => [l.match(/(?:result|reason)="(\w+)"/)?.[1], Number(l.split(" ").pop())]),
+		)
+	const run = (shadowDeps: EntityShadowDeps, text: string, payload: unknown) =>
+		createEntitiesConnectionShadow(shadowDeps)({
+			classification: {operationName: null, operationType: "query", rootFields: []},
+			params: {query: text, operationName: null, variables: {}},
+			document: parse(text),
+			response: Response.json(payload),
+		} as never)
+	beforeEach(() => {
+		COUNT_WHERE_GUARD.declined = true
+		__resetGatewayMetricsForTests()
+	})
+
+	it("counts a where count unsupported_selection{count_where_declined}, never a mismatch, and reads nothing", async () => {
+		const read = vi.fn(async () => ({members: 0, scanned: 3, complete: true}))
+		await run(deps(read), `query { ${counter("n", `spaceId: "${SPACE}", `, `"${T1}"`)} }`, body(4504))
+		expect(series("gaia_api_gateway_shadow_total")).toEqual({unsupported_selection: 1})
+		expect(series("gaia_api_gateway_shadow_unsupported_total")).toEqual({count_where_declined: 1})
+		expect(read).not.toHaveBeenCalled()
+	})
+
+	it("still compares a count with no where", async () => {
+		const read = vi.fn(async () => ({members: 3, scanned: 3, complete: true}))
+		await run(
+			deps(read),
+			`query { n: entitiesConnection(spaceId: "${SPACE}", filter: {typeIds: {overlaps: ["${TYPE}"]}}) { totalCount } }`,
+			body(3),
+		)
+		expect(series("gaia_api_gateway_shadow_total")).toEqual({match: 1})
+		expect(read).toHaveBeenCalledTimes(1)
+	})
+})

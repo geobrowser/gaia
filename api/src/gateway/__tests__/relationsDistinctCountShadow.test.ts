@@ -319,3 +319,45 @@ describe("relationsConnection distinct count is declined until geo-db's count fi
 		expect(read).not.toHaveBeenCalled()
 	})
 })
+
+describe("the relationsConnection shadow while the distinct count is declined", () => {
+	beforeEach(() => {
+		COUNT_WHERE_GUARD.declined = true
+		__resetGatewayMetricsForTests()
+	})
+	const query = `query ClaimRecordCounts($c: RelationFilter!) { n: relationsConnection(filter: $c) { ${COUNT} } }`
+	const variables = {
+		c: {
+			or: [
+				{
+					fromEntity: {id: {isNot: CLAIM}, spaceIds: {overlaps: [SPACE]}, typeIds: {overlaps: [CLAIM_TYPE]}},
+					spaceId: {is: SPACE},
+					toEntityId: {in: [T1]},
+					typeId: {is: TOPICS},
+				},
+			],
+		},
+	}
+
+	it("counts unsupported_selection{count_where_declined}, never a mismatch, and reads nothing", async () => {
+		const read = counted(0)
+		const shadow = createPointReadShadows(deps({readTypeCount: read, readCard: selfCard([])}), [
+			"relationsConnection",
+		]).get("relationsConnection")
+		await shadow?.({
+			classification: {
+				operationName: "ClaimRecordCounts",
+				operationType: "query",
+				rootFields: ["relationsConnection"],
+			},
+			params: {query, operationName: "ClaimRecordCounts", variables},
+			document: parse(query),
+			response: Response.json(body("4504")),
+		})
+		expect(totals("relationsConnection")).toEqual({unsupported_selection: 1})
+		expect(totals("relationsConnection", "gaia_api_gateway_shadow_unsupported_total")).toEqual({
+			count_where_declined: 1,
+		})
+		expect(read).not.toHaveBeenCalled()
+	})
+})
