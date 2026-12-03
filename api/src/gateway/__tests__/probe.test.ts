@@ -1,12 +1,18 @@
 import type {NodePgDatabase} from "drizzle-orm/node-postgres"
 import {parse} from "graphql"
-import {describe, expect, it, vi} from "vitest"
+import {beforeEach, describe, expect, it, vi} from "vitest"
 
 type Database = NodePgDatabase<Record<string, unknown>>
 
 import {readGatewayConfig} from "../config"
 import {createGateway} from "../gateway"
-import {analyzeMetas} from "../metasShadow"
+import {analyzeMetas, createMetasShadow} from "../metasShadow"
+import {
+	__resetGatewayMetricsForTests,
+	activateGatewayMetrics,
+	recordGatewayShadow,
+	renderGatewayMetrics,
+} from "../metrics"
 import {analyzePointRead} from "../pointReadShadows"
 import {createGatewayProbe, METAS_QUERY, RELATION_QUERY, readGatewayProbeConfig, sampleRelationIds} from "../probe"
 
@@ -94,5 +100,165 @@ describe("probe", () => {
 			log,
 		})
 		expect(probe.start()()).toBeUndefined()
+	})
+})
+
+describe("probe error isolation", () => {
+	beforeEach(() => {
+		__resetGatewayMetricsForTests()
+	})
+
+	const expectZeroFailedCounters = (metrics: string, fields: string[]) => {
+		for (const field of fields) {
+			expect(metrics).toMatch(
+				new RegExp(`^gaia_api_gateway_shadow_total\\{field="${field}",result="failed"[^}]*\\} 0$`, "m"),
+			)
+		}
+		const failedLines = metrics
+			.split("\n")
+			.filter((line) => line.startsWith("gaia_api_gateway_shadow_failed_total{"))
+		expect(failedLines.length).toBeGreaterThan(0)
+		for (const line of failedLines) {
+			expect(line).toMatch(/ 0$/)
+		}
+	}
+
+	const clientRequest = (query: string) =>
+		new Request("http://client.invalid/graphql", {
+			method: "POST",
+			headers: {"content-type": "application/json"},
+			body: JSON.stringify({query}),
+		})
+
+	it("a throwing probe request leaves the gateway response path unaffected, increments no shadow failed counter, and logs at most once per interval", async () => {
+		const warn = vi.fn()
+		const metasShadow = createMetasShadow({
+			reader: {get: async () => null, close: () => {}},
+			log: {info: vi.fn(), warn: vi.fn()},
+		})
+		activateGatewayMetrics("relation")
+		const relationShadow = vi.fn(async () => {
+			recordGatewayShadow("relation", "failed")
+		})
+		const config = {
+			...readGatewayConfig({GRAPHQL_GATEWAY: "on", GRAPHQL_GATEWAY_FIELDS: "metas=shadow,relation=shadow"}),
+			shadowSampleRate: 1,
+		}
+		const gateway = createGateway({
+			config,
+			delegate: async (request) => {
+				if (request.headers.get("x-gateway-probe") !== null) {
+					throw new Error("probe upstream boom")
+				}
+				return new Response(JSON.stringify({data: {metas: {nodes: []}}}), {
+					status: 200,
+					headers: {"content-type": "application/json"},
+				})
+			},
+			shadows: new Map([
+				["metas", metasShadow],
+				["relation", relationShadow],
+			]),
+			random: () => 0,
+		})
+		const probe = createGatewayProbe({
+			config: {enabled: true, intervalMs: 60_000, relations: 3},
+			db: ids(["a", "b", "c"]),
+			send: (r) => gateway(r, {}),
+			log: {warn},
+		})
+
+		await expect(probe.runOnce()).resolves.toBeUndefined()
+		const clientRes = await gateway(clientRequest(METAS_QUERY), {})
+		expect(clientRes.status).toBe(200)
+		expect(await clientRes.json()).toEqual({data: {metas: {nodes: []}}})
+
+		await new Promise((r) => setTimeout(r, 10))
+		expect(relationShadow).not.toHaveBeenCalled()
+		expectZeroFailedCounters(renderGatewayMetrics(), ["metas", "relation"])
+		// 1 metas + 3 relation probe requests threw in a single interval: log at most once.
+		expect(warn).toHaveBeenCalledTimes(1)
+	})
+
+	it("a throwing sample leaves the gateway response path unaffected, increments no shadow failed counter, and logs at most once per interval even when requests also fail", async () => {
+		const warn = vi.fn()
+		const metasShadow = createMetasShadow({
+			reader: {get: async () => null, close: () => {}},
+			log: {info: vi.fn(), warn: vi.fn()},
+		})
+		activateGatewayMetrics("relation")
+		const relationShadow = vi.fn(async () => {
+			recordGatewayShadow("relation", "failed")
+		})
+		const config = {
+			...readGatewayConfig({GRAPHQL_GATEWAY: "on", GRAPHQL_GATEWAY_FIELDS: "metas=shadow,relation=shadow"}),
+			shadowSampleRate: 1,
+		}
+		let failProbeSend = false
+		const gateway = createGateway({
+			config,
+			delegate: async (request) => {
+				if (failProbeSend && request.headers.get("x-gateway-probe") !== null) {
+					throw new Error("probe send failed")
+				}
+				return new Response(JSON.stringify({data: {metas: {nodes: []}}}), {
+					status: 200,
+					headers: {"content-type": "application/json"},
+				})
+			},
+			shadows: new Map([
+				["metas", metasShadow],
+				["relation", relationShadow],
+			]),
+			random: () => 0,
+		})
+		const probe = createGatewayProbe({
+			config: {enabled: true, intervalMs: 60_000, relations: 3},
+			db: {execute: async () => Promise.reject(new Error("pg down"))} as unknown as Database,
+			send: (r) => gateway(r, {}),
+			log: {warn},
+		})
+
+		// First interval: metas probe succeeds, sample fails -> 1 warning.
+		await expect(probe.runOnce()).resolves.toBeUndefined()
+		expect(warn).toHaveBeenCalledTimes(1)
+
+		// Second interval: both metas probe request and sample fail -> still at most 1 warning for this interval.
+		failProbeSend = true
+		await expect(probe.runOnce()).resolves.toBeUndefined()
+		expect(warn).toHaveBeenCalledTimes(2)
+
+		// Client traffic through the gateway remains unaffected.
+		const clientRes = await gateway(clientRequest(METAS_QUERY), {})
+		expect(clientRes.status).toBe(200)
+		expect(await clientRes.json()).toEqual({data: {metas: {nodes: []}}})
+
+		await new Promise((r) => setTimeout(r, 10))
+		expect(relationShadow).not.toHaveBeenCalled()
+		expectZeroFailedCounters(renderGatewayMetrics(), ["metas", "relation"])
+	})
+
+	it("logs at most once per scheduled interval when repeated probe errors persist", async () => {
+		vi.useFakeTimers()
+		try {
+			const warn = vi.fn()
+			const probe = createGatewayProbe({
+				config: {enabled: true, intervalMs: 1_000, relations: 3},
+				db: ids(["a", "b", "c"]),
+				send: async () => Promise.reject(new Error("still down")),
+				log: {warn},
+			})
+			const stop = probe.start()
+			try {
+				await vi.advanceTimersByTimeAsync(1_000)
+				expect(warn).toHaveBeenCalledTimes(1)
+				await vi.advanceTimersByTimeAsync(1_000)
+				expect(warn).toHaveBeenCalledTimes(2)
+			} finally {
+				stop()
+			}
+		} finally {
+			vi.useRealTimers()
+		}
 	})
 })
