@@ -1336,6 +1336,35 @@ describe("entity answers with no Space (every-Space reads)", () => {
 		})
 	})
 
+	describe("entity(id) { typeIds } (a deduplicated list)", () => {
+		// Postgres' entities_type_ids is array_agg(DISTINCT): a Type held in three Spaces is listed once, while geo-db's
+		// card has one Types row per Space.
+		const typeIdsOnly = (ids: string[]): Captured => ({
+			request: {
+				query: "query T($id: UUID!) { entity(id: $id) { typeIds } }",
+				variables: {id: EVERY.entityTypes.request.variables.id},
+			},
+			response: {data: {entity: {typeIds: ids}}},
+		})
+		const threeSpaces = () => ({
+			[geoSpace(SPACE_A)]: typeRow(HEX, NEWS_STORY, "News story", 90),
+			[geoSpace(SPACE_B)]: typeRow(HEX, NEWS_STORY, "News story", 91),
+			[geoSpace(SPACE_C)]: typeRow(HEX, NEWS_STORY, "News story", 92),
+		})
+
+		it("matches when the same Type is held in three Spaces and Postgres lists it once", async () => {
+			const s = everySetup(threeSpaces())
+			await run(s, typeIdsOnly([NEWS_STORY]))
+			expect(results()).toEqual({match: 1})
+		})
+
+		it("still flags a Type geo-db holds that Postgres lacks", async () => {
+			const s = everySetup(threeSpaces())
+			await run(s, typeIdsOnly([]))
+			expect(results()).toEqual({mismatch: 1})
+		})
+	})
+
 	describe("entity(id) { spaceIds } alone", () => {
 		const spaceIdsOnly = (ids: string[]): Captured => ({
 			request: {
