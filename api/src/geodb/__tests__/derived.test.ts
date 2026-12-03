@@ -26,7 +26,7 @@ const GROUP = "0".repeat(32)
 const KEY = "ab".repeat(16)
 
 /** A fake `geodb-client derived pipe`: a node script printing `ready`, then answering each line with a frame. */
-function fake(body: string, timeoutMs = 2000, now?: () => number) {
+function fake(body: string, timeoutMs = 2000, now?: () => number, keepWarmMs?: number) {
 	const dir = mkdtempSync(join(tmpdir(), "geodb-derived-"))
 	const script = join(dir, "fake.mjs")
 	writeFileSync(
@@ -54,6 +54,7 @@ process.stdin.on("data", (chunk) => {
 		{clientBin: process.execPath, keyPath: "k", bindingPath: "b", timeoutMs},
 		{
 			now,
+			keepWarmMs,
 			spawn: () => {
 				starts++
 				return nodeSpawn(process.execPath, [script], {stdio: ["pipe", "pipe", "pipe"]}) as never
@@ -364,6 +365,45 @@ describe("a worker the serve has closed while idle", () => {
 		await reader.get(1, KEYHEX)
 		t += 300_000
 		expect(await reader.get(1, KEYHEX)).toBeNull()
+		expect(starts()).toBe(2)
+		reader.close()
+	})
+})
+
+describe("a reader kept warm", () => {
+	const ANSWER = 'frame("+", "none")'
+	const KEYHEX = "ab".repeat(16)
+	const until = async (ok: () => boolean) => {
+		for (let i = 0; i < 200 && !ok(); i++) await new Promise((r) => setTimeout(r, 10))
+	}
+
+	it("starts its worker at once, before any read", async () => {
+		const {reader, starts} = fake(ANSWER, 2000, undefined, 20)
+		await until(() => starts() === 1)
+		expect(starts()).toBe(1)
+		reader.close()
+	})
+
+	it("is not recycled by a quiet minute, because its pings keep the connection active", async () => {
+		let t = 1_000_000
+		const {reader, starts} = fake(ANSWER, 2000, () => t, 20)
+		expect(await reader.get(1, KEYHEX)).toBeNull()
+		expect(starts()).toBe(1)
+		for (let i = 0; i < 3; i++) {
+			t += 40_000
+			await new Promise((r) => setTimeout(r, 80))
+		}
+		expect(await reader.get(1, KEYHEX)).toBeNull()
+		expect(starts()).toBe(1)
+		reader.close()
+	})
+
+	it("without keep-warm the same quiet minute recycles the worker", async () => {
+		let t = 1_000_000
+		const {reader, starts} = fake(ANSWER, 2000, () => t)
+		await reader.get(1, KEYHEX)
+		t += 120_000
+		await reader.get(1, KEYHEX)
 		expect(starts()).toBe(2)
 		reader.close()
 	})

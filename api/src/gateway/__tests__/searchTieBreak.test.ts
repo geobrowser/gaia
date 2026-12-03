@@ -413,3 +413,24 @@ describe("capBm25Text boundaries and separators", () => {
 		expect(capBm25Text(twelveMixed)).toBe(words(MAX_BM25_WORDS).join(" "))
 	})
 })
+
+describe("rankAsServed tie-keys deadline", () => {
+	it("keeps geo-db's order when the tie keys are slower than the deadline, and still answers", async () => {
+		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
+		// Would reorder to [B, C, A] if it arrived in time.
+		const tieKeys = async (ids: string[]) => {
+			await new Promise((r) => setTimeout(r, 300))
+			return new Map(ids.map((i, n) => [i, {score: n === 1 ? 0.9 : 0.1, id: `id${n}`}]))
+		}
+		const started = Date.now()
+		const out = await rankAsServed(search, args, {tieKeys, tieKeysDeadlineMs: 30})
+		expect(out).toEqual([A, B, C])
+		expect(Date.now() - started).toBeLessThan(250)
+	})
+
+	it("uses keys that arrive inside the deadline, and counts no timeout", async () => {
+		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
+		const tieKeys = keys({[A]: {score: 0.1, id: "a"}, [B]: {score: 0.9, id: "b"}, [C]: {score: 0.5, id: "c"}})
+		expect(await rankAsServed(search, args, {tieKeys, tieKeysDeadlineMs: 500})).toEqual([B, C, A])
+	})
+})

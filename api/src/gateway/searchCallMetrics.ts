@@ -7,6 +7,8 @@ export const SEARCH_CALLS = [
 	"exact_leg",
 	"card_exclude",
 	"tie_keys",
+	"tie_keys_id_map",
+	"tie_keys_derived_get",
 	"typeahead_fallback",
 	"card_exclude_fallback",
 ] as const
@@ -39,6 +41,12 @@ export async function timedSearchCall<T>(call: SearchCall, run: () => Promise<T>
 	}
 }
 
+let tieKeysTimeouts = 0
+/** A tie_keys read that outlived its deadline: the ranking went on with geo-db's order. */
+export function recordTieKeysTimeout(): void {
+	tieKeysTimeouts++
+}
+
 export function recordTypeaheadFallback(outcome: FallbackOutcome): void {
 	fallback.set(outcome, (fallback.get(outcome) ?? 0) + 1)
 }
@@ -46,7 +54,7 @@ export function recordTypeaheadFallback(outcome: FallbackOutcome): void {
 export function renderSearchCallMetrics(): string {
 	const name = "gaia_api_search_geo_call_seconds"
 	const lines = [
-		`# HELP ${name} Wall time of each geo-db call inside one ranked search (serve and shadow), by call: bm25, exact_leg (the exact-name typeahead beside bm25), card_exclude (type-exclusion card read), tie_keys (global-score reads), typeahead_fallback (final-token typeahead when the window is short), card_exclude_fallback. A failed or timed-out call is included.`,
+		`# HELP ${name} Wall time of each geo-db call inside one ranked search (serve and shadow), by call: bm25, exact_leg (the exact-name typeahead beside bm25), card_exclude (type-exclusion card read), tie_keys (global-score reads, id map plus derived gets), tie_keys_id_map and tie_keys_derived_get (the two stages inside tie_keys, to tell a Postgres id-map miss from a slow or cold derived reader), typeahead_fallback (final-token typeahead when the window is short), card_exclude_fallback. A failed or timed-out call is included.`,
 		`# TYPE ${name} histogram`,
 	]
 	for (const call of SEARCH_CALLS) {
@@ -67,6 +75,11 @@ export function renderSearchCallMetrics(): string {
 	)
 	for (const o of FALLBACK_OUTCOMES)
 		lines.push(`gaia_api_search_typeahead_fallback_total{outcome="${o}"} ${fallback.get(o) ?? 0}`)
+	lines.push(
+		"# HELP gaia_api_search_tie_keys_timeout_total Ranked searches whose tie_keys read passed its deadline and fell back to geo-db's order.",
+		"# TYPE gaia_api_search_tie_keys_timeout_total counter",
+		`gaia_api_search_tie_keys_timeout_total ${tieKeysTimeouts}`,
+	)
 	return `${lines.join("\n")}\n`
 }
 
@@ -74,4 +87,5 @@ export function renderSearchCallMetrics(): string {
 export function __resetSearchCallMetricsForTests(): void {
 	calls.clear()
 	fallback.clear()
+	tieKeysTimeouts = 0
 }

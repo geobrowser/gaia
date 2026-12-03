@@ -32,6 +32,8 @@ describe("search geo-call metrics", () => {
 			"exact_leg",
 			"card_exclude",
 			"tie_keys",
+			"tie_keys_id_map",
+			"tie_keys_derived_get",
 			"typeahead_fallback",
 			"card_exclude_fallback",
 		])

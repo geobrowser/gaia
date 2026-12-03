@@ -493,6 +493,13 @@ export function createDerivedReader(
 		random?: BackoffOptions["random"]
 		backoffBaseMs?: number
 		backoffCapMs?: number
+		/**
+		 * Keep the worker connected: start it now, then every this many ms send it a `revision` line (the cheapest round
+		 * trip) so it never idles past `IDLE_RECYCLE_MS`, and a read after a quiet minute does not pay a spawn, a connect and
+		 * the probe. Must be under `IDLE_RECYCLE_MS`. The timer is unref'd and `close()` stops it. A failed ping only backs
+		 * the worker off, as a failed read would.
+		 */
+		keepWarmMs?: number
 	} = {},
 ): DerivedScanReader & DerivedScoresReader & DerivedCountsReader {
 	const spawn = options.spawn ?? defaultSpawn
@@ -683,6 +690,19 @@ export function createDerivedReader(
 		}
 	}
 
+	let warmTimer: ReturnType<typeof setInterval> | null = null
+	if (options.keepWarmMs !== undefined && options.keepWarmMs > 0) {
+		const ping = () => {
+			// Nothing to keep warm while a read is in flight or queued: that read is the traffic.
+			if (current || queue.length > 0) return
+			queue.push(probe())
+			pump()
+		}
+		warmTimer = setInterval(ping, Math.min(options.keepWarmMs, IDLE_RECYCLE_MS - 1))
+		warmTimer.unref?.()
+		ping()
+	}
+
 	return {
 		get(collection, keyHex) {
 			if (!Number.isInteger(collection) || collection < 0 || !/^[0-9a-f]+$/.test(keyHex))
@@ -747,6 +767,8 @@ export function createDerivedReader(
 			}).then((body) => parseDerivedCounts(body, types))
 		},
 		close() {
+			if (warmTimer) clearInterval(warmTimer)
+			warmTimer = null
 			const error = new GeoDbError("client_failed", "derived reader closed")
 			for (const p of queue.splice(0)) p.reject(error)
 			stop(error, false)

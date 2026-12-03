@@ -1,5 +1,6 @@
 import type {DerivedReader} from "../geodb/derived"
 import type {GaiaIdsOf} from "../geodb/idMap"
+import {timedSearchCall} from "./searchCallMetrics"
 import type {TieKeys} from "./searchShadow"
 
 /** geo-db's derived collection of `global_scores` (group 0, key the 16-byte gaia entity id; scoresShadow.ts). */
@@ -19,17 +20,19 @@ const LOCAL_SCORES_COLLECTION = 3
 export function createTieKeys(deps: {gaiaIdsOf: GaiaIdsOf; reader: DerivedReader}): TieKeys {
 	return async (geoIds, scopeSpace) => {
 		const space = scopeSpace?.replaceAll("-", "").toLowerCase()
-		const gaia = await deps.gaiaIdsOf(geoIds)
+		const gaia = await timedSearchCall("tie_keys_id_map", () => deps.gaiaIdsOf(geoIds))
 		const placed = geoIds.flatMap((geo) => {
 			const id = gaia.get(geo)
 			return id ? [{geo, id: id.replaceAll("-", "").toLowerCase()}] : []
 		})
 		// Together: the reader pipelines them, and one at a time paid a round trip per tied entity.
-		const rows = await Promise.all(
-			placed.map((p) =>
-				space
-					? deps.reader.get(LOCAL_SCORES_COLLECTION, p.id + space)
-					: deps.reader.get(GLOBAL_SCORES_COLLECTION, p.id),
+		const rows = await timedSearchCall("tie_keys_derived_get", () =>
+			Promise.all(
+				placed.map((p) =>
+					space
+						? deps.reader.get(LOCAL_SCORES_COLLECTION, p.id + space)
+						: deps.reader.get(GLOBAL_SCORES_COLLECTION, p.id),
+				),
 			),
 		)
 		const keys = new Map<string, {score: number; id: string}>()

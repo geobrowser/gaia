@@ -1,8 +1,27 @@
-import {describe, expect, it} from "vitest"
+import {beforeEach, describe, expect, it} from "vitest"
 import type {DerivedReader} from "../../geodb/derived"
+import {__resetSearchCallMetricsForTests, renderSearchCallMetrics} from "../searchCallMetrics"
 import {createTieKeys} from "../searchTieKeys"
 
 const gaiaOf = (n: number) => `aaaaaaaa-aaaa-4aaa-8aaa-${String(n).padStart(12, "0")}`
+
+const stageCount = (call: string) =>
+	Number(
+		new RegExp(`gaia_api_search_geo_call_seconds_count\\{call="${call}"\\} (\\d+)`).exec(
+			renderSearchCallMetrics(),
+		)?.[1],
+	)
+
+describe("createTieKeys stage metrics", () => {
+	beforeEach(() => __resetSearchCallMetricsForTests())
+	it("times the id map and the derived gets apart, even when the gets fail", async () => {
+		const gaia = new Map([["g1", gaiaOf(1)]])
+		const reader: DerivedReader = {get: async () => Promise.reject(new Error("boom")), close: () => {}}
+		await expect(createTieKeys({gaiaIdsOf: async () => gaia, reader})(["g1"])).rejects.toThrow("boom")
+		expect(stageCount("tie_keys_id_map")).toBe(1)
+		expect(stageCount("tie_keys_derived_get")).toBe(1)
+	})
+})
 
 describe("createTieKeys", () => {
 	it("issues its score reads together, and keeps input order and missing rows", async () => {

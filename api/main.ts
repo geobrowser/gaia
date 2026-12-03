@@ -1309,7 +1309,8 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							readCards: sharedGeoDb.geoDb.readCards?.bind(sharedGeoDb.geoDb),
 							tieKeys: createTieKeys({
 								gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
-								reader: createDerivedReader(geoDbCardConfig),
+								// Warm and kept connected: tie_keys arrives about once a minute per pod, so an idle-recycled worker was cold on ~40% of calls.
+								reader: createDerivedReader(geoDbCardConfig, {keepWarmMs: 30_000}),
 							}),
 							...(geoDbCardConfig.everySpaceTimeoutMs
 								? {everySpaceTimeoutMs: geoDbCardConfig.everySpaceTimeoutMs}

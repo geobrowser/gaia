@@ -71,7 +71,7 @@ import {
 	recordGatewayShadowSkipped,
 	recordGatewayUnsupported,
 } from "./metrics"
-import {recordTypeaheadFallback, type SearchCall, timedSearchCall} from "./searchCallMetrics"
+import {recordTieKeysTimeout, recordTypeaheadFallback, type SearchCall, timedSearchCall} from "./searchCallMetrics"
 import {
 	activateSearchMetrics,
 	compareRanked,
@@ -164,6 +164,26 @@ const NON_EXACT_RERANK_MAX = 50
 
 /** The `apostrophe_folded_keyword` normalizer of Postgres's name_raw: Unicode apostrophes to ASCII, nothing else (no case fold, no trim). */
 const foldApostrophes = (text: string): string => text.replace(/[\u2018\u2019\u02bc]/g, "'")
+
+/**
+ * How long ranking waits for the tie keys. A late read (a cold derived worker, an id-map miss) was 5 to 10 s on p99; past
+ * this the ranking keeps geo-db's order, exactly as for a failed read (`orderLikePostgres` catches the rejection). That
+ * fallback is a normal ranked answer: the run still compares, it is not a failure.
+ */
+export const TIE_KEYS_DEADLINE_MS = 400
+
+function withTieKeysDeadline<T>(read: Promise<T>, ms: number): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined
+	const late = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => {
+			recordTieKeysTimeout()
+			reject(new Error(`tie keys took longer than ${ms} ms`))
+		}, ms)
+	})
+	// The read keeps running after the deadline; its late rejection must not go unhandled.
+	read.catch(() => {})
+	return Promise.race([read, late]).finally(() => clearTimeout(timer))
+}
 
 /**
  * Orders geo-db's bm25 hits the way Postgres's search orders them (opensearch.ts): an entity whose matched text is the
@@ -306,6 +326,8 @@ export async function rankAsServed(
 		aborted?: () => boolean
 		typeaheadLeg?: <T>(run: () => Promise<T>) => Promise<T>
 		tieKeys?: TieKeys
+		/** Test override of `TIE_KEYS_DEADLINE_MS`. */
+		tieKeysDeadlineMs?: number
 	} = {},
 ): Promise<string[] | null> {
 	const {geoSpaceIds, text, first} = args
@@ -317,7 +339,11 @@ export async function rankAsServed(
 		hooks.exclude ? timedSearchCall(call, () => exclude(hits, limit)) : exclude(hits, limit)
 	const tieKeys: TieKeys | undefined =
 		hooks.tieKeys &&
-		((ids) => timedSearchCall("tie_keys", () => hooks.tieKeys?.(ids, args.scopeSpaceId) as ReturnType<TieKeys>))
+		((ids) =>
+			withTieKeysDeadline(
+				timedSearchCall("tie_keys", () => hooks.tieKeys?.(ids, args.scopeSpaceId) as ReturnType<TieKeys>),
+				hooks.tieKeysDeadlineMs ?? TIE_KEYS_DEADLINE_MS,
+			))
 	let bm25: string[]
 	if (search.searchLexicalScored) {
 		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())
