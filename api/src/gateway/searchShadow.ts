@@ -348,8 +348,26 @@ export async function rankAsServed(
 			search.searchLexical({...base, text: capBm25Text(text), mode: "bm25"}),
 		)
 	if (hooks.aborted?.()) return null
-	const hits = await keep(bm25, first)
 	const token = finalToken(text)
+	// A short bm25 answer (under the window plus the card read's margin) is the case that so often falls back to the
+	// final-token typeahead that it starts beside the card read, and the fallback's cards are read WITH the bm25 head in
+	// one read (the survivors are taken in bm25-then-typeahead order either way, so the output is the same). Only with
+	// a card read to save, and not in the every-Space scope, where the typeahead leg is capped and shed.
+	if (hooks.exclude && token !== null && !args.everySpace && bm25.length < first + EXCLUDE_READ_MARGIN) {
+		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())
+		const typeahead = await leg(() =>
+			timedSearchCall("typeahead_fallback", () =>
+				search.searchLexical({...base, text: token, mode: "typeahead"}),
+			),
+		)
+		if (hooks.aborted?.()) return null
+		const seen = new Set(bm25)
+		const survivors = await keep([...bm25, ...typeahead.filter((id) => !seen.has(id))], first)
+		const fromBm25 = survivors.filter((id) => seen.has(id)).length
+		recordTypeaheadFallback(fromBm25 < first ? "fired" : "not_needed")
+		return survivors.slice(0, first)
+	}
+	const hits = await keep(bm25, first)
 	recordTypeaheadFallback(hits.length < first && token !== null ? "fired" : "not_needed")
 	if (hits.length < first && token !== null) {
 		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())

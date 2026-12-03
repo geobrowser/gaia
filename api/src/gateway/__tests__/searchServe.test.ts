@@ -19,6 +19,8 @@ const A = hex(1)
 const B = hex(2)
 const C = hex(3)
 const D = hex(4)
+/** Enough bm25 hits (first 3 + the card read's margin of 10) that the typeahead fallback is not started beside the card read. */
+const FULL = [A, B, C, ...Array.from({length: 10}, (_, i) => hex(10 + i))]
 
 const context = (field: string, query: string, variables: Record<string, unknown> = {}): ResolveContext => ({
 	classification: {operationName: null, operationType: "query", rootFields: [field]},
@@ -105,7 +107,7 @@ describe("planSearchServe", () => {
 
 describe("createSearchResolver", () => {
 	it("serves bm25 hits as gaia ids, keeping geo-db's order", async () => {
-		const {deps, calls} = make([A, B, C])
+		const {deps, calls} = make(FULL)
 		const result = await createSearchResolver("search", deps)(context("search", S))
 		expect(result).toEqual({ok: true, data: {search: [{id: A}, {id: B}, {id: C}]}})
 		expect(calls[0]).toMatchObject({mode: "bm25", text: "ada lovelace", geoSpaceIds: [GEO_SPACE]})
@@ -131,7 +133,7 @@ describe("createSearchResolver", () => {
 		])
 	})
 	it("does not ask typeahead when bm25 fills the page", async () => {
-		const {deps, calls} = make([A, B, C])
+		const {deps, calls} = make(FULL)
 		await createSearchResolver("search", deps)(context("search", S))
 		expect(calls.map((c) => c.mode)).toEqual(["bm25"])
 	})

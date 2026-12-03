@@ -1044,7 +1044,7 @@ describe("search shadow ranks like the serve by default", () => {
 	})
 
 	it("drops excluded types before deciding the window is short, and keeps the filter accounting", async () => {
-		const hits = ids(25).map(geo)
+		const hits = ids(35).map(geo)
 		const readCards = vi.fn(async () => [typeRow(hits[0] as string, CLAIM)])
 		const {shadows, searchLexical} = setupServe({ada: hits}, {readCards})
 		await compare(shadows)
@@ -1069,6 +1069,41 @@ describe("search shadow ranks like the serve by default", () => {
 		expect(metric("gaia_api_gateway_shadow_total")).toEqual({})
 		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({})
 		expect(log.warn).toHaveBeenCalledWith(expect.stringContaining("type filter read failed"), expect.anything())
+	})
+
+	const typeReads = (readCards: {mock: {calls: unknown[][]}}) =>
+		readCards.mock.calls.filter(([a]) => (a as {property?: string}).property === TYPES_PROPERTY)
+
+	it("reads the bm25 head and the typeahead fallback hits in ONE card read, with the same ranked output", async () => {
+		const [a, b, c, d] = ids(4).map(geo) as [string, string, string, string]
+		// bm25 finds a and b (a is a Claim, excluded); the final-token typeahead finds b, c, d.
+		const answers: Record<string, string[]> = {"ada lov": [a, b], lov: [b, c, d]}
+		const readCards = vi.fn(async ({entityIds}: {entityIds: string[]}) =>
+			entityIds.includes(a) ? [typeRow(a, CLAIM)] : [],
+		)
+		const {shadows, searchLexical, log} = setupServe(answers, {readCards})
+		await compare(shadows, "ada lov")
+		expect(typeReads(readCards)).toHaveLength(1)
+		expect(searchLexical.mock.calls.map(([x]) => [x.text, x.mode]).sort()).toEqual([
+			["ada lov", "bm25"],
+			["lov", "typeahead"],
+		])
+		expect(log.info).toHaveBeenCalledWith(
+			expect.stringContaining("compared"),
+			expect.objectContaining({sampleGeoDb: [b, c, d]}),
+		)
+	})
+
+	it("does not read typeahead cards when bm25's survivors already fill the window", async () => {
+		const hits = ids(25).map(geo)
+		const readCards = vi.fn(async () => [])
+		const {shadows, log} = setupServe({"ada lov": hits, lov: ids(3).map(geo)}, {readCards})
+		await compare(shadows, "ada lov")
+		expect(typeReads(readCards)).toHaveLength(1)
+		expect(log.info).toHaveBeenCalledWith(
+			expect.stringContaining("compared"),
+			expect.objectContaining({sampleGeoDb: hits.slice(0, 5)}),
+		)
 	})
 })
 
