@@ -256,3 +256,44 @@ tests:
               description: >-
                 Pod api-flap changed its ready condition four or more times in 30 minutes. Check its
                 /health/readiness reasons and gaia_api_geodb_worker_start_failed_total.
+
+
+  # ApiRestartingRepeatedly: the api container restart counter climbs 0 -> 4 within the hour (increase >= 3), fires after the 5m `for`.
+  - name: api restarting repeatedly fires when the counter climbs by four
+    interval: 1m
+    input_series:
+      - series: 'kube_pod_container_status_restarts_total{namespace="gaia", container="api", pod="api-0"}'
+        values: '0x5 1 2 3 4x60'
+    alert_rule_test:
+      - {eval_time: 5m, alertname: ApiRestartingRepeatedly, exp_alerts: []}
+      - eval_time: 20m
+        alertname: ApiRestartingRepeatedly
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+            exp_annotations:
+              summary: API pods are restarting repeatedly
+              description: >-
+                4 api container restarts in the last hour.
+                Confirm the cause with `kubectl get pods -n gaia -l app=api -o
+                jsonpath='{range .items[*]}{.status.containerStatuses[0].lastState.terminated.reason}{"\n"}{end}'`.
+                If OOMKilled: this has always been a SINGLE-REQUEST serialization
+                kill, not capacity and not concurrency. One bulk query can allocate
+                ~1.5GB against the 2Gi limit. Find the caller in the pod logs —
+                grep for '"first":1000' and for nested `relations(first: 1000)`,
+                then read `clientIp` / `userAgent` on the "High GraphQL query cost"
+                lines. Do NOT add nodes (this is a cgroup limit, not node
+                pressure) and do NOT lower GRAPHQL_MAX_CONCURRENT_EXPENSIVE
+                (measured 2026-08-19: 6 doubled 503s to 1414/h with no OOM
+                reduction). Precedent: geo-explorers/postgres_to_geo was sweeping
+                at root first:1000, fixed in their PR #36.
+
+  # Two restarts in the hour (increase < 3): silent.
+  - name: api restarting twice in the hour stays silent
+    interval: 1m
+    input_series:
+      - series: 'kube_pod_container_status_restarts_total{namespace="gaia", container="api", pod="api-0"}'
+        values: '0x5 1 2x60'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: ApiRestartingRepeatedly, exp_alerts: []}
