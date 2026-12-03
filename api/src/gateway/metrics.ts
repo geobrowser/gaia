@@ -90,6 +90,8 @@ export const UNSUPPORTED_REASONS = [
 	"created_at_refused",
 	/** An `entitiesConnection` createdAt page holding an entity geo-db has no gaia id for (a legacy id Postgres has not got yet), so its rows cannot be named. */
 	"created_at_legacy_id",
+	/** geo-db refused the entity's card read for its size (`ResourceExhausted requested N limit M`) and no narrower read could judge it: a hub entity the read budget cannot hold, not a geo-db defect, so it is neither `failed` nor compared. */
+	"read_budget",
 ] as const
 
 /** Why a sampled shadow was not run at all: the gateway's own cap on shadows at once, the geo-db pool already saturated, or the per-pod every-Space typeahead concurrency cap reached. */
@@ -120,6 +122,7 @@ export type SkippedReason = (typeof SKIPPED_REASONS)[number]
  */
 export const UNCOMPARED_REASONS = [
 	"cross_space",
+	"feeder_lag",
 	"updated_at",
 	"nested_names",
 	"nested_entity",
