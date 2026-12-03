@@ -501,7 +501,7 @@ export function createReadSourceSwitch(options: ReadSourceSwitchOptions = {}): R
 					// Never changes resolved modes; only signals. No file contents are logged.
 					const {reason, errorClass} = classifyReloadFailure(error)
 					bump(reloadFailures, reason)
-					const key = `${reason}:${errorClass}`
+					const key = reason
 					if (loggedReloadFailure !== key) {
 						loggedReloadFailure = key
 						options.log?.warn("geodb read source reload failed; keeping last known good modes", {
