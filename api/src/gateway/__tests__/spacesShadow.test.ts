@@ -934,7 +934,9 @@ describe("space / spaces members, editors and voting settings", () => {
 	})
 	it("records the cards and idmap stage series for space and spaces, and no read/compare stage", async () => {
 		createSpacesShadow(make())
-		expect(renderGatewayMetrics()).toContain('shadow_stage_seconds_count{field="spaces",stage="idmap",scope="one"} 0')
+		expect(renderGatewayMetrics()).toContain(
+			'shadow_stage_seconds_count{field="spaces",stage="idmap",scope="one"} 0',
+		)
 		await run(make({roles, keyed: roles, voting: votingRows()}), served())
 		expect(metric("gaia_api_gateway_shadow_stage_seconds_count", 'field="space",stage="cards",scope="one"')).toBe(1)
 		expect(metric("gaia_api_gateway_shadow_stage_seconds_count", 'field="space",stage="idmap",scope="one"')).toBe(1)
