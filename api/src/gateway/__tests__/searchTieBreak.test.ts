@@ -280,6 +280,151 @@ describe("rankAsServed global score among non-exact hits", () => {
 	})
 })
 
+describe("rankAsServed non-exact rerank clamp and default-score boundaries", () => {
+	// Postgres's function_score (opensearch.ts buildScoreBoostScript) defaults missing scores to
+	// DEFAULT_AVERAGE_SCORE (0.08), clamps to [MIN_SCORE_THRESHOLD (0), MAX_SCORE_THRESHOLD (1)],
+	// and adds (clamped + 1) * 75 to the text score, breaking ties by entity id ascending.
+	// All non-exact hits below share the same token count and query coverage ("Amazon Web Services" /
+	// "Amazon Web Platform" / "Amazon Web Networks") so the non-exact coverage/length terms cancel.
+	const q = {...args, text: "amazon web"}
+
+	it("clamps global scores above 1.0 to 1.0 once, tying 1.0 and capping the swing at 75 points", async () => {
+		// Equal bm25: 3.5 and 1.0 both clamp to 1.0 (+150), so entity id ascending breaks the tie.
+		const tied = scored([hit(A, 120, "Amazon Web Services"), hit(B, 120, "Amazon Web Platform")])
+		expect(
+			await rankAsServed(tied, q, {
+				tieKeys: keys({[A]: {score: 3.5, id: "0002"}, [B]: {score: 1.0, id: "0001"}}),
+			}),
+		).toEqual([B, A])
+		expect(
+			await rankAsServed(tied, q, {
+				tieKeys: keys({[A]: {score: 3.5, id: "0001"}, [B]: {score: 1.0, id: "0002"}}),
+			}),
+		).toEqual([A, B])
+
+		// With score=3.5 clamped to 1.0 (+150), a 1-point higher bm25 at score=1.0 still wins (251 > 250).
+		const overClamp = scored([hit(A, 100, "Amazon Web Services"), hit(B, 101, "Amazon Web Platform")])
+		expect(
+			await rankAsServed(overClamp, q, {
+				tieKeys: keys({[A]: {score: 3.5, id: "0001"}, [B]: {score: 1.0, id: "0002"}}),
+			}),
+		).toEqual([B, A])
+
+		// Full 75-point swing between clamped 1.0 (+150) and 0 (+75): beats a 74-point bm25 deficit, loses to 76.
+		const swingWin = scored([hit(A, 174, "Amazon Web Services"), hit(B, 100, "Amazon Web Platform")])
+		expect(
+			await rankAsServed(swingWin, q, {
+				tieKeys: keys({[A]: {score: 0, id: "0001"}, [B]: {score: 3.5, id: "0002"}}),
+			}),
+		).toEqual([B, A])
+
+		const swingLose = scored([hit(A, 176, "Amazon Web Services"), hit(B, 100, "Amazon Web Platform")])
+		expect(
+			await rankAsServed(swingLose, q, {
+				tieKeys: keys({[A]: {score: 0, id: "0001"}, [B]: {score: 3.5, id: "0002"}}),
+			}),
+		).toEqual([A, B])
+	})
+
+	it("scores an explicit 0 as (0 + 1) * 75 (not unscored 0.08), and clamps negative scores to 0", async () => {
+		// score=0 (+75) trails a missing score (0.08 -> +81) by 6 points: loses across a 5-point bm25 lead, wins at 7.
+		const losesToUnscored = scored([hit(A, 105, "Amazon Web Services"), hit(B, 100, "Amazon Web Platform")])
+		expect(
+			await rankAsServed(losesToUnscored, q, {
+				tieKeys: keys({[A]: {score: 0, id: "0001"}}),
+			}),
+		).toEqual([B, A])
+
+		const beatsUnscored = scored([hit(A, 107, "Amazon Web Services"), hit(B, 100, "Amazon Web Platform")])
+		expect(
+			await rankAsServed(beatsUnscored, q, {
+				tieKeys: keys({[A]: {score: 0, id: "0001"}}),
+			}),
+		).toEqual([A, B])
+
+		// Negative score clamps to 0, tying an explicit 0 and breaking by entity id ascending.
+		const negVsZero = scored([hit(A, 100, "Amazon Web Services"), hit(B, 100, "Amazon Web Platform")])
+		expect(
+			await rankAsServed(negVsZero, q, {
+				tieKeys: keys({[A]: {score: -0.5, id: "0002"}, [B]: {score: 0, id: "0001"}}),
+			}),
+		).toEqual([B, A])
+		expect(
+			await rankAsServed(negVsZero, q, {
+				tieKeys: keys({[A]: {score: -0.5, id: "0001"}, [B]: {score: 0, id: "0002"}}),
+			}),
+		).toEqual([A, B])
+	})
+
+	it("defaults a missing or NaN global score to 0.08, between 0 and 0.1, and ties an explicit 0.08 by id", async () => {
+		// Absent from tieKeys map: ranks strictly between 0 (+75) and 0.1 (+82.5) at equal bm25.
+		const three = scored([
+			hit(A, 100, "Amazon Web Services"),
+			hit(B, 100, "Amazon Web Platform"),
+			hit(C, 100, "Amazon Web Networks"),
+		])
+		expect(
+			await rankAsServed(three, q, {
+				tieKeys: keys({[A]: {score: 0, id: "0001"}, [C]: {score: 0.1, id: "0003"}}),
+			}),
+		).toEqual([C, B, A])
+
+		// Present with NaN (as createTieKeys returns when no global_scores row exists): ties explicit 0.08 by id.
+		const pair = scored([hit(A, 100, "Amazon Web Services"), hit(B, 100, "Amazon Web Platform")])
+		expect(
+			await rankAsServed(pair, q, {
+				tieKeys: keys({[A]: {score: Number.NaN, id: "0002"}, [B]: {score: 0.08, id: "0001"}}),
+			}),
+		).toEqual([B, A])
+		expect(
+			await rankAsServed(pair, q, {
+				tieKeys: keys({[A]: {score: Number.NaN, id: "0001"}, [B]: {score: 0.08, id: "0002"}}),
+			}),
+		).toEqual([A, B])
+	})
+
+	it("breaks exact bm25 + boost sum ties across different bm25 and global scores by entity id ascending", async () => {
+		// Clamped boundary tie: A = 175 + (0 + 1) * 75 = 250, B = 100 + (clamp(4.2) + 1) * 75 = 250.
+		const clampedTie = scored([hit(A, 175, "Amazon Web Services"), hit(B, 100, "Amazon Web Platform")])
+		expect(
+			await rankAsServed(clampedTie, q, {
+				tieKeys: keys({[A]: {score: 0, id: "0002"}, [B]: {score: 4.2, id: "0001"}}),
+			}),
+		).toEqual([B, A])
+		expect(
+			await rankAsServed(clampedTie, q, {
+				tieKeys: keys({[A]: {score: 0, id: "0001"}, [B]: {score: 4.2, id: "0002"}}),
+			}),
+		).toEqual([A, B])
+
+		// Interior tie: A = 150 + (0 + 1) * 75 = 225, B = 120 + (0.4 + 1) * 75 = 225.
+		const interiorTie = scored([hit(A, 150, "Amazon Web Services"), hit(B, 120, "Amazon Web Platform")])
+		expect(
+			await rankAsServed(interiorTie, q, {
+				tieKeys: keys({[A]: {score: 0, id: "0002"}, [B]: {score: 0.4, id: "0001"}}),
+			}),
+		).toEqual([B, A])
+		expect(
+			await rankAsServed(interiorTie, q, {
+				tieKeys: keys({[A]: {score: 0, id: "0001"}, [B]: {score: 0.4, id: "0002"}}),
+			}),
+		).toEqual([A, B])
+
+		// Same interior tie among exact-name hits (#1966): A = 150 + 75 = 225, B = 120 + 105 = 225.
+		const exactTie = scored([hit(A, 150, "amazon web"), hit(B, 120, "amazon web")])
+		expect(
+			await rankAsServed(exactTie, q, {
+				tieKeys: keys({[A]: {score: 0, id: "0002"}, [B]: {score: 0.4, id: "0001"}}),
+			}),
+		).toEqual([B, A])
+		expect(
+			await rankAsServed(exactTie, q, {
+				tieKeys: keys({[A]: {score: 0, id: "0001"}, [B]: {score: 0.4, id: "0002"}}),
+			}),
+		).toEqual([A, B])
+	})
+})
+
 describe("rankAsServed non-exact hits: name coverage and length", () => {
 	// geo-db's bm25 sums every matched statement, so a long description repeating the words can outscore the short name
 	// Postgres leads with. Among non-exact hits the rerank adds a coverage bonus and a log length penalty (fitted).
