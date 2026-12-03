@@ -1009,4 +1009,60 @@ describe("SpaceMapPublisher", () => {
 		await pub.flush()
 		expect(sent.length).toBe(n)
 	})
+
+	it("a map published during an in-flight flush stays pending and the next flush sends the newest", async () => {
+		const {SpaceMapPublisher} = await import("../publish.js")
+		const dir = mkdtempSync(join(tmpdir(), "pub-"))
+		const sent: string[] = []
+		const releases: (() => void)[] = []
+		const put = (d: Record<string, string>) =>
+			new Promise<void>((resolve) => {
+				releases.push(() => {
+					sent.push(d["space-map.json"] as string)
+					resolve()
+				})
+			})
+		const metrics = createMetrics()
+		const pub = new SpaceMapPublisher(join(dir, "m.json"), put, metrics)
+		pub.publish("A") // flush starts and blocks on put
+		pub.publish("B") // flush returns at once: one is in flight
+		expect(releases.length).toBe(1)
+		releases[0]?.()
+		await vi.waitFor(() => expect(sent).toEqual(["A"]))
+		await vi.waitFor(() => expect(metrics.spaceMapPublish.values.size).toBe(1))
+		expect(pub.pending).toBe(true) // A landed, but B is newer
+		const next = pub.flush()
+		expect(releases.length).toBe(2)
+		releases[1]?.()
+		await next
+		expect(sent).toEqual(["A", "B"])
+		expect(pub.pending).toBe(false)
+		expect(metrics.spaceMapPublish.values.get('key="space-map.json",result="ok"')).toBe(2)
+		expect(readFileSync(join(dir, "m.json"), "utf8")).toBe("B")
+	})
+
+	it("a failing put counts an error, stays pending, and is retried", async () => {
+		const {SpaceMapPublisher} = await import("../publish.js")
+		const dir = mkdtempSync(join(tmpdir(), "pub-"))
+		let fail = true
+		let calls = 0
+		const put = async () => {
+			calls++
+			if (fail) throw new Error("down")
+		}
+		const metrics = createMetrics()
+		const pub = new SpaceMapPublisher(join(dir, "m.json"), put, metrics)
+		const errors = () => metrics.spaceMapPublish.values.get('key="space-map.json",result="error"')
+		pub.publish("A")
+		await vi.waitFor(() => expect(errors()).toBe(1))
+		expect(pub.pending).toBe(true)
+		await pub.flush() // the retry timer's path: still failing
+		expect(errors()).toBe(2)
+		expect(pub.pending).toBe(true)
+		fail = false
+		await pub.flush()
+		expect(pub.pending).toBe(false)
+		expect(calls).toBe(3)
+		expect(metrics.spaceMapPublish.values.get('key="space-map.json",result="ok"')).toBe(1)
+	})
 })
