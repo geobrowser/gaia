@@ -1,7 +1,7 @@
 import {describe, expect, it} from "vitest"
 import type {GeoDbSearchClient, SearchHit} from "../../geodb/search"
 import {NAME_PROPERTY} from "../entityShadow"
-import {capBm25Text, MAX_BM25_WORDS, rankAsServed} from "../searchShadow"
+import {capBm25Text, MAX_BM25_WORDS, rankAsServed, TieKeysDeadline} from "../searchShadow"
 
 const id = (n: number) => `${String(n).padStart(8, "0")}00004000800000000000${String(n).padStart(4, "0")}`
 const A = id(1)
@@ -415,17 +415,43 @@ describe("capBm25Text boundaries and separators", () => {
 })
 
 describe("rankAsServed tie-keys deadline", () => {
-	it("keeps geo-db's order when the tie keys are slower than the deadline, and still answers", async () => {
-		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
+	const slow = async (ids: string[]) => {
+		await new Promise((r) => setTimeout(r, 300))
 		// Would reorder to [B, C, A] if it arrived in time.
-		const tieKeys = async (ids: string[]) => {
-			await new Promise((r) => setTimeout(r, 300))
-			return new Map(ids.map((i, n) => [i, {score: n === 1 ? 0.9 : 0.1, id: `id${n}`}]))
-		}
+		return new Map(ids.map((i, n) => [i, {score: n === 1 ? 0.9 : 0.1, id: `id${n}`}]))
+	}
+
+	it("rejects with TieKeysDeadline, not a quiet fallback, when the shadow's deadline passes", async () => {
+		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
 		const started = Date.now()
-		const out = await rankAsServed(search, args, {tieKeys, tieKeysDeadlineMs: 30})
-		expect(out).toEqual([A, B, C])
+		await expect(rankAsServed(search, args, {tieKeys: slow, tieKeysDeadlineMs: 30})).rejects.toBeInstanceOf(
+			TieKeysDeadline,
+		)
 		expect(Date.now() - started).toBeLessThan(250)
+	})
+
+	it("tells the reader to stop once the deadline passes", async () => {
+		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
+		let seen: {readonly aborted: boolean} | undefined
+		const tieKeys = async (_ids: string[], _scope?: string, signal?: {readonly aborted: boolean}) => {
+			seen = signal
+			return new Promise<never>(() => {})
+		}
+		await expect(rankAsServed(search, args, {tieKeys, tieKeysDeadlineMs: 20})).rejects.toBeInstanceOf(
+			TieKeysDeadline,
+		)
+		expect(seen?.aborted).toBe(true)
+	})
+
+	it("serving sets no deadline: it waits for the keys and uses them", async () => {
+		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
+		expect(await rankAsServed(search, args, {tieKeys: slow})).toEqual([B, A, C])
+	})
+
+	it("a failed read still keeps geo-db's order", async () => {
+		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
+		const tieKeys = async () => Promise.reject(new Error("boom"))
+		expect(await rankAsServed(search, args, {tieKeys, tieKeysDeadlineMs: 500})).toEqual([A, B, C])
 	})
 
 	it("uses keys that arrive inside the deadline, and counts no timeout", async () => {

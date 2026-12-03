@@ -1488,6 +1488,29 @@ describe("every_space typeahead concurrency cap", () => {
 		})
 	})
 
+	it("counts a tie-keys deadline miss as its own skipped outcome, not compared, failed or a mismatch", async () => {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const pg = ids(3)
+		const searchLexical = vi.fn(async () => pg.map(geo))
+		const searchLexicalScored = vi.fn(async () =>
+			pg.map((id) => ({entity: geo(id), score: 1, texts: ["ada"]})),
+		)
+		const tieKeys = vi.fn(() => new Promise<never>(() => {}))
+		const shadows = createSearchShadows({
+			search: {searchLexical, searchLexicalScored},
+			allGeoSpaces: async () => MANY_SPACES,
+			geoSpaceOf: async () => GEO_SPACE,
+			log,
+			tieKeys,
+		})
+		await run(shadows, "search", NO_SPACE_SEARCH, {data: {search: pg.map((id) => ({id}))}}, {q: "ada"})
+		expect(tieKeys).toHaveBeenCalled()
+		expect(metric("gaia_api_gateway_shadow_skipped_total")).toEqual({"field=search,reason=tie_keys_timeout": 1})
+		expect(metric("gaia_api_gateway_shadow_total")).toEqual({})
+		expect(metric("gaia_api_gateway_shadow_failed_total")).toEqual({})
+		expect(metric("gaia_api_gateway_shadow_search_failed_total")).toEqual({})
+	})
+
 	it("counts a request shed on the serve-mode exact leg once, as skipped, not also compared", async () => {
 		const log = {info: vi.fn(), warn: vi.fn()}
 		const pg = ids(2)

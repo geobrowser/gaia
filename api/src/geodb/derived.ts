@@ -481,6 +481,8 @@ type Pending = {
 	line: string
 	/** The frame revision the line's form needs: it is not sent to a serve that negotiated less. */
 	needs?: number
+	/** A keep-warm ping: it owes nobody a reply, so its failure must not back the worker off for real reads. */
+	ping?: boolean
 	resolve: (body: string) => void
 	reject: (error: GeoDbError) => void
 }
@@ -496,8 +498,8 @@ export function createDerivedReader(
 		/**
 		 * Keep the worker connected: start it now, then every this many ms send it a `revision` line (the cheapest round
 		 * trip) so it never idles past `IDLE_RECYCLE_MS`, and a read after a quiet minute does not pay a spawn, a connect and
-		 * the probe. Must be under `IDLE_RECYCLE_MS`. The timer is unref'd and `close()` stops it. A failed ping only backs
-		 * the worker off, as a failed read would.
+		 * the probe. Must be under `IDLE_RECYCLE_MS`. The timer is unref'd and `close()` stops it. A failed ping never backs
+		 * the worker off, and an unconfigured serve (no key or binding path) is not pinged.
 		 */
 		keepWarmMs?: number
 	} = {},
@@ -549,7 +551,9 @@ export function createDerivedReader(
 		try {
 			dead?.kill("SIGKILL")
 		} catch {}
-		if (shouldBackoff) backoff.fail(now())
+		// A worker that only a keep-warm ping was using failing says nothing of real reads: no backoff for it.
+		const pingOnly = (current === null || current.ping === true) && queue.every((p) => p.ping === true)
+		if (shouldBackoff && !pingOnly) backoff.fail(now())
 		const failed = current
 		current = null
 		failed?.reject(error)
@@ -593,9 +597,10 @@ export function createDerivedReader(
 	}
 
 	/** The first request of a worker: what revision the serve speaks it. Its answer sets `negotiated`; it never fails a caller. */
-	function probe(): Pending {
+	function probe(ping = false): Pending {
 		return {
 			line: "revision",
+			...(ping ? {ping: true} : {}),
 			resolve: (body) => {
 				negotiated = parseNegotiated(body)
 			},
@@ -640,7 +645,7 @@ export function createDerivedReader(
 			readyAt = activeAt = now()
 			negotiated = undefined
 			buffer = buffer.subarray(end + 1)
-			queue.unshift(probe())
+			queue.unshift(probe(queue.every((p) => p.ping === true)))
 			send()
 		}
 		for (;;) {
@@ -691,11 +696,15 @@ export function createDerivedReader(
 	}
 
 	let warmTimer: ReturnType<typeof setInterval> | null = null
-	if (options.keepWarmMs !== undefined && options.keepWarmMs > 0) {
+	// Nothing to keep warm for a serve that is not configured: a ping would only spawn a worker that cannot connect.
+	const configured = config.keyPath !== "" && config.bindingPath !== ""
+	if (options.keepWarmMs !== undefined && options.keepWarmMs > 0 && configured) {
 		const ping = () => {
 			// Nothing to keep warm while a read is in flight or queued: that read is the traffic.
 			if (current || queue.length > 0) return
-			queue.push(probe())
+			// Nor while the worker is backing off from real failures: do not spawn into it.
+			if (!child && backoff.remainingMs(now()) > 0) return
+			queue.push(probe(true))
 			pump()
 		}
 		warmTimer = setInterval(ping, Math.min(options.keepWarmMs, IDLE_RECYCLE_MS - 1))

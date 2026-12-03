@@ -140,7 +140,12 @@ export type TieKey = {score: number; id: string}
  * Reads TieKeys for geo-db ids; an id left out has none (it counts as unscored and sorts after the keyed ones). With
  * `scopeSpace` (gaia Space id) the score is the entity's score in that Space, not its global score.
  */
-export type TieKeys = (geoIds: string[], scopeSpace?: string) => Promise<ReadonlyMap<string, TieKey>>
+export type TieKeys = (
+	geoIds: string[],
+	scopeSpace?: string,
+	/** Set once the caller stopped waiting: a reader should issue no further reads for this call. */
+	signal?: {readonly aborted: boolean},
+) => Promise<ReadonlyMap<string, TieKey>>
 
 /** Postgres's default for an entity with no global score, and its clamp (opensearch.ts DEFAULT_AVERAGE_SCORE, MAX_SCORE_THRESHOLD). */
 const UNSCORED = 0.08
@@ -166,18 +171,24 @@ const NON_EXACT_RERANK_MAX = 50
 const foldApostrophes = (text: string): string => text.replace(/[\u2018\u2019\u02bc]/g, "'")
 
 /**
- * How long ranking waits for the tie keys. A late read (a cold derived worker, an id-map miss) was 5 to 10 s on p99; past
- * this the ranking keeps geo-db's order, exactly as for a failed read (`orderLikePostgres` catches the rejection). That
- * fallback is a normal ranked answer: the run still compares, it is not a failure.
+ * How long the shadow's ranking waits for the tie keys. A late read (a cold derived worker, an id-map miss) was 5 to 10 s
+ * on p99. Only the shadow applies it (`hooks.tieKeysDeadlineMs`); the serve path waits as before. A shadow run that passes
+ * it is not compared: ranking without the keys would show as a mismatch that is not a ranking difference.
  */
 export const TIE_KEYS_DEADLINE_MS = 400
 
-function withTieKeysDeadline<T>(read: Promise<T>, ms: number): Promise<T> {
+/** The tie keys were not back within the shadow's deadline. `orderLikePostgres` lets it through instead of falling back. */
+export class TieKeysDeadline extends Error {}
+
+function withTieKeysDeadline<T>(start: (signal: {aborted: boolean}) => Promise<T>, ms: number): Promise<T> {
 	let timer: ReturnType<typeof setTimeout> | undefined
+	const signal = {aborted: false}
+	const read = start(signal)
 	const late = new Promise<never>((_, reject) => {
 		timer = setTimeout(() => {
+			signal.aborted = true
 			recordTieKeysTimeout()
-			reject(new Error(`tie keys took longer than ${ms} ms`))
+			reject(new TieKeysDeadline(`tie keys took longer than ${ms} ms`))
 		}, ms)
 	})
 	// The read keeps running after the deadline; its late rejection must not go unhandled.
@@ -238,7 +249,8 @@ export async function orderLikePostgres(
 				keys = await tieKeys(
 					[...(reranked ? exactRun : []), ...(restReranked ? restRun : [])].map((r) => r.hit.entity),
 				)
-			} catch {
+			} catch (error) {
+				if (error instanceof TieKeysDeadline) throw error
 				keys = null
 			}
 			if (keys) {
@@ -326,7 +338,7 @@ export async function rankAsServed(
 		aborted?: () => boolean
 		typeaheadLeg?: <T>(run: () => Promise<T>) => Promise<T>
 		tieKeys?: TieKeys
-		/** Test override of `TIE_KEYS_DEADLINE_MS`. */
+		/** Bound the tie-keys wait (the shadow passes `TIE_KEYS_DEADLINE_MS`); unset waits as long as the read takes, as serving does. */
 		tieKeysDeadlineMs?: number
 	} = {},
 ): Promise<string[] | null> {
@@ -339,11 +351,13 @@ export async function rankAsServed(
 		hooks.exclude ? timedSearchCall(call, () => exclude(hits, limit)) : exclude(hits, limit)
 	const tieKeys: TieKeys | undefined =
 		hooks.tieKeys &&
-		((ids) =>
-			withTieKeysDeadline(
-				timedSearchCall("tie_keys", () => hooks.tieKeys?.(ids, args.scopeSpaceId) as ReturnType<TieKeys>),
-				hooks.tieKeysDeadlineMs ?? TIE_KEYS_DEADLINE_MS,
-			))
+		((ids) => {
+			const read = (signal?: {readonly aborted: boolean}) =>
+				timedSearchCall("tie_keys", () => hooks.tieKeys?.(ids, args.scopeSpaceId, signal) as ReturnType<TieKeys>)
+			return hooks.tieKeysDeadlineMs === undefined
+				? read()
+				: withTieKeysDeadline(read, hooks.tieKeysDeadlineMs)
+		})
 	let bm25: string[]
 	if (search.searchLexicalScored) {
 		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())
@@ -883,7 +897,7 @@ function createSearchShadow(
 									...(plan.spaceId ? {scopeSpaceId: plan.spaceId} : {}),
 								},
 								{
-									...(deps.tieKeys ? {tieKeys: deps.tieKeys} : {}),
+									...(deps.tieKeys ? {tieKeys: deps.tieKeys, tieKeysDeadlineMs: TIE_KEYS_DEADLINE_MS} : {}),
 									...(exclude ? {exclude} : {}),
 									typeaheadLeg: async (run) => {
 										if (!everySpace) return run()
@@ -941,6 +955,16 @@ function createSearchShadow(
 					deps.log.warn(`${label} type filter read failed`, {
 						reason: cause instanceof GeoDbError ? cause.reason : "error",
 						error: String(cause),
+					})
+					return
+				}
+				if (error instanceof TieKeysDeadline) {
+					// Its own outcome: not a mismatch, and not a failed read (which feeds the failing alert).
+					recordGatewayShadowSkipped(field, "tie_keys_timeout")
+					deps.log.info(`${label} skipped: tie keys past their deadline`, {
+						spaceId: plan.spaceId,
+						reason: "tie_keys_timeout",
+						deadlineMs: TIE_KEYS_DEADLINE_MS,
 					})
 					return
 				}

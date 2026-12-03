@@ -23,6 +23,58 @@ describe("createTieKeys stage metrics", () => {
 	})
 })
 
+describe("createTieKeys bounded work", () => {
+	beforeEach(() => __resetSearchCallMetricsForTests())
+	const many = (n: number) => {
+		const geoIds = Array.from({length: n}, (_, i) => `g${i}`)
+		return {geoIds, gaia: new Map(geoIds.map((g, i) => [g, gaiaOf(i)]))}
+	}
+
+	it("issues no further reads once the caller has given up", async () => {
+		const {geoIds, gaia} = many(40)
+		const signal = {aborted: false}
+		let gets = 0
+		const release: (() => void)[] = []
+		const reader: DerivedReader = {
+			get: () => {
+				gets++
+				return new Promise((resolve) => release.push(() => resolve(null)))
+			},
+			close: () => {},
+		}
+		const run = createTieKeys({gaiaIdsOf: async () => gaia, reader})(geoIds, undefined, signal)
+		await new Promise((r) => setTimeout(r, 10))
+		expect(gets).toBeGreaterThan(0)
+		expect(gets).toBeLessThan(40)
+		const queued = gets
+		signal.aborted = true
+		for (const r of release.splice(0)) r()
+		await run
+		expect(gets).toBe(queued)
+	})
+
+	it("stops issuing reads after one fails", async () => {
+		const {geoIds, gaia} = many(40)
+		let gets = 0
+		const reader: DerivedReader = {
+			get: async () => {
+				gets++
+				throw new Error("boom")
+			},
+			close: () => {},
+		}
+		await expect(createTieKeys({gaiaIdsOf: async () => gaia, reader})(geoIds)).rejects.toThrow("boom")
+		expect(gets).toBeLessThan(40)
+	})
+
+	it("observes no derived-get sample when no entity could be placed", async () => {
+		const reader: DerivedReader = {get: async () => null, close: () => {}}
+		expect((await createTieKeys({gaiaIdsOf: async () => new Map(), reader})(["g1"])).size).toBe(0)
+		expect(stageCount("tie_keys_id_map")).toBe(1)
+		expect(stageCount("tie_keys_derived_get")).toBe(0)
+	})
+})
+
 describe("createTieKeys", () => {
 	it("issues its score reads together, and keeps input order and missing rows", async () => {
 		const geoIds = ["g1", "g2", "g3", "g4"]

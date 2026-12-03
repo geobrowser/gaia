@@ -409,6 +409,52 @@ describe("a reader kept warm", () => {
 	})
 })
 
+describe("keep-warm pings and backoff", () => {
+	const KEYHEX = "ab".repeat(16)
+	it("does not spawn for an unconfigured serve", async () => {
+		let starts = 0
+		const reader = createDerivedReader(
+			{clientBin: "x", keyPath: "", bindingPath: "", timeoutMs: 1000},
+			{
+				keepWarmMs: 10,
+				spawn: () => {
+					starts++
+					throw new Error("no spawn")
+				},
+			},
+		)
+		await new Promise((r) => setTimeout(r, 80))
+		expect(starts).toBe(0)
+		reader.close()
+	})
+
+	it("a failing ping does not put real reads into backoff", async () => {
+		let starts = 0
+		let t = 1_000_000
+		const reader = createDerivedReader(
+			{clientBin: "x", keyPath: "k", bindingPath: "b", timeoutMs: 1000},
+			{
+				now: () => t,
+				keepWarmMs: 10_000,
+				spawn: () => {
+					starts++
+					return nodeSpawn("/nonexistent/geodb-client", [], {stdio: ["pipe", "pipe", "pipe"]}) as never
+				},
+			},
+		)
+		// The ping at construction fails (no such binary); a real read must spawn itself, not be refused as backing off.
+		await new Promise((r) => setTimeout(r, 100))
+		const error = await reader.get(1, KEYHEX).then(
+			() => "",
+			(e: Error) => String(e),
+		)
+		expect(error).not.toMatch(/backing off/)
+		expect(error).toMatch(/ENOENT/)
+		reader.close()
+		expect(starts).toBe(2)
+	})
+})
+
 describe("the revision handshake and refusals that keep the pipe", () => {
 	const T1 = "a1".repeat(16)
 	const T2 = "b2".repeat(16)
