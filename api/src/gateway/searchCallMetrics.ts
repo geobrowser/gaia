@@ -68,6 +68,12 @@ export function recordTieKeysTimeout(path: TieKeysPath): void {
 	tieKeysTimeouts.set(path, (tieKeysTimeouts.get(path) ?? 0) + 1)
 }
 
+const namesTimeouts = new Map<TieKeysPath, number>()
+/** A Name read (the non-exact rerank's coverage input) that outlived its deadline, on the serve path or the shadow's: coverage came from the matched texts. */
+export function recordNamesTimeout(path: TieKeysPath): void {
+	namesTimeouts.set(path, (namesTimeouts.get(path) ?? 0) + 1)
+}
+
 export function recordTypeaheadFallback(outcome: FallbackOutcome): void {
 	fallback.set(outcome, (fallback.get(outcome) ?? 0) + 1)
 }
@@ -159,6 +165,13 @@ export function renderSearchCallMetrics(): string {
 		),
 	)
 	lines.push(
+		"# HELP gaia_api_search_names_timeout_total Ranked searches whose Name read (coverage of the non-exact rerank) passed its deadline, by path, serve or shadow. Either way coverage came from the matched texts, as after a failed read.",
+		"# TYPE gaia_api_search_names_timeout_total counter",
+		...TIE_KEYS_PATHS.map(
+			(path) => `gaia_api_search_names_timeout_total{path="${path}"} ${namesTimeouts.get(path) ?? 0}`,
+		),
+	)
+	lines.push(
 		"# HELP gaia_api_search_card_exclude_hit_ids_total Shadow-only per-pod counter of hit entity ids read for card/Types exclusion, by whether the same (scope, id) was already read within the last 5 s: hit (repeated within 5 s) or miss (not seen in the last 5 s). Measures potential hit rate without caching.",
 		"# TYPE gaia_api_search_card_exclude_hit_ids_total counter",
 	)
@@ -178,6 +191,7 @@ export function __resetSearchCallMetricsForTests(): void {
 	calls.clear()
 	fallback.clear()
 	tieKeysTimeouts.clear()
+	namesTimeouts.clear()
 	cardExcludeHitIds.clear()
 	cardExcludeSeen.clear()
 	cardExcludeHitIds60.clear()
