@@ -931,3 +931,50 @@ tests:
                 overloaded, client_failed, bad_request, error, id_map). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entityCards"}[15m])).
                 RUNBOOK section 13.
+
+  # tie_keys: 10 reads a minute. 2 a minute time out on the shadow path (20%): fires. Healthy run: 0.5 a minute (5%): silent.
+  - name: tie_keys timeout share over 10 percent fires, 5 percent stays silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_search_geo_call_seconds_count{namespace="gaia", job="api", call="tie_keys"}'
+        values: '0+10x150'
+      - series: 'gaia_api_search_tie_keys_timeout_total{namespace="gaia", job="api", path="shadow"}'
+        values: '0+2x150'
+      - series: 'gaia_api_search_tie_keys_timeout_total{namespace="gaia", job="api", path="serve"}'
+        values: '0x150'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: SearchTieKeysTimeoutShareHigh, exp_alerts: []}
+      - eval_time: 120m
+        alertname: SearchTieKeysTimeoutShareHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+            exp_annotations:
+              summary: More than 10% of ranked search tie_keys reads passed their deadline (1h, at least 100 reads)
+              description: >-
+                Ranked searches whose tie_keys read timed out went on with geo-db's order, which depresses
+                search top1. Split serve from shadow with
+                sum by (path) (increase(gaia_api_search_tie_keys_timeout_total[1h])). This is a share of the
+                tie_keys calls in gaia_api_search_geo_call_seconds_count{call="tie_keys"}. RUNBOOK section 7.
+
+  - name: tie_keys timeout share at 5 percent or under the read floor is silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_search_geo_call_seconds_count{namespace="gaia", job="api", call="tie_keys"}'
+        values: '0+10x150'
+      - series: 'gaia_api_search_tie_keys_timeout_total{namespace="gaia", job="api", path="shadow"}'
+        values: '0+0.5x150'
+    alert_rule_test:
+      - {eval_time: 120m, alertname: SearchTieKeysTimeoutShareHigh, exp_alerts: []}
+
+  - name: tie_keys timeout share silent under the 100 read floor
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_search_geo_call_seconds_count{namespace="gaia", job="api", call="tie_keys"}'
+        values: '0+1x150'
+      - series: 'gaia_api_search_tie_keys_timeout_total{namespace="gaia", job="api", path="shadow"}'
+        values: '0+1x150'
+    alert_rule_test:
+      - {eval_time: 120m, alertname: SearchTieKeysTimeoutShareHigh, exp_alerts: []}

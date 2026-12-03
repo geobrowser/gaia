@@ -14,6 +14,7 @@
 #   GatewayShadowTimeoutShareHigh  more than 50% of a field's failed shadow reads were timeouts over 15m, at least 10 failed, sustained 5m
 #   GatewayShadowMismatchRateHigh  more than 0.1% of a field's compared shadow reads mismatched over 6h, at least 1000 compared, sustained 30m (top part in annotation)
 #   GatewayShadowSlowerThanPostgres  geo-db shadow p99 over 2x the Postgres p99 for search or spaces, at least 100 compared in 1h
+#   SearchTieKeysTimeoutShareHigh  more than 10% of ranked searches' tie_keys reads passed their deadline over 1h, at least 100 reads, sustained 30m
 #   GatewayOnWithoutResolver       any increase in gaia_api_gateway_on_without_resolver_total over 10m, per field (mode on with no serve resolver)
 #
 # GatewayShadowFailing reads gaia_api_gateway_shadow_total{field,result}, the shadow path, not the served one.
@@ -225,6 +226,31 @@ spec:
               histogram_quantile(0.99, sum by (le) (rate(gaia_api_gateway_shadow_postgres_seconds_bucket{field="{{ $labels.field }}"}[1h]))).
               A geo-db p99 of 5 s is the top histogram bucket, so the true ratio is at least this.
               RUNBOOK section 7.
+
+        - alert: SearchTieKeysTimeoutShareHigh
+          # A tie_keys read that passes its deadline leaves the ranking in geo-db's order, so ties are not broken the
+          # Postgres way and search top1 (Friday bar 60) drops. Share = gaia_api_search_tie_keys_timeout_total
+          # (serve and shadow) over the tie_keys calls of gaia_api_search_geo_call_seconds_count. Read on 12-03: 7.3%
+          # over the last hour, 7.2% over 24h, peak 20% in a 1h window (roll minutes), so 10% for 30m sits above the
+          # steady level. The floor of 100 reads an hour keeps a quiet hour from paging.
+          expr: |
+            sum(increase(gaia_api_search_tie_keys_timeout_total{namespace="gaia", job="api"}[1h]))
+              / sum(increase(gaia_api_search_geo_call_seconds_count{namespace="gaia", job="api", call="tie_keys"}[1h]))
+              > 0.1
+            and
+            sum(increase(gaia_api_search_geo_call_seconds_count{namespace="gaia", job="api", call="tie_keys"}[1h])) >= 100
+          for: 30m
+          labels:
+            severity: warning
+            service: api
+            namespace: gaia
+          annotations:
+            summary: More than 10% of ranked search tie_keys reads passed their deadline (1h, at least 100 reads)
+            description: >-
+              Ranked searches whose tie_keys read timed out went on with geo-db's order, which depresses
+              search top1. Split serve from shadow with
+              sum by (path) (increase(gaia_api_search_tie_keys_timeout_total[1h])). This is a share of the
+              tie_keys calls in gaia_api_search_geo_call_seconds_count{call="tie_keys"}. RUNBOOK section 7.
 
         - alert: GatewayOnWithoutResolver
           expr: |
