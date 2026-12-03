@@ -25,6 +25,8 @@ import {
 	createSearchShadows,
 	EXCLUDED_TYPES,
 	extractRankedIds,
+	MAX_EXACT_LEG_WORDS,
+	newRankTrace,
 	parseSearchFilter,
 	queryTokens,
 	rankAsServed,
@@ -93,6 +95,97 @@ beforeEach(() => {
 	__resetSearchMetricsForTests()
 })
 
+describe("rankAsServed trace: what the ranking did for one request", () => {
+	const ARGS = {geoSpaceIds: [GEO_SPACE], text: "ada", first: 3}
+	const hit = (id: string, score: number) => ({entity: geo(id), score, texts: ["ada"]})
+	const two = ids(2)
+	const scored = (opts: {skip?: boolean; leg?: "reject"} = {}) => ({
+		searchLexical: vi.fn(async () => []),
+		searchLexicalScored: vi.fn(async (a: {mode: string; optional?: boolean; onOptionalSkipped?: () => void}) => {
+			if (a.optional) {
+				if (opts.leg === "reject") throw new Error("leg down")
+				if (opts.skip) {
+					a.onOptionalSkipped?.()
+					return []
+				}
+				return []
+			}
+			return [hit(two[0] as string, 1), hit(two[1] as string, 1)]
+		}),
+	})
+	const keys = (ids: string[]) => new Map(ids.map((id) => [id, {score: 0.5, id}]))
+
+	it("a healthy exact rerank reads the tie keys", async () => {
+		const trace = newRankTrace()
+		await rankAsServed(scored(), ARGS, {tieKeys: async (ids) => keys(ids), trace})
+		expect(trace).toEqual({tieKeys: "ok", names: "none", exactLeg: "ran", exactCount: 2, restReranked: false})
+	})
+
+	it("a tie-key read past its deadline is timeout, and geo-db's order is kept", async () => {
+		const trace = newRankTrace()
+		const out = await rankAsServed(scored(), ARGS, {
+			tieKeys: () => new Promise<never>(() => {}),
+			tieKeysDeadlineMs: 5,
+			trace,
+		})
+		expect(trace.tieKeys).toBe("timeout")
+		expect(out).toEqual([geo(two[0] as string), geo(two[1] as string)])
+	})
+
+	it("a rejected tie-key read is failed", async () => {
+		const trace = newRankTrace()
+		await rankAsServed(scored(), ARGS, {
+			tieKeys: async () => {
+				throw new Error("boom")
+			},
+			trace,
+		})
+		expect(trace.tieKeys).toBe("failed")
+	})
+
+	it("a rejected Name read is names=failed when the non-exact rerank asks for it", async () => {
+		const trace = newRankTrace()
+		const client = {
+			searchLexical: vi.fn(async () => []),
+			searchLexicalScored: vi.fn(async (a: {optional?: boolean}) =>
+				a.optional ? [] : ids(3).map((id, i) => ({entity: geo(id), score: 3 - i, texts: ["ada lovelace"]})),
+			),
+		}
+		await rankAsServed(
+			client,
+			{...ARGS, first: 10},
+			{
+				tieKeys: async (ids) => keys(ids),
+				names: async () => {
+					throw new Error("names down")
+				},
+				trace,
+			},
+		)
+		expect(trace).toMatchObject({tieKeys: "ok", names: "failed", exactCount: 0, restReranked: true})
+	})
+
+	it("an exact leg that found every slot busy is skipped, a rejected one failed, a long text off", async () => {
+		const skipped = newRankTrace()
+		await rankAsServed(scored({skip: true}), ARGS, {trace: skipped})
+		expect(skipped.exactLeg).toBe("skipped")
+		const failed = newRankTrace()
+		await rankAsServed(scored({leg: "reject"}), ARGS, {trace: failed})
+		expect(failed.exactLeg).toBe("failed")
+		const off = newRankTrace()
+		await rankAsServed(
+			scored(),
+			{...ARGS, text: Array.from({length: MAX_EXACT_LEG_WORDS + 1}, () => "ada").join(" ")},
+			{trace: off},
+		)
+		expect(off.exactLeg).toBe("off")
+	})
+
+	it("serve passes no trace and still gets the ranked ids", async () => {
+		expect(await rankAsServed(scored(), ARGS)).toHaveLength(2)
+	})
+})
+
 describe("top1-miss replay log", () => {
 	const missLines = (log: {warn: {mock: {calls: unknown[][]}}}) =>
 		log.warn.mock.calls.filter((c) => String(c[0]).includes("top1 miss"))
@@ -115,9 +208,37 @@ describe("top1-miss replay log", () => {
 			geodbTop1: geo(pg[5] as string),
 			geodbRankOfPostgresTop1: 2,
 			postgresRankOfGeodbTop1: 5,
+			tieKeys: "none",
+			names: "none",
+			exactLeg: "off",
+			exactCount: 0,
+			restReranked: false,
 		})
 		const text = JSON.stringify(lines[0])
 		for (const secret of ["ada", SPACE, SPACE.replaceAll("-", ""), GEO_SPACE]) expect(text).not.toContain(secret)
+	})
+
+	it("carries the ranking trace: a rejected tie-key read and a skipped exact leg show on the miss line", async () => {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const geoHits = [pg[5], pg[1]].map((id) => ({entity: geo(id as string), score: 1, texts: ["ada"]}))
+		const searchLexicalScored = vi.fn(async (a: {optional?: boolean; onOptionalSkipped?: () => void}) => {
+			if (!a.optional) return geoHits
+			a.onOptionalSkipped?.()
+			return []
+		})
+		const shadows = createSearchShadows({
+			search: {searchLexical: vi.fn(async () => []), searchLexicalScored},
+			allGeoSpaces: async () => [GEO_SPACE],
+			geoSpaceOf: async (space) => (space === SPACE.replaceAll("-", "") ? GEO_SPACE : null),
+			log,
+			tieKeys: async () => {
+				throw new Error("boom")
+			},
+		})
+		await run(shadows, "search", SEARCH, body, {q: "ada", spaceId: SPACE})
+		const lines = missLines(log)
+		expect(lines).toHaveLength(1)
+		expect(lines[0]?.[1]).toMatchObject({tieKeys: "failed", exactLeg: "skipped", exactCount: 2, names: "none"})
 	})
 
 	it("reports rank -1 when the other side does not rank the entity, and scope every when unscoped", async () => {

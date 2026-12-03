@@ -108,6 +108,8 @@ export type GeoDbSearchClient = {
 		 * second search that rides along with a request's main one, so a request never takes two queue places.
 		 */
 		optional?: boolean
+		/** Called when an `optional` search was answered empty because every slot was busy, so the caller can tell that from no hits. */
+		onOptionalSkipped?: () => void
 	}): Promise<SearchHit[]>
 }
 
@@ -300,7 +302,10 @@ export function createCliGeoDbSearchClient(
 		everySpace,
 		prop,
 		optional,
+		onOptionalSkipped,
 	}) => {
+		// Same tick as the slot check below (nothing awaits in between), so this is exactly the case it skips.
+		if (optional === true && inFlight >= maxConcurrent) onOptionalSkipped?.()
 		if (prop !== undefined && !HEX32.test(prop))
 			throw new GeoDbError("bad_request", "property id must be 32 hex digits")
 		const bound = everySpace ? MAX_EVERY_SPACE_SEARCH : MAX_LISTED_SPACES
