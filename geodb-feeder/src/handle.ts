@@ -1,12 +1,13 @@
-import {type ApplyDeps, applyIntents} from "./apply.js"
-import {noteAppliedEdit} from "./appliedEdits.js"
-import type {AppliedBlockWriter} from "./appliedBlock.js"
-import {parseHermesEdit} from "./hermes.js"
-import {log} from "./log.js"
-import {deadLetterSpaceCap, ensureSpace, SpaceCapError, type SpaceDeps} from "./spaces.js"
-import {recordLiveEntities} from "./liveLoad.js"
-import {Overlay} from "./state.js"
 import {createHash} from "node:crypto"
+import type {AppliedBlockWriter} from "./appliedBlock.js"
+import {noteAppliedEdit} from "./appliedEdits.js"
+import {type ApplyDeps, applyIntents} from "./apply.js"
+import {parseHermesEdit} from "./hermes.js"
+import {recordLiveEntities} from "./liveLoad.js"
+import {errorFields, log} from "./log.js"
+import {observeFreshness} from "./metrics.js"
+import {deadLetterSpaceCap, ensureSpace, SpaceCapError, type SpaceDeps} from "./spaces.js"
+import {Overlay} from "./state.js"
 import {type GrcOp, translateOps} from "./translate.js"
 
 export type Decode = (payload: Uint8Array) => Promise<{ops: GrcOp[]}>
@@ -133,4 +134,76 @@ export async function handleMessage(
 	// its block, up to any hold (appliedBlock.ts; best effort).
 	await deps.appliedBlock?.note(partition, blockNumber)
 	return intents.length === 0 ? "empty" : "applied"
+}
+
+type EditsBatchMessage = {offset: string; value: Uint8Array | null; timestamp?: string}
+export type EditsBatch = {
+	batch: {partition: number; messages: EditsBatchMessage[]}
+	resolveOffset: (offset: string) => void
+	heartbeat: () => Promise<void>
+}
+
+/**
+ * The edits consumer's eachBatch body: retries a throwing `handleMessage` in place until it returns an
+ * `Outcome` (or shuts down), then marks the offset done and increments `geodb_feeder_edits_total{outcome}` once.
+ */
+export function editsBatchHandler(opts: {
+	deps: Omit<HandleDeps, "beat" | "signal">
+	abort: AbortController
+	commits: {done: (partition: number, offset: number) => Promise<void>; flush: () => Promise<void>}
+	appliedBlock?: Pick<AppliedBlockWriter, "note" | "hold" | "flush">
+	sleep: (ms: number) => Promise<void>
+	retryMs?: number
+}): (b: EditsBatch) => Promise<void> {
+	const {deps, abort, commits, appliedBlock} = opts
+	const {store, metrics} = deps
+	const retryMs = opts.retryMs ?? 5000
+	return async ({batch, resolveOffset, heartbeat}) => {
+		for (const m of batch.messages) {
+			if (abort.signal.aborted) return
+			const offset = Number(m.offset)
+			const last = store.lastDone(batch.partition)
+			if (last !== null && offset <= last) {
+				resolveOffset(m.offset)
+				await commits.done(batch.partition, offset)
+				continue
+			}
+			if (last !== null && offset > last + 1) metrics.offsetGaps.inc({}, offset - last - 1)
+			const callDeps: HandleDeps = {
+				...deps,
+				beat: heartbeat,
+				signal: abort.signal,
+				appliedBlock: appliedBlock ?? deps.appliedBlock,
+			}
+			let outcome: Outcome
+			for (;;) {
+				try {
+					outcome = await handleMessage(callDeps, batch.partition, m)
+					break
+				} catch (e) {
+					if (abort.signal.aborted) return
+					log("error", "message failed, retrying (never skipped)", {
+						partition: batch.partition,
+						offset,
+						...errorFields(e),
+					})
+					await opts.sleep(retryMs)
+					await heartbeat()
+				}
+			}
+			store.markDone(batch.partition, offset)
+			metrics.edits.inc({outcome})
+			observeFreshness(metrics.freshness, m.timestamp)
+			metrics.lastApplied.set({}, Date.now() / 1000)
+			metrics.lastOffset.set({partition: String(batch.partition)}, offset)
+			const sentMs = Number(m.timestamp)
+			if (Number.isFinite(sentMs) && sentMs > 0)
+				metrics.appliedMessageTimestamp.set({partition: String(batch.partition)}, sentMs / 1000)
+			resolveOffset(m.offset)
+			await heartbeat()
+			await commits.done(batch.partition, offset)
+		}
+		await commits.flush()
+		await appliedBlock?.flush()
+	}
 }
