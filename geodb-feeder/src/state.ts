@@ -34,7 +34,8 @@ import type {RelationRecord, TranslateContext} from "./translate.js"
  * history (see liveLoad.ts). Absent for every Space the backfill, the spaces list or a membership path founded.
  */
 export type SpaceRecord = {geo: string | null; nonce: string; keyed: boolean; fresh?: true}
-export type Inflight = {offset: number; intentsDone: number}
+/** `sig` is a digest of the intent list `intentsDone` indexes into (see `intentsSig`); absent on records an older feeder wrote. */
+export type Inflight = {offset: number; intentsDone: number; sig?: string}
 type OffsetsFile = {done: Record<string, number>; inflight: Record<string, Inflight>}
 
 /**
@@ -179,14 +180,20 @@ export class Store {
 		return this.offsets.done[String(partition)] ?? null
 	}
 
-	/** Progress inside `offset`, or 0 if that message has not started. */
-	progress(partition: number, offset: number): number {
+	/**
+	 * Progress inside `offset`, or 0 if that message has not started. With `sig`, the saved progress counts only if it
+	 * was saved against the same intent list: it is an index, so against a list that changed since (journals moved
+	 * between the attempts, flags differ after a restart) it would skip intents geo-db never received.
+	 */
+	progress(partition: number, offset: number, sig?: string): number {
 		const p = this.offsets.inflight[String(partition)]
-		return p && p.offset === offset ? p.intentsDone : 0
+		if (!p || p.offset !== offset) return 0
+		if (sig !== undefined && p.sig !== sig) return 0
+		return p.intentsDone
 	}
 
-	saveProgress(partition: number, offset: number, intentsDone: number): void {
-		this.offsets.inflight[String(partition)] = {offset, intentsDone}
+	saveProgress(partition: number, offset: number, intentsDone: number, sig?: string): void {
+		this.offsets.inflight[String(partition)] = sig === undefined ? {offset, intentsDone} : {offset, intentsDone, sig}
 		this.flushOffsets()
 	}
 

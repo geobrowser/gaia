@@ -318,7 +318,7 @@ export async function runValueClaims(deps: ValueClaimsDeps, opts: ValueClaimsOpt
 					0,
 					() => {},
 				)
-				overlay.commit()
+				if (result.deadLettered === 0) overlay.commit()
 				for (const [key, n] of Object.entries(translated.stats)) deps.metrics.opsDetail.inc({counter: key}, n)
 				if (claimsInBatch > 0) deps.metrics.opsDetail.inc({counter: "value-claims-added"}, claimsInBatch)
 				stats.claimsWritten += claimsInBatch

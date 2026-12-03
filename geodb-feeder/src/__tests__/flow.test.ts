@@ -539,6 +539,29 @@ describe("handleMessage", () => {
 		expect(JSON.parse(records[0] as string).intent).toContain(".add")
 	})
 
+	it("does not skip unapplied intents when a retry translates to a different list than the interrupted attempt", async () => {
+		// Progress is an index into the intent list. If the journals move between the attempts (another consumer
+		// journals an entity of this edit) or the flags differ after a restart, the retry's list is shorter or shifted, and
+		// resuming at the old index skipped intents geo-db never received while the overlay was committed: the ids became
+		// "known" with no dead letter (a2430495 / 76abefef: relation e87aaa0c journaled, absent from geo-db).
+		const dir = tmp()
+		const store = new Store(dir)
+		let call = 0
+		const crashing = fakeDb(() => {
+			if (call++ === 1) throw new Error("shutting down")
+			return ok
+		})
+		await expect(handleMessage({...deps(store, crashing), chunk: 1}, 0, message("5"))).rejects.toThrow()
+		expect(crashing.applied).toHaveLength(1)
+		// Another consumer journals the edit's entity before the retry.
+		store.commitMarks([`${GAIA}|${hex(1)}`], [])
+		const retry = fakeDb(() => ok)
+		await handleMessage({...deps(store, retry), chunk: 1}, 0, message("5"))
+		const all = [...crashing.applied, ...retry.applied].join("\n")
+		expect(all).toContain(".add")
+		expect(all).toContain(".set")
+	})
+
 	it("names the edit's chain block to the applied-block writer only after every chunk applied", async () => {
 		const store = new Store(tmp())
 		const fake = fakeDb(() => ok)
@@ -673,7 +696,13 @@ describe("handleMessage", () => {
 	it("a replay after a crash mid-message resumes at the stored progress", async () => {
 		const store = new Store(tmp())
 		// The message translates to 3 intents (create_entity, set, add); a crashed attempt got 2 of them in.
-		store.saveProgress(0, 5, 2)
+		let call = 0
+		const crashing = fakeDb(() => {
+			if (call++ === 2) throw new Error("shutting down")
+			return ok
+		})
+		await expect(handleMessage({...deps(store, crashing), chunk: 1}, 0, message("5"))).rejects.toThrow()
+		expect(crashing.applied).toHaveLength(2)
 		const fake = fakeDb(() => ok)
 		await handleMessage({...deps(store, fake), chunk: 1}, 0, message("5"))
 		expect(fake.applied).toHaveLength(1)
