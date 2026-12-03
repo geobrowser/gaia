@@ -1,22 +1,22 @@
-import {existsSync, mkdtempSync, rmSync} from "node:fs"
+import {existsSync, mkdtempSync, readFileSync, rmSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 import {blake3} from "@noble/hashes/blake3"
 import {describe, expect, it} from "vitest"
-import {conformingId, cid} from "../ids.js"
-import {grcValue} from "../pgAdapter.js"
-import {translateOps} from "../translate.js"
 import {type GeoDbClaimRow, valueClaimsDocument} from "../geodbPipe.js"
+import {cid, conformingId} from "../ids.js"
 import {createMetrics} from "../metrics.js"
 import type {PgValueRow} from "../pgAdapter.js"
+import {grcValue} from "../pgAdapter.js"
 import {Store} from "../state.js"
+import {translateOps} from "../translate.js"
 import {
+	runValueClaims,
 	VALUE_CLAIM_PROPERTY,
 	type ValueClaimReader,
 	type ValueClaimsDeps,
 	type ValueClaimsOptions,
 	type ValueClaimsSource,
-	runValueClaims,
 } from "../valueClaims.js"
 
 const SPACE = "a19c345ab9866679b001d7d2138d88a1"
@@ -314,6 +314,85 @@ describe("runValueClaims", () => {
 		const third = await runValueClaims(mk(new Store(s.dir), source(), w), OPTS)
 		expect(third).toMatchObject({claimsToWrite: 0, valuesMissing: 0, claimsWritten: 0})
 		expect(w.applied.length).toBe(n)
+	})
+
+	it("crash mid-batch: a rerun on the same store writes only the claims geo-db lacks, with no duplicate ids", async () => {
+		type AppliedClaim = {id: string; statement: string; property: string; raw: string}
+		const parseClaims = (zon: string): AppliedClaim[] =>
+			[
+				...zon.matchAll(
+					/\.add = \.\{ \.id = "([0-9a-f]{32})", \.statement = "([0-9a-f]{32})", \.property = "([0-9a-f]{32})", \.value = \.\{ \.(?:reference|text) = "((?:[^"\\]|\\.)*)" \} \}/g,
+				),
+			].map((m) => ({
+				id: m[1] as string,
+				statement: m[2] as string,
+				property: m[3] as string,
+				raw: m[4] as string,
+			}))
+		const sortClaims = (cs: AppliedClaim[]) =>
+			[...cs].sort((a, b) => a.statement.localeCompare(b.statement) || a.property.localeCompare(b.property))
+
+		const chunkOpts: ValueClaimsOptions = {...OPTS, batch: 2, chunk: 2}
+
+		// Baseline: a clean run on a fresh store and fake geo-db.
+		const cleanWorld = world()
+		await runValueClaims(mk(store(), source(), cleanWorld), chunkOpts)
+		const cleanClaims = sortClaims(cleanWorld.applied.flatMap(parseClaims))
+		expect(cleanClaims).toHaveLength(4)
+
+		// Stateful fake geo-db that records applied claims into its read rows and crashes on chunk 2 of batch 0.
+		const s = store()
+		const w = world()
+		const run1Claims: AppliedClaim[] = []
+		const run2Claims: AppliedClaim[] = []
+		let phase: 1 | 2 = 1
+		let applyCalls = 0
+		const recordInFakeGeoDb = (claims: AppliedClaim[]) => {
+			for (const c of claims) {
+				for (const [key, list] of w.rows) {
+					const host = list.find((r) => r.statement === c.statement)
+					if (host) {
+						w.rows.set(key, [...list, {...host, claimProp: c.property, claimRaw: c.raw}])
+						break
+					}
+				}
+			}
+		}
+		w.db.apply = async (zon: string) => {
+			applyCalls++
+			if (phase === 1 && applyCalls === 2) throw new Error("simulated crash after chunk 1")
+			w.applied.push(zon)
+			const cs = parseClaims(zon)
+			recordInFakeGeoDb(cs)
+			if (phase === 1) run1Claims.push(...cs)
+			else run2Claims.push(...cs)
+			return {rc: 0, out: "", err: ""}
+		}
+
+		// Run 1: applies chunk 1 (2 claims), then throws on chunk 2.
+		await expect(runValueClaims(mk(s, source(), w), chunkOpts)).rejects.toThrow("simulated crash after chunk 1")
+		expect(run1Claims).toHaveLength(2)
+		const midCursor = JSON.parse(readFileSync(`${s.dir}/value-claims/cursor.json`, "utf8"))
+		expect(midCursor).toEqual({done: {}, inflight: {space: SPACE, from: 0, to: 2}})
+
+		// Run 2: rerun on the same store (fresh Store handle); re-reads batch 0 and writes only the 2 unapplied claims.
+		phase = 2
+		const rerunStats = await runValueClaims(mk(new Store(s.dir), source(), w), chunkOpts)
+		expect(run2Claims).toHaveLength(2)
+		expect(rerunStats).toMatchObject({
+			claimsAlreadyHeld: 3, // 2 applied in run 1 + 1 already held on entity 2
+			claimsToWrite: 2,
+			claimsWritten: 2,
+			valuesMissing: 1,
+			deadLettered: 0,
+		})
+		const endCursor = JSON.parse(readFileSync(`${s.dir}/value-claims/cursor.json`, "utf8"))
+		expect(endCursor).toEqual({done: {[SPACE]: 3}, inflight: null})
+
+		// No duplicate claim ids across both runs, and final claim set matches the clean run exactly.
+		const combined = [...run1Claims, ...run2Claims]
+		expect(new Set(combined.map((c) => c.id)).size).toBe(combined.length)
+		expect(sortClaims(combined)).toEqual(cleanClaims)
 	})
 
 	it("leaves an entity geo-db lacks, an unmapped Space and an ambiguous cell alone", async () => {
