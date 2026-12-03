@@ -4,6 +4,7 @@ import {beforeEach, describe, expect, it, vi} from "vitest"
 import {RELATION_FACET_PROPERTIES, rowsFromGeoDbOutput} from "../../geodb/card"
 import {GeoDbError} from "../../geodb/client"
 import {noteReadFailure, withFailureScope} from "../../geodb/failReason"
+import {stripWhitespace} from "../../test-support/stripWhitespace"
 import {readGatewayConfig} from "../config"
 import {analyzeEntityOperation, countLight, createEntityShadow, extractPostgresCard} from "../entityShadow"
 import {createGateway} from "../gateway"
@@ -606,11 +607,11 @@ describe("entity shadow: live relationsList, selection, and multi-root shapes", 
 		})
 
 	it("main.ts wires GEODB_RELATIONS_TYPE_FILTER_SHADOW into createEntityShadow", () => {
-		const main = readFileSync(new URL("../../../main.ts", import.meta.url), "utf8")
-		const start = main.indexOf("createEntityShadow({")
+		const main = stripWhitespace(readFileSync(new URL("../../../main.ts", import.meta.url), "utf8"))
+		const start = main.indexOf(stripWhitespace("createEntityShadow({"))
 		expect(start).toBeGreaterThan(0)
-		const block = main.slice(start, main.indexOf("createPointReadShadows(", start))
-		expect(block).toContain("relationsTypeFilter: geoDbCardConfig.relationsTypeFilter === true")
+		const block = main.slice(start, main.indexOf(stripWhitespace("createPointReadShadows("), start))
+		expect(block).toContain(stripWhitespace("relationsTypeFilter: geoDbCardConfig.relationsTypeFilter === true"))
 	})
 
 	it("shadows the live DebateTranscriptClaims shape (args=id;sel=relationsList with typeId + spaceId filter)", async () => {
