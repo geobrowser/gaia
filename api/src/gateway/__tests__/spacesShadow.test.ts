@@ -1,6 +1,7 @@
 import {parse} from "graphql"
 import {beforeEach, describe, expect, it, vi} from "vitest"
 import {conformingId, type GeoCardRow} from "../../geodb/card"
+import {GeoDbError} from "../../geodb/client"
 import {entityRef, idPart, recordEntityId} from "../../proposals/governance/recordKey"
 import {createMetasShadow} from "../metasShadow"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
@@ -774,6 +775,78 @@ describe("space / spaces members, editors and voting settings", () => {
 		expect(started).toBe(18)
 		expect(peak).toBeLessThanOrEqual(4)
 		expect(peak).toBeGreaterThanOrEqual(2)
+	})
+	const capQuery = `query S { spaces { id type topicId address membersList { memberSpaceId } spaceVotingSetting { quorum } page { id name } } }`
+	const capRows = () =>
+		[1, 2, 3].map(() => ({
+			id: SPACE_A,
+			type: "DAO",
+			topicId: null,
+			address: null,
+			membersList: [{memberSpaceId: M2}, {memberSpaceId: M1}],
+			spaceVotingSetting: {quorum: "2"},
+			page: {id: PAGE_A, name: "Alpha"},
+		}))
+	// Drives an 18-read run whose first `failing` reads fail by `fail`; reports how far the run got.
+	const failingRun = async (failing: number, fail: (n: number) => Promise<never>) => {
+		const d = make({roles, keyed: roles, voting: votingRows()})
+		let inFlight = 0
+		let peak = 0
+		let started = 0
+		const inner = d.readCard
+		const geoDb = {
+			readCard: (args: Parameters<typeof inner>[0]) => {
+				const n = ++started
+				if (n <= failing) return fail(n)
+				return (async () => {
+					inFlight++
+					peak = Math.max(peak, inFlight)
+					try {
+						await new Promise((r) => setTimeout(r, 5))
+						return await inner(args)
+					} finally {
+						inFlight--
+					}
+				})()
+			},
+		} as never
+		const a = analyze(capQuery)
+		if (!a.ok) throw new Error("no plan")
+		const outcome = await Promise.race([
+			runSpaces({...d, geoDb}, a.plan, {data: {spaces: capRows()}}),
+			new Promise<"hung">((r) => setTimeout(() => r("hung"), 3000)),
+		])
+		// The run may end on the first failed read while later reads are still queued behind the cap; let them drain.
+		await new Promise((r) => setTimeout(r, 200))
+		return {outcome, started, peak}
+	}
+	it("releases the cap slot of a timed-out read: the other reads still run and the run ends failed", async () => {
+		const {outcome, started, peak} = await failingRun(4, async () => {
+			await new Promise((r) => setTimeout(r, 5))
+			throw new GeoDbError("timeout", "slow")
+		})
+		// All four initial slots timed out; if any slot leaked, the waiting reads would never start and the run would hang.
+		expect(outcome).not.toBe("hung")
+		expect(outcome).toMatchObject({result: "failed"})
+		expect(started).toBe(18)
+		expect(peak).toBeLessThanOrEqual(4)
+	})
+	it("releases the cap slot of a read that throws synchronously", async () => {
+		const {outcome, started, peak} = await failingRun(4, () => {
+			throw new GeoDbError("client_failed", "sync")
+		})
+		expect(outcome).not.toBe("hung")
+		expect(outcome).toMatchObject({result: "failed"})
+		expect(started).toBe(18)
+		expect(peak).toBeLessThanOrEqual(4)
+	})
+	it("a single rejected read mid-run does not strand the reads queued behind the cap", async () => {
+		const {outcome, started} = await failingRun(1, async () => {
+			throw new Error("boom")
+		})
+		expect(outcome).not.toBe("hung")
+		expect(outcome).toMatchObject({result: "failed"})
+		expect(started).toBe(18)
 	})
 	it("gives the governance membership read the shadow timeout, like its sibling reads", async () => {
 		const d = make({roles, keyed: roles, voting: votingRows()})
