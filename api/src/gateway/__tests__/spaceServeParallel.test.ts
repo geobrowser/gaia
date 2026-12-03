@@ -144,6 +144,16 @@ describe("spaces page reads run bounded and batched", () => {
 		const declined = fake(10, {failOn: {7: "throw", 4: "decline"}, batch: false})
 		expect(await run(declined.deps, 10)).toEqual({ok: false, reason: "empty"})
 	})
+	it("answers repeated, unordered ids as the plan does (sorted, once each), batched or not", async () => {
+		const ids = [2, 1, 2, 3, 1]
+		const query = `{ spaces(filter: {id: {in: [${ids.map((i) => `"${spaceId(i)}"`).join(",")}]}}) { id address topicId } }`
+		const want = [1, 2, 3].map((i) => ({id: spaceId(i), address: addressOf(i), topicId: GAIA_TOPIC}))
+		for (const batch of [true, false]) {
+			const f = fake(3, {batch})
+			const got = await createSpaceResolver(f.deps as never, "spaces")(context(query))
+			expect(got).toEqual({ok: true, data: {spaces: want}})
+		}
+	})
 	it("falls back to per-Space reads when the batch fails, and when it returns another entity's rows", async () => {
 		const f = fake(5)
 		const failing = {
