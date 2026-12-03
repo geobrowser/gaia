@@ -10,7 +10,7 @@
 # (and run the 69-Space backfill first). It runs by hand. DRY_RUN "1" reads and logs counts only (it still mounts the
 # feeder's RWO volume, so it runs on the feeder's node); "0" writes, and then the feeder must be scaled to 0. Three
 # placeholders are replaced at run time; the Job refuses to start if one is left in:
-#   sed -e "s|geodb-feeder:latest|geodb-feeder:$TAG|" -e "s|geodb:73e7093303|geodb:$NEWPIN|" \
+#   sed -e "s|geodb-feeder:latest|geodb-feeder:$TAG|" -e "s|geodb:9fb1312796|geodb:$NEWPIN|" \
 #       -e "s|__DRY_RUN__|1|" -e "s|__SPACES__|mapped|" geodb-value-claims-job.yaml | kubectl apply -f -
 #
 # Reruns are safe (a cursor resumes it; a claim written is held, so a rerun writes nothing more). Delete the Job
@@ -70,7 +70,7 @@ spec:
       initContainers:
         # Same as the feeder's: the pinned geodb-client and a binding to serve's node id.
         - name: geodb-setup
-          image: registry.digitalocean.com/geo/geodb:73e7093303
+          image: registry.digitalocean.com/geo/geodb:9fb1312796
           imagePullPolicy: IfNotPresent
           command:
             - sh

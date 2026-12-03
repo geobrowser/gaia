@@ -98,7 +98,7 @@ spec:
         # (the Service's ClusterIP, which the binding grammar needs as an address) pinned to serve's node id.
         # Exits 1 until serve has published its ids, so the pod retries rather than starting blind.
         - name: geodb-setup
-          image: registry.digitalocean.com/geo/geodb:73e7093303
+          image: registry.digitalocean.com/geo/geodb:9fb1312796
           imagePullPolicy: IfNotPresent
           command:
             - sh
@@ -226,9 +226,9 @@ spec:
             # proposal-versions backfill Job (geodb-proposal-versions-backfill-job.yaml) has run with the feeder at 0.
             - name: GEODB_PROPOSAL_VERSIONS
               value: "1"
-            # Value claims (unit, float/time/schedule kind, original text). On: the pin roll and the 69-space backfill have run.
+            # Value claims (unit, float/time/schedule kind, original text). Off for rollback to 9fb1312796.
             - name: GEODB_VALUE_CLAIMS
-              value: "1"
+              value: "0"
             # Also write each version's proposer and owning Space (references) for the notification-indexer twin to compare.
             # On since 2026-11-12, after the proposal-versions backfill Job reran with the same value on (RUNBOOK §2c-octies).
             # Write-side only. Rollback: "0".

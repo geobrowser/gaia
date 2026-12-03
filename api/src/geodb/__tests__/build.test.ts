@@ -16,7 +16,7 @@ import {
 import {geodbBuild} from "../build"
 import {__resetGeoDbMetricsForTests, activateGeoDbMetrics, recordShadow, renderGeoDbCardMetrics} from "../metrics"
 
-const PIN = "73e7093303"
+const PIN = "9fb1312796"
 const SEARCH_METRIC_FAMILIES = [
 	"gaia_api_gateway_shadow_search_total",
 	"gaia_api_gateway_shadow_search_overlap_total",
