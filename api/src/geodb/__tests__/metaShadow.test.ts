@@ -3,6 +3,7 @@ import type {Database} from "../../forYou/queries"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../../gateway/metrics"
 import {GeoDbError} from "../client"
 import type {DerivedReader} from "../derived"
+import {DERIVED_BACKING_OFF_MESSAGE} from "../failReason"
 import {createMetaShadow, readMetaShadowConfig, readPostgresMetas} from "../metaShadow"
 
 const hex = (s: string) => Buffer.from(s, "utf8").toString("hex")
@@ -186,6 +187,16 @@ describe("createMetaShadow scan path and latency", () => {
 			.filter((l) => l.startsWith(`${name}_count{field="metas"`))
 		return lines.reduce((n, l) => n + Number(l.split(" ").pop()), 0)
 	}
+	const countWithScope = (name: string, scope: "one" | "every"): number => {
+		const m = new RegExp(`${name}_count\\{field="metas",scope="${scope}"\\} (\\d+)`).exec(renderGatewayMetrics())
+		return m ? Number(m[1]) : 0
+	}
+	const failedBy = (reason: string, scope: "one" | "every" = "one"): number => {
+		const m = new RegExp(
+			`gaia_api_gateway_shadow_failed_total\\{field="metas",reason="${reason}",scope="${scope}"\\} (\\d+)`,
+		).exec(renderGatewayMetrics())
+		return m ? Number(m[1]) : 0
+	}
 
 	it("scans collection 10, group 0, 64 rows, and counts a compared match for the scan as well as the get", async () => {
 		const r = reader(good())
@@ -193,12 +204,41 @@ describe("createMetaShadow scan path and latency", () => {
 		expect(r.scan).toHaveBeenCalledWith(10, "0", 64)
 		expect(series("metas", "match")).toBe(2)
 	})
-	it("records geo-db and Postgres latency into the shared histograms", async () => {
-		await make(reader(good())).runOnce()
+	it("records geo-db and Postgres latency once per run under scope one", async () => {
+		const shadow = make(reader(good()))
+		await shadow.runOnce()
 		expect(count("gaia_api_gateway_shadow_postgres_seconds")).toBe(1)
-		expect(count("gaia_api_gateway_shadow_geodb_seconds")).toBe(1)
+		expect(countWithScope("gaia_api_gateway_shadow_geodb_seconds", "one")).toBe(1)
+		expect(countWithScope("gaia_api_gateway_shadow_geodb_seconds", "every")).toBe(0)
+		await shadow.runOnce()
+		expect(count("gaia_api_gateway_shadow_postgres_seconds")).toBe(2)
+		expect(countWithScope("gaia_api_gateway_shadow_geodb_seconds", "one")).toBe(2)
+		expect(countWithScope("gaia_api_gateway_shadow_geodb_seconds", "every")).toBe(0)
 	})
-	it("a scan that holds a block behind Postgres is a mismatch even when get agrees", async () => {
+	it("records geo-db and Postgres latency once per run for a get-only reader and zero on a Postgres failure", async () => {
+		const getOnly = {get: reader(good()).get}
+		await createMetaShadow({
+			config: {enabled: true, intervalMs: 1000},
+			db: {} as Database,
+			reader: getOnly,
+			log,
+			readBody: body,
+		}).runOnce()
+		expect(count("gaia_api_gateway_shadow_postgres_seconds")).toBe(1)
+		expect(countWithScope("gaia_api_gateway_shadow_geodb_seconds", "one")).toBe(1)
+
+		__resetGatewayMetricsForTests()
+		await createMetaShadow({
+			config: {enabled: true, intervalMs: 1000},
+			db: {} as Database,
+			reader: reader(good()),
+			log,
+			readBody: async () => Promise.reject(new Error("pg down")),
+		}).runOnce()
+		expect(count("gaia_api_gateway_shadow_postgres_seconds")).toBe(0)
+		expect(countWithScope("gaia_api_gateway_shadow_geodb_seconds", "one")).toBe(0)
+	})
+	it("a scan that holds a block behind Postgres is a mismatch even when get agrees, logging path scan", async () => {
 		const r = reader(good())
 		r.scan.mockResolvedValue({
 			rows: [scanRow(ids[1] as string, "99:c-0"), scanRow(ids[0] as string, "90:c-2")],
@@ -207,6 +247,79 @@ describe("createMetaShadow scan path and latency", () => {
 		await make(r).runOnce()
 		expect(series("metas", "match")).toBe(1)
 		expect(series("metas", "mismatch")).toBe(1)
+		expect(log.warn).toHaveBeenCalledWith("meta shadow mismatch", {rows: 2, mismatches: 1, path: "scan"})
+	})
+	it("a scan with a differing cursor at the same block is a mismatch with path scan in the log", async () => {
+		const r = reader(good())
+		r.scan.mockResolvedValue({
+			rows: [scanRow(ids[1] as string, "100:c-other"), scanRow(ids[0] as string, "90:c-2")],
+			more: false,
+		})
+		await make(r).runOnce()
+		expect(series("metas", "match")).toBe(1)
+		expect(series("metas", "mismatch")).toBe(1)
+		expect(log.warn).toHaveBeenCalledWith("meta shadow mismatch", {rows: 2, mismatches: 1, path: "scan"})
+	})
+	it("a failed get does not poison a matching scan path or its counters", async () => {
+		const r = reader(good())
+		r.get.mockRejectedValue(new GeoDbError("timeout", "derived read took longer than 500 ms"))
+		await make(r).runOnce()
+		expect(r.scan).toHaveBeenCalledWith(10, "0", 64)
+		expect(series("metas", "match")).toBe(1)
+		expect(series("metas", "failed")).toBe(1)
+		expect(series("metas", "mismatch")).toBe(0)
+		expect(series("metas", "unsupported_selection")).toBe(0)
+		expect(failedBy("timeout")).toBe(1)
+		expect(failedBy("other")).toBe(0)
+		const failedLogs = log.warn.mock.calls.filter(([m]) => m === "meta shadow: the geo-db read failed")
+		expect(failedLogs).toHaveLength(1)
+		expect(failedLogs[0]?.[1]).toEqual({
+			path: "get",
+			errorClass: "timeout",
+			errorMessage: "derived read took longer than 500 ms",
+		})
+	})
+	it("a cooling_down get does not poison a matching or failing scan path", async () => {
+		const r = reader(good())
+		r.get.mockRejectedValue(new GeoDbError("client_failed", DERIVED_BACKING_OFF_MESSAGE))
+		await make(r).runOnce()
+		expect(series("metas", "match")).toBe(1)
+		expect(series("metas", "failed")).toBe(0)
+		expect(series("metas", "unsupported_selection")).toBe(1)
+		expect(renderGatewayMetrics()).toContain(
+			`gaia_api_gateway_shadow_unsupported_total{field="metas",reason="cooling_down"} 1`,
+		)
+
+		__resetGatewayMetricsForTests()
+		log.warn.mockClear()
+		const r2 = reader(good())
+		r2.get.mockRejectedValue(new GeoDbError("client_failed", DERIVED_BACKING_OFF_MESSAGE))
+		r2.scan.mockRejectedValue(new GeoDbError("timeout", "scan timed out"))
+		await make(r2).runOnce()
+		expect(series("metas", "unsupported_selection")).toBe(1)
+		expect(series("metas", "failed")).toBe(1)
+		expect(failedBy("timeout")).toBe(1)
+		expect(failedBy("cooling_down")).toBe(0)
+		expect(failedBy("client_failed")).toBe(0)
+	})
+	it("a failed get does not prevent a mismatching scan path from counting and logging its mismatch", async () => {
+		const r = reader(good())
+		r.get.mockRejectedValue(new GeoDbError("client_failed", "pipe closed"))
+		r.scan.mockResolvedValue({
+			rows: [scanRow(ids[1] as string, "99:c-0"), scanRow(ids[0] as string, "90:c-2")],
+			more: false,
+		})
+		await make(r).runOnce()
+		expect(series("metas", "failed")).toBe(1)
+		expect(series("metas", "mismatch")).toBe(1)
+		expect(series("metas", "match")).toBe(0)
+		expect(failedBy("client_failed")).toBe(1)
+		expect(log.warn).toHaveBeenCalledWith("meta shadow: the geo-db read failed", {
+			path: "get",
+			errorClass: "client_failed",
+			errorMessage: "pipe closed",
+		})
+		expect(log.warn).toHaveBeenCalledWith("meta shadow mismatch", {rows: 2, mismatches: 1, path: "scan"})
 	})
 	it("a scan missing an expected cursor id is not a mismatch: unsupported not_mirrored", async () => {
 		const r = reader(good())
