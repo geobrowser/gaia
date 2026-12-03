@@ -111,6 +111,8 @@ export const SKIPPED_REASONS = [
 	"empty_probe_failed",
 	/** The sampled answer held a row the light shadow could not read (a missing or malformed id, or a card it cannot lower). */
 	"unreadable_row",
+	/** A search shadow's type-exclusion card read failed, so the comparison was skipped rather than counted failed. */
+	"type_filter_failed",
 ] as const
 export type SkippedReason = (typeof SKIPPED_REASONS)[number]
 
@@ -473,7 +475,7 @@ export function renderGatewayMetrics(): string {
 	for (const field of fields)
 		lines.push(`gaia_api_gateway_shadow_requests_total{field="${field}"} ${requests.get(field) ?? 0}`)
 	lines.push(
-		"# HELP gaia_api_gateway_shadow_skipped_total Sampled operations not compared by root field and reason: in_flight (the gateway already ran GRAPHQL_GATEWAY_SHADOW_MAX_IN_FLIGHT shadows at once), pool_busy (the geo-db pool's queue was at GRAPHQL_GATEWAY_SHADOW_SHED_QUEUE, so the read was not sent), every_space_typeahead_cap (the per-pod cap on concurrent every-Space typeahead shadow searches was reached), or an answer with nothing to compare: response_unreadable, response_too_large, answer_errors, empty_answer, empty_probe_failed, unreadable_row.",
+		"# HELP gaia_api_gateway_shadow_skipped_total Sampled operations not compared by root field and reason: in_flight (the gateway already ran GRAPHQL_GATEWAY_SHADOW_MAX_IN_FLIGHT shadows at once), pool_busy (the geo-db pool's queue was at GRAPHQL_GATEWAY_SHADOW_SHED_QUEUE, so the read was not sent), every_space_typeahead_cap (the per-pod cap on concurrent every-Space typeahead shadow searches was reached), type_filter_failed (a search shadow's type-exclusion card read failed), or an answer with nothing to compare: response_unreadable, response_too_large, answer_errors, empty_answer, empty_probe_failed, unreadable_row.",
 		"# TYPE gaia_api_gateway_shadow_skipped_total counter",
 	)
 	for (const field of fields)
