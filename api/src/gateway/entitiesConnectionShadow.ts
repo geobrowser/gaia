@@ -75,7 +75,7 @@ function createLightListShadow(
 	activateGatewayMetrics(field)
 	const label = `gateway ${field} shadow`
 	const isEntitiesConnection = mode.connection === true && !mode.ordered
-	const shadow: FieldShadow = async ({params, document, classification, response}) => {
+	const shadow: FieldShadow = async ({params, document, classification, response, caller}) => {
 		const shape = () => requestShape(document, field, params.variables)
 		try {
 			const opts = {
@@ -136,6 +136,7 @@ function createLightListShadow(
 					classification.operationName,
 					params.variables,
 					analysis.cause,
+					caller,
 				)
 				return
 			}
