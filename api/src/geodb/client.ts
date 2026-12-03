@@ -765,7 +765,7 @@ const RECYCLE_MARGIN_MS = 60_000
 const NO_ENTITY = "0123456789ab4def8123456789abcdef"
 /** A refusal naming a dead connection or token, not a verdict on the request. */
 const DEAD_SESSION = /\b(TransportClosed|TransportFailed|CapabilityTokenExpired)\b/
-const FRAME = /^([+-])(\d{1,9})$/
+const FRAME = /^([+-])(\d{1,9})(?: rt_us=(\d{1,12}))?$/
 
 const shapeOf = (request: {
 	spaces: boolean
@@ -1072,7 +1072,7 @@ export function createPipeGeoDbClient(
 			slot.buffer = slot.buffer.subarray(end + 1)
 			if (slot.request) send(slot, slot.request)
 		}
-		// Frames: `+<n>\n<n bytes>` or `-<n>\n<n bytes>`, one per request sent.
+		// Frames: `+<n>[ rt_us=<micros>]\n<n bytes>` or `-<n>\n<n bytes>`, one per request sent.
 		for (;;) {
 			const end = slot.buffer.indexOf(10)
 			if (end < 0) return
@@ -1083,6 +1083,7 @@ export function createPipeGeoDbClient(
 				return
 			}
 			const size = Number(header[2])
+			const wireUs = header[3] !== undefined ? Number(header[3]) : null
 			if (slot.buffer.length < end + 1 + size) return
 			const payload = slot.buffer.subarray(end + 1, end + 1 + size).toString("utf8")
 			slot.buffer = slot.buffer.subarray(end + 1 + size)
@@ -1167,6 +1168,7 @@ export function createPipeGeoDbClient(
 			if (!request.keepWarm && !request.versions && request.sentAt !== null) {
 				const shape = shapeOf(request)
 				observeReadStage("wait", shape, (request.sentAt - request.submittedAt) / 1000)
+				if (wireUs !== null) observeReadStage("wire", shape, wireUs / 1e6)
 				observeReadStage("first_byte", shape, ((request.firstByteAt ?? answered) - request.sentAt) / 1000)
 				observeReadStage("answer", shape, (answered - request.sentAt) / 1000)
 				const parsed = performance.now()
@@ -1180,7 +1182,8 @@ export function createPipeGeoDbClient(
 
 	function send(slot: Slot, request: Request) {
 		request.sentAt = performance.now()
-		slot.child?.stdin.write(request.line)
+		const wireLine = config.pipeTimed && !request.keepWarm ? `timed\t${request.line}` : request.line
+		slot.child?.stdin.write(wireLine)
 	}
 
 	/** The idle slot a request should take: a ready worker, else one still starting, else an empty slot. */

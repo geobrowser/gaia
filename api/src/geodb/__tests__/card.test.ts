@@ -286,6 +286,16 @@ describe("config", () => {
 		expect(readGeoDbCardConfig({GEODB_ORDER_PICK_SHADOW: " ON "}).orderPick).toBe(true)
 	})
 
+	it("defaults GEODB_PIPE_TIMED off and enables it for 1, on, or true", () => {
+		expect(readGeoDbCardConfig({}).pipeTimed).toBe(false)
+		expect(readGeoDbCardConfig({GEODB_PIPE_TIMED: "0"}).pipeTimed).toBe(false)
+		expect(readGeoDbCardConfig({GEODB_PIPE_TIMED: "off"}).pipeTimed).toBe(false)
+		expect(readGeoDbCardConfig({GEODB_PIPE_TIMED: "false"}).pipeTimed).toBe(false)
+		expect(readGeoDbCardConfig({GEODB_PIPE_TIMED: "1"}).pipeTimed).toBe(true)
+		expect(readGeoDbCardConfig({GEODB_PIPE_TIMED: " ON "}).pipeTimed).toBe(true)
+		expect(readGeoDbCardConfig({GEODB_PIPE_TIMED: "true"}).pipeTimed).toBe(true)
+	})
+
 	it("defaults the timeout and rejects a bad one", () => {
 		expect(readGeoDbCardConfig({}).timeoutMs).toBe(500)
 		expect(readGeoDbCardConfig({GEODB_TIMEOUT_MS: "-5"}).timeoutMs).toBe(500)

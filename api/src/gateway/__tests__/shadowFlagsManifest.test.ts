@@ -332,6 +332,13 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 		validate: isPositiveFinite,
 	},
 	{
+		name: "GEODB_PIPE_TIMED",
+		reader: "geodb/config.ts",
+		kind: "config",
+		recognised: '"0" | "1" | "off" | "on" | "false" | "true" (default off)',
+		validate: isBoolLike,
+	},
+	{
 		name: "GEODB_MULTI_SPACE_READS",
 		reader: "geodb/config.ts",
 		kind: "shadow",
