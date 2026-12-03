@@ -681,7 +681,21 @@ describe("space / spaces members, editors and voting settings", () => {
 		expect(m('part="space_members"')).toBe(1)
 		expect(m('part="space_editors"')).toBe(1)
 		expect(m('part="space_voting"')).toBe(1)
-		const logged = JSON.stringify(d.log.warn.mock.calls)
+		// Account ids appear only under the bounded sample keys, never anywhere else in the log line.
+		const {
+			membersSampleExtraInGeoDb,
+			membersSampleMissingInGeoDb,
+			editorsSampleExtraInGeoDb,
+			editorsSampleMissingInGeoDb,
+			...rest
+		} = d.log.warn.mock.calls[0]?.[1] as Record<string, unknown>
+		void [
+			membersSampleExtraInGeoDb,
+			membersSampleMissingInGeoDb,
+			editorsSampleExtraInGeoDb,
+			editorsSampleMissingInGeoDb,
+		]
+		const logged = JSON.stringify([d.log.warn.mock.calls[0]?.[0], rest])
 		for (const v of [M1, M2, M3]) expect(logged).not.toContain(v)
 	})
 	it("reports how many members PostgreSQL holds that geo-db lacks and the reverse, counts only", async () => {
@@ -694,6 +708,48 @@ describe("space / spaces members, editors and voting settings", () => {
 		})
 		await run(d, served({members: {totalCount: 2}}))
 		expect(d.log.warn.mock.calls[0]?.[1]).toMatchObject({membersMissingInGeoDb: 1, membersExtraInGeoDb: 0})
+	})
+	it("samples up to three differing ids per role and side, sorted, and nothing else", async () => {
+		const pgOnly = [0, 1, 2, 3, 4].map((i) =>
+			`${"0".repeat(11)}${i}4000800000000000000${"0".repeat(0)}`.slice(0, 32),
+		)
+		const geoOnly = [5, 6, 7, 8, 9].map((i) =>
+			`${"1".repeat(11)}${i}4111811111111111111${"1".repeat(0)}`.slice(0, 32),
+		)
+		const all = [...pgOnly, ...geoOnly]
+		const d = make({
+			roles: [
+				...geoOnly.map((g): [string, string] => [MEMBER, g]),
+				...geoOnly.map((g): [string, string] => [EDITOR, g]),
+			],
+			voting: votingRows(),
+		})
+		d.gaiaIdsOf.mockImplementation(async (ids: readonly string[]) => {
+			const out = new Map<string, string>()
+			for (const i of ids) for (const g of all) if (geoOf(g) === i) out.set(i, g)
+			return out
+		})
+		await run(
+			d,
+			served({
+				members: {totalCount: 5},
+				editors: {totalCount: 5},
+				membersList: pgOnly.map((g) => ({memberSpaceId: g})),
+				editorsList: pgOnly.map((g) => ({memberSpaceId: g})),
+			}),
+		)
+		const detail = d.log.warn.mock.calls[0]?.[1] as Record<string, unknown>
+		const first3 = (xs: string[]) => [...xs].sort().slice(0, 3)
+		expect(detail).toMatchObject({
+			membersMissingInGeoDb: 5,
+			membersExtraInGeoDb: 5,
+			membersSampleMissingInGeoDb: first3(pgOnly),
+			membersSampleExtraInGeoDb: first3(geoOnly),
+			editorsSampleMissingInGeoDb: first3(pgOnly),
+			editorsSampleExtraInGeoDb: first3(geoOnly),
+		})
+		const logged = JSON.stringify(d.log.warn.mock.calls)
+		for (const id of [...pgOnly.slice(3), ...geoOnly.slice(3)]) expect(logged).not.toContain(id)
 	})
 	it("reads members and editors from the governance Space when the keyed records hold them (the Space's own card is frozen)", async () => {
 		// The Space's own card still lists M3 as a member (revoked since the switch) and lacks M2 (granted since).
