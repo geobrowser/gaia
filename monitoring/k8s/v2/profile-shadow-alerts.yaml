@@ -1,0 +1,49 @@
+# Alerts for the opt-in geo-db profile shadow (GEODB_PROFILE_SHADOW, api/src/profile/shadow.ts).
+# Series exist only once the shadow is mounted (flag off exports nothing), so the rules stay silent when off.
+#
+# Counters (api/src/profile/shadow.ts, fail reasons from api/src/geodb/failReason.ts):
+#   gaia_api_profile_shadow_total{surface,result}         surface = address|space|batch, result = match|mismatch|unsupported|failed
+#   gaia_api_profile_shadow_failed_total{surface,reason}  reason = timeout|client_failed|cooling_down|revision_skew|other
+#
+#   ApiProfileShadowFailedHigh  more than 10% of attempted comparisons (match|mismatch|failed, excluding
+#                               unsupported) failed over 30m, with at least 20 attempted comparisons, sustained 15m.
+#
+# Unsupported reasons (no_front_page, unmapped_space, ambiguous, busy) are excluded from the denominator so
+# spaces without a front page cannot dilute a real geo-db failure rate. The 20-comparison floor keeps a trickle
+# of traffic from paging, and the 15m hold rides out a normal api or geodb roll.
+#
+# Tests: monitoring/k8s/v2/tests/run.sh.
+#
+# Applied by .github/workflows/deploy-monitoring-rules.yml on merge to main.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: profile-shadow
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: profile.shadow
+      rules:
+        - alert: ApiProfileShadowFailedHigh
+          expr: |
+            sum by (surface) (increase(gaia_api_profile_shadow_failed_total{namespace="gaia", job="api"}[30m]))
+              / sum by (surface) (increase(gaia_api_profile_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[30m]))
+              > 0.1
+            and
+            sum by (surface) (increase(gaia_api_profile_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[30m])) >= 20
+          for: 15m
+          labels:
+            severity: warning
+            service: api
+            namespace: gaia
+          annotations:
+            summary: More than 10% of profile shadow reads are failing ({{ $labels.surface }})
+            description: >-
+              Profile shadow geo-db reads failed for more than 10% of attempted comparisons on {{ $labels.surface }}
+              over 30m (at least 20 attempted, excluding unsupported reasons). The shadow runs in the
+              background and never changes or delays a profile response, so Postgres answers remain
+              unaffected, but the comparison is blind while reads fail. Break down by reason (timeout,
+              client_failed, cooling_down, revision_skew, other) with
+              sum by (reason) (increase(gaia_api_profile_shadow_failed_total{surface="{{ $labels.surface }}"}[30m])).
