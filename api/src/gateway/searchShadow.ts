@@ -299,6 +299,42 @@ function withTieKeysDeadline<T>(
 }
 
 /**
+ * Orders typeahead fallback hits, which carry no text score, by global score (highest first, clamped like the rerank;
+ * an unscored hit counts UNSCORED), then the key id ascending, as Postgres's sort does among hits with no text score
+ * to tell them apart. Only the first NON_EXACT_RERANK_MAX are read and moved; the rest keep geo-db's order after them.
+ * A missing reader or a failed or late key read keeps geo-db's order.
+ */
+async function orderByGlobalScore(ids: string[], tieKeys?: TieKeys): Promise<string[]> {
+	if (!tieKeys || ids.length < 2) return ids
+	const run = ids.slice(0, NON_EXACT_RERANK_MAX)
+	let keys: ReadonlyMap<string, TieKey>
+	try {
+		keys = await tieKeys(run)
+	} catch {
+		return ids
+	}
+	const global = (id: string) => {
+		const score = keys.get(id)?.score
+		return score === undefined || !Number.isFinite(score)
+			? UNSCORED
+			: Math.min(MAX_GLOBAL_SCORE, Math.max(0, score))
+	}
+	const sorted = run
+		.map((id, i) => ({id, i}))
+		.sort((a, b) => {
+			const ka = keys.get(a.id)
+			const kb = keys.get(b.id)
+			return (
+				global(b.id) - global(a.id) ||
+				(ka && kb ? (ka.id < kb.id ? -1 : ka.id > kb.id ? 1 : 0) : 0) ||
+				a.i - b.i
+			)
+		})
+		.map((r) => r.id)
+	return [...sorted, ...ids.slice(NON_EXACT_RERANK_MAX)]
+}
+
+/**
  * Orders geo-db's bm25 hits the way Postgres's search orders them (opensearch.ts): an entity whose matched text is the
  * query itself, case-insensitively (the `name_raw` exact and case-insensitive clauses), first, and among those the ones
  * named exactly like the query, case included (the case-sensitive `name_raw` term, boost 10 x idf, about 80 on a rare
@@ -592,7 +628,10 @@ export async function rankAsServed(
 		if (hooks.aborted?.()) return null
 		const seen = new Set(bm25)
 		const kept = await keep(
-			typeahead.filter((id) => !seen.has(id)),
+			await orderByGlobalScore(
+				typeahead.filter((id) => !seen.has(id)),
+				tieKeys,
+			),
 			first,
 			"card_exclude_fallback",
 		)
