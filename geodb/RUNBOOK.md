@@ -2540,6 +2540,68 @@ What not to do:
 - Do not restart the vote-indexer to clear the lag unless cause 1 is shown: the restart re-copies the whole table and adds load.
 - Do not flip `GEODB_DERIVED_MIRROR` or any serve, claim-source or read flag to silence the alert.
 
+### Roll-excluded windows: scorecard, recording rules, and alert muting
+
+An `api` Deployment rollout, a `geodb-0` pin roll or restart, or a `geodb-feeder` restart/scale-to-0 produces a short
+burst of reconnects, cold client pipes, and shadow `failed` or tail-latency (`timeout` / `client_failed`) samples. A roll
+window is recorded as a UTC `[start, end]` interval (`start` = ReplicaSet creation or workload stop, `end` = last new pod
+ready + 120 s grace). How those windows are handled differs intentionally between the offline scorecard, Prometheus
+recording rules/dashboards, and alert rules:
+
+#### 1. Scorecard vs. recording rules and dashboards
+
+- **Offline scorecard (minute-bucket exclusion, always paired with raw).** The read-only scorecard evaluates Prometheus
+  `query_range` at `step=60s` (`increase(...[60s])`) over the evaluation window for `gaia_api_gateway_shadow_total`,
+  `gaia_api_gateway_shadow_{geodb,postgres}_seconds_bucket`, `gaia_api_geodb_card_shadow_total`,
+  `gaia_api_{geodb,postgres}_card_read_seconds_bucket`, and `gaia_api_gateway_shadow_search_*`. Each 60 s step `t` covers
+  `(t-60, t]` and is excluded if it overlaps any listed roll window (`t > start` and `t - 60 < end`). The scorecard
+  always prints **RAW (all minutes)** and **EXCL (roll-excluded minutes)** side by side, together with total/excluded/clean
+  minute counts and raw vs. excluded failure counts, so exclusion never hides a sustained regression.
+- **Prometheus recording rules and Grafana dashboards stay raw.** Recording rules (`monitoring/k8s/v2/gateway-metrics.yaml`,
+  `geodb-freshness-alerts.yaml`, `geodb-serve-alerts.yaml`, `governance-shadow-alerts.yaml`) and the live scorecard
+  dashboard (`monitoring/k8s/v2/geodb-gateway-scorecard-dashboard.yaml`) aggregate unfiltered Prometheus series over
+  their lookback windows. Do **not** add roll-exclusion filters to recording rules:
+  1. Prometheus cannot distinguish a planned rollout from an unplanned crash loop or a bad deploy; filtering out pod churn
+     would silently erase the exact incident the series exists to measure.
+  2. Keeping recorded series raw preserves a single auditable TSDB ground truth; roll exclusion belongs at scorecard read
+     time where raw and excluded figures are inspected together.
+
+#### 2. Should alert rules mute during rolls?
+
+**No — do not add automatic roll-muting clauses to Prometheus alert rules.** A broken deploy or a serve crash loop looks
+the same in `kube-state-metrics` (unavailable replicas, new ReplicaSets, restarts) as a planned rollout, so muting rules
+on rollout state would blind on-call to regressions introduced by the roll itself.
+
+Instead, normal single rolls are absorbed by rule design, and longer planned maintenance uses explicit time-bounded
+Alertmanager silences:
+
+- **Absorbed by window and `for:` holds (no silence needed for a normal single roll):**
+  - Shadow quality and latency alerts (`monitoring/k8s/v2/geodb-gateway-serve-alerts.yaml`): `GatewayShadowFailing`,
+    `GatewayShadowFailedShareHigh`, `GatewayShadowMismatchRateHigh`, and `GatewayShadowSlowerThanPostgres` use 1 h or 6 h
+    windows with `for: 30m` (and minimum compared floors), which absorb a single ~5 min API roll without excluding roll
+    minutes. `GatewayShadowTimeoutShareHigh` (`15m` window, `for: 5m`) intentionally does not hide a prolonged post-roll
+    timeout burst.
+  - Serve health and reconnect alerts (`monitoring/k8s/v2/geodb-serve-alerts.yaml`): `GeoDbServeNotReady` (`for: 20m`,
+    and silent by construction while `sts/geodb` has `replicas == 0` during a migrate), `GeoDbSessionsAllGone` (`for: 30m`),
+    `GeoDbOutboxMirrorBacklog` (`for: 10m`), `GeoDbServeCrashLoop` (>= 2 restarts in 10 m; a single planned restart is 1),
+    `GeoDbServeRestarting` (>= 3 restarts in 30 m), and `GeoDbWireRefusedOther` (excludes `handshake_timeout|magic|header_crc`,
+    which are covered as `info` by `GeoDbWireRefusedProbeSustained`, `for: 30m`).
+  - Feeder and API capacity alerts (`monitoring/k8s/v2/geodb-feeder-alerts.yaml`, `api-capacity-alerts.yaml`):
+    `GeoDbFeederDown` (`for: 10m`), `GeoDbFeederStalled` / `GeoDbFeederStalledBehindReadyServe` (`for: 15m`),
+    `ApiReadinessFlapping` (>= 4 transitions in 30 m), and `ApiRestartingRepeatedly` (>= 3 restarts in 1 h).
+- **Never mute served-field or critical store alerts during rolls:** once a field is `"on"`, `GatewayServeFallbackHigh`,
+  `GatewayServeLatencyHigh`, `GatewayReadSourceAutoReverted`, `ApiGeoDbCardFallbackRateHigh`, `ApiGeoDbCardReadLatencyHigh`,
+  `GeoDbStoreFenced`, and `GeoDbServeCrashLoop` reflect live user impact or store health and must continue to fire (and
+  auto-revert if thresholds are crossed).
+- **Use a time-bounded Alertmanager silence only for planned maintenance longer than the `for:` hold:**
+  - Store persistent-revision migrations (§8a step 2, §8e): silence `GeoDbFeederDown`, `GeoDbFeederStalled`,
+    `GeoDbFeederLagHigh`, `ApiGeoDbCardShadowFailing`, and `GeoDbOutbox.*` for the planned window (`GeoDbServeNotReady`
+    stays silent automatically at 0 replicas).
+  - Backfills or repairs that scale `geodb-feeder` to 0 to free its RWO PVC (§2b, §2b-ter): silence `GeoDbFeederDown`,
+    `GeoDbFeederLagHigh`, and `GeoDbBehindPostgres` / `GeoDbBehindPostgresCritical` for the Job duration.
+  - Planned serve rolls that reopen a large store slower than 20 m: silence `GeoDbServeNotReady` by `alertname` for the
+    reopen window. Expire silences as soon as the maintenance window closes.
+
 ## 7. Operating notes
 
 - Crash recovery: the feeder resumes from its stored offset (`/data/feeder/offsets.json`), and an
