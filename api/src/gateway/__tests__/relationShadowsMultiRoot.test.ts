@@ -64,7 +64,9 @@ describe("relationsCount over several roots", () => {
 		const read = byType({[TYPE_A]: rows(2), [TYPE_B]: rows(5)})
 		const out = await checkRelationsCount(deps({readRelationCount: read}), PLAN, body(3, 6), "t")
 		expect(out).toMatchObject({result: "mismatch", detail: {roots: 2}})
-		expect((out as {detail: {differing: {root: number}[]}}).detail.differing.map((d) => d.root)).toEqual([0, 1])
+		expect((out as unknown as {detail: {differing: {root: number}[]}}).detail.differing.map((d) => d.root)).toEqual(
+			[0, 1],
+		)
 	})
 
 	it("is a mismatch when one root differs and another could not be read, whichever comes first", async () => {
