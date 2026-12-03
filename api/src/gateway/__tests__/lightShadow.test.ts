@@ -1552,6 +1552,115 @@ describe("entity answers with no Space (every-Space reads)", () => {
 			expect(results()).toEqual({mismatch: 1})
 		})
 
+		it("mismatches and names the direction when geo-db holds a strict subset of Postgres types", async () => {
+			const OTHER_TYPE = "b1c2d3e4f5a64b7c8d9e0f1a2b3c4d5e"
+			const s = everySetup({
+				[geoSpace(SPACE_A)]: typeRow(HEX, NEWS_STORY, "News story", 90),
+				[geoSpace(SPACE_B)]: typeRow(HEX, NEWS_STORY, "News story", 91),
+			})
+			const withSpaces: Captured = {
+				request: {
+					query: "query T($id: UUID!) { entity(id: $id) { spaceIds typeIds } }",
+					variables: {id: EVERY.entityTypes.request.variables.id},
+				},
+				response: {data: {entity: {spaceIds: [SPACE_A, SPACE_B], typeIds: [NEWS_STORY, OTHER_TYPE]}}},
+			}
+			await run(s, withSpaces)
+			expect(results()).toEqual({mismatch: 1})
+			expect(s.log.warn).toHaveBeenCalledWith(
+				"gateway entity shadow mismatch (light)",
+				expect.objectContaining({
+					parts: ["types"],
+					first: expect.objectContaining({
+						derivedMismatches: ["types"],
+						typesDetail: {
+							postgres: {
+								[conformingId("entity", NEWS_STORY)]: 1,
+								[conformingId("entity", OTHER_TYPE)]: 1,
+							},
+							geo: {
+								[conformingId("entity", NEWS_STORY)]: 1,
+							},
+						},
+					}),
+				}),
+			)
+		})
+
+		it("matches when geo-db and Postgres hold the same typeIds set in a different order with duplicates", async () => {
+			const OTHER_TYPE = "b1c2d3e4f5a64b7c8d9e0f1a2b3c4d5e"
+			const THIRD_TYPE = "c2d3e4f5a6b74c8d9e0f1a2b3c4d5e6f"
+			const s = everySetup({
+				[geoSpace(SPACE_A)]: typeRow(HEX, OTHER_TYPE, "Other", 90) + typeRow(HEX, NEWS_STORY, "News story", 91),
+				[geoSpace(SPACE_B)]: typeRow(HEX, NEWS_STORY, "News story", 92) + typeRow(HEX, THIRD_TYPE, "Third", 93),
+				[geoSpace(SPACE_C)]: typeRow(HEX, THIRD_TYPE, "Third", 94) + typeRow(HEX, OTHER_TYPE, "Other", 95),
+			})
+			await run(s, typeIdsOnly([THIRD_TYPE, NEWS_STORY, OTHER_TYPE, NEWS_STORY]))
+			expect(results()).toEqual({match: 1})
+			expect(uncompared().cross_space).toBeUndefined()
+			expect(s.log.warn).not.toHaveBeenCalled()
+		})
+
+		describe("unscoped typeIds set compare (compareDerived direction and order insensitivity)", () => {
+			const OTHER_TYPE = "b1c2d3e4f5a64b7c8d9e0f1a2b3c4d5e"
+			const THIRD_TYPE = "c2d3e4f5a6b74c8d9e0f1a2b3c4d5e6f"
+			const plainPlan = {
+				spaceId: null,
+				allValues: null,
+				types: {key: "typeIds", idKey: null, nameKey: null, plain: true},
+			}
+			const cardWithSpaces = (types: string[], spaceIds: string[]) => ({
+				values: [],
+				relations: [],
+				truncated: false,
+				types,
+				spaceIds,
+			})
+
+			it("mismatches with directional typesDetail when geo-db holds a strict subset of Postgres types", () => {
+				const geo = [
+					{prop: TYPES, raw: conformingId("entity", OTHER_TYPE)},
+					{prop: TYPES, raw: conformingId("entity", OTHER_TYPE)},
+				]
+				const out = compareDerived(
+					plainPlan,
+					cardWithSpaces([NEWS_STORY, OTHER_TYPE, THIRD_TYPE], [geoSpace(SPACE_A)]),
+					geo,
+					{spaces: [geoSpace(SPACE_A)], populated: [geoSpace(SPACE_A)]},
+				)
+				expect(out.checks.types).toBe("mismatch")
+				expect(out.typesDetail).toEqual({
+					postgres: {
+						[conformingId("entity", NEWS_STORY)]: 1,
+						[conformingId("entity", OTHER_TYPE)]: 1,
+						[conformingId("entity", THIRD_TYPE)]: 1,
+					},
+					geo: {
+						[conformingId("entity", OTHER_TYPE)]: 1,
+					},
+				})
+			})
+
+			it("matches the same typeIds set regardless of order or duplicates on either side", () => {
+				const geo = [
+					{prop: TYPES, raw: conformingId("entity", NEWS_STORY)},
+					{prop: TYPES, raw: conformingId("entity", OTHER_TYPE)},
+					{prop: TYPES, raw: conformingId("entity", THIRD_TYPE)},
+					{prop: TYPES, raw: conformingId("entity", NEWS_STORY)},
+					{prop: TYPES, raw: conformingId("entity", THIRD_TYPE)},
+				]
+				const out = compareDerived(
+					plainPlan,
+					cardWithSpaces([THIRD_TYPE, OTHER_TYPE, NEWS_STORY, OTHER_TYPE], [geoSpace(SPACE_A)]),
+					geo,
+					{spaces: [geoSpace(SPACE_A)], populated: [geoSpace(SPACE_A)]},
+				)
+				expect(out.checks.types).toBe("ok")
+				expect(out.typesDetail).toBeUndefined()
+				expect(out.uncompared).toEqual([])
+			})
+		})
+
 		describe("Space-scoped typeIds set compare (plan.types.plain and plan.types.scoped)", () => {
 			const OTHER_TYPE = "b1c2d3e4f5a64b7c8d9e0f1a2b3c4d5e"
 			const scopedPlainPlan = {
