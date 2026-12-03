@@ -587,6 +587,15 @@ export function renderGatewayMetrics(): string {
 						)
 				}
 	lines.push(
+		"# HELP gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total Space and spaces comparisons whose mismatch (only members or editors Postgres holds, while the feeder lagged >= 60 s) the observe-only feeder-lag guard would have counted uncompared{feeder_lag}; the mismatch is still counted as before.",
+		"# TYPE gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total counter",
+	)
+	for (const field of fields)
+		if (field === "space" || field === "spaces")
+			lines.push(
+				`gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total{field="${field}"} ${spacesFeederLagWouldUncompare.get(field) ?? 0}`,
+			)
+	lines.push(
 		"# HELP gaia_api_gateway_shadow_unsupported_total Shadowed operations whose selection geo-db cannot answer, by root field and reason.",
 		"# TYPE gaia_api_gateway_shadow_unsupported_total counter",
 	)
@@ -603,15 +612,6 @@ export function renderGatewayMetrics(): string {
 		for (const reason of UNCOMPARED_REASONS)
 			lines.push(
 				`gaia_api_gateway_shadow_uncompared_total{field="${field}",reason="${reason}"} ${uncompared.get(`${field}\t${reason}`) ?? 0}`,
-			)
-	lines.push(
-		"# HELP gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total Space and spaces comparisons whose mismatch (only members or editors Postgres holds, while the feeder lagged >= 60 s) the observe-only feeder-lag guard would have counted uncompared{feeder_lag}; the mismatch is still counted as before.",
-		"# TYPE gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total counter",
-	)
-	for (const field of fields)
-		if (field === "space" || field === "spaces")
-			lines.push(
-				`gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total{field="${field}"} ${spacesFeederLagWouldUncompare.get(field) ?? 0}`,
 			)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_order_check_skipped_total Compared pages that named a property order whose order check was skipped (so order_completeness stayed uncompared), by root field and cause: derived_property (a sort property geo-db never holds), fewer_than_two_ids, unordered_data_type, too_many_spaces, budget, space_not_loaded, row_without_space, nothing_placed (no pair of the page could be placed) or no_card_reader.",
