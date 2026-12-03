@@ -15,6 +15,9 @@
  *   geo-db holds is never written.
  * It creates no entity (one geo-db lacks is left to the Space backfill), writes no relation and founds no Space.
  *
+ * A claim already on the statement is kept whatever its value: this pass never changes a claim, so a value Postgres
+ * now implies differently is the live path's job (`claimsAlreadyHeld` counts it).
+ *
  * A property with two or more statements in the entity's cell is skipped and counted (`cellsAmbiguous`): which of them
  * holds the Postgres value cannot be told.
  *
