@@ -399,6 +399,12 @@ export async function runSpaces(
 	let editorsMismatch = 0
 	let votingMismatch = 0
 	const listDiff = {member: {missing: 0, extra: 0}, editor: {missing: 0, extra: 0}}
+	// Up to MISMATCH_ID_SAMPLE differing account ids per role per side, so a recurrence stays diagnosable after the
+	// pod rolls. Ids only (public chain accounts), never names.
+	const idSamples = {
+		member: {missing: new Set<string>(), extra: new Set<string>()},
+		editor: {missing: new Set<string>(), extra: new Set<string>()},
+	}
 	const total = () =>
 		nameMismatch +
 		typeMismatch +
@@ -557,15 +563,19 @@ export async function runSpaces(
 								}
 								const have = new Set(held)
 								const got = new Set(ids as string[])
-								const missing = [...got].filter((id) => !have.has(id)).length
+								const missingIds = [...got].filter((id) => !have.has(id))
+								const missing = missingIds.length
 								// The client asked for no `first`, so PostGraphile answered one default page (100 for `space(id)`, 25 inside
 								// `spaces`: paginationCapPlugin). A list that fills the page may be the head of a longer set: the tail
 								// geo-db holds is not an extra, and the totalCount field compares the whole set.
 								const pageCap = defaultLimitForDepth(plan.single ? 0 : 1)
-								const extra =
+								const extraIds =
 									ids.length >= pageCap && held.length > ids.length
-										? 0
-										: [...have].filter((id) => !got.has(id)).length
+										? []
+										: [...have].filter((id) => !got.has(id))
+								const extra = extraIds.length
+								for (const id of missingIds) idSamples[sel.role].missing.add(id)
+								for (const id of extraIds) idSamples[sel.role].extra.add(id)
 								listDiff[sel.role].missing += missing
 								listDiff[sel.role].extra += extra
 								differs = missing + extra > 0
@@ -727,8 +737,25 @@ export async function runSpaces(
 			membersExtraInGeoDb: listDiff.member.extra,
 			editorsMissingInGeoDb: listDiff.editor.missing,
 			editorsExtraInGeoDb: listDiff.editor.extra,
+			...idSampleDetail(idSamples),
 		},
 	}
+}
+
+const MISMATCH_ID_SAMPLE = 3
+
+/** The sorted, bounded sample of differing ids per role and side. Keys appear only when a side has ids. */
+function idSampleDetail(samples: Record<"member" | "editor", {missing: Set<string>; extra: Set<string>}>) {
+	const out: Record<string, string[]> = {}
+	for (const role of ["member", "editor"] as const) {
+		for (const side of ["missing", "extra"] as const) {
+			if (samples[role][side].size === 0) continue
+			out[`${role}sSample${side === "missing" ? "Missing" : "Extra"}InGeoDb`] = [...samples[role][side]]
+				.sort()
+				.slice(0, MISMATCH_ID_SAMPLE)
+		}
+	}
+	return out
 }
 
 /** The shadow of one Space root. Registers its metric series; never throws. */

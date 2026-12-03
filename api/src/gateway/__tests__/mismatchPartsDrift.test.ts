@@ -82,6 +82,10 @@ const DESCRIPTIVE = new Set([
 	"membersExtraInGeoDb",
 	"editorsMissingInGeoDb",
 	"editorsExtraInGeoDb",
+	"membersSampleMissingInGeoDb",
+	"membersSampleExtraInGeoDb",
+	"editorsSampleMissingInGeoDb",
+	"editorsSampleExtraInGeoDb",
 	// The datatype sample; its part is `datatype`, counted through derivedMismatches.
 	"datatypeMismatches",
 	// Fields of the nested detail objects another check reports (read through `first` / `rootRelations`).
