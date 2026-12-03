@@ -433,3 +433,81 @@ tests:
                 Check with sum by (field) (increase(gaia_api_gateway_on_without_resolver_total{field="metas"}[10m])).
                 RUNBOOK section 13.
       - {eval_time: 26m, alertname: GatewayOnWithoutResolver, exp_alerts: []}
+
+  # GatewayShadowMismatchRateHigh: per-field mismatch share > 0.1% of compared (match|mismatch|failed) over 6h,
+  # with >= 1000 compared, sustained 30m, annotated with the top mismatch part via a second annotation query.
+  # entity: 5 compared/m across two pods, 0.01 mismatch/m (0.2% > 0.1%), 1800 compared in 6h -> fires with top_part statements_missing.
+  # entitiesConnection: 5 compared/m, 0.02 mismatch/m (0.4% > 0.1%) with no mismatch_total parts -> fires with top_part none.
+  # relation: 5 compared/m, 0.004 mismatch/m (0.08% <= 0.1%) -> stays silent.
+  # space: 2 compared/m (720 in 6h < 1000), 0.1 mismatch/m (5%), plus 100/m refused_busy and unsupported_selection -> under floor, silent.
+  # search: 5 compared/m, 0.5 failed/m (10% failed), 0 mismatch/m -> silent (failures are not mismatches).
+  - name: shadow mismatch rate above 0.1 percent over 6h fires with top part annotation and ignores low volume or failures
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="match", pod="api-0"}'
+        values: '0+2.495x420'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="match", pod="api-1"}'
+        values: '0+2.495x420'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="mismatch", pod="api-0"}'
+        values: '0+0.005x420'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="mismatch", pod="api-1"}'
+        values: '0+0.005x420'
+      - series: 'gaia_api_gateway_shadow_mismatch_total{namespace="gaia", job="api", field="entity", part="statements_missing", pod="api-0"}'
+        values: '0+0.004x420'
+      - series: 'gaia_api_gateway_shadow_mismatch_total{namespace="gaia", job="api", field="entity", part="statements_missing", pod="api-1"}'
+        values: '0+0.004x420'
+      - series: 'gaia_api_gateway_shadow_mismatch_total{namespace="gaia", job="api", field="entity", part="types", pod="api-0"}'
+        values: '0+0.002x420'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entitiesConnection", result="match", pod="api-0"}'
+        values: '0+4.98x420'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entitiesConnection", result="mismatch", pod="api-0"}'
+        values: '0+0.02x420'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="relation", result="match", pod="api-0"}'
+        values: '0+4.996x420'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="relation", result="mismatch", pod="api-0"}'
+        values: '0+0.004x420'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="space", result="match", pod="api-0"}'
+        values: '0+1.9x420'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="space", result="mismatch", pod="api-0"}'
+        values: '0+0.1x420'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="space", result="refused_busy", pod="api-0"}'
+        values: '0+100x420'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="space", result="unsupported_selection", pod="api-0"}'
+        values: '0+100x420'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="search", result="match", pod="api-0"}'
+        values: '0+4.5x420'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="search", result="failed", pod="api-0"}'
+        values: '0+0.5x420'
+    alert_rule_test:
+      - {eval_time: 199m, alertname: GatewayShadowMismatchRateHigh, exp_alerts: []}
+      - {eval_time: 229m, alertname: GatewayShadowMismatchRateHigh, exp_alerts: []}
+      - {eval_time: 390m, alertname: GatewayShadowFailing, exp_alerts: []}
+      - eval_time: 390m
+        alertname: GatewayShadowMismatchRateHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, service: api, namespace: gaia, field: entity}
+            exp_annotations:
+              top_part: statements_missing
+              summary: "More than 0.1% of compared entity shadow reads mismatched over 6h (top part: statements_missing)"
+              description: >-
+                geo-db shadow reads for entity mismatched Postgres in more than 0.1% of
+                compared reads over the last 6h (at least 1000 compared, sustained 30m), breaching the
+                0.100% mismatch-rate bar outside GatewayShadowFailing's 10% threshold. Top mismatch part:
+                statements_missing.
+                Break it down with
+                sum by (part) (increase(gaia_api_gateway_shadow_mismatch_total{field="entity"}[6h])) and
+                sum by (result) (increase(gaia_api_gateway_shadow_total{field="entity"}[6h])).
+                RUNBOOK section 7.
+          - exp_labels: {severity: warning, service: api, namespace: gaia, field: entitiesConnection}
+            exp_annotations:
+              top_part: none
+              summary: "More than 0.1% of compared entitiesConnection shadow reads mismatched over 6h (top part: none)"
+              description: >-
+                geo-db shadow reads for entitiesConnection mismatched Postgres in more than 0.1% of
+                compared reads over the last 6h (at least 1000 compared, sustained 30m), breaching the
+                0.100% mismatch-rate bar outside GatewayShadowFailing's 10% threshold. Top mismatch part:
+                none.
+                Break it down with
+                sum by (part) (increase(gaia_api_gateway_shadow_mismatch_total{field="entitiesConnection"}[6h])) and
+                sum by (result) (increase(gaia_api_gateway_shadow_total{field="entitiesConnection"}[6h])).
+                RUNBOOK section 7.
