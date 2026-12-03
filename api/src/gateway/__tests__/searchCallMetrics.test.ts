@@ -1,7 +1,12 @@
-import {beforeEach, describe, expect, it} from "vitest"
+import {parse} from "graphql"
+import {beforeEach, describe, expect, it, vi} from "vitest"
+import {conformingId} from "../../geodb/card"
+import type {GeoDbCardClient} from "../../geodb/client"
 import type {GeoDbSearchClient, SearchHit} from "../../geodb/search"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
-import {rankAsServed} from "../searchShadow"
+import {CARD_EXCLUDE_HIT_TTL_MS, recordCardExcludeHitIds} from "../searchCallMetrics"
+import {createSearchResolver} from "../searchServe"
+import {createSearchShadows, rankAsServed} from "../searchShadow"
 
 const ID = (n: number) => `${String(n).padStart(8, "0")}00004000800000000000${String(n).padStart(4, "0")}`
 const hit = (entity: string): SearchHit => ({entity, score: 10, texts: []})
@@ -19,6 +24,12 @@ const count = (call: string) =>
 const fallback = (o: string) =>
 	Number(
 		new RegExp(`gaia_api_search_typeahead_fallback_total\\{outcome="${o}"\\} (\\d+)`).exec(
+			renderGatewayMetrics(),
+		)?.[1],
+	)
+const cardExcludeHitIds = (r: "hit" | "miss") =>
+	Number(
+		new RegExp(`gaia_api_search_card_exclude_hit_ids_total\\{result="${r}"\\} (\\d+)`).exec(
 			renderGatewayMetrics(),
 		)?.[1],
 	)
@@ -43,7 +54,7 @@ describe("search geo-call metrics", () => {
 	})
 
 	it("times bm25, the exact leg, exclude and tie keys, and counts a skipped fallback", async () => {
-		const out = await rankAsServed(client(8), args, {
+		const out = await rankAsServed(client(15), args, {
 			exclude: async (h, l) => h.slice(0, l),
 			tieKeys: async () => new Map(),
 		})
@@ -71,5 +82,125 @@ describe("search geo-call metrics", () => {
 		}
 		await expect(rankAsServed(failing, args)).rejects.toThrow("boom")
 		expect(count("bm25")).toBe(1)
+	})
+})
+
+describe("card-exclude hit-id repeat counter", () => {
+	beforeEach(() => __resetGatewayMetricsForTests())
+
+	it("renders hit and miss series at zero before any reads", () => {
+		expect(cardExcludeHitIds("hit")).toBe(0)
+		expect(cardExcludeHitIds("miss")).toBe(0)
+	})
+
+	it("counts repeated ids within 5 s in the same scope as hits and expires after 5 s (fixed TTL)", () => {
+		const t0 = 1_000_000
+		recordCardExcludeHitIds("every", [ID(1), ID(2), ID(3)], t0)
+		expect([cardExcludeHitIds("hit"), cardExcludeHitIds("miss")]).toEqual([0, 3])
+
+		// 2 s later: ID(1) and ID(2) repeat in the same scope; ID(4) is new.
+		recordCardExcludeHitIds("every", [ID(1), ID(2), ID(4)], t0 + 2_000)
+		expect([cardExcludeHitIds("hit"), cardExcludeHitIds("miss")]).toEqual([2, 4])
+
+		// Different scope does not hit an "every" entry.
+		recordCardExcludeHitIds(["22222222222242228222222222222222"], [ID(1)], t0 + 2_500)
+		expect([cardExcludeHitIds("hit"), cardExcludeHitIds("miss")]).toEqual([2, 5])
+
+		// At t0 + 5 s: ID(1) and ID(2) from t0 have expired (fixed TTL, not extended by the t0+2s hit),
+		// while ID(4) from t0+2s is still within 5 s.
+		recordCardExcludeHitIds("every", [ID(1), ID(2), ID(4)], t0 + CARD_EXCLUDE_HIT_TTL_MS)
+		expect([cardExcludeHitIds("hit"), cardExcludeHitIds("miss")]).toEqual([3, 7])
+	})
+
+	it("evicts oldest entries when maxEntries is exceeded", () => {
+		const t0 = 2_000_000
+		recordCardExcludeHitIds("every", [ID(1), ID(2), ID(3)], t0, CARD_EXCLUDE_HIT_TTL_MS, 2)
+		expect([cardExcludeHitIds("hit"), cardExcludeHitIds("miss")]).toEqual([0, 3])
+		// ID(1) was evicted to keep size <= 2; ID(2) and ID(3) remain.
+		recordCardExcludeHitIds("every", [ID(2), ID(3), ID(1)], t0 + 1_000, CARD_EXCLUDE_HIT_TTL_MS, 2)
+		expect([cardExcludeHitIds("hit"), cardExcludeHitIds("miss")]).toEqual([2, 4])
+	})
+
+	it("counts repeated ids across shadow searches without caching readCards, and stays shadow-only", async () => {
+		const SPACE_UUID = "22222222-2222-4222-8222-222222222222"
+		const GEO_SPACE = "22222222222242228222222222222222"
+		const E1_UUID = "00000001-0000-4000-8000-000000000001"
+		const E2_UUID = "00000002-0000-4000-8000-000000000002"
+		const E3_UUID = "00000003-0000-4000-8000-000000000003"
+		const E1 = conformingId("entity", E1_UUID)
+		const E2 = conformingId("entity", E2_UUID)
+		const E3 = conformingId("entity", E3_UUID)
+
+		const readCards = vi.fn<NonNullable<GeoDbCardClient["readCards"]>>(async () => [])
+		let callIndex = 0
+		const search: GeoDbSearchClient = {
+			searchLexical: async () => [],
+			searchLexicalScored: async ({mode}) => {
+				if (mode !== "bm25") return []
+				callIndex += 1
+				// First shadow returns [E1, E2]; second returns [E2, E3] (E2 repeats).
+				return callIndex === 1 ? [hit(E1), hit(E2)] : [hit(E2), hit(E3)]
+			},
+		}
+		const shadows = createSearchShadows(
+			{
+				geoSpaceOf: async () => GEO_SPACE,
+				allGeoSpaces: async () => [GEO_SPACE],
+				search,
+				excludeTypes: true,
+				readCards,
+				log: {info: () => {}, warn: () => {}},
+			},
+			["search"],
+		)
+		const shadow = shadows.get("search")
+		expect(shadow).toBeDefined()
+
+		const classification = {operationName: null, operationType: "query" as const, rootFields: ["search"]}
+		const runShadow = (query: string, pgIds: string[]) =>
+			shadow?.({
+				params: {query: "", operationName: null, variables: {}},
+				document: parse(`query { search(query: "${query}", spaceId: "${SPACE_UUID}", first: 5) { id } }`),
+				classification,
+				response: new Response(JSON.stringify({data: {search: pgIds.map((id) => ({id}))}})),
+			})
+
+		await runShadow("app", [E1_UUID, E2_UUID])
+		await runShadow("appl", [E2_UUID, E3_UUID])
+
+		// First search: E1, E2 -> 2 misses. Second search: E2 (hit), E3 (miss) -> 1 hit, 1 miss.
+		expect(cardExcludeHitIds("hit")).toBe(1)
+		expect(cardExcludeHitIds("miss")).toBe(3)
+		// No cache: readCards was still called for both card_exclude reads (plus any top1 name reads).
+		const typeReads = readCards.mock.calls.filter(([a]) => a.entityIds.includes(E2) && a.property !== undefined)
+		expect(typeReads.length).toBeGreaterThanOrEqual(2)
+
+		// Serve resolver must NOT touch the shadow-only counter.
+		const beforeHit = cardExcludeHitIds("hit")
+		const beforeMiss = cardExcludeHitIds("miss")
+		const geoSpaceOf = Object.assign(async () => GEO_SPACE, {all: async () => [GEO_SPACE]})
+		const resolver = createSearchResolver("search", {
+			geoSpaceOf,
+			search: {
+				searchLexical: async () => [],
+				searchLexicalScored: async ({mode}) => (mode === "bm25" ? [hit(E1), hit(E2)] : []),
+			},
+			readCards,
+			gaiaIdsOf: async () =>
+				new Map([
+					[E1, E1_UUID],
+					[E2, E2_UUID],
+				]),
+			enabled: true,
+		})
+		const served = await resolver({
+			params: {query: "", operationName: null, variables: {}},
+			document: parse(`query { search(query: "appl", spaceId: "${SPACE_UUID}", first: 2) { id } }`),
+			classification,
+			signal: new AbortController().signal,
+		})
+		expect(served.ok).toBe(true)
+		expect(cardExcludeHitIds("hit")).toBe(beforeHit)
+		expect(cardExcludeHitIds("miss")).toBe(beforeMiss)
 	})
 })

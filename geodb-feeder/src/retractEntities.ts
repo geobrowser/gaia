@@ -59,10 +59,11 @@ export function parseRetractArgs(argv: string[]): RetractCli {
 export function parseEntityFile(text: string): string[] {
 	const out = new Set<string>()
 	text.split("\n").forEach((raw, i) => {
-		const line = raw.trim().replaceAll("-", "").toLowerCase()
-		if (line === "") return
+		const trimmed = raw.trim()
+		if (trimmed === "") return
+		const line = trimmed.replaceAll("-", "").toLowerCase()
 		if (!/^[0-9a-f]{32}$/.test(line))
-			throw new Error(`entity file line ${i + 1} is not an entity id: ${raw.trim().slice(0, 60)}`)
+			throw new Error(`entity file line ${i + 1} is not an entity id: ${trimmed.slice(0, 60)}`)
 		out.add(line)
 	})
 	return [...out]

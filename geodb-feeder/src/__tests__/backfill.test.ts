@@ -6,7 +6,7 @@ import {type BackfillDeps, type BackfillOptions, excludeFrom, parseScope, runBac
 import {type EntityReader, type GeoDbRow, parseRows} from "../geodbPipe.js"
 import {cid} from "../ids.js"
 import {createMetrics} from "../metrics.js"
-import {type OffsetsAdmin, checkOrdering} from "../ordering.js"
+import {checkOrdering, type OffsetsAdmin} from "../ordering.js"
 import {
 	DERIVED_PROPERTIES,
 	decimalValue,
@@ -18,7 +18,7 @@ import {
 	pointValue,
 } from "../pgAdapter.js"
 import type {BackfillSource} from "../pgSource.js"
-import {Store, backfilledSpaces, eachLine} from "../state.js"
+import {backfilledSpaces, eachLine, Store} from "../state.js"
 
 const tmp = () => mkdtempSync(join(tmpdir(), "backfill-"))
 const SPACE = "a19c345ab9866679b001d7d2138d88a1"
@@ -461,6 +461,76 @@ describe("runBackfill", () => {
 		const all = geo.applied.join("\n")
 		expect(all).not.toContain(`.entity = "${hex(1)}"`)
 		expect(all).toContain(`.create_entity = "${hex(2)}"`)
+	})
+
+	it("a journaled entity deleted then re-created later is live again, so it is filled rather than skipped", async () => {
+		const store = mappedStore()
+		const geo = fakeGeo()
+		// entity 1 was created, deleted (leaving geo-db empty), and later re-created (geo-db holds its new live row).
+		store.commitMarks([`${SPACE}|${hex(1)}`], [])
+		store.commitMarks([`${SPACE}|${hex(1)}`], [])
+		geo.rows.set(`${GEO}|${hex(1)}`, [
+			{
+				prop: cid("entity", PROP.replaceAll("-", "")),
+				value: "recreated",
+				statement: "s-recreated",
+				entity: hex(1),
+			},
+		])
+		const stats = await runBackfill(deps(store, fakeSource({[SPACE]: world(2)}), geo), OPTS)
+		expect(stats.knownEntitiesEmpty).toBe(0)
+		expect(stats.knownEntities).toBe(1)
+		expect(stats.knownEntitiesFilled).toBe(1)
+		expect(stats.unknownEntities).toBe(1)
+		const all = geo.applied.join("\n")
+		expect(all).not.toContain(`.create_entity = "${hex(1)}"`)
+		expect(all).not.toContain(`.entity = "${hex(1)}", .property = "${cid("entity", PROP.replaceAll("-", ""))}"`)
+		expect(all).toContain(`.entity = "${hex(1)}", .property = "${cid("entity", PROP2.replaceAll("-", ""))}"`)
+		expect(all).toContain(`.id = "${cid("statement", rel(1).replaceAll("-", ""))}"`)
+		expect(all).toContain(`.create_entity = "${hex(2)}"`)
+	})
+
+	it("an entity deleted in one Space is skipped there but still processed where it is live in another Space", async () => {
+		const store = mappedStore()
+		store.spaces[NEW_SPACE] = {geo: NEW_GEO, nonce: "n2", keyed: true}
+		store.saveSpaces()
+		const geo = fakeGeo()
+		// Both entities 1 and 2 were journaled and deleted in SPACE (empty in GEO).
+		// In NEW_SPACE, entity 1 is journaled and live (holds PROP, lacks PROP2 + relation) and entity 2 is live and unknown.
+		store.commitMarks([`${SPACE}|${hex(1)}`, `${SPACE}|${hex(2)}`, `${NEW_SPACE}|${hex(1)}`], [])
+		geo.rows.set(`${NEW_GEO}|${hex(1)}`, [
+			{prop: cid("entity", PROP.replaceAll("-", "")), value: "live-in-new", statement: "s-live", entity: hex(1)},
+		])
+		const newSpaceWorld: World = {
+			values: [
+				value(ent(1), PROP, {text: "name 1"}),
+				value(ent(1), PROP2, {integer: "1"}),
+				value(ent(2), PROP, {text: "name 2"}),
+				value(ent(2), PROP2, {integer: "2"}),
+			],
+			relations: [
+				{id: rel(11), from_entity_id: ent(1), to_entity_id: ent(3), type_id: RTYPE},
+				{id: rel(12), from_entity_id: ent(2), to_entity_id: ent(3), type_id: RTYPE},
+			],
+		}
+		const stats = await runBackfill(
+			deps(store, fakeSource({[SPACE]: world(2), [NEW_SPACE]: newSpaceWorld}), geo),
+			OPTS,
+		)
+		expect(stats.spaces).toBe(2)
+		expect(stats.knownEntitiesEmpty).toBe(2)
+		expect(stats.knownEntities).toBe(1)
+		expect(stats.knownEntitiesFilled).toBe(1)
+		expect(stats.unknownEntities).toBe(1)
+		const inOld = geo.applied.filter((z) => z.includes(`.space = "${GEO}"`)).join("\n")
+		const inNew = geo.applied.filter((z) => z.includes(`.space = "${NEW_GEO}"`)).join("\n")
+		expect(inOld).toBe("")
+		expect(inNew).not.toContain(`.create_entity = "${hex(1)}"`)
+		expect(inNew).toContain(`.entity = "${hex(1)}", .property = "${cid("entity", PROP2.replaceAll("-", ""))}"`)
+		expect(inNew).toContain(`.id = "${cid("statement", rel(11).replaceAll("-", ""))}"`)
+		expect(inNew).toContain(`.create_entity = "${hex(2)}"`)
+		expect(inNew).toContain(`.id = "${cid("statement", rel(12).replaceAll("-", ""))}"`)
+		expect(store.hasEntity(NEW_SPACE, hex(2))).toBe(true)
 	})
 
 	it("does not journal a batch that dead-lettered an intent, so a rerun can write it", async () => {

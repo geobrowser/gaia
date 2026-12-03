@@ -1800,15 +1800,20 @@ export function reverseCheck(
 /**
  * Whether the answer shows the entity in `spaces` only through derived properties: at least one of its rows sits in
  * them, and every such value property and relation type is derived. A membership-only relation row there counts as
- * derived only when the typed relations in that Space account for it.
+ * derived only when the typed relations in that Space account for it. With `emptyTextToo`, empty-text values (skipped
+ * by the comparison, so held by no one) count like derived ones.
  */
-function onlyDerivedIn(light: LightCard, spaces: string[]): boolean {
+function onlyDerivedIn(light: LightCard, spaces: string[], emptyTextToo = false): boolean {
 	const wanted = new Set<string>(spaces.map((s) => normalizeUuid(s)))
 	const inWanted = (space: string | null) => space !== null && wanted.has(space)
 	let seen = 0
 	for (const [at, row] of light.card.values.entries()) {
 		if (!inWanted(light.valueSpaces[at] ?? null)) continue
-		if (!DERIVED_PROPERTIES.has(conformingId("entity", row.property_id))) return false
+		if (!DERIVED_PROPERTIES.has(conformingId("entity", row.property_id))) {
+			// `emptyTextToo`: an empty-text value is no statement either (the comparison skips it).
+			const [only] = emptyTextToo ? statementsFromPostgres([row], []).statements : []
+			if (only?.kind !== "text" || only.norm !== "") return false
+		}
 		seen++
 	}
 	const typed = new Map<string, number>()
@@ -2168,7 +2173,10 @@ export async function checkLight(
 	// included; geo-db never holds those, so a Space the answer shows holding only derived rows (a vote Score in the
 	// voter's Space) is not a membership geo-db can settle.
 	const derivedOnly = notHeld && onlyDerivedIn(light, options.spaceIds ?? [])
-	const outsideSpace = notHeld && !derivedOnly
+	// Rows geo-db deliberately skips (an empty-text value) leave it holding nothing in the Space for a card PostGraphile
+	// does list there: nothing geo-db can settle either, so it is uncompared too, not a membership difference.
+	const skippedOnly = notHeld && !derivedOnly && skipped > 0 && onlyDerivedIn(light, options.spaceIds ?? [], true)
+	const outsideSpace = notHeld && !derivedOnly && !skippedOnly
 	// The lists that came back whole must hold every row geo-db has in the Spaces read.
 	const reverse = reverseCheck(light.reverse, read.rows)
 	const bad = missing.length > 0 || wrong.length > 0 || unmet.length > 0 || outsideSpace || reverse.geoOnly.length > 0
@@ -2177,6 +2185,7 @@ export async function checkLight(
 	const uncompared = [...derived.uncompared]
 	if (unplacedUnsettled) uncompared.push("cross_space")
 	if (derivedOnly) uncompared.push("derived_only")
+	if (skippedOnly) uncompared.push("skipped_rows_only")
 	if (every && read.scope.populated.length === 0) uncompared.push("no_statements")
 	// A list that came back cut, or one the plan could not hold both ways, leaves the rows it did not return unchecked.
 	if (reverse.cut) uncompared.push("partial_values")

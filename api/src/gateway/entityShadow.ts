@@ -1627,6 +1627,8 @@ export type EntityShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	createdAtPage?: boolean
 	/** The reverse id map (geo-db id -> gaia id), for the createdAt page's rows. */
 	gaiaIdsOf?: GaiaIdsOf
+	/** Each geo-db Space as the gaia Space id and `type`, for a createdAt page node's `spacesIn`. Absent: such a page is not compared (skipped). */
+	spacesOf?: (geoSpaceIds: string[]) => Promise<Map<string, {id: string; type: "DAO" | "PERSONAL"}>>
 	/**
 	 * Read each single-Space card a second time asking its values' datatypes (`.args.datatypes = true`) and hold PostGraphile's
 	 * columns to them (`GEODB_DATATYPE_SHADOW`; datatypeShadow.ts). Needs geo-db 5f5ebe4736; an older serve refuses it, counted `datatype_unknown`.
@@ -1700,6 +1702,15 @@ export function isReadExhausted(error: unknown): boolean {
 }
 
 /**
+ * Whether a whole-card read failed in a way a narrower read may avoid: refused for its read budget, or past its timeout
+ * (a hub entity's card is slow to print, as it is too large to read). The caller retries property by property; if those
+ * time out too, the read stays failed.
+ */
+export function isReadTooBig(error: unknown): boolean {
+	return isReadExhausted(error) || (error instanceof GeoDbError && error.reason === "timeout")
+}
+
+/**
  * Whether `rows` hold a statement of the card. The reserved createdAt/updatedAt cells are not statements:
  * PostGraphile lists no Space for an entity whose only cells there are those, so such a Space is not populated.
  */
@@ -1739,9 +1750,7 @@ export async function readWide(
 			const reason = error instanceof GeoDbError ? error.reason : "error"
 			if (reason === "unmapped_space") return {ok: false, result: "unsupported", reason: "unmapped_space"}
 			deps.log.warn(`${label} read failed`, {entityId, spaces, reason, error: String(error)})
-			return isReadExhausted(error)
-				? {ok: false, result: "failed", exhausted: true}
-				: {ok: false, result: "failed"}
+			return isReadTooBig(error) ? {ok: false, result: "failed", exhausted: true} : {ok: false, result: "failed"}
 		}
 	}
 	const answers = await Promise.all(
@@ -1772,7 +1781,7 @@ export async function readWide(
 				reason,
 				error: String(answer.error),
 			})
-			return isReadExhausted(answer.error)
+			return isReadTooBig(answer.error)
 				? {ok: false, result: "failed", exhausted: true}
 				: {ok: false, result: "failed"}
 		}

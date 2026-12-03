@@ -2,8 +2,8 @@ import {existsSync, mkdtempSync, rmSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 import {describe, expect, it} from "vitest"
-import {type HeldRepairDeps, type HeldRepairOptions, runHeldRepair} from "../heldRepair.js"
 import type {EntityReader, GeoDbRow} from "../geodbPipe.js"
+import {type HeldRepairDeps, type HeldRepairOptions, runHeldRepair} from "../heldRepair.js"
 import {cid} from "../ids.js"
 import {createMetrics} from "../metrics.js"
 import type {PgRelationRow, PgValueRow} from "../pgAdapter.js"
@@ -138,6 +138,83 @@ describe("runHeldRepair", () => {
 		const stats = await runHeldRepair(mk(s, source(), w), OPTS)
 		expect(stats).toMatchObject({entitiesKnownEmpty: 1, entitiesAbsent: 1, entitiesToRepair: 0, valuesWritten: 0})
 		expect(w.applied.join("\n")).not.toContain(hex(1))
+	})
+
+	it("a journaled entity deleted then re-created later is live again, so it is repaired rather than skipped", async () => {
+		const s = store()
+		const w = world()
+		let entity1Rows: GeoDbRow[] = []
+		w.reader.entityRows = async (g, e) => (e === hex(1) ? entity1Rows : await world().reader.entityRows(g, e))
+		// While deleted, a dry run leaves entity 1 alone as known-empty.
+		const whileDeleted = await runHeldRepair(mk(s, source(), w), {...OPTS, dryRun: true})
+		expect(whileDeleted).toMatchObject({
+			entitiesKnownEmpty: 1,
+			entitiesAbsent: 1,
+			entitiesToRepair: 0,
+			valuesWritten: 0,
+		})
+		// Later re-created: geo-db holds its live relation row again, still missing the sharing value.
+		entity1Rows = [relGeo(1)]
+		s.commitMarks([`${SPACE}|${hex(1)}`], [])
+		const afterRecreate = await runHeldRepair(mk(s, source(), w), OPTS)
+		expect(afterRecreate).toMatchObject({
+			entitiesKnownEmpty: 0,
+			entitiesAbsent: 1,
+			entitiesToRepair: 1,
+			valuesToWrite: 1,
+			valuesWritten: 1,
+		})
+		expect(w.applied.length).toBe(1)
+		expect(w.applied[0]).toContain(hex(1))
+		expect(w.applied[0]).not.toContain("create_entity")
+	})
+
+	it("an entity deleted in one Space is skipped there but still repaired where it is live in another Space", async () => {
+		const OTHER_GEO = "eaf0bc83ca744e1a9ee0377967846847"
+		const s = store()
+		s.spaces[OTHER] = {geo: OTHER_GEO, nonce: "n2", keyed: true}
+		s.saveSpaces()
+		s.commitMarks([`${OTHER}|${hex(1)}`], [])
+		const applied: string[] = []
+		const rows = new Map<string, GeoDbRow[]>([[`${OTHER_GEO}|${hex(1)}`, [relGeo(1)]]])
+		const w = {
+			reader: {entityRows: async (g: string, e: string) => rows.get(`${g}|${e}`) ?? [], reset: () => {}},
+			db: {
+				apply: async (zon: string) => {
+					applied.push(zon)
+					return {rc: 0, out: "", err: ""}
+				},
+				waitReady: async () => [GEO, OTHER_GEO],
+			},
+			applied,
+		}
+		const multiSrc: HeldRepairSource = {
+			listCandidates: async () => [
+				{space: SPACE, entity: ent(1)},
+				{space: OTHER, entity: ent(1)},
+			],
+			readBatch: async (_s, ids) => {
+				const want = new Set(ids)
+				return {
+					values: values.filter((v) => want.has(v.entity_id)),
+					relations: relations.filter((r) => want.has(r.from_entity_id)),
+				}
+			},
+		}
+		const stats = await runHeldRepair(mk(s, multiSrc, w), OPTS)
+		expect(stats).toMatchObject({
+			spaces: 2,
+			entities: 2,
+			entitiesKnownEmpty: 1,
+			entitiesAbsent: 0,
+			entitiesToRepair: 1,
+			valuesToWrite: 1,
+			valuesWritten: 1,
+		})
+		expect(w.applied.length).toBe(1)
+		expect(w.applied[0]).toContain(`.space = "${OTHER_GEO}"`)
+		expect(w.applied[0]).toContain(hex(1))
+		expect(w.applied.join("\n")).not.toContain(`.space = "${GEO}"`)
 	})
 
 	it("a dry run counts and writes nothing: no apply, no cursor, no list file", async () => {

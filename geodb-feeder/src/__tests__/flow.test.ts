@@ -1,14 +1,14 @@
 import {mkdirSync, mkdtempSync, readFileSync, writeFileSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
-import {describe, expect, it} from "vitest"
-import {applyIntents, chunkKey} from "../apply.js"
+import {describe, expect, it, vi} from "vitest"
 import {createAppliedBlockWriter} from "../appliedBlock.js"
+import {applyIntents, chunkKey} from "../apply.js"
 import {classify, poolRefusal} from "../geodb.js"
 import {type Decode, handleMessage} from "../handle.js"
 import {createMetrics} from "../metrics.js"
 import {ensureSpace} from "../spaces.js"
-import {Overlay, Store, backfilledSpaces, renderSpaceMap} from "../state.js"
+import {backfilledSpaces, Overlay, renderSpaceMap, Store} from "../state.js"
 import type {GrcOp} from "../translate.js"
 
 const GAIA = "a19c345ab9866679b001d7d2138d88a1"
@@ -350,6 +350,132 @@ describe("applyIntents", () => {
 			() => {},
 		)
 		expect(r).toEqual({applied: 0, deadLettered: 1})
+	})
+
+	it.each([
+		["unknown property", "refused: DefiniteRefusal UnknownProperty"],
+		["malformed body", "refused: DefiniteRefusal MalformedRequest"],
+		["space not found", "refused: NotFoundOrRestricted SpaceNotFound"],
+	])("still dead-letters a positioned add refused for %s even when geo-db holds the matching statement", async (_label, err) => {
+		const dir = tmp()
+		const fake = fakeDb(() => ({rc: 1, out: "", err}))
+		let cardReads = 0
+		const m = {
+			...base(new Store(dir), fake),
+			db: {
+				...fake.db,
+				readCard: async () => {
+					cardReads += 1
+					return `${P1}\t${T1}\t${S1}\t${E1}\t1\n`
+				},
+			},
+		}
+		const logs: string[] = []
+		const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+			logs.push(String(chunk))
+			return true
+		})
+		let deadLetterCallbacks = 0
+		try {
+			const r = await applyIntents(
+				m,
+				{...space, keyed: true},
+				{space: GAIA, partition: 1, offset: "11"},
+				[posAdd()],
+				1,
+				0,
+				() => {},
+				() => {
+					deadLetterCallbacks += 1
+				},
+			)
+			expect(r).toEqual({applied: 0, deadLettered: 1})
+		} finally {
+			writeSpy.mockRestore()
+		}
+		expect(cardReads).toBe(0)
+		expect(deadLetterCallbacks).toBe(1)
+		expect(JSON.parse(readFileSync(`${dir}/errors.jsonl`, "utf8").trim())).toMatchObject({
+			offset: "11",
+			intent: posAdd(),
+			err,
+		})
+		expect(m.metrics.chunks.render()).toContain('result="dead_letter"')
+		expect(m.metrics.chunks.render()).not.toContain('result="skipped_known"')
+		expect(m.metrics.deadLetters.render()).toContain('kind="intent"')
+		const entries = logs.flatMap((chunk) =>
+			chunk
+				.trim()
+				.split("\n")
+				.filter(Boolean)
+				.map((line) => JSON.parse(line) as {level: string; msg: string}),
+		)
+		expect(entries).toContainEqual(
+			expect.objectContaining({level: "error", msg: "intent refused by geo-db, skipped"}),
+		)
+		expect(entries.some((e) => e.level === "info")).toBe(false)
+	})
+
+	it("still dead-letters ConflictingStatementBody on a non-positioned add even when geo-db holds the matching statement", async () => {
+		const dir = tmp()
+		const plainAdd = `.{ .add = .{ .id = "${S1}", .entity = "${E1}", .property = "${P1}", .value = .{ .reference = "${T1}" } } }`
+		const err = "refused: PublishConflict ConflictingStatementBody"
+		const fake = fakeDb(() => ({rc: 1, out: "", err}))
+		let cardReads = 0
+		const m = {
+			...base(new Store(dir), fake),
+			db: {
+				...fake.db,
+				readCard: async () => {
+					cardReads += 1
+					return `${P1}\t${T1}\t${S1}\t${E1}\t1\n`
+				},
+			},
+		}
+		const logs: string[] = []
+		const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+			logs.push(String(chunk))
+			return true
+		})
+		let deadLetterCallbacks = 0
+		try {
+			const r = await applyIntents(
+				m,
+				{...space, keyed: true},
+				{space: GAIA, partition: 1, offset: "12"},
+				[plainAdd],
+				1,
+				0,
+				() => {},
+				() => {
+					deadLetterCallbacks += 1
+				},
+			)
+			expect(r).toEqual({applied: 0, deadLettered: 1})
+		} finally {
+			writeSpy.mockRestore()
+		}
+		expect(cardReads).toBe(0)
+		expect(deadLetterCallbacks).toBe(1)
+		expect(JSON.parse(readFileSync(`${dir}/errors.jsonl`, "utf8").trim())).toMatchObject({
+			offset: "12",
+			intent: plainAdd,
+			err,
+		})
+		expect(m.metrics.chunks.render()).toContain('result="dead_letter"')
+		expect(m.metrics.chunks.render()).not.toContain('result="skipped_known"')
+		expect(m.metrics.deadLetters.render()).toContain('kind="intent"')
+		const entries = logs.flatMap((chunk) =>
+			chunk
+				.trim()
+				.split("\n")
+				.filter(Boolean)
+				.map((line) => JSON.parse(line) as {level: string; msg: string}),
+		)
+		expect(entries).toContainEqual(
+			expect.objectContaining({level: "error", msg: "intent refused by geo-db, skipped"}),
+		)
+		expect(entries.some((e) => e.level === "info")).toBe(false)
 	})
 })
 

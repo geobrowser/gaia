@@ -377,7 +377,7 @@ describe("readSourceSwitch", () => {
 	it("default minSamples is 100: 99 failures cannot trip auto-revert, the 100th can", async () => {
 		expect(readAutoRevertConfig({}).minSamples).toBe(100)
 		expect(readAutoRevertConfig({GEODB_READ_SOURCE_MIN_SAMPLES: "100"}).minSamples).toBe(100)
-		let now = 10_000
+		const now = 10_000
 		const warn = vi.fn()
 		writeConfig({fields: {entity: "on"}})
 		const sw = createReadSourceSwitch({
@@ -426,7 +426,7 @@ describe("readSourceSwitch", () => {
 	})
 
 	it("does not trip auto-revert or count client_failed on search lexicalBusyRefusal or lexicalDefiniteRefusal", async () => {
-		let now = 1_000
+		const now = 1_000
 		const warn = vi.fn()
 		writeConfig({fields: {search: "on"}})
 		const sw = createReadSourceSwitch({
@@ -611,6 +611,67 @@ describe("readSourceSwitch", () => {
 		)
 		expect(res.headers.get("x-gaia-source")).toBe("geodb")
 		expect(await res.json()).toEqual({data: {search: [{id: "11111111111141118111111111111111"}]}})
+	})
+
+	it("serves a scoped search and declines an unscoped one after a runtime ConfigMap flip, with GEODB_SEARCH_SERVE off and every-Space serve unset", async () => {
+		let now = 1_000
+		writeConfig({fields: {search: "shadow"}})
+		const sw = createReadSourceSwitch({
+			path: filePath,
+			defaults: new Map([["search", "shadow"]]),
+			refreshMs: 1_000,
+			now: () => now,
+		})
+		await sw.refreshIfDue()
+		const SPACE = "11111111-1111-4111-8111-111111111111"
+		const GEO_SPACE = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		const HIT = "11111111111141118111111111111111"
+		const searchLexical = vi.fn(async () => [HIT])
+		// Wired as main.ts does: env switch off, GEODB_SEARCH_SERVE_EVERY_SPACE unset (false), enabled by the runtime mode.
+		const searchServeEnvOn = false
+		const searchResolver = createSearchResolver("search", {
+			everySpaceServe: false,
+			geoSpaceOf: Object.assign(async (s: string) => (s === SPACE.replaceAll("-", "") ? GEO_SPACE : null), {
+				all: async () => [GEO_SPACE],
+			}),
+			search: {searchLexical},
+			readCards: async () => [],
+			gaiaIdsOf: async (ids) => new Map(ids.map((id) => [id, id])),
+			enabled: () => searchServeEnvOn || sw.effectiveMode("search") === "on",
+		})
+		const delegate = vi.fn(async () => new Response("pg"))
+		const gateway = createGateway({
+			config: readGatewayConfig({GRAPHQL_GATEWAY: "on", GRAPHQL_GATEWAY_FIELDS: "search=shadow"}),
+			delegate,
+			runtimeResolvers: new Map<string, FieldResolver>([["search", searchResolver]]),
+			readSourceSwitch: sw,
+		})
+		const scoped = json({query: `{ search(query: "earth", spaceId: "${SPACE}", first: 5) { id } }`})
+		const unscoped = json({query: `{ search(query: "earth", first: 5) { id } }`})
+
+		// Before the flip nothing is served from geo-db.
+		expect(await (await gateway(scoped, {})).text()).toBe("pg")
+		expect(searchLexical).not.toHaveBeenCalled()
+
+		writeConfig({fields: {search: "on"}}, 3_000)
+		now += 2_000
+		await sw.refreshIfDue()
+
+		const served = await gateway(scoped, {})
+		expect(served.headers.get("x-gaia-source")).toBe("geodb")
+		expect(await served.json()).toEqual({data: {search: [{id: HIT}]}})
+		const calls = searchLexical.mock.calls.length
+		expect(calls).toBeGreaterThan(0)
+
+		delegate.mockClear()
+		const declined = await gateway(unscoped, {})
+		expect(await declined.text()).toBe("pg")
+		expect(delegate).toHaveBeenCalledTimes(1)
+		// The decline happens before any geo-db call.
+		expect(searchLexical.mock.calls.length).toBe(calls)
+		const metrics = renderServeMetrics()
+		expect(metrics).toContain('gaia_api_gateway_serve_fallback_total{field="search",reason="every_space"} 1')
+		expect(metrics).toContain('gaia_api_gateway_served_total{field="search",source="geodb"} 1')
 	})
 
 	it("retries on 409 resourceVersion conflict so two concurrent reverts on different fields both land in reverted", async () => {

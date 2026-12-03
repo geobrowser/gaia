@@ -109,18 +109,29 @@ describe("createMetaShadow pass", () => {
 		expect(failed[0]?.[1]).toEqual({path: "get", errorClass: "client_failed", errorMessage: "pipe closed"})
 		expect(failed[1]?.[1]).toEqual({path: "scan", errorClass: "timeout", errorMessage: "x".repeat(200)})
 		const failedBy = (reason: string) =>
-			new RegExp(
-				`gaia_api_gateway_shadow_failed_total\\{field="metas",reason="${reason}",scope="one"\\} (\\d+)`,
-			).exec(renderGatewayMetrics())?.[1]
+			String(
+				[
+					...renderGatewayMetrics().matchAll(
+						new RegExp(
+							`gaia_api_gateway_shadow_failed_total\\{field="metas",reason="${reason}",scope="one",error_code="[a-z_]+"\\} (\\d+)`,
+							"g",
+						),
+					),
+				].reduce((n, m) => n + Number(m[1]), 0),
+			)
 		expect(failedBy("client_failed")).toBe("1")
 		expect(failedBy("timeout")).toBe("1")
 	})
 	it("names why a geo-db read failed instead of counting every failure as other", async () => {
 		const failedBy = (reason: string): number => {
-			const m = new RegExp(
-				`gaia_api_gateway_shadow_failed_total\\{field="metas",reason="${reason}",scope="one"\\} (\\d+)`,
-			).exec(renderGatewayMetrics())
-			return m ? Number(m[1]) : 0
+			return [
+				...renderGatewayMetrics().matchAll(
+					new RegExp(
+						`gaia_api_gateway_shadow_failed_total\\{field="metas",reason="${reason}",scope="one",error_code="[a-z_]+"\\} (\\d+)`,
+						"g",
+					),
+				),
+			].reduce((n, m) => n + Number(m[1]), 0)
 		}
 		const fail = async (error: Error) => make({get: vi.fn(async () => Promise.reject(error))}, body).runOnce()
 		await fail(new GeoDbError("timeout", "derived read took longer than 500 ms"))
@@ -192,10 +203,14 @@ describe("createMetaShadow scan path and latency", () => {
 		return m ? Number(m[1]) : 0
 	}
 	const failedBy = (reason: string, scope: "one" | "every" = "one"): number => {
-		const m = new RegExp(
-			`gaia_api_gateway_shadow_failed_total\\{field="metas",reason="${reason}",scope="${scope}"\\} (\\d+)`,
-		).exec(renderGatewayMetrics())
-		return m ? Number(m[1]) : 0
+		return [
+			...renderGatewayMetrics().matchAll(
+				new RegExp(
+					`gaia_api_gateway_shadow_failed_total\\{field="metas",reason="${reason}",scope="${scope}",error_code="[a-z_]+"\\} (\\d+)`,
+					"g",
+				),
+			),
+		].reduce((n, m) => n + Number(m[1]), 0)
 	}
 
 	it("scans collection 10, group 0, 64 rows, and counts a compared match for the scan as well as the get", async () => {
