@@ -405,6 +405,26 @@ describe("space / spaces settings comparison (type, address, topicId)", () => {
 		expect(metric("gaia_api_gateway_shadow_uncompared_total", 'field="space",reason="space_settings"')).toBe(1)
 	})
 
+	it("leaves a selection with updatedAt on space or spaces unsupported, so no Postgres time is ever judged a mismatch", async () => {
+		const q1 = `query S($id: UUID!) { space(id: $id) { id type address topicId updatedAt } }`
+		await runOne(makeSettingsDeps({kind: EOA}), q1, {
+			data: {space: {id: SPACE_A, type: "PERSONAL", address: ADDRESS, topicId: TOPIC_GAIA, updatedAt: "1"}},
+		})
+		const q2 = `query L($ids: [UUID!]!) { spaces(filter: {id: {in: $ids}}) { id updatedAt } }`
+		await createSpacesShadow(makeSettingsDeps({kind: EOA}))({
+			classification: {operationName: null, operationType: "query", rootFields: ["spaces"]},
+			params: {query: q2, operationName: null, variables: {ids: [SPACE_A]}},
+			document: parse(q2),
+			response: new Response(JSON.stringify({data: {spaces: [{id: SPACE_A, updatedAt: "9999999999"}]}}), {
+				headers: {"content-type": "application/json"},
+			}),
+		})
+		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="unsupported_selection"')).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_total", 'field="spaces",result="unsupported_selection"')).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="mismatch"')).toBe(0)
+		expect(metric("gaia_api_gateway_shadow_total", 'field="spaces",result="mismatch"')).toBe(0)
+	})
+
 	it("also compares type, address and topicId on spaces list root", async () => {
 		const d = makeSettingsDeps({kind: DAO})
 		const q = `query L($ids: [UUID!]!) { spaces(filter: {id: {in: $ids}}) { id type address topicId } }`
@@ -479,6 +499,25 @@ describe("createMetasShadow with a derived reader", () => {
 		expect(JSON.stringify(behind.log.warn.mock.calls)).not.toContain("abc")
 		await run({w: "7:other"}, [row("w", "abc", "7")])
 		expect(result("mismatch")).toBe(2)
+	})
+
+	it("treats a mirror one block ahead as freshness only and one block behind as a mismatch, past 2^53 too", async () => {
+		await run({w: "8:other"}, [row("w", "abc", "7")])
+		expect(result("match")).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_uncompared_total", 'field="metas",reason="mirror_newer"')).toBe(1)
+		await run({w: "6:abc"}, [row("w", "abc", "7")])
+		expect(result("mismatch")).toBe(1)
+		// Blocks above Number.MAX_SAFE_INTEGER still compare exactly (BigInt), so a one-block gap is not rounded away.
+		await run({w: "9007199254740992:abc"}, [row("w", "abc", "9007199254740993")])
+		expect(result("mismatch")).toBe(2)
+		await run({w: "9007199254740993:abc"}, [row("w", "abc", "9007199254740992")])
+		expect(metric("gaia_api_gateway_shadow_uncompared_total", 'field="metas",reason="mirror_newer"')).toBe(2)
+	})
+
+	it("cannot judge a differing cursor without Postgres's block: freshness only, never a mismatch", async () => {
+		await run({w: "7:other"}, [{id: "w", cursor: "abc"}], `{ metas { nodes { id cursor } } }`)
+		expect(result("mismatch")).toBe(0)
+		expect(metric("gaia_api_gateway_shadow_uncompared_total", 'field="metas",reason="mirror_newer"')).toBe(1)
 	})
 
 	it("counts an unmirrored row, a malformed value and a failed read apart", async () => {
