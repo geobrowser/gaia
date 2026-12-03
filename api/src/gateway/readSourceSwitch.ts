@@ -341,8 +341,21 @@ const revertedGauge = new Map<string, number>()
 
 const bump = (map: Map<string, number>, key: string) => map.set(key, (map.get(key) ?? 0) + 1)
 
+export const RELOAD_FAILURE_REASONS = ["missing", "unreadable", "malformed"] as const
+export type ReloadFailureReason = (typeof RELOAD_FAILURE_REASONS)[number]
+const reloadFailures = new Map<ReloadFailureReason, number>()
+
+/** Bounded classification: ENOENT -> missing, other fs errors -> unreadable, everything else (parse/shape) -> malformed. */
+function classifyReloadFailure(error: unknown): {reason: ReloadFailureReason; errorClass: string} {
+	const code = (error as {code?: unknown} | null)?.code
+	const errorClass = error instanceof Error ? error.name : typeof error
+	if (code === "ENOENT") return {reason: "missing", errorClass}
+	if (typeof code === "string") return {reason: "unreadable", errorClass}
+	return {reason: "malformed", errorClass}
+}
+
 export function renderReadSourceSwitchMetrics(): string {
-	if (trackedFields.size === 0 && autoReverts.size === 0) return ""
+	if (trackedFields.size === 0 && autoReverts.size === 0 && reloadFailures.size === 0) return ""
 	const fields = new Set<string>(trackedFields)
 	for (const key of autoReverts.keys()) {
 		const field = key.split("\t")[0]
@@ -356,6 +369,17 @@ export function renderReadSourceSwitchMetrics(): string {
 		for (const reason of AUTO_REVERT_REASONS) {
 			lines.push(
 				`gaia_api_gateway_read_source_auto_revert_total{field="${field}",reason="${reason}"} ${autoReverts.get(`${field}\t${reason}`) ?? 0}`,
+			)
+		}
+	}
+	if (reloadFailures.size > 0) {
+		lines.push(
+			"# HELP gaia_api_gateway_read_source_reload_failed_total Failed reloads of the read-source ConfigMap file (last known good modes kept), by reason.",
+			"# TYPE gaia_api_gateway_read_source_reload_failed_total counter",
+		)
+		for (const reason of RELOAD_FAILURE_REASONS) {
+			lines.push(
+				`gaia_api_gateway_read_source_reload_failed_total{reason="${reason}"} ${reloadFailures.get(reason) ?? 0}`,
 			)
 		}
 	}
@@ -374,6 +398,7 @@ export function __resetReadSourceSwitchMetricsForTests(): void {
 	trackedFields.clear()
 	autoReverts.clear()
 	revertedGauge.clear()
+	reloadFailures.clear()
 }
 
 export function createReadSourceSwitch(options: ReadSourceSwitchOptions = {}): ReadSourceSwitch {
@@ -394,6 +419,7 @@ export function createReadSourceSwitch(options: ReadSourceSwitchOptions = {}): R
 
 	const acknowledgedResets = new Map<string, string>()
 	const loggedInvalidFieldValues = new Map<string, string>()
+	let loggedReloadFailure: string | null = null
 	const windows = new Map<string, Sample[]>()
 	const localReverted = new Map<string, RevertedState>()
 
@@ -437,6 +463,7 @@ export function createReadSourceSwitch(options: ReadSourceSwitchOptions = {}): R
 		}
 		fileFields = nextFields
 		stamp = nextStamp
+		loggedReloadFailure = null
 
 		// Reconcile durable shared latches from the ConfigMap's `reverted` object.
 		const prevShared = sharedReverted
@@ -469,8 +496,20 @@ export function createReadSourceSwitch(options: ReadSourceSwitchOptions = {}): R
 		if (now() - checkedAt >= refreshMs) {
 			checkedAt = now()
 			inflight ??= reload()
-				.catch(() => {
+				.catch((error: unknown) => {
 					// Keep last known good config (or startup defaults) when the file is missing or malformed.
+					// Never changes resolved modes; only signals. No file contents are logged.
+					const {reason, errorClass} = classifyReloadFailure(error)
+					bump(reloadFailures, reason)
+					const key = reason
+					if (loggedReloadFailure !== key) {
+						loggedReloadFailure = key
+						options.log?.warn("geodb read source reload failed; keeping last known good modes", {
+							path: filePath,
+							reason,
+							errorClass,
+						})
+					}
 				})
 				.finally(() => {
 					inflight = null

@@ -66,6 +66,7 @@ import {
 	recordReadByCaller,
 	recordWorkerEnd,
 	recordWorkerStart,
+	recordWorkerStartFailed,
 	type WorkerEndReason,
 } from "./metrics"
 
@@ -159,7 +160,8 @@ export type GeoDbCardClient = {
 	 * The cards of several entities in the Spaces named (`.args.ids`, geo-db ISS-625-317): the rows of every card, each
 	 * carrying its `entity`, and its `space` on a multi-Space read. At most `MAX_CARD_IDS` entities go in one read;
 	 * more are read as several, in parallel. Needs a store from geo-db 8df213cbac or later, which an older one refuses.
-	 * Absent on a client that cannot do it.
+	 * Absent on a client that cannot do it. A plain read: it never asks `.claims`, so no row carries a claim. A relation's
+	 * claims come from `readRelationClaims`; the feeder's `entityValueClaimRows` reads a value's.
 	 */
 	readCards?(args: {
 		geoSpaceIds: GeoSpaceScope
@@ -886,6 +888,10 @@ export function poolSaturated(
 export type PipeGeoDbClient = GeoDbCardClient & {
 	/** The pool's load now, for a caller that would rather not send an optional read into a saturated pool. */
 	load(): PoolLoad
+	/** Start every idle slot's worker now, without waiting for a first read (a pool otherwise starts none until it has read). */
+	warmUp(): void
+	/** Whether at least one worker has handshaken. */
+	isReady(): boolean
 	/** Stop every worker. */
 	close(): void
 }
@@ -985,6 +991,7 @@ export function createPipeGeoDbClient(
 		if (child) {
 			child.kill("SIGKILL")
 			if (why) recordWorkerEnd(why)
+			if (why && neverReady) recordWorkerStartFailed(why)
 		}
 		// Back off exponentially with full jitter on failed starts or dropped connections (never on a
 		// healthy recycle, normal request refusal, or per-read timeout while still starting).
@@ -1182,6 +1189,7 @@ export function createPipeGeoDbClient(
 
 	function send(slot: Slot, request: Request) {
 		request.sentAt = performance.now()
+		request.firstByteAt = null
 		const wireLine = config.pipeTimed && !request.keepWarm ? `timed\t${request.line}` : request.line
 		slot.child?.stdin.write(wireLine)
 	}
@@ -1365,6 +1373,10 @@ export function createPipeGeoDbClient(
 		return answers
 			.flat()
 			.sort((a, b) => (a.entity === b.entity ? a.space.localeCompare(b.space) : a.entity.localeCompare(b.entity)))
+	}
+
+	function warmUp() {
+		for (const slot of slots) if (slot.child === null && slot.request === null) start(slot, "ahead")
 	}
 
 	/**
@@ -1980,6 +1992,10 @@ export function createPipeGeoDbClient(
 				busy: slots.filter((slot) => slot.request !== null).length,
 				queued: queued(),
 			}
+		},
+		warmUp,
+		isReady() {
+			return slots.some((slot) => slot.ready)
 		},
 		close() {
 			clearInterval(warmTimer)

@@ -4,7 +4,15 @@ import {conformingId} from "../../geodb/card"
 import type {GeoDbCardClient} from "../../geodb/client"
 import type {GeoDbSearchClient, SearchHit} from "../../geodb/search"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
-import {CARD_EXCLUDE_HIT_TTL_60_MS, CARD_EXCLUDE_HIT_TTL_MS, recordCardExcludeHitIds} from "../searchCallMetrics"
+import {
+	CARD_EXCLUDE_HIT_TTL_60_MS,
+	CARD_EXCLUDE_HIT_TTL_MS,
+	FALLBACK_OUTCOMES,
+	observeSearchCall,
+	recordCardExcludeHitIds,
+	SEARCH_CALLS,
+	timedSearchCall,
+} from "../searchCallMetrics"
 import {createSearchResolver} from "../searchServe"
 import {createSearchShadows, rankAsServed} from "../searchShadow"
 
@@ -82,6 +90,64 @@ describe("search geo-call metrics", () => {
 		}
 		await expect(rankAsServed(failing, args)).rejects.toThrow("boom")
 		expect(count("bm25")).toBe(1)
+	})
+
+	it("keeps the call label a closed enum: only SEARCH_CALLS appear, however many calls are observed", async () => {
+		expect([...SEARCH_CALLS]).toEqual([
+			"bm25",
+			"exact_leg",
+			"card_exclude",
+			"tie_keys",
+			"tie_keys_id_map",
+			"tie_keys_derived_get",
+			"names",
+			"typeahead_fallback",
+			"card_exclude_fallback",
+		])
+		await rankAsServed(client(2), args, {exclude: async (h, l) => h.slice(0, l)})
+		const text = renderGatewayMetrics()
+		const labels = new Set(
+			[...text.matchAll(/gaia_api_search_geo_call_seconds_count\{call="([^"]*)"\}/g)].map((m) => m[1]),
+		)
+		expect([...labels].sort()).toEqual([...SEARCH_CALLS].sort())
+		// No other label key is ever added to the histogram or the fallback counter.
+		for (const line of text.split("\n").filter((l) => l.startsWith("gaia_api_search_geo_call_seconds_")))
+			expect(line).toMatch(/^[a-z_]+\{call="[a-z_0-9]+"(,le="[^"]+")?\} /)
+		const outcomes = [...text.matchAll(/gaia_api_search_typeahead_fallback_total\{outcome="([^"]*)"\}/g)].map(
+			(m) => m[1],
+		)
+		expect(outcomes).toEqual([...FALLBACK_OUTCOMES])
+	})
+
+	it("a failed call still records its duration and count under its own call label, and rethrows", async () => {
+		await expect(
+			timedSearchCall("typeahead_fallback", async () => {
+				throw new Error("boom")
+			}),
+		).rejects.toThrow("boom")
+		expect(count("typeahead_fallback")).toBe(1)
+		expect(count("bm25")).toBe(0)
+		const sum = Number(
+			/gaia_api_search_geo_call_seconds_sum\{call="typeahead_fallback"\} ([\d.e-]+)/.exec(
+				renderGatewayMetrics(),
+			)?.[1],
+		)
+		expect(sum).toBeGreaterThanOrEqual(0)
+		expect(Number.isFinite(sum)).toBe(true)
+		const inf = /gaia_api_search_geo_call_seconds_bucket\{call="typeahead_fallback",le="\+Inf"\} (\d+)/.exec(
+			renderGatewayMetrics(),
+		)
+		expect(inf?.[1]).toBe("1")
+	})
+
+	it("puts a slow observation in the right bucket, and one past the last edge only in +Inf", () => {
+		observeSearchCall("bm25", 0.3)
+		observeSearchCall("bm25", 99)
+		const text = renderGatewayMetrics()
+		expect(text).toContain('gaia_api_search_geo_call_seconds_bucket{call="bm25",le="0.25"} 0')
+		expect(text).toContain('gaia_api_search_geo_call_seconds_bucket{call="bm25",le="0.5"} 1')
+		expect(text).toContain('gaia_api_search_geo_call_seconds_bucket{call="bm25",le="10"} 1')
+		expect(text).toContain('gaia_api_search_geo_call_seconds_bucket{call="bm25",le="+Inf"} 2')
 	})
 })
 

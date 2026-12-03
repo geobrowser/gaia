@@ -1,4 +1,4 @@
-import {beforeEach, describe, expect, it, vi} from "vitest"
+import {afterEach, beforeEach, describe, expect, it, vi} from "vitest"
 import type {Database} from "../../forYou/queries"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../../gateway/metrics"
 import {GeoDbError} from "../client"
@@ -366,5 +366,142 @@ describe("createMetaShadow scan path and latency", () => {
 		r.scan.mockRejectedValue(new Error("down"))
 		await make(r).runOnce()
 		expect(count("gaia_api_gateway_shadow_geodb_seconds")).toBe(1)
+	})
+})
+
+describe("createMetaShadow 2-minute timer", () => {
+	const TWO_MINUTES_MS = 120_000
+	const bodyValue = {
+		data: {metas: {nodes: rows.map((r) => ({id: r.id, cursor: r.cursor, blockNumber: r.block_number}))}},
+	}
+	const matchingReader = () => held({"hermes-pipeline": "100:c-1", "ipfs-cache": "90:c-2"})
+
+	afterEach(() => {
+		vi.useRealTimers()
+	})
+
+	it("does not overlap when a run is slower than the 2-minute interval", async () => {
+		vi.useFakeTimers()
+		const config = readMetaShadowConfig({
+			GEODB_META_SHADOW: "1",
+			GEODB_META_SHADOW_INTERVAL_MS: String(TWO_MINUTES_MS),
+		})
+		expect(config).toEqual({enabled: true, intervalMs: TWO_MINUTES_MS})
+
+		let releaseFirst: (value: unknown) => void = () => {}
+		const readBody = vi
+			.fn<() => Promise<unknown>>()
+			.mockImplementationOnce(
+				() =>
+					new Promise((resolve) => {
+						releaseFirst = resolve
+					}),
+			)
+			.mockResolvedValue(bodyValue)
+
+		const shadow = createMetaShadow({
+			config,
+			db: {} as Database,
+			reader: matchingReader(),
+			log,
+			readBody,
+		})
+		const stop = shadow.start()
+		try {
+			await vi.advanceTimersByTimeAsync(TWO_MINUTES_MS)
+			expect(readBody).toHaveBeenCalledTimes(1)
+			expect(series("metas", "match")).toBe(0)
+
+			// Two more 2-minute ticks fire while the first run is still in flight; none may start a second run.
+			await vi.advanceTimersByTimeAsync(TWO_MINUTES_MS * 2)
+			expect(readBody).toHaveBeenCalledTimes(1)
+			expect(series("metas", "match")).toBe(0)
+
+			releaseFirst(bodyValue)
+			await vi.advanceTimersByTimeAsync(0)
+			expect(series("metas", "match")).toBe(1)
+
+			// Once the slow run finishes, the next 2-minute tick starts normally.
+			await vi.advanceTimersByTimeAsync(TWO_MINUTES_MS)
+			expect(readBody).toHaveBeenCalledTimes(2)
+			expect(series("metas", "match")).toBe(2)
+		} finally {
+			stop()
+		}
+	})
+
+	it("clears the 2-minute timer on shutdown", async () => {
+		vi.useFakeTimers()
+		const readBody = vi.fn(async () => bodyValue)
+		const shadow = createMetaShadow({
+			config: {enabled: true, intervalMs: TWO_MINUTES_MS},
+			db: {} as Database,
+			reader: matchingReader(),
+			log,
+			readBody,
+		})
+		const stop = shadow.start()
+		expect(vi.getTimerCount()).toBe(1)
+
+		await vi.advanceTimersByTimeAsync(TWO_MINUTES_MS)
+		expect(readBody).toHaveBeenCalledTimes(1)
+		expect(series("metas", "match")).toBe(1)
+
+		stop()
+		expect(vi.getTimerCount()).toBe(0)
+
+		await vi.advanceTimersByTimeAsync(TWO_MINUTES_MS * 5)
+		expect(readBody).toHaveBeenCalledTimes(1)
+		expect(series("metas", "match")).toBe(1)
+	})
+
+	it("keeps the 2-minute interval alive after a thrown run", async () => {
+		vi.useFakeTimers()
+		let crashScanGetterOnce = true
+		const baseReader = matchingReader()
+		const flakyReader = {
+			get: baseReader.get,
+			get scan() {
+				if (crashScanGetterOnce) {
+					crashScanGetterOnce = false
+					throw new Error("unexpected pass crash")
+				}
+				return undefined
+			},
+		}
+
+		const readBody = vi
+			.fn<() => Promise<unknown>>()
+			.mockImplementationOnce(() => {
+				throw new Error("pg sync throw")
+			})
+			.mockResolvedValue(bodyValue)
+
+		const shadow = createMetaShadow({
+			config: {enabled: true, intervalMs: TWO_MINUTES_MS},
+			db: {} as Database,
+			reader: flakyReader,
+			log,
+			readBody,
+		})
+		const stop = shadow.start()
+		try {
+			// Tick 1: readBody throws synchronously -> caught inside pass, timer survives.
+			await vi.advanceTimersByTimeAsync(TWO_MINUTES_MS)
+			expect(readBody).toHaveBeenCalledTimes(1)
+			expect(series("metas", "match")).toBe(0)
+
+			// Tick 2: an unexpected throw escapes pass() -> caught by intervalSampler, running guard resets, timer survives.
+			await vi.advanceTimersByTimeAsync(TWO_MINUTES_MS)
+			expect(readBody).toHaveBeenCalledTimes(2)
+			expect(log.warn).toHaveBeenCalledWith("meta shadow pass failed", {error: "Error: unexpected pass crash"})
+
+			// Tick 3: subsequent tick still fires and completes cleanly.
+			await vi.advanceTimersByTimeAsync(TWO_MINUTES_MS)
+			expect(readBody).toHaveBeenCalledTimes(3)
+			expect(series("metas", "match")).toBe(2)
+		} finally {
+			stop()
+		}
 	})
 })

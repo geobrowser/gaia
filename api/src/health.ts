@@ -25,6 +25,7 @@ import {renderProposalDiffShadowMetrics} from "./geodb/proposalDiffShadow"
 import {renderRankedReadsServeMetrics} from "./geodb/rankedReadsServe"
 import {renderRankedReadsShadowMetrics} from "./geodb/rankedReadsShadow"
 import {renderRankingScoresShadowMetrics} from "./geodb/rankingScoresShadow"
+import {geoDbReadinessOpen} from "./geodb/readinessGate"
 import {renderRelationLookupShadowMetrics} from "./geodb/relationLookupShadow"
 import {renderRelationReadScopeMetrics} from "./geodb/relationScope"
 import {renderScoresShadowMetrics} from "./geodb/scoresShadow"
@@ -312,6 +313,11 @@ health.get(
 	async (c) => {
 		const databaseReachable = await isDatabaseReachable()
 		const timestamp = new Date().toISOString()
+
+		// A pod whose geo-db pool has no worker yet would take its first reads cold; the gate times out, so this never sticks.
+		if (databaseReachable && !geoDbReadinessOpen()) {
+			return c.json({status: "not_ready", reason: "geodb_pool_warming", timestamp}, 503)
+		}
 
 		if (!databaseReachable) {
 			log.warn("Readiness probe failed: database unreachable", {

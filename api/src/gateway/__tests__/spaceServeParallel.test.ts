@@ -1,5 +1,5 @@
 import {parse} from "graphql"
-import {describe, expect, it} from "vitest"
+import {describe, expect, it, vi} from "vitest"
 import {conformingId, type GeoCardRow} from "../../geodb/card"
 import {entityRef, idPart, recordEntityId} from "../../proposals/governance/recordKey"
 import type {ResolveContext} from "../gateway"
@@ -166,5 +166,32 @@ describe("spaces page reads run bounded and batched", () => {
 			geoDb: {...f.deps.geoDb, readCards: async () => [{prop: "x", raw: "y", entity: "f".repeat(32)}]},
 		}
 		expect(await run(stray, 5)).toEqual(expected(5))
+	})
+	it("declines timeout when the signal aborts mid-read, with no partial Space list and no unhandled rejection", async () => {
+		const unhandled = vi.fn()
+		process.on("unhandledRejection", unhandled)
+		try {
+			const f = fake(20, {delayMs: 2, batch: false})
+			const controller = new AbortController()
+			const readCard = f.deps.geoDb.readCard
+			let seen = 0
+			const aborting = {
+				...f.deps,
+				geoDb: {
+					readCard: async (a: {geoSpaceId: string; entityId: string}) => {
+						if (++seen === 3) controller.abort()
+						return readCard(a)
+					},
+				},
+			}
+			const ctx = {...context(pageQuery(20)), signal: controller.signal}
+			const got = await createSpaceResolver(aborting as never, "spaces")(ctx)
+			expect(got).toEqual({ok: false, reason: "timeout"})
+			// Let any sibling read still in flight settle; none may reject unobserved.
+			await new Promise((r) => setTimeout(r, 50))
+			expect(unhandled).not.toHaveBeenCalled()
+		} finally {
+			process.off("unhandledRejection", unhandled)
+		}
 	})
 })
