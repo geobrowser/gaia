@@ -66,6 +66,15 @@ describe("judgePairs", () => {
 		const v = judgePairs(["a", "b", "c"], [n("5"), n("5"), n("1")], "desc")
 		expect(v).toEqual({checked: 2, undecided: 0, firstBreak: null})
 	})
+	it("holds a five-way tie to ascending id in both directions and flags any other order", () => {
+		const five = ["a", "b", "c", "d", "e"]
+		const keys = five.map(() => n("5"))
+		for (const dir of ["asc", "desc"] as const) {
+			expect(judgePairs(five, keys, dir)).toEqual({checked: 4, undecided: 0, firstBreak: null})
+			expect(judgePairs([...five].reverse(), keys, dir).firstBreak).toEqual({index: 0, reason: "tie"})
+			expect(judgePairs(["a", "b", "d", "c", "e"], keys, dir).firstBreak).toEqual({index: 2, reason: "tie"})
+		}
+	})
 	it("flags a tie broken the wrong way", () => {
 		const v = judgePairs(["b", "a"], [n("5"), n("5")], "desc")
 		expect(v.firstBreak).toEqual({index: 0, reason: "tie"})
@@ -90,7 +99,7 @@ describe("judgePage on a derived property", () => {
 
 	it("places nothing when the sort property is derived", () => {
 		const o = order({propertyId: SCORE, typeIds: [T1], includeWithoutValue: true})
-		expect(judgePage(o, ids(9, 1, 2), [], "geo")).toEqual({result: "skip"})
+		expect(judgePage(o, ids(9, 1, 2), [], "geo")).toEqual({result: "skip", cause: "derived_property"})
 	})
 
 	it("skips every member of DERIVED_PROPERTIES in both compact and uuid forms", () => {
@@ -99,7 +108,7 @@ describe("judgePage on a derived property", () => {
 		for (const derivedId of DERIVED_PROPERTIES) {
 			for (const propertyId of [derivedId, asUuid(derivedId)]) {
 				const o = order({propertyId, typeIds: [T1], includeWithoutValue: true})
-				expect(judgePage(o, ids(9, 1, 2), [], "geo")).toEqual({result: "skip"})
+				expect(judgePage(o, ids(9, 1, 2), [], "geo")).toEqual({result: "skip", cause: "derived_property"})
 			}
 		}
 	})
@@ -149,7 +158,7 @@ describe("judgePage", () => {
 
 	it("is partial when an entity has no value, and says nothing when no pair can be placed", () => {
 		const rows = [row(1, "5"), row(3, "1")]
-		expect(verdict(order(), rows, ids(1, 2, 3))).toMatchObject({result: "skip"})
+		expect(verdict(order(), rows, ids(1, 2, 3))).toMatchObject({result: "skip", cause: "nothing_placed"})
 		const more = [row(1, "5"), row(2, "4"), row(4, "1")]
 		expect(verdict(order(), more, ids(1, 2, 3, 4))).toMatchObject({
 			result: "match",
@@ -162,7 +171,10 @@ describe("judgePage", () => {
 		const o = order({dataType: "text"})
 		expect(verdict(o, [row(1, "x"), row(2, "x")], ids(1, 2))).toMatchObject({result: "match", complete: true})
 		expect(verdict(o, [row(2, "x"), row(1, "x")], ids(2, 1))).toMatchObject({result: "mismatch"})
-		expect(verdict(o, [row(1, "x"), row(2, "y")], ids(2, 1))).toMatchObject({result: "skip"})
+		expect(verdict(o, [row(1, "x"), row(2, "y")], ids(2, 1))).toMatchObject({
+			result: "skip",
+			cause: "nothing_placed",
+		})
 	})
 
 	it("counts a value only in a Space where the entity has one of the Types", () => {
@@ -205,20 +217,27 @@ describe("checkPropertyOrder", () => {
 		expect(d.readCards).toHaveBeenCalledTimes(1)
 	})
 
-	it("skips a short page, an unknown Space and an unknown data type without reading", async () => {
+	it("skips a short page, an unknown Space and an unknown data type without reading, each with its cause", async () => {
 		const d = deps([])
-		expect(await checkPropertyOrder(d.deps, order(), ids(1), "o")).toEqual({result: "skip"})
+		expect(await checkPropertyOrder(d.deps, order(), ids(1), "o")).toEqual({
+			result: "skip",
+			cause: "fewer_than_two_ids",
+		})
 		expect(await checkPropertyOrder(d.deps, order({spaceIds: ["e".repeat(32)]}), ids(1, 2), "o")).toEqual({
 			result: "skip",
+			cause: "space_not_loaded",
 		})
-		expect(await checkPropertyOrder(d.deps, order({dataType: "point"}), ids(1, 2), "o")).toEqual({result: "skip"})
+		expect(await checkPropertyOrder(d.deps, order({dataType: "point"}), ids(1, 2), "o")).toEqual({
+			result: "skip",
+			cause: "unordered_data_type",
+		})
 		expect(d.readCards).not.toHaveBeenCalled()
 	})
 
 	it("respects the read budget", async () => {
 		const d = deps([row(1, "5"), row(2, "1")])
 		const budgeted = {...(d.deps as object), budget: {tryAcquire: () => false}} as never
-		expect(await checkPropertyOrder(budgeted, order(), ids(1, 2), "o")).toEqual({result: "skip"})
+		expect(await checkPropertyOrder(budgeted, order(), ids(1, 2), "o")).toEqual({result: "skip", cause: "budget"})
 		expect(d.readCards).not.toHaveBeenCalled()
 	})
 
@@ -233,7 +252,10 @@ describe("checkPropertyOrder", () => {
 		for (const derivedId of DERIVED_PROPERTIES) {
 			for (const propertyId of [derivedId, asUuid(derivedId)]) {
 				const o = order({propertyId, typeIds: [T1], includeWithoutValue: true})
-				expect(await checkPropertyOrder(d.deps, o, ids(9, 1, 2), "ordered")).toEqual({result: "skip"})
+				expect(await checkPropertyOrder(d.deps, o, ids(9, 1, 2), "ordered")).toEqual({
+					result: "skip",
+					cause: "derived_property",
+				})
 			}
 		}
 		expect(d.readCards).not.toHaveBeenCalled()

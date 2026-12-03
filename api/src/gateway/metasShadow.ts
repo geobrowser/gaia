@@ -29,6 +29,7 @@ import {noteUnsupported} from "./lightShadow"
 import {
 	activateGatewayMetrics,
 	recordGatewayShadow,
+	recordGatewayShadowSkipped,
 	recordGatewayUncompared,
 	recordGatewayUnsupported,
 	type UncomparedReason,
@@ -279,10 +280,16 @@ export function createMetasShadow(deps: Deps): FieldShadow {
 			try {
 				body = await response.json()
 			} catch {
+				recordGatewayShadowSkipped(METAS_FIELD, "response_unreadable")
 				return
 			}
 			const outcome = await runMetas(reader, analysis.plan, body)
-			if (outcome.result === "skip") return
+			if (outcome.result === "skip") {
+				const root = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : null
+				const noData = !root || root.errors !== undefined || !root.data || typeof root.data !== "object"
+				recordGatewayShadowSkipped(METAS_FIELD, noData ? "answer_errors" : "unreadable_row")
+				return
+			}
 			if (outcome.result === "failed") {
 				recordGatewayShadow(METAS_FIELD, "failed")
 				deps.log.warn("gateway metas shadow: the geo-db read failed", {

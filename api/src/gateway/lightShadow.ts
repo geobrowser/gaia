@@ -75,6 +75,7 @@ import {
 	secondsOrNull,
 	TYPES_PROPERTY,
 	Unsupported,
+	unreadOutcome,
 	uuidArg,
 	VALUE_COLUMNS,
 	VALUE_IGNORED,
@@ -83,6 +84,7 @@ import {
 } from "./entityShadow"
 import {
 	type MismatchPart,
+	type OrderSkipCause,
 	recordGatewayUnsupportedShape,
 	type SkippedReason,
 	type UncomparedReason,
@@ -185,6 +187,12 @@ const MAX_SHAPE_DEPTH = 6
 const MAX_SHAPES = 150
 const shapesSeen = new Set<string>()
 const MAX_NOTED = 200
+
+/** Test hook: forget the per-process unsupported-shape dedupe and shape budget. */
+export function __resetUnsupportedNotedForTests(): void {
+	noted.clear()
+	shapesSeen.clear()
+}
 
 /** A value's shape: an object's keys (sorted), each with its own shape; a list's distinct element shapes. No values. */
 function describeShape(value: unknown, depth: number): string {
@@ -523,8 +531,16 @@ function planLightList(
 	let rows: PlannedColumns
 	let nodesKey: string | null = null
 	let relationCount: RelationCountPlan | undefined
+	// The light path reads across every Space; a relation's `toSpaceId` / `verified` are judged against facet claims in
+	// one Space only (the card path), so a row that asks for them leaves them uncompared rather than silently dropped.
+	const askedFacets = (set: SelectionSetNode) =>
+		kind === "relations" &&
+		fieldsOf(set, fragments, 0, [], directiveVars).some(
+			(c) => c.name.value === "toSpaceId" || c.name.value === "verified",
+		)
 	if (!connection) {
 		rows = planColumns(field.selectionSet, fragments, spec, uncompared, undefined, directiveVars)
+		if (askedFacets(field.selectionSet)) uncompared.add("relation_facets")
 	} else {
 		let planned: PlannedColumns | null = null
 		for (const child of fieldsOf(field.selectionSet, fragments, 0, [], directiveVars)) {
@@ -543,6 +559,7 @@ function planLightList(
 			else if (childName === "nodes" && child.selectionSet && !child.arguments?.length && !planned) {
 				nodesKey = responseKeyOf(child)
 				planned = planColumns(child.selectionSet, fragments, spec, uncompared, undefined, directiveVars)
+				if (askedFacets(child.selectionSet)) uncompared.add("relation_facets")
 			} else refuse("selection")
 		}
 		if (!planned) return refuse("selection")
@@ -974,7 +991,9 @@ const ENTITIES_ORDER_BY = /^(CREATED_AT|UPDATED_AT|RANKING_SCORE|QUALITY_SCORE|I
 function readOrderBy(value: unknown, uncompared: Set<UncomparedReason>): EntitiesOrder | null {
 	if (value === undefined || value === null) return null
 	const names = Array.isArray(value) ? value : [value]
-	if (names.length === 0 || names.length > 4) refuse("args")
+	// An empty list orders nothing (PostGraphile's default order), as `null` does; serving accepts it the same way.
+	if (names.length === 0) return null
+	if (names.length > 4) refuse("args")
 	for (const name of names) if (typeof name !== "string" || !ENTITIES_ORDER_BY.test(name)) refuse("args")
 	uncompared.add("order_completeness")
 	const only = names.length === 1 ? /^(CREATED_AT|UPDATED_AT)_(ASC|DESC)$/.exec(names[0] as string) : null
@@ -1917,7 +1936,7 @@ export async function checkLight(
 			narrowed = true
 		}
 	}
-	if (!read.ok) return read.result === "failed" ? {result: "failed"} : {result: "unsupported", reason: read.reason}
+	if (!read.ok) return unreadOutcome(read)
 
 	// An every-Space read keys its rows by geo-db Space id, a read of named Spaces by the ids it was given. A row's own
 	// Space is PostGraphile's id, so under an every-Space read it is mapped before it picks the Space's rows (the two
@@ -2358,7 +2377,13 @@ export type LightOutcome =
 	| {result: "skip"; reason?: SkippedReason}
 	| {result: "failed"}
 	| {result: "unsupported"; reason: UnsupportedReason}
-	| {result: "match" | "mismatch"; uncompared: UncomparedReason[]; detail: Record<string, unknown>}
+	| {
+			result: "match" | "mismatch"
+			uncompared: UncomparedReason[]
+			detail: Record<string, unknown>
+			/** The page named a property order and its check was skipped for this reason: the order stayed unverified. */
+			orderSkip?: OrderSkipCause
+	  }
 
 /**
  * PostGraphile has no entity of this id: geo-db must hold no statement about it in any loaded Space. A Space geo-db
@@ -2366,7 +2391,7 @@ export type LightOutcome =
  */
 async function checkAbsent(deps: EntityShadowDeps, plan: LightEntityPlan, label: string): Promise<LightOutcome> {
 	const read = await readEverySpace(deps, plan.entityId, label)
-	if (!read.ok) return read.result === "failed" ? {result: "failed"} : {result: "unsupported", reason: read.reason}
+	if (!read.ok) return unreadOutcome(read)
 	const holders = read.scope.populated
 	return {
 		result: holders.length > 0 ? "mismatch" : "match",
@@ -2475,7 +2500,8 @@ export async function runLight(
 	const propertyOrder =
 		plan.kind === "entities" && plan.propertyOrder
 			? await checkPropertyOrder(deps, plan.propertyOrder, pageIds, label)
-			: ({result: "skip"} as const)
+			: // No named order: nothing is counted (the skip is only reported when the plan names a property order).
+				({result: "skip", cause: "no_card_reader"} as const)
 	const checks: {id: string; check: LightCheck; backlink?: true}[] = []
 	const backlinkUncompared = new Set<UncomparedReason>()
 	for (const {id, node} of entities) {
@@ -2585,7 +2611,14 @@ export async function runLight(
 		)
 			uncompared.delete(reason)
 	for (const r of backlinkUncompared) uncompared.add(r)
-	return {result: "match", uncompared: [...uncompared], detail: {entities: checks.length}}
+	return {
+		result: "match",
+		uncompared: [...uncompared],
+		detail: {entities: checks.length},
+		...(propertyOrder.result === "skip" && plan.kind === "entities" && plan.propertyOrder
+			? {orderSkip: propertyOrder.cause}
+			: {}),
+	}
 }
 
 /**

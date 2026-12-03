@@ -40,6 +40,23 @@ describe("readRelationEntityScoped", () => {
 		expect([scope("one"), scope("star"), scope("fallback")]).toEqual([1, 0, 0])
 	})
 
+	it("forwards timeoutMs and never issues an every-Space read on a scoped hit", async () => {
+		const readRelationEntity = vi.fn(
+			async (args: {relationId: string; geoSpaceId?: string; timeoutMs?: number}) => {
+				if (!args.geoSpaceId) throw new Error("unexpected every-Space read")
+				return row
+			},
+		)
+		const got = await readRelationEntityScoped(
+			{readRelationEntity},
+			{relationId: REL, geoSpaceId: SPACE, timeoutMs: 750},
+		)
+		expect(got).toBe(row)
+		expect(readRelationEntity).toHaveBeenCalledTimes(1)
+		expect(readRelationEntity).toHaveBeenCalledWith({relationId: REL, geoSpaceId: SPACE, timeoutMs: 750})
+		expect([scope("one"), scope("star"), scope("fallback")]).toEqual([1, 0, 0])
+	})
+
 	it("falls back to the every-Space scope on a one-Space miss", async () => {
 		const readRelationEntity = vi.fn(async (args: {relationId: string; geoSpaceId?: string}) =>
 			args.geoSpaceId ? [] : row,
