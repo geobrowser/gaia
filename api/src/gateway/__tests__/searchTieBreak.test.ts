@@ -1,5 +1,6 @@
 import {describe, expect, it} from "vitest"
-import type {GeoDbSearchClient, SearchHit} from "../../geodb/search"
+import type {GeoDbCardConfig} from "../../geodb/config"
+import {createCliGeoDbSearchClient, type GeoDbSearchClient, type SearchHit} from "../../geodb/search"
 import {NAME_PROPERTY} from "../entityShadow"
 import {__resetSearchCallMetricsForTests, renderSearchCallMetrics} from "../searchCallMetrics"
 import {
@@ -878,5 +879,94 @@ describe("exact-name leg word bound", () => {
 		expect(await rankAsServed(search, args, {tieKeys})).toEqual([A, B, C])
 		expect(asked).toEqual([undefined, undefined])
 		expect(asked.every((s) => s === undefined)).toBe(true)
+	})
+})
+
+describe("rankAsServed slot accounting against the real search queue", () => {
+	const cardConfig: GeoDbCardConfig = {
+		mode: "shadow",
+		clientBin: "geodb-client",
+		keyPath: "/k",
+		bindingPath: "/b",
+		spaceMapPath: "/m",
+		timeoutMs: 500,
+		poolSize: 2,
+	}
+	type Call = {mode: string; settle: (outcome: "ok" | "throw") => void}
+	// A client whose geo-db runs never finish until the test settles them, so slots stay held.
+	const heldClient = (maxConcurrent: number, maxQueue: number) => {
+		const calls: Call[] = []
+		const client = createCliGeoDbSearchClient(cardConfig, {
+			run: (_config, cliArgs) =>
+				new Promise<string>((resolve, reject) => {
+					const mode = cliArgs[cliArgs.indexOf("--mode") + 1] ?? ""
+					calls.push({
+						mode,
+						settle: (outcome) => (outcome === "ok" ? resolve("") : reject(new Error("run failed"))),
+					})
+				}),
+			maxConcurrent,
+			maxQueue,
+			queueTimeoutMs: 5000,
+		})
+		return {client, calls}
+	}
+	const request = (client: GeoDbSearchClient, text: string) => rankAsServed(client, {...args, text})
+
+	it("five concurrent requests against a cap of 4 take one place each: the exact legs never queue", async () => {
+		// Room for exactly the three bm25 searches that cannot start. If an exact-name leg took a queue place too,
+		// the queue would fill early and a later request's bm25 would be rejected as queue_full.
+		const {client, calls} = heldClient(4, 3)
+		const results = ["a", "b", "c", "d", "e"].map((text) =>
+			request(client, text).then(
+				(r) => ({r}),
+				(error) => ({error}),
+			),
+		)
+		await Promise.resolve()
+
+		// Requests a and b took two slots each (bm25, then the exact leg on a free slot); c, d, e queued bm25 only.
+		expect(calls.map((c) => c.mode)).toEqual(["bm25", "typeahead", "bm25", "typeahead"])
+
+		// Drain: each freed slot starts one queued bm25, never a typeahead.
+		for (let round = 0; round < 6; round++) {
+			for (const call of [...calls]) call.settle("ok")
+			await new Promise((resolve) => setTimeout(resolve, 0))
+		}
+		const settled = await Promise.all(results)
+
+		expect(settled.every((s) => "r" in s)).toBe(true)
+		expect(calls.filter((c) => c.mode === "bm25")).toHaveLength(5)
+		expect(calls.filter((c) => c.mode === "typeahead")).toHaveLength(2)
+	})
+
+	it("releases the slot when a search throws, so the next queued request still runs", async () => {
+		const {client, calls} = heldClient(1, 2)
+		const first = request(client, "a").then(
+			(r) => ({r}),
+			(error) => ({error}),
+		)
+		const second = request(client, "b").then(
+			(r) => ({r}),
+			(error) => ({error}),
+		)
+		await Promise.resolve()
+		expect(calls.map((c) => c.mode)).toEqual(["bm25"]) // the one slot is held; b's bm25 waits, both exact legs skip
+
+		calls[0]?.settle("throw")
+		const firstOutcome = await first
+		expect("error" in firstOutcome).toBe(true)
+		await new Promise((resolve) => setTimeout(resolve, 0))
+		expect(calls.map((c) => c.mode)).toEqual(["bm25", "bm25"]) // the freed slot went to b's bm25, not an exact leg
+
+		calls[1]?.settle("ok")
+		expect("r" in (await second)).toBe(true)
+
+		// Nothing is left held: a fresh request starts at once with both of its searches.
+		const third = request(client, "c")
+		await Promise.resolve()
+		expect(calls.map((c) => c.mode)).toEqual(["bm25", "bm25", "bm25"])
+		calls[2]?.settle("ok")
+		await third
 	})
 })

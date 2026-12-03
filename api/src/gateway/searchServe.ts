@@ -45,7 +45,7 @@ import {
  *     100 (what one geo-db search returns); a query the lexical search cannot take (under two characters, over 250,
  *     starting with `-`); a spaceId that is not a UUID. A `filter` on Types only (`typeIds` with `in`, `overlaps`, `anyEqualTo` or
  *     `contains`) is served; any other filter key declines `filter`, any other typeIds operator `filter_operator`.
- *   - selection: anything beside `id` and `__typename` (a card needs a read this resolver does not make), or on a
+ *   - selection: no `id` (the shadow cannot compare it), anything beside `id` and `__typename` (a card needs a read this resolver does not make), or on a
  *     connection anything beside `nodes`.
  *   - not_enabled: GEODB_SEARCH_SERVE is off, or the card read that applies the type exclusion is missing.
  *   - every_space: the search names no Space and GEODB_SEARCH_SERVE_EVERY_SPACE is not on (see SearchServeDeps.everySpaceServe).
@@ -110,7 +110,8 @@ function leafFields(set: Parameters<typeof fieldsOf>[0], fragments: Parameters<t
 		if ((name !== "id" && name !== "__typename") || !isPlainField(field)) throw new Unsupported("selection")
 		out.push({key: responseKeyOf(field), name})
 	}
-	if (out.length === 0) throw new Unsupported("selection")
+	// The search shadow (idKeyOf) refuses a selection without `id`; serving one would leave it with no compared twin.
+	if (!out.some((f) => f.name === "id")) throw new Unsupported("selection")
 	return out
 }
 

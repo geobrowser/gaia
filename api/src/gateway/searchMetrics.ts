@@ -67,6 +67,9 @@ export type SearchSource = "postgres" | "geodb"
 /** Who sent the request a shadow compared: the synthetic probe (`x-gateway-probe`) or a client. The verdict is judged on organic. */
 export const SEARCH_ORIGINS = ["probe", "organic"] as const
 export type SearchOrigin = (typeof SEARCH_ORIGINS)[number]
+/** `one`: the search was scoped to a single Space (spaceId given); `every`: it ran across every Space. Lets the top1 and degraded bars be read per scope. */
+export const SEARCH_SCOPES = ["one", "every"] as const
+export type SearchScope = (typeof SEARCH_SCOPES)[number]
 
 const fields = new Set<string>()
 const counts = new Map<string, number>()
@@ -76,13 +79,29 @@ export function activateSearchMetrics(field: string): void {
 	fields.add(field)
 }
 
+/** The GeoDbError reasons, plus `error` for anything that is not a GeoDbError. The only values a failure label can hold. */
+export const SEARCH_FAILURE_REASONS = [
+	"timeout",
+	"unmapped_space",
+	"client_failed",
+	"bad_request",
+	"overloaded",
+	"error",
+] as const
+export type SearchFailureReason = (typeof SEARCH_FAILURE_REASONS)[number]
+
 /** Why a search shadow's geo-db read failed: the GeoDbError reason (timeout, overloaded, client_failed, ...) or `error`. */
-export function recordSearchFailure(field: string, reason: string, origin: SearchOrigin = "organic"): void {
-	bump(`failure\t${field}\t${origin}\t${/^[a-z_]{1,32}$/.test(reason) ? reason : "error"}`)
+export function recordSearchFailure(
+	field: string,
+	reason: SearchFailureReason,
+	origin: SearchOrigin = "organic",
+): void {
+	// Allow-list at runtime too: a lowercase word (a query, say) would pass a shape check and become a label value.
+	bump(`failure\t${field}\t${origin}\t${SEARCH_FAILURE_REASONS.includes(reason) ? reason : "error"}`)
 }
 
-export function recordTypeFilter(field: string, result: TypeFilterResult): void {
-	bump(`typefilter\t${field}\t${result}`)
+export function recordTypeFilter(field: string, result: TypeFilterResult, origin: SearchOrigin = "organic"): void {
+	bump(`typefilter\t${field}\t${origin}\t${result}`)
 }
 
 export const overlapBucket = (ratio: number): OverlapBucket =>
@@ -137,6 +156,17 @@ export function sampleDegraded(): boolean {
 	return degradedSeen++ % DEGRADED_LOG_EVERY === 0
 }
 
+/** At most one top1-miss replay line a minute, so the log stays readable and no query-rate cost accrues. */
+export const TOP1_MISS_LOG_WINDOW_MS = 60_000
+let top1MissWindowStart: number | undefined
+
+/** True for the first top1 miss and then at most one per TOP1_MISS_LOG_WINDOW_MS. */
+export function sampleTop1Miss(now: number = Date.now()): boolean {
+	if (top1MissWindowStart !== undefined && now - top1MissWindowStart < TOP1_MISS_LOG_WINDOW_MS) return false
+	top1MissWindowStart = now
+	return true
+}
+
 export const GEODB_EMPTY_LOG_EVERY = 4
 export const GEODB_EMPTY_LOG_PER_MINUTE = 10
 let geodbEmptySeen = 0
@@ -186,6 +216,7 @@ export function recordSearchComparison(
 	geodb: readonly string[],
 	names?: {query: string; postgresName?: string; geodbName?: string},
 	origin: SearchOrigin = "organic",
+	scope: SearchScope = "every",
 ): ReturnType<typeof compareRanked> & {class?: SearchClass} {
 	const verdict: ReturnType<typeof compareRanked> & {class?: SearchClass} = compareRanked(postgres, geodb)
 	if (verdict.verdict === "degraded") {
@@ -199,18 +230,23 @@ export function recordSearchComparison(
 	if (verdict.outcome === "compared") {
 		bump(`overlap\t${field}\t${origin}\ttop10\t${overlapBucket(verdict.top10Overlap ?? 0)}`)
 		bump(`overlap\t${field}\t${origin}\trecall_top20\t${overlapBucket(verdict.recallInGeoDb ?? 0)}`)
-		bump(`top1\t${field}\t${origin}\t${verdict.top1Same ? "same" : "different"}`)
-		bump(`judged\t${field}\t${origin}\t${verdict.verdict ?? "degraded"}\t${verdict.class ?? "other"}`)
+		bump(`top1\t${field}\t${origin}\t${scope}\t${verdict.top1Same ? "same" : "different"}`)
+		bump(`judged\t${field}\t${origin}\t${scope}\t${verdict.verdict ?? "degraded"}\t${verdict.class ?? "other"}`)
 	}
 	return verdict
 }
 
 /** Records the name-level top1 verdict of a compared search; a missing name on either side is `unresolved`. */
-export function recordTop1Name(field: string, postgresName?: string, geodbName?: string): Top1NameResult {
+export function recordTop1Name(
+	field: string,
+	postgresName?: string,
+	geodbName?: string,
+	origin: SearchOrigin = "organic",
+): Top1NameResult {
 	const a = postgresName === undefined ? "" : normalizeName(postgresName)
 	const b = geodbName === undefined ? "" : normalizeName(geodbName)
 	const result: Top1NameResult = a === "" || b === "" ? "unresolved" : a === b ? "same" : "different"
-	bump(`top1name\t${field}\t${result}`)
+	bump(`top1name\t${field}\t${origin}\t${result}`)
 	return result
 }
 
@@ -240,35 +276,38 @@ export function renderSearchMetrics(): string {
 						`gaia_api_gateway_shadow_search_overlap_total{field="${f}",origin="${g}",kind="${kind}",bucket="${b}"${build}} ${get(`overlap\t${f}\t${g}\t${kind}\t${b}`)}`,
 					)
 	lines.push(
-		"# HELP gaia_api_gateway_shadow_search_top1_total Compared searches whose first result is the same entity on both sides.",
+		"# HELP gaia_api_gateway_shadow_search_top1_total Compared searches whose first result is the same entity on both sides, by origin and scope (one Space or every Space).",
 		"# TYPE gaia_api_gateway_shadow_search_top1_total counter",
 	)
 	for (const f of fields)
 		for (const g of SEARCH_ORIGINS)
-			for (const r of TOP1_RESULTS)
-				lines.push(
-					`gaia_api_gateway_shadow_search_top1_total{field="${f}",origin="${g}",result="${r}"${build}} ${get(`top1\t${f}\t${g}\t${r}`)}`,
-				)
+			for (const sc of SEARCH_SCOPES)
+				for (const r of TOP1_RESULTS)
+					lines.push(
+						`gaia_api_gateway_shadow_search_top1_total{field="${f}",origin="${g}",scope="${sc}",result="${r}"${build}} ${get(`top1\t${f}\t${g}\t${sc}\t${r}`)}`,
+					)
 	lines.push(
-		"# HELP gaia_api_gateway_shadow_search_top1_name_total Compared searches whose first results carry the same normalized name (case-folded, whitespace collapsed) on both sides, beside top1_total's same-id bar; unresolved when a name could not be read.",
+		"# HELP gaia_api_gateway_shadow_search_top1_name_total Compared searches whose first results carry the same normalized name (case-folded, whitespace collapsed) on both sides, by origin (probe|organic), beside top1_total's same-id bar; unresolved when a name could not be read.",
 		"# TYPE gaia_api_gateway_shadow_search_top1_name_total counter",
 	)
 	for (const f of fields)
-		for (const r of TOP1_NAME_RESULTS)
-			lines.push(
-				`gaia_api_gateway_shadow_search_top1_name_total{field="${f}",result="${r}"${build}} ${get(`top1name\t${f}\t${r}`)}`,
-			)
+		for (const g of SEARCH_ORIGINS)
+			for (const r of TOP1_NAME_RESULTS)
+				lines.push(
+					`gaia_api_gateway_shadow_search_top1_name_total{field="${f}",origin="${g}",result="${r}"${build}} ${get(`top1name\t${f}\t${g}\t${r}`)}`,
+				)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_judged_total Compared searches judged ok, ok_exact or degraded, with the class of a degraded or ok_exact one: ok when PostGraphile's first result is in geo-db's top twenty or at least 3 of its top ten are; ok_exact when PostGraphile's first result is not named like the query but geo-db's is; degraded otherwise (a known ranking difference, geo-db ISS-565-842, is ok). Empty sides are not judged.",
 		"# TYPE gaia_api_gateway_shadow_search_judged_total counter",
 	)
 	for (const f of fields)
 		for (const g of SEARCH_ORIGINS)
-			for (const v of SEARCH_VERDICTS)
-				for (const c of SEARCH_CLASSES)
-					lines.push(
-						`gaia_api_gateway_shadow_search_judged_total{field="${f}",origin="${g}",verdict="${v}",class="${c}"${build}} ${get(`judged\t${f}\t${g}\t${v}\t${c}`)}`,
-					)
+			for (const sc of SEARCH_SCOPES)
+				for (const v of SEARCH_VERDICTS)
+					for (const c of SEARCH_CLASSES)
+						lines.push(
+							`gaia_api_gateway_shadow_search_judged_total{field="${f}",origin="${g}",scope="${sc}",verdict="${v}",class="${c}"${build}} ${get(`judged\t${f}\t${g}\t${sc}\t${v}\t${c}`)}`,
+						)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_results_total Result counts per completed search comparison, by source (postgres, geodb) and count bucket.",
 		"# TYPE gaia_api_gateway_shadow_search_results_total counter",
@@ -281,14 +320,15 @@ export function renderSearchMetrics(): string {
 						`gaia_api_gateway_shadow_search_results_total{field="${f}",origin="${g}",source="${s}",bucket="${b}"${build}} ${get(`results\t${f}\t${g}\t${s}\t${b}`)}`,
 					)
 	lines.push(
-		"# HELP gaia_api_gateway_shadow_search_type_filter_total Search shadows' type exclusion (Postgres's default excluded types and Claim) by result: applied, unavailable (not attempted) or error (a card read failed; the comparison is skipped, not counted failed).",
+		"# HELP gaia_api_gateway_shadow_search_type_filter_total Search shadows' type exclusion by origin (probe|organic) (Postgres's default excluded types and Claim) by result: applied, unavailable (not attempted) or error (a card read failed; the comparison is skipped, not counted failed).",
 		"# TYPE gaia_api_gateway_shadow_search_type_filter_total counter",
 	)
 	for (const f of fields)
-		for (const r of TYPE_FILTER_RESULTS)
-			lines.push(
-				`gaia_api_gateway_shadow_search_type_filter_total{field="${f}",result="${r}"${build}} ${get(`typefilter\t${f}\t${r}`)}`,
-			)
+		for (const g of SEARCH_ORIGINS)
+			for (const r of TYPE_FILTER_RESULTS)
+				lines.push(
+					`gaia_api_gateway_shadow_search_type_filter_total{field="${f}",origin="${g}",result="${r}"${build}} ${get(`typefilter\t${f}\t${g}\t${r}`)}`,
+				)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_failed_total Search shadows whose geo-db read failed, by root field and reason (the GeoDbError reason: timeout, overloaded, client_failed, unmapped_space, ...; error when not a GeoDbError).",
 		"# TYPE gaia_api_gateway_shadow_search_failed_total counter",
@@ -306,6 +346,7 @@ export function __resetSearchMetricsForTests(): void {
 	fields.clear()
 	counts.clear()
 	degradedSeen = 0
+	top1MissWindowStart = undefined
 	geodbEmptySeen = 0
 	geodbEmptyWindowStart = 0
 	geodbEmptyInWindow = 0

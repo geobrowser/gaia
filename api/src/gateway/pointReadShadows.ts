@@ -42,9 +42,11 @@ import {
 	DERIVED_PROPERTIES,
 	diffCards,
 	type EdgeFacets,
+	ENTITY_TIME_PROPERTIES,
 	facetDiff,
 	type GeoCardRow,
 	isEmptyDiff,
+	MEMBERSHIP_PROPERTIES,
 	type RelationFacet,
 	relationFacetsOf,
 	statementsFromPostgres,
@@ -90,11 +92,14 @@ export const RELATIONS_FIELD = "relations"
 /**
  * `relationsConnection(filter, first, after) { nodes { .. } pageInfo totalCount }`: the cursor-paginated twin of
  * `relations`, and the web's largest read with no shadow before this. Its `nodes` are planned and judged exactly as
- * `relations` rows are (same plan, same edge and slice checks); `pageInfo` and `totalCount` are counted uncompared
- * (`page_info`, `relation_count`), and a selection without `nodes` (aggregates only) is `count_only`. A filter clause
- * through a nested object (`fromEntity: {..}`), a combinator, or with an operator other than `is`/`equalTo`/`in`
- * only narrows Postgres' rows, so it is ignored (`filter_completeness`, never a whole slice); `fromEntity`/`toEntity`
- * `{id}` pin the edge's end. Returned rows are still checked as edges.
+ * `relations` rows are (same plan, same edge and slice checks). On a non-truncated slice (both Postgres and geo-db's
+ * narrowed read returned fewer rows than `limit`), `totalCount` and `pageInfo.hasNextPage` are compared against
+ * geo-db's narrowed read (`totalCount === sliceRows.length`, `hasNextPage === false`); otherwise (and for cursors or
+ * aggregates) `pageInfo` and `totalCount` are counted uncompared (`page_info`, `relation_count`), and a selection
+ * without `nodes` (aggregates only) is `count_only`. A filter clause through a nested object (`fromEntity: {..}`), a
+ * combinator, or with an operator other than `is`/`equalTo`/`in` only narrows Postgres' rows, so it is ignored
+ * (`filter_completeness`, never a whole slice); `fromEntity`/`toEntity` `{id}` pin the edge's end. Returned rows are
+ * still checked as edges.
  */
 export const RELATIONS_CONNECTION_FIELD = "relationsConnection"
 export const POINT_READ_FIELDS = [ENTITIES_FIELD, RELATION_FIELD, RELATIONS_FIELD, RELATIONS_CONNECTION_FIELD] as const
@@ -420,6 +425,11 @@ function finishRelationPlan(plan: RelationPlan): RelationPlan {
 	return plan
 }
 
+export type RelationsConnectionMeta = {
+	totalCountKeys: string[]
+	pageInfo: {key: string; hasNextPageKeys: string[]; hasOtherFields: boolean}[]
+}
+
 export type RelationsPointPlan = {
 	field: typeof RELATIONS_FIELD
 	key: string
@@ -429,6 +439,8 @@ export type RelationsPointPlan = {
 	/** `relationsConnection`: the rows sit under `nodes` (or its alias) of the answer. */
 	connection?: true
 	nodesKey?: string
+	/** `relationsConnection` slice: `totalCount` and `pageInfo.hasNextPage` keys compared when not truncated. */
+	connectionMeta?: RelationsConnectionMeta
 }
 
 export type PointPlan =
@@ -446,30 +458,44 @@ export type PointPlan =
 
 /**
  * What a `relationsConnection` selection asks for: the `nodes` row selection (and its response key), and whether
- * `pageInfo` / `totalCount` are asked. Anything else (`edges`, a second `nodes` alias) is unsupported.
+ * `pageInfo` / `totalCount` / aggregates are asked. Anything else (`edges`, a second `nodes` alias) is unsupported.
  */
 function connectionParts(
 	set: SelectionSetNode,
 	fragments: Map<string, SelectionSetNode>,
 	directiveVars?: Record<string, unknown>,
-): {nodes: SelectionSetNode | null; nodesKey: string; pageInfo: boolean; totalCount: boolean} {
+): {
+	nodes: SelectionSetNode | null
+	nodesKey: string
+	totalCountKeys: string[]
+	aggregates: boolean
+	pageInfo: {key: string; hasNextPageKeys: string[]; hasOtherFields: boolean}[]
+} {
 	let nodes: SelectionSetNode | null = null
 	let nodesKey = "nodes"
-	let pageInfo = false
-	let totalCount = false
+	const totalCountKeys: string[] = []
+	let aggregates = false
+	const pageInfo: {key: string; hasNextPageKeys: string[]; hasOtherFields: boolean}[] = []
 	for (const field of inlineFields(set, fragments, 0, directiveVars)) {
 		const name = field.name.value
 		if (name === "nodes") {
 			if (nodes || field.arguments?.length || !field.selectionSet) return refuse("selection")
 			nodes = field.selectionSet
 			nodesKey = keyOf(field)
-		} else if (name === "pageInfo" && !field.arguments?.length && field.selectionSet) pageInfo = true
-		else if (name === "totalCount" && isPlain(field)) totalCount = true
+		} else if (name === "pageInfo" && !field.arguments?.length && field.selectionSet) {
+			const hasNextPageKeys: string[] = []
+			let hasOtherFields = false
+			for (const inner of inlineFields(field.selectionSet, fragments, 0, directiveVars)) {
+				if (inner.name.value === "hasNextPage" && isPlain(inner)) hasNextPageKeys.push(keyOf(inner))
+				else if (inner.name.value !== "__typename") hasOtherFields = true
+			}
+			pageInfo.push({key: keyOf(field), hasNextPageKeys, hasOtherFields})
+		} else if (name === "totalCount" && isPlain(field)) totalCountKeys.push(keyOf(field))
 		// Aggregates are counts geo-db is not asked for: counted uncompared beside `nodes`, `count_only` alone.
-		else if ((name === "aggregates" || name === "groupedAggregates") && field.selectionSet) totalCount = true
+		else if ((name === "aggregates" || name === "groupedAggregates") && field.selectionSet) aggregates = true
 		else if (name !== "__typename") return refuse("selection")
 	}
-	return {nodes, nodesKey, pageInfo, totalCount}
+	return {nodes, nodesKey, totalCountKeys, aggregates, pageInfo}
 }
 
 function planRelationsRoot(
@@ -489,14 +515,21 @@ function planRelationsRoot(
 	if (!list) checkListArgs(args, filter.id ?? [])
 	let rowSet = root.selectionSet
 	let nodesKey: string | undefined
+	let connectionMeta: RelationsConnectionMeta | undefined
 	const extra = new Set<UncomparedReason>()
 	if (connection) {
 		const parts = connectionParts(root.selectionSet, fragments, directiveVars)
 		if (!parts.nodes) return refuse("count_only")
 		rowSet = parts.nodes
 		nodesKey = parts.nodesKey
-		if (parts.pageInfo) extra.add("page_info")
-		if (parts.totalCount) extra.add("relation_count")
+		if (list?.slice) {
+			if (parts.aggregates) extra.add("relation_count")
+			if (parts.pageInfo.some((p) => p.hasOtherFields)) extra.add("page_info")
+			connectionMeta = {totalCountKeys: parts.totalCountKeys, pageInfo: parts.pageInfo}
+		} else {
+			if (parts.pageInfo.length > 0) extra.add("page_info")
+			if (parts.totalCountKeys.length > 0 || parts.aggregates) extra.add("relation_count")
+		}
 	}
 	const planned = planRelation(rowSet, fragments, card, directiveVars)
 	const fixed: RelationPlan["fixed"] = {}
@@ -515,7 +548,7 @@ function planRelationsRoot(
 		ids: filter.id ?? [],
 		list,
 		relation,
-		...(connection ? {connection: true as const, nodesKey} : {}),
+		...(connection ? {connection: true as const, nodesKey, ...(connectionMeta ? {connectionMeta} : {})} : {}),
 	}
 }
 
@@ -635,6 +668,16 @@ type Item =
 			spaceId: string
 			typeIds: string[]
 			edges: {typeId: string; toEntityId: string}[]
+			/** Page limit asked of Postgres (`first` or default): geo-db's narrowed read is non-truncated when it returns fewer rows. */
+			limit: number
+			/** `relationsConnection` `totalCount` values from Postgres, when selected and numeric. */
+			totalCounts?: number[]
+			/** `relationsConnection` `pageInfo.hasNextPage` values from Postgres, when selected and boolean. */
+			hasNextPages?: boolean[]
+			/** True if `totalCount` was selected (so a truncated or unheld-type slice keeps `relation_count` uncompared). */
+			wantsTotalCount?: boolean
+			/** True if `pageInfo.hasNextPage` was selected (so a truncated or unheld-type slice keeps `page_info` uncompared). */
+			wantsHasNextPage?: boolean
 	  }
 	/** `relation(id) { id fromEntityId }`: checked via geo-db's `readRelationEntity` lookup. */
 	| {
@@ -891,26 +934,55 @@ async function judgeSlice(
 	reads: CardReads,
 ): Promise<Judged> {
 	const types = new Set(item.typeIds.map((id) => conformingId("entity", id)))
+	const metaUncompared = (): UncomparedReason[] => {
+		const out: UncomparedReason[] = []
+		if (item.wantsTotalCount) out.push("relation_count")
+		if (item.wantsHasNextPage) out.push("page_info")
+		return out
+	}
 	// A derived relation type (ranking position) is written straight to Postgres and never held by geo-db.
 	if ([...types].every((type) => DERIVED_PROPERTIES.has(type)))
-		return {result: "match", uncompared: ["relation_edge"]}
+		return {result: "match", uncompared: ["relation_edge", ...metaUncompared()]}
 	const rows = await readSliceOnce(deps, reads, item.fromEntityId, item.spaceId, item.typeIds)
+	const sliceRows = rows.filter((row) => types.has(row.prop))
 	const diff = diffCards(
 		statementsFromPostgres(
 			[],
 			item.edges.map((e) => ({type_id: e.typeId, to_entity_id: e.toEntityId, to_space_id: null})),
 		),
-		rows.filter((row) => types.has(row.prop)),
+		sliceRows,
 	)
-	if (isEmptyDiff(diff)) return {result: "match", uncompared: []}
+	const uncompared: UncomparedReason[] = []
+	const relationCountMismatches: {postgres: number; geoDb: number}[] = []
+	const pageInfoMismatches: {postgres: boolean; geoDb: boolean}[] = []
+	const hasUnheldType = [...types].some(
+		(type) => DERIVED_PROPERTIES.has(type) || MEMBERSHIP_PROPERTIES.has(type) || ENTITY_TIME_PROPERTIES.has(type),
+	)
+	// When geo-db's narrowed read returned fewer rows than asked (not truncated) and every Type lives in geo-db,
+	// the slice settles `totalCount` (its length) and `pageInfo.hasNextPage` (false); otherwise keep them uncompared.
+	if (sliceRows.length < item.limit && !hasUnheldType) {
+		const geoTotal = sliceRows.length
+		for (const pgTotal of item.totalCounts ?? []) {
+			if (pgTotal !== geoTotal) relationCountMismatches.push({postgres: pgTotal, geoDb: geoTotal})
+		}
+		for (const pgHasNext of item.hasNextPages ?? []) {
+			if (pgHasNext !== false) pageInfoMismatches.push({postgres: pgHasNext, geoDb: false})
+		}
+	} else {
+		uncompared.push(...metaUncompared())
+	}
+	if (isEmptyDiff(diff) && relationCountMismatches.length === 0 && pageInfoMismatches.length === 0)
+		return {result: "match", uncompared}
 	return {
 		result: "mismatch",
-		uncompared: [],
+		uncompared,
 		detail: {
 			slice: {fromEntityId: item.fromEntityId, spaceId: item.spaceId, typeIds: item.typeIds},
 			postgresRows: item.edges.length,
 			onlyPostgres: diff.onlyPostgres.slice(0, 5),
 			onlyGeoDb: diff.onlyGeoDb.slice(0, 5),
+			...(relationCountMismatches.length > 0 ? {relationCountMismatches} : {}),
+			...(pageInfoMismatches.length > 0 ? {pageInfoMismatches} : {}),
 		},
 	}
 }
@@ -1158,11 +1230,12 @@ function collectItems(
 	}
 	if (!(plan.key in data)) return null
 	let answer = data[plan.key]
+	let connectionObj: Record<string, unknown> | null = null
 	if (plan.field === RELATIONS_FIELD && plan.connection) {
 		// A connection that is null (PostGraphile hid it) or has no `nodes` array has nothing to compare.
-		const connection = asRecord(answer)
-		if (!connection) return null
-		answer = connection[plan.nodesKey ?? "nodes"]
+		connectionObj = asRecord(answer)
+		if (!connectionObj) return null
+		answer = connectionObj[plan.nodesKey ?? "nodes"]
 	}
 	if (plan.field === RELATION_FIELD) {
 		if (plan.fromEntityLookup) {
@@ -1206,8 +1279,12 @@ function collectItems(
 			truncated ||= one.truncated
 		}
 		const slice = plan.list?.slice
+		const limit = plan.list?.limit ?? 0
+		const meta = plan.connectionMeta
+		const wantsTotalCount = (meta?.totalCountKeys.length ?? 0) > 0
+		const wantsHasNextPage = meta?.pageInfo.some((p) => p.hasNextPageKeys.length > 0) ?? false
 		// A full page may have been cut short: only what it holds is checked.
-		if (slice && edgeCheckable(plan.relation) && answer.length < (plan.list?.limit ?? 0)) {
+		if (slice && edgeCheckable(plan.relation) && answer.length < limit) {
 			const edges: {typeId: string; toEntityId: string}[] = []
 			const cards: Item[] = []
 			for (const item of rows.flat()) {
@@ -1216,7 +1293,35 @@ function collectItems(
 			}
 			// Each row must have been read as an edge, else the slice is not what Postgres holds.
 			if (edges.length !== answer.length) return null
-			const sliceItem: Item = {kind: "slice", ...slice, edges}
+			const totalCounts: number[] = []
+			const hasNextPages: boolean[] = []
+			const sliceUncompared: UncomparedReason[] = []
+			if (meta && connectionObj) {
+				for (const key of meta.totalCountKeys) {
+					const value = connectionObj[key]
+					if (typeof value === "number") totalCounts.push(value)
+					else if (!sliceUncompared.includes("relation_count")) sliceUncompared.push("relation_count")
+				}
+				for (const pi of meta.pageInfo) {
+					if (pi.hasNextPageKeys.length === 0) continue
+					const piObj = asRecord(connectionObj[pi.key])
+					for (const hk of pi.hasNextPageKeys) {
+						const value = piObj?.[hk]
+						if (typeof value === "boolean") hasNextPages.push(value)
+						else if (!sliceUncompared.includes("page_info")) sliceUncompared.push("page_info")
+					}
+				}
+			}
+			const sliceItem: Item = {
+				kind: "slice",
+				...slice,
+				edges,
+				limit,
+				...(totalCounts.length > 0 ? {totalCounts} : {}),
+				...(hasNextPages.length > 0 ? {hasNextPages} : {}),
+				...(wantsTotalCount ? {wantsTotalCount} : {}),
+				...(wantsHasNextPage ? {wantsHasNextPage} : {}),
+			}
 			// The slice settles the edges; their facets (selected, and the shadow on) are checked row by row.
 			const faceted = facets
 				? spread(
@@ -1224,12 +1329,20 @@ function collectItems(
 						MAX_BATCH_IDS,
 					)
 				: []
-			return {items: [sliceItem, ...faceted, ...spread(cards, MAX_BATCH_IDS)], truncated, uncompared: []}
+			return {
+				items: [sliceItem, ...faceted, ...spread(cards, MAX_BATCH_IDS)],
+				truncated,
+				uncompared: sliceUncompared,
+			}
 		}
 		const sampled = spread(rows, MAX_BATCH_IDS)
 		const uncompared: UncomparedReason[] = []
 		if (sampled.length < rows.length) uncompared.push("sampled_rows")
-		if (slice) uncompared.push("filter_completeness")
+		if (slice) {
+			uncompared.push("filter_completeness")
+			if (wantsTotalCount) uncompared.push("relation_count")
+			if (wantsHasNextPage) uncompared.push("page_info")
+		}
 		return {items: sampled.flat(), truncated, uncompared}
 	}
 	const idKey = plan.card.idKey ?? ""

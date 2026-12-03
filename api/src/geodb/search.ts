@@ -142,13 +142,14 @@ const defaultRun: RunSearch = (config, args, timeoutMs) =>
 		)
 	})
 
-const LEXICAL_DEFINITE_REFUSAL = /^refused: DefiniteRefusal\b/
+const LEXICAL_DEFINITE_REFUSAL = /^refused: DefiniteRefusal DefiniteRefusal\b/
 
 /**
  * Whether a lexical search was refused by the serve for the request itself (`geodb-client search` prints
  * `refused: DefiniteRefusal DefiniteRefusal`): a query text the pin's typeahead will not take (65 to 250 code points, or
- * one that folds under 2). The request's own answer, so not a read failure. Another `client_failed` (a missing tool, a
- * typed refusal such as `refused: invalid_argument ...`) and a timeout stay failures.
+ * one that folds under 2). The request's own answer, so not a read failure. Matched as the code `DefiniteRefusal` itself:
+ * another code of the category (`refused: DefiniteRefusal TopKLimitExceeded`) is not the typeahead refusal. Another
+ * `client_failed` (a missing tool, a typed refusal such as `refused: invalid_argument ...`) and a timeout stay failures.
  */
 export function lexicalDefiniteRefusal(error: unknown): boolean {
 	return (
