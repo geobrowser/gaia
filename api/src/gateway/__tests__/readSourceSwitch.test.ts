@@ -130,6 +130,74 @@ describe("readSourceSwitch", () => {
 		expect(sw.effectiveMode("entity")).toBe("on")
 	})
 
+	it("warns once and counts reload failures for a malformed file without changing resolved modes", async () => {
+		let now = 1_000
+		const warn = vi.fn()
+		const secret = "SECRET-CONTENT-MARKER"
+		writeConfig({fields: {entity: "on", entities: "shadow"}})
+		const sw = createReadSourceSwitch({
+			path: filePath,
+			defaults: new Map([["entity", "shadow"]]),
+			refreshMs: 1_000,
+			now: () => now,
+			log: {info: vi.fn(), warn},
+		})
+		await sw.refreshIfDue()
+		expect(sw.effectiveMode("entity")).toBe("on")
+		expect(sw.effectiveMode("entities")).toBe("shadow")
+		expect(metric("gaia_api_gateway_read_source_reload_failed_total", 'reason="malformed"')).toBe(0)
+
+		// Two different malformed edits in a row: one warning, counter per failed reload.
+		writeConfig(`{"fields": {"entity": "off"}, ${secret}`, 2_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		writeConfig(`{"fields": {"entity": "off"}, ${secret}, `, 4_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(sw.effectiveMode("entity")).toBe("on")
+		expect(sw.effectiveMode("entities")).toBe("shadow")
+		expect(warn).toHaveBeenCalledTimes(1)
+		expect(JSON.stringify(warn.mock.calls)).not.toContain(secret)
+		expect(warn.mock.calls[0]?.[1]).toMatchObject({path: filePath, reason: "malformed"})
+		expect(metric("gaia_api_gateway_read_source_reload_failed_total", 'reason="malformed"')).toBe(2)
+
+		// A non-object JSON document is malformed too and does not warn again.
+		writeConfig("[1,2]", 6_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(sw.effectiveMode("entity")).toBe("on")
+		expect(warn).toHaveBeenCalledTimes(1)
+		expect(metric("gaia_api_gateway_read_source_reload_failed_total", 'reason="malformed"')).toBe(3)
+
+		// Recovery applies the new file and re-arms the warning.
+		writeConfig({fields: {entity: "off"}}, 8_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(sw.effectiveMode("entity")).toBe("off")
+		writeConfig("{broken", 10_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(sw.effectiveMode("entity")).toBe("off")
+		expect(warn).toHaveBeenCalledTimes(2)
+	})
+
+	it("counts a missing file under a separate bounded reason", async () => {
+		const warn = vi.fn()
+		const sw = createReadSourceSwitch({
+			path: filePath,
+			defaults: new Map([["entity", "shadow"]]),
+			refreshMs: 1_000,
+			now: () => 1_000,
+			log: {info: vi.fn(), warn},
+		})
+		await sw.refreshIfDue()
+		expect(sw.effectiveMode("entity")).toBe("shadow")
+		expect(warn).toHaveBeenCalledTimes(1)
+		expect(warn.mock.calls[0]?.[1]).toMatchObject({reason: "missing"})
+		expect(metric("gaia_api_gateway_read_source_reload_failed_total", 'reason="missing"')).toBe(1)
+		expect(metric("gaia_api_gateway_read_source_reload_failed_total", 'reason="malformed"')).toBe(0)
+	})
+
 	it("auto-reverts a field when geo-db error rate crosses the threshold over a sliding window, logs once, bumps counter once, and stays reverted until reset", async () => {
 		let now = 10_000
 		const warn = vi.fn()
