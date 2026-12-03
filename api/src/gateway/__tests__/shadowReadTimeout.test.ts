@@ -14,6 +14,7 @@ import {describe, expect, it, vi} from "vitest"
 import {CREATED_AT_PROPERTY, conformingId} from "../../geodb/card"
 import type {GeoDbCardClient} from "../../geodb/client"
 import {resolveCard} from "../../geodb/service"
+import {stripWhitespace} from "../../test-support/stripWhitespace"
 import {createEntitiesConnectionShadow, createEntitiesOrderedShadow} from "../entitiesConnectionShadow"
 import {createEntityShadow, createHoldersGate, type EntityShadowDeps} from "../entityShadow"
 import {createPointReadShadows} from "../pointReadShadows"
@@ -863,19 +864,19 @@ describe("shadow read timeout routing across all shadow modules", () => {
 
 	describe("main.ts wiring", () => {
 		it("wires geoDbCardConfig.shadowPointReadTimeoutMs into all gateway shadows", () => {
-			const main = readFileSync(resolve(import.meta.dirname, "../../../main.ts"), "utf8")
-			const entityStart = main.indexOf("createEntityShadow({")
-			const pointStart = main.indexOf("createPointReadShadows(", entityStart)
-			const connStart = main.indexOf("createEntitiesConnectionShadow", pointStart)
-			const spacesStart = main.indexOf("createSpacesShadow({", connStart)
-			const spaceStart = main.indexOf("createSpaceShadow({", spacesStart)
-			const metasStart = main.indexOf("createMetasShadow(", spaceStart)
+			const main = stripWhitespace(readFileSync(resolve(import.meta.dirname, "../../../main.ts"), "utf8"))
+			const entityStart = main.indexOf(stripWhitespace("createEntityShadow({"))
+			const pointStart = main.indexOf(stripWhitespace("createPointReadShadows("), entityStart)
+			const connStart = main.indexOf(stripWhitespace("createEntitiesConnectionShadow"), pointStart)
+			const spacesStart = main.indexOf(stripWhitespace("createSpacesShadow({"), connStart)
+			const spaceStart = main.indexOf(stripWhitespace("createSpaceShadow({"), spacesStart)
+			const metasStart = main.indexOf(stripWhitespace("createMetasShadow("), spaceStart)
 
-			expect(main.slice(entityStart, pointStart)).toContain("shadowPointReadTimeoutMs")
-			expect(main.slice(pointStart, connStart)).toContain("shadowPointReadTimeoutMs")
-			expect(main.slice(connStart, spacesStart)).toContain("shadowPointReadTimeoutMs")
-			expect(main.slice(spacesStart, spaceStart)).toContain("shadowPointReadTimeoutMs")
-			expect(main.slice(spaceStart, metasStart)).toContain("shadowPointReadTimeoutMs")
+			expect(main.slice(entityStart, pointStart)).toContain(stripWhitespace("shadowPointReadTimeoutMs"))
+			expect(main.slice(pointStart, connStart)).toContain(stripWhitespace("shadowPointReadTimeoutMs"))
+			expect(main.slice(connStart, spacesStart)).toContain(stripWhitespace("shadowPointReadTimeoutMs"))
+			expect(main.slice(spacesStart, spaceStart)).toContain(stripWhitespace("shadowPointReadTimeoutMs"))
+			expect(main.slice(spaceStart, metasStart)).toContain(stripWhitespace("shadowPointReadTimeoutMs"))
 		})
 	})
 })

@@ -434,6 +434,7 @@ const serveBreakers = createServeBreakers({
 const sharedGeoDb =
 	geoDbCardConfig.mode !== "off" ||
 	gatewayShadowsAny ||
+	(hasRuntimeReadSwitch && gatewayConfig.mode === "on") ||
 	gatewayServeEntity ||
 	gatewayServeEntities ||
 	gatewayServeEntitiesOrderedByProperty ||
@@ -445,6 +446,7 @@ const sharedGeoDb =
 	gatewayServeSearchFields.length > 0 ||
 	gatewayServeSpace ||
 	gatewayServeSpaces ||
+	gatewayServeMetas ||
 	gatewayServeBestOrder ||
 	gatewayServeTypeCounts
 		? {geoDb: createPipeGeoDbClient(geoDbCardConfig), geoSpaceOf: createSpaceMap(geoDbCardConfig.spaceMapPath)}
