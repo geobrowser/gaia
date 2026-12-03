@@ -171,6 +171,24 @@ describe("planCreatedAtServe", () => {
 		expect(reason(EXPLORE(`, offset: 2, spaceIds: {in: ["${SPACE}"]}`))).toBe("ok")
 	})
 
+	it("accepts the range written as an and of createdAt terms, planned as the one-clause range", () => {
+		// The live createdAt page (nodes + pageInfo) states its bounds as `and: [{createdAt: {greaterThan}}, {createdAt: {lessThanOrEqualTo}}]`.
+		const andForm = `{ entitiesConnection(typeId: "${TYPE}", first: 3, filter: {and: [{createdAt: {greaterThan: "${T0}"}}, {createdAt: {lessThanOrEqualTo: "${T0 + 100}"}}]}, orderBy: [CREATED_AT_DESC, ID_DESC]) { nodes { id createdAt } pageInfo { endCursor hasNextPage } } }`
+		const plain = `{ entitiesConnection(typeId: "${TYPE}", first: 3, filter: {createdAt: {greaterThan: "${T0}", lessThanOrEqualTo: "${T0 + 100}"}}, orderBy: [CREATED_AT_DESC, ID_DESC]) { nodes { id createdAt } pageInfo { endCursor hasNextPage } } }`
+		expect(planCreatedAtServe(parse(andForm), null, {})).toEqual(planCreatedAtServe(parse(plain), null, {}))
+		const twoFloors = `{ entitiesConnection(typeId: "${TYPE}", first: 3, filter: {and: [{createdAt: {greaterThan: "${T0}"}}, {createdAt: {greaterThanOrEqualTo: "${T0 + 50}"}}]}, orderBy: [CREATED_AT_DESC]) { nodes { id } } }`
+		expect(planCreatedAtServe(parse(twoFloors), null, {})).toMatchObject({gte: T0 + 50, lt: null})
+	})
+
+	it("still declines an and that holds anything but createdAt terms", () => {
+		const q = (and: string) =>
+			`{ entitiesConnection(typeId: "${TYPE}", first: 3, filter: {and: [${and}]}, orderBy: [CREATED_AT_DESC]) { nodes { id } } }`
+		expect(reason(q(`{createdAt: {greaterThan: "${T0}"}}, {typeIds: {overlaps: ["${TYPE}"]}}`))).toBe("filter")
+		expect(reason(q(""))).toBe("filter")
+		expect(reason(q(`{createdAt: {greaterThan: "${T0}"}, typeIds: {overlaps: ["${TYPE}"]}}`))).toBe("filter")
+		expect(reason(q(`{or: [{createdAt: {greaterThan: "${T0}"}}]}`))).toBe("filter")
+	})
+
 	it("is not this form without a filter or an order", () => {
 		expect(reason(`{ entitiesConnection(typeId: "${TYPE}", first: 3) { nodes { id } } }`)).toBe("none")
 	})
