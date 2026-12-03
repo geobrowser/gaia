@@ -945,30 +945,31 @@ describe("search shadow", () => {
 		expect(fields).toMatchObject({reason: "refused_busy"})
 	})
 
-	it("skips, not fails, a shadow this pod's own search queue turned away (queue_full, queue_timeout), as the serve declines it", async () => {
+	it("keeps this pod's own queue refusals (queue_full, queue_timeout) counted failed, and also counts them on the backpressure counter", async () => {
 		const errors = [
 			new GeoDbError("overloaded", "search queue full (64 waiting)"),
 			new GeoDbError("overloaded", "search queue timeout after 2000 ms"),
 		]
 		for (const error of errors) {
-			const {shadows, log} = setup(error)
+			const {shadows} = setup(error)
 			await run(shadows, "search", SEARCH, {data: {search: []}})
-			expect(log.warn).not.toHaveBeenCalled()
-			expect(log.info).toHaveBeenCalledTimes(1)
 		}
-		expect(metric("gaia_api_gateway_shadow_total")).toEqual({})
-		expect(metric("gaia_api_gateway_shadow_failed_total")).toEqual({})
-		expect(metric("gaia_api_gateway_shadow_search_failed_total")).toEqual({})
-		expect(metric("gaia_api_gateway_shadow_skipped_total")).toEqual({
-			"field=search,reason=queue_full": 1,
-			"field=search,reason=queue_timeout": 1,
+		expect(metric("gaia_api_gateway_shadow_total")).toEqual({"field=search,result=failed": 2})
+		expect(metric("gaia_api_gateway_shadow_search_failed_total")).toEqual({
+			"field=search,origin=organic,reason=overloaded": 2,
+		})
+		expect(metric("gaia_api_gateway_shadow_skipped_total")).toEqual({})
+		expect(metric("gaia_api_search_shadow_backpressure_total")).toEqual({
+			"reason=queue_full": 1,
+			"reason=queue_timeout": 1,
 		})
 	})
 
-	it("still counts another overloaded error as failed", async () => {
+	it("does not count another overloaded error on the backpressure counter, and it stays failed", async () => {
 		const {shadows} = setup(new GeoDbError("overloaded", "geo-db pool saturated"))
 		await run(shadows, "search", SEARCH, {data: {search: []}})
 		expect(metric("gaia_api_gateway_shadow_total")).toEqual({"field=search,result=failed": 1})
+		expect(metric("gaia_api_search_shadow_backpressure_total")).toEqual({})
 	})
 
 	it("keeps every other ResourceExhausted refusal, and any other client_failed, as failed", async () => {

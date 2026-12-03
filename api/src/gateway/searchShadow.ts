@@ -87,6 +87,7 @@ import {
 	compareRanked,
 	GEODB_LIMIT,
 	GEODB_OVERFETCH,
+	recordSearchBackpressure,
 	recordSearchComparison,
 	recordSearchFailure,
 	recordTop1Name,
@@ -1193,17 +1194,6 @@ function createSearchShadow(
 					})
 					return
 				}
-				// This pod's own bounded wait queue (the serve declines the same two): back-pressure here, so not a read of geo-db.
-				if (searchQueueFull(error) || searchQueueTimeout(error)) {
-					const reason = searchQueueFull(error) ? "queue_full" : "queue_timeout"
-					if (reason === "queue_full") recordGatewayShadowSkipped(field, "queue_full")
-					else recordGatewayShadowSkipped(field, "queue_timeout")
-					deps.log.info(`${label} skipped: this pod's search queue turned the shadow away`, {
-						spaceId: plan.spaceId,
-						reason,
-					})
-					return
-				}
 				if (lexicalBusyRefusal(error)) {
 					recordGatewayShadow(field, "refused_busy")
 					deps.log.warn(`${label} refused by geo-db: its every-Space typeahead share is taken`, {
@@ -1217,6 +1207,9 @@ function createSearchShadow(
 				noteReadFailure(error)
 				recordGatewayShadow(field, "failed")
 				recordSearchFailure(field, error instanceof GeoDbError ? error.reason : "error", origin)
+				// Still failed, as always; this pod's own queue refusals are also counted under their own observe-only name.
+				if (searchQueueFull(error)) recordSearchBackpressure("queue_full")
+				else if (searchQueueTimeout(error)) recordSearchBackpressure("queue_timeout")
 				deps.log.warn(`${label} read failed`, {
 					spaceId: plan.spaceId,
 					reason: error instanceof GeoDbError ? error.reason : "error",

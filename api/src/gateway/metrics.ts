@@ -114,9 +114,6 @@ export const SKIPPED_REASONS = [
 	"unreadable_row",
 	/** A search shadow's type-exclusion card read failed, so the comparison was skipped rather than counted failed. */
 	"type_filter_failed",
-	/** A search shadow's read was refused by this pod's own bounded wait queue (`search queue full`) or timed out waiting in it (`search queue timeout`): local back-pressure, not geo-db's answer. The serve declines the same two errors. */
-	"queue_full",
-	"queue_timeout",
 ] as const
 /** Why an empty answer was not probed. Fixed set: it is a metric label. */
 export const EMPTY_SHAPES = ["paged", "first_zero", "backlink", "no_space", "too_many", "other"] as const
@@ -491,7 +488,7 @@ export function renderGatewayMetrics(): string {
 	for (const field of fields)
 		lines.push(`gaia_api_gateway_shadow_requests_total{field="${field}"} ${requests.get(field) ?? 0}`)
 	lines.push(
-		"# HELP gaia_api_gateway_shadow_skipped_total Sampled operations not compared by root field and reason: in_flight (the gateway already ran GRAPHQL_GATEWAY_SHADOW_MAX_IN_FLIGHT shadows at once), pool_busy (the geo-db pool's queue was at GRAPHQL_GATEWAY_SHADOW_SHED_QUEUE, so the read was not sent), every_space_typeahead_cap (the per-pod cap on concurrent every-Space typeahead shadow searches was reached), type_filter_failed (a search shadow's type-exclusion card read failed), queue_full and queue_timeout (this pod's own bounded search queue turned the shadow away, as the serve declines it), or an answer with nothing to compare: response_unreadable, response_too_large, answer_errors, empty_answer, empty_probe_failed, unreadable_row.",
+		"# HELP gaia_api_gateway_shadow_skipped_total Sampled operations not compared by root field and reason: in_flight (the gateway already ran GRAPHQL_GATEWAY_SHADOW_MAX_IN_FLIGHT shadows at once), pool_busy (the geo-db pool's queue was at GRAPHQL_GATEWAY_SHADOW_SHED_QUEUE, so the read was not sent), every_space_typeahead_cap (the per-pod cap on concurrent every-Space typeahead shadow searches was reached), type_filter_failed (a search shadow's type-exclusion card read failed), or an answer with nothing to compare: response_unreadable, response_too_large, answer_errors, empty_answer, empty_probe_failed, unreadable_row.",
 		"# TYPE gaia_api_gateway_shadow_skipped_total counter",
 	)
 	for (const field of fields)
