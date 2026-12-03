@@ -1,7 +1,9 @@
 import {spawn as nodeSpawn} from "node:child_process"
+import {EventEmitter} from "node:events"
 import {mkdtempSync, readFileSync, writeFileSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
+import {PassThrough, Writable} from "node:stream"
 import {describe, expect, it} from "vitest"
 import {READ_CALLERS, READ_CLASSES, readClassOf, withReadCaller} from "../caller"
 import {
@@ -16,6 +18,7 @@ import {
 	holdersDocument,
 	isHoldersUnknownArgument,
 	MAX_TYPE_SCAN,
+	type SpawnPipe,
 	spacesOfDocument,
 	typeScanDocument,
 } from "../client"
@@ -889,6 +892,163 @@ lines((line) => {
 			expect(rows).toEqual([{prop: PROP, raw: id(7)}])
 			const m = /gaia_api_geodb_queue_wait_seconds_count\{class="shadow"\} (\d+)/.exec(renderGeoDbCardMetrics())
 			expect(Number(m?.[1])).toBe(1)
+			client.close()
+		})
+
+		function controlledPipePool(options: {poolSize: number; timeoutMs?: number}) {
+			const started: string[] = []
+			const workers: Array<{
+				stdout: PassThrough
+				inFlight: string | null
+				ready: boolean
+			}> = []
+
+			const spawn: SpawnPipe = () => {
+				const stdout = new PassThrough()
+				const emitter = new EventEmitter()
+				const worker = {stdout, inFlight: null as string | null, ready: false}
+				workers.push(worker)
+				let buf = ""
+				const stdin = new Writable({
+					write(chunk, _encoding, cb) {
+						buf += chunk.toString("utf8")
+						for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
+							const line = buf.slice(0, i)
+							buf = buf.slice(i + 1)
+							const entity = /id = "([0-9a-f]{32})"/.exec(line)?.[1]
+							if (entity) {
+								started.push(entity)
+								worker.inFlight = entity
+							}
+						}
+						cb()
+					},
+				})
+				return {
+					stdin,
+					stdout,
+					stderr: null,
+					kill: () => true,
+					on: (event, listener) => emitter.on(event, listener),
+				}
+			}
+
+			const client = createPipeGeoDbClient(
+				{
+					mode: "on",
+					clientBin: "fake",
+					keyPath: "k",
+					bindingPath: "b",
+					spaceMapPath: "",
+					timeoutMs: options.timeoutMs ?? 10_000,
+					poolSize: options.poolSize,
+				},
+				{spawn, keepWarmMs: 60_000},
+			)
+
+			const reply = (worker: (typeof workers)[number]) => {
+				const entity = worker.inFlight
+				if (!entity) return
+				worker.inFlight = null
+				const body = `${[PROP, entity, "stmt", entity, "1"].join("\t")}\n`
+				worker.stdout.write(`+${Buffer.byteLength(body)}\n${body}`)
+			}
+
+			const drain = async () => {
+				for (const w of workers) {
+					if (!w.ready) {
+						w.ready = true
+						w.stdout.write("ready\n")
+					}
+				}
+				while (workers.some((w) => w.inFlight !== null)) {
+					for (const w of workers) {
+						if (w.inFlight !== null) reply(w)
+					}
+					await new Promise((r) => setImmediate(r))
+				}
+			}
+
+			return {client, started, drain}
+		}
+
+		it("starts all 5 serve reads before the 9th shadow read under a 200-shadow flood on a pool of 8", async () => {
+			const {client, started, drain} = controlledPipePool({poolSize: 8})
+			const shadowId = (n: number) => `1${n.toString(16).padStart(31, "0")}`
+			const serveId = (n: number) => `2${n.toString(16).padStart(31, "0")}`
+
+			const shadowReads = Array.from({length: 200}, (_, i) =>
+				withReadCaller("governance_shadow", () =>
+					client.readCard({geoSpaceId: SPACE, entityId: shadowId(i + 1)}),
+				),
+			)
+			const serveReads = Array.from({length: 5}, (_, i) =>
+				withReadCaller("serve", () => client.readCard({geoSpaceId: SPACE, entityId: serveId(i + 1)})),
+			)
+
+			expect(client.load()).toEqual({slots: 8, busy: 8, queued: 197})
+			await drain()
+			const [shadowAnswers, serveAnswers] = await Promise.all([Promise.all(shadowReads), Promise.all(serveReads)])
+
+			expect(shadowAnswers).toHaveLength(200)
+			expect(serveAnswers).toHaveLength(5)
+			shadowAnswers.forEach((rows, i) => {
+				expect(rows).toEqual([{prop: PROP, raw: shadowId(i + 1)}])
+			})
+			serveAnswers.forEach((rows, i) => {
+				expect(rows).toEqual([{prop: PROP, raw: serveId(i + 1)}])
+			})
+
+			expect(started).toHaveLength(205)
+			// The first 8 shadow reads took the 8 idle slots; once any worker frees up, all 5 serve reads start before the 9th shadow read.
+			const ninthShadowAt = started.indexOf(shadowId(9))
+			expect(ninthShadowAt).toBe(13)
+			for (let i = 1; i <= 5; i++) {
+				expect(started.indexOf(serveId(i))).toBeLessThan(ninthShadowAt)
+			}
+			expect(started.slice(8, 13)).toEqual([serveId(1), serveId(2), serveId(3), serveId(4), serveId(5)])
+			client.close()
+		})
+
+		it("gives waiting shadow reads a bounded wait under a sustained serve flood on a pool of 8", async () => {
+			const {client, started, drain} = controlledPipePool({poolSize: 8})
+			const shadowId = (n: number) => `3${n.toString(16).padStart(31, "0")}`
+			const serveId = (n: number) => `4${n.toString(16).padStart(31, "0")}`
+
+			// Occupy all 8 pool slots first.
+			const initialServe = Array.from({length: 8}, (_, i) =>
+				withReadCaller("serve", () => client.readCard({geoSpaceId: SPACE, entityId: serveId(i + 1)})),
+			)
+			// Queue 3 shadow reads, followed by 32 more serve reads.
+			const shadowReads = Array.from({length: 3}, (_, i) =>
+				withReadCaller("governance_shadow", () =>
+					client.readCard({geoSpaceId: SPACE, entityId: shadowId(i + 1)}),
+				),
+			)
+			const moreServe = Array.from({length: 32}, (_, i) =>
+				withReadCaller("serve", () => client.readCard({geoSpaceId: SPACE, entityId: serveId(i + 9)})),
+			)
+
+			expect(client.load()).toEqual({slots: 8, busy: 8, queued: 35})
+			await drain()
+			const [initialAnswers, shadowAnswers, moreAnswers] = await Promise.all([
+				Promise.all(initialServe),
+				Promise.all(shadowReads),
+				Promise.all(moreServe),
+			])
+
+			expect(initialAnswers).toHaveLength(8)
+			expect(moreAnswers).toHaveLength(32)
+			shadowAnswers.forEach((rows, i) => {
+				expect(rows).toEqual([{prop: PROP, raw: shadowId(i + 1)}])
+			})
+
+			// After the 8 in-flight reads, one hand-out in every 8 (SHADOW_EVERY) goes to a waiting shadow read.
+			const queuedStarts = started.slice(8)
+			expect(queuedStarts).toHaveLength(35)
+			expect(queuedStarts.indexOf(shadowId(1))).toBe(7)
+			expect(queuedStarts.indexOf(shadowId(2))).toBe(15)
+			expect(queuedStarts.indexOf(shadowId(3))).toBe(23)
 			client.close()
 		})
 	})
