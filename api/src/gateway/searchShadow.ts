@@ -127,6 +127,21 @@ export const capBm25Text = (text: string): string => {
 	return words.length <= MAX_BM25_WORDS ? text : words.slice(0, MAX_BM25_WORDS).join(" ")
 }
 
+/**
+ * Most words of a query the exact-name leg is run for. geo-db's typeahead costs about as much per word as bm25 does, and
+ * only the whole text can match a Name exactly, so the leg cannot be shortened like bm25; above this it is skipped and
+ * the answer is bm25's ordering alone, with no exact-name hit added (a skipped leg never invents one). Real search
+ * traffic tops out at 10 words, entity Names are short, and Claim titles (the long ones) are excluded from results anyway.
+ */
+export const MAX_EXACT_LEG_WORDS = 12
+
+/** Whether `text` has few enough words for the exact-name leg (same word split as `capBm25Text`). */
+export const exactLegApplies = (text: string): boolean => {
+	let n = 0
+	for (const w of text.split(/[\s,;|]+/u)) if (w.length > 0 && ++n > MAX_EXACT_LEG_WORDS) return false
+	return true
+}
+
 /** The query's last word, when it can be searched alone. */
 export const finalToken = (text: string): string | null => {
 	const words = text.split(/[\s,;|]+/u).filter((w) => w.length > 0)
@@ -329,18 +344,24 @@ export async function rankAsServed(
 			"bm25",
 			() => search.searchLexicalScored?.({...base, text: capBm25Text(text), mode: "bm25"}) ?? Promise.resolve([]),
 		)
-		const exactLeg = leg(() =>
-			timedSearchCall(
-				"exact_leg",
-				() =>
-					search.searchLexicalScored?.({
-						...base,
-						text,
-						mode: "typeahead",
-						prop: NAME_PROPERTY,
-						optional: true,
-					}) ?? Promise.resolve([]),
-			),
+		// A text past MAX_EXACT_LEG_WORDS skips the leg (serve and shadow both run this function), so it takes no
+		// every-Space typeahead slot either.
+		const exactLeg = (
+			exactLegApplies(text)
+				? leg(() =>
+						timedSearchCall(
+							"exact_leg",
+							() =>
+								search.searchLexicalScored?.({
+									...base,
+									text,
+									mode: "typeahead",
+									prop: NAME_PROPERTY,
+									optional: true,
+								}) ?? Promise.resolve([]),
+						),
+					)
+				: Promise.resolve([] as SearchHit[])
 		)
 			.then((found) => exactNameHits(found, text))
 			.catch((error): SearchHit[] => {
