@@ -1,7 +1,7 @@
 import {parse} from "graphql"
 import {describe, expect, it, vi} from "vitest"
 import {CREATED_AT_PROPERTY, pageRowsFromGeoDbOutput} from "../../geodb/card"
-import {createdAtPageDocument, GeoDbError, MAX_PAGE} from "../../geodb/client"
+import {createdAtPageDocument, GeoDbError, MAX_LINE_SPACES, MAX_PAGE} from "../../geodb/client"
 import {createdAtCursor, planCreatedAtServe} from "../entitiesConnectionCreatedAtServe"
 import {createEntitiesConnectionResolver} from "../entitiesConnectionServe"
 import type {EntitiesServeDeps} from "../entitiesServe"
@@ -370,6 +370,31 @@ describe("serving the createdAt page", () => {
 			ok: false,
 			reason: "unmapped_space",
 		})
+	})
+
+	it("declines a page naming more Spaces than a line reads, with no store call", async () => {
+		const spaces = (n: number) => Array.from({length: n}, (_, i) => `"${hex(i + 1)}"`).join(", ")
+		const over = make(members(), {multiSpace: true})
+		const geoSpaceOf = vi.fn(async (s: string) => s)
+		over.deps.geoSpaceOf = geoSpaceOf
+		expect(await run(over.deps, EXPLORE(`, spaceIds: {in: [${spaces(MAX_LINE_SPACES + 1)}]}`))).toEqual({
+			ok: false,
+			reason: "many_spaces",
+		})
+		expect(over.readTypeCreatedAt).not.toHaveBeenCalled()
+		expect(geoSpaceOf).not.toHaveBeenCalled()
+		// exactly the cap is still read
+		const atCap = make(members(), {multiSpace: true})
+		const served = await run(atCap.deps, EXPLORE(`, spaceIds: {in: [${spaces(MAX_LINE_SPACES)}]}`))
+		expect(served.ok).toBe(true)
+		expect(atCap.readTypeCreatedAt).toHaveBeenCalledTimes(1)
+	})
+
+	it("declines `error` when the store read throws something that is not a GeoDbError", async () => {
+		const broken = make(members(), {allGeoSpaces: async () => [SPACE]})
+		broken.readTypeCreatedAt.mockRejectedValue(new Error("socket hang up"))
+		expect(await run(broken.deps, EXPLORE())).toEqual({ok: false, reason: "error"})
+		expect(broken.readTypeCreatedAt).toHaveBeenCalledTimes(1)
 	})
 
 	it("leaves the unordered typed page to the type scan", async () => {
