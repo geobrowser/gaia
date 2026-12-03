@@ -1,0 +1,806 @@
+# Grafana dashboard for search shadow quality across search and searchConnection:
+#   - Organic top1 % against the 60% bar (overall and by scope: one Space vs every Space)
+#   - Compared % against the 95% bar (same definition as geodb-gateway-scorecard-dashboard.yaml)
+#   - Judged verdicts (ok, ok_exact, degraded) and degraded classes
+#   - Uncompared, unsupported, and skipped reasons
+#   - Tie-key timeouts by path (serve vs shadow)
+#   - Shadow failed reasons (search-level and gateway-level)
+# All series come from api/src/gateway/searchMetrics.ts, searchCallMetrics.ts, and metrics.ts.
+# Read-only: no alert or rule is added. Loaded by the Grafana sidecar via grafana_dashboard: "1".
+# Checked by tests/dashboard-check.sh (run.sh).
+#   kubectl apply -f monitoring/k8s/v2/geodb-search-quality-dashboard.yaml
+apiVersion: v1
+data:
+  geodb-search-quality.json: |-
+    {
+      "id": null,
+      "uid": "geodb-search-quality",
+      "title": "geo-db gateway: search quality (search & searchConnection)",
+      "tags": [
+        "geodb",
+        "gateway",
+        "search",
+        "shadow",
+        "observability"
+      ],
+      "timezone": "browser",
+      "schemaVersion": 39,
+      "version": 1,
+      "refresh": "1m",
+      "time": {
+        "from": "now-24h",
+        "to": "now"
+      },
+      "templating": {
+        "list": [
+          {
+            "name": "datasource",
+            "type": "datasource",
+            "query": "prometheus",
+            "current": {
+              "selected": true,
+              "text": "Prometheus",
+              "value": "Prometheus"
+            }
+          }
+        ]
+      },
+      "panels": [
+        {
+          "type": "row",
+          "title": "Search quality bars (top1 >= 60%, compared >= 95%)",
+          "id": 1,
+          "gridPos": {
+            "h": 1,
+            "w": 24,
+            "x": 0,
+            "y": 0
+          },
+          "collapsed": false,
+          "panels": []
+        },
+        {
+          "type": "stat",
+          "title": "Organic top1 % — search (range)",
+          "description": "Share of compared organic search shadows whose top-1 entity id matched PostGraphile over $__range. Bar: >= 60%.",
+          "id": 2,
+          "gridPos": {
+            "h": 5,
+            "w": 6,
+            "x": 0,
+            "y": 1
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "100 * sum(increase(gaia_api_gateway_shadow_search_top1_total{namespace=\"gaia\", job=\"api\", field=\"search\", origin=\"organic\", result=\"same\"}[$__range])) / sum(increase(gaia_api_gateway_shadow_search_top1_total{namespace=\"gaia\", job=\"api\", field=\"search\", origin=\"organic\"}[$__range]))",
+              "refId": "A",
+              "instant": true
+            }
+          ],
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            },
+            "colorMode": "background",
+            "graphMode": "none",
+            "textMode": "value"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent",
+              "decimals": 1,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "red",
+                    "value": null
+                  },
+                  {
+                    "color": "green",
+                    "value": 60
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          }
+        },
+        {
+          "type": "stat",
+          "title": "Organic top1 % — searchConnection (range)",
+          "description": "Share of compared organic searchConnection shadows whose top-1 entity id matched PostGraphile over $__range. Bar: >= 60%.",
+          "id": 3,
+          "gridPos": {
+            "h": 5,
+            "w": 6,
+            "x": 6,
+            "y": 1
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "100 * sum(increase(gaia_api_gateway_shadow_search_top1_total{namespace=\"gaia\", job=\"api\", field=\"searchConnection\", origin=\"organic\", result=\"same\"}[$__range])) / sum(increase(gaia_api_gateway_shadow_search_top1_total{namespace=\"gaia\", job=\"api\", field=\"searchConnection\", origin=\"organic\"}[$__range]))",
+              "refId": "A",
+              "instant": true
+            }
+          ],
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            },
+            "colorMode": "background",
+            "graphMode": "none",
+            "textMode": "value"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent",
+              "decimals": 1,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "red",
+                    "value": null
+                  },
+                  {
+                    "color": "green",
+                    "value": 60
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          }
+        },
+        {
+          "type": "stat",
+          "title": "Compared % — search (range)",
+          "description": "Share of search shadow runs that completed a comparison (outcome=\"compared\") over all search shadow outcomes plus gateway shadow_total over $__range. Bar: >= 95%.",
+          "id": 4,
+          "gridPos": {
+            "h": 5,
+            "w": 6,
+            "x": 12,
+            "y": 1
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "100 * sum(increase(gaia_api_gateway_shadow_search_total{namespace=\"gaia\", job=\"api\", field=\"search\", outcome=\"compared\"}[$__range])) / (sum(increase(gaia_api_gateway_shadow_search_total{namespace=\"gaia\", job=\"api\", field=\"search\"}[$__range])) + sum(increase(gaia_api_gateway_shadow_total{namespace=\"gaia\", job=\"api\", field=\"search\"}[$__range])))",
+              "refId": "A",
+              "instant": true
+            }
+          ],
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            },
+            "colorMode": "background",
+            "graphMode": "none",
+            "textMode": "value"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent",
+              "decimals": 1,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "red",
+                    "value": null
+                  },
+                  {
+                    "color": "green",
+                    "value": 95
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          }
+        },
+        {
+          "type": "stat",
+          "title": "Compared % — searchConnection (range)",
+          "description": "Share of searchConnection shadow runs that completed a comparison (outcome=\"compared\") over all searchConnection shadow outcomes plus gateway shadow_total over $__range. Bar: >= 95%.",
+          "id": 5,
+          "gridPos": {
+            "h": 5,
+            "w": 6,
+            "x": 18,
+            "y": 1
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "100 * sum(increase(gaia_api_gateway_shadow_search_total{namespace=\"gaia\", job=\"api\", field=\"searchConnection\", outcome=\"compared\"}[$__range])) / (sum(increase(gaia_api_gateway_shadow_search_total{namespace=\"gaia\", job=\"api\", field=\"searchConnection\"}[$__range])) + sum(increase(gaia_api_gateway_shadow_total{namespace=\"gaia\", job=\"api\", field=\"searchConnection\"}[$__range])))",
+              "refId": "A",
+              "instant": true
+            }
+          ],
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            },
+            "colorMode": "background",
+            "graphMode": "none",
+            "textMode": "value"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent",
+              "decimals": 1,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "red",
+                    "value": null
+                  },
+                  {
+                    "color": "green",
+                    "value": 95
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Organic top1 % (1h, bar = 60%)",
+          "description": "1h rolling organic top-1 entity id match % for search and searchConnection (overall and split by scope: one Space vs every Space). Threshold line drawn at 60%.",
+          "id": 6,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 6
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "100 * sum by (field) (increase(gaia_api_gateway_shadow_search_top1_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\", origin=\"organic\", result=\"same\"}[1h])) / sum by (field) (increase(gaia_api_gateway_shadow_search_top1_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\", origin=\"organic\"}[1h]))",
+              "refId": "A",
+              "legendFormat": "{{field}} (all)"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "100 * sum by (field, scope) (increase(gaia_api_gateway_shadow_search_top1_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\", origin=\"organic\", result=\"same\"}[1h])) / sum by (field, scope) (increase(gaia_api_gateway_shadow_search_top1_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\", origin=\"organic\"}[1h]))",
+              "refId": "B",
+              "legendFormat": "{{field}} ({{scope}})"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent",
+              "min": 0,
+              "max": 100,
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never",
+                "thresholdsStyle": {
+                  "mode": "line"
+                }
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "red",
+                    "value": null
+                  },
+                  {
+                    "color": "green",
+                    "value": 60
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "lastNotNull",
+                "mean",
+                "min"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Compared % (1h, bar = 95%)",
+          "description": "1h rolling compared share for search and searchConnection: shadow_search_total{outcome=\"compared\"} / (shadow_search_total + shadow_total). Threshold line drawn at 95%.",
+          "id": 7,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 6
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "100 * sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\", outcome=\"compared\"}[1h])) / (sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\"}[1h])) + sum by (field) (increase(gaia_api_gateway_shadow_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\"}[1h])))",
+              "refId": "A",
+              "legendFormat": "{{field}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent",
+              "min": 0,
+              "max": 100,
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never",
+                "thresholdsStyle": {
+                  "mode": "line"
+                }
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "red",
+                    "value": null
+                  },
+                  {
+                    "color": "green",
+                    "value": 95
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "lastNotNull",
+                "mean",
+                "min"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "row",
+          "title": "Judged verdicts and degradation classes",
+          "id": 8,
+          "gridPos": {
+            "h": 1,
+            "w": 24,
+            "x": 0,
+            "y": 14
+          },
+          "collapsed": false,
+          "panels": []
+        },
+        {
+          "type": "timeseries",
+          "title": "Judged verdicts by field (organic, 1h)",
+          "description": "1h increase of gaia_api_gateway_shadow_search_judged_total by field and verdict (ok, ok_exact, degraded) for organic traffic.",
+          "id": 9,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 15
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum by (field, verdict) (increase(gaia_api_gateway_shadow_search_judged_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\", origin=\"organic\"}[1h]))",
+              "refId": "A",
+              "legendFormat": "{{field}}: {{verdict}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "mean",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Degraded searches by class (organic, 1h)",
+          "description": "1h increase of degraded organic searches by class (exact_name_missing, fuzzy_candidate, pg_post_top1, proposal_uuid, other).",
+          "id": 10,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 15
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum by (field, class) (increase(gaia_api_gateway_shadow_search_judged_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\", origin=\"organic\", verdict=\"degraded\"}[1h]))",
+              "refId": "A",
+              "legendFormat": "{{field}}: {{class}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "mean",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "row",
+          "title": "Uncompared reasons, tie-key timeouts, and shadow failures",
+          "id": 11,
+          "gridPos": {
+            "h": 1,
+            "w": 24,
+            "x": 0,
+            "y": 23
+          },
+          "collapsed": false,
+          "panels": []
+        },
+        {
+          "type": "timeseries",
+          "title": "Uncompared, unsupported, and skipped by reason",
+          "description": "Rate of gaia_api_gateway_shadow_uncompared_total, gaia_api_gateway_shadow_unsupported_total, and gaia_api_gateway_shadow_skipped_total by reason for search and searchConnection.",
+          "id": 12,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 24
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum by (field, reason) (rate(gaia_api_gateway_shadow_uncompared_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\"}[$__rate_interval]))",
+              "refId": "A",
+              "legendFormat": "uncompared:{{field}}:{{reason}}"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum by (field, reason) (rate(gaia_api_gateway_shadow_unsupported_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\"}[$__rate_interval]))",
+              "refId": "B",
+              "legendFormat": "unsupported:{{field}}:{{reason}}"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum by (field, reason) (rate(gaia_api_gateway_shadow_skipped_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\"}[$__rate_interval]))",
+              "refId": "C",
+              "legendFormat": "skipped:{{field}}:{{reason}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "mean",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Tie-key timeouts by path (serve vs shadow)",
+          "description": "Rate of gaia_api_search_tie_keys_timeout_total by path (serve or shadow). Timeouts skip global-score tie-key reranking and depress top1.",
+          "id": 13,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 24
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum by (path) (rate(gaia_api_search_tie_keys_timeout_total{namespace=\"gaia\", job=\"api\"}[$__rate_interval]))",
+              "refId": "A",
+              "legendFormat": "{{path}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "mean",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Search shadow failed by reason (search & searchConnection)",
+          "description": "Rate of gaia_api_gateway_shadow_search_failed_total by field, origin, and GeoDbError reason.",
+          "id": 14,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 32
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum by (field, origin, reason) (rate(gaia_api_gateway_shadow_search_failed_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\"}[$__rate_interval]))",
+              "refId": "A",
+              "legendFormat": "{{field}} ({{origin}}): {{reason}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "mean",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Gateway shadow failed by reason and error_code (search & searchConnection)",
+          "description": "Rate of gaia_api_gateway_shadow_failed_total by field, reason, and error_code for search and searchConnection.",
+          "id": 15,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 32
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum by (field, reason, error_code) (rate(gaia_api_gateway_shadow_failed_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\"}[$__rate_interval]))",
+              "refId": "A",
+              "legendFormat": "{{field}}: {{reason}} ({{error_code}})"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "mean",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        }
+      ]
+    }
+kind: ConfigMap
+metadata:
+  labels:
+    app: kube-prometheus-stack-grafana
+    grafana_dashboard: "1"
+    release: kube-prometheus-stack
+  name: geodb-search-quality-dashboard
+  namespace: monitoring
