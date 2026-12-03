@@ -159,7 +159,8 @@ export type GeoDbCardClient = {
 	 * The cards of several entities in the Spaces named (`.args.ids`, geo-db ISS-625-317): the rows of every card, each
 	 * carrying its `entity`, and its `space` on a multi-Space read. At most `MAX_CARD_IDS` entities go in one read;
 	 * more are read as several, in parallel. Needs a store from geo-db 8df213cbac or later, which an older one refuses.
-	 * Absent on a client that cannot do it.
+	 * Absent on a client that cannot do it. A plain read: it never asks `.claims`, so no row carries a claim. A relation's
+	 * claims come from `readRelationClaims`; the feeder's `entityValueClaimRows` reads a value's.
 	 */
 	readCards?(args: {
 		geoSpaceIds: GeoSpaceScope
