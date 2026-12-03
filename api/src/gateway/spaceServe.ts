@@ -81,6 +81,9 @@ export const SPACES_ROOT = "spaces"
 
 /** Most Spaces one `spaces` page reads: each is one card read. */
 export const MAX_SPACES_PER_PAGE = 50
+/** Most Spaces of a page resolved at once: geo-db's per-pod pool is 4 connections (GEODB_POOL_SIZE default). */
+export const SPACE_READ_CONCURRENCY = 4
+type Outcome = {item: Record<string, unknown>} | {stop: ResolveResult}
 
 const SYSTEM_TYPES_RELATION_TYPE_ID = "88b3d6ad-288c-529c-a212-0e1c24819185"
 const EOA_SPACE_TYPE_ID = "09d28123-178f-5828-b85a-81979389c746"
@@ -581,55 +584,83 @@ export function createSpaceResolver(deps: SpaceServeDeps, root: typeof SPACE_ROO
 				return decline("truncated")
 			known = new Map(listed)
 		}
-		for (const id of asked ?? [...(known?.keys() ?? [])]) {
+		const wantAddressOrTopic = (wantAddress || wantTopic) && governance !== null
+		const order = asked ?? [...(known?.keys() ?? [])]
+		// One batched read of every Space's address and topic records (readCards, chunks of 32 ids in parallel) in place of
+		// a card read each. A client without readCards, or any failure of the batch, falls back to the per-Space reads
+		// below, which then raise exactly the error the serial path raised.
+		let prefetched: Map<string, GeoCardRow[]> | null = null
+		if (wantAddressOrTopic && governance && order.length > 1 && deps.geoDb.readCards) {
+			const records = order.flatMap((id) => [
+				...(wantAddress ? [recordEntityId(SPACE_ADDRESS_KIND, [idPart(id)])] : []),
+				...(wantTopic ? [recordEntityId(SPACE_TOPIC_KIND, [idPart(id)])] : []),
+			])
+			try {
+				const rows = await deps.geoDb.readCards({geoSpaceIds: [governance], entityIds: records})
+				const byRecord = new Map<string, GeoCardRow[]>(records.map((r) => [r, []]))
+				let complete = true
+				for (const r of rows) {
+					const held = r.entity === undefined ? undefined : byRecord.get(r.entity)
+					if (held) held.push(r)
+					else complete = false
+				}
+				if (complete) prefetched = byRecord
+			} catch {
+				prefetched = null
+			}
+		}
+		const recordCard = (space: string, entityId: string): Promise<GeoCardRow[]> | GeoCardRow[] =>
+			prefetched?.get(entityId) ?? deps.geoDb.readCard({geoSpaceId: space, entityId})
+		const stop = (result: ResolveResult): Outcome => ({stop: result})
+		const resolveOne = async (id: string): Promise<Outcome> => {
 			let type: "PERSONAL" | "DAO" | null
 			let own: GeoCardRow[] = []
 			if (known && !wantRoles) type = known.get(id) ?? null
 			else {
 				// A Space geo-db has not founded throws GeoDbError("unmapped_space"); the gateway names it as the reason.
 				own = await askGeoDb(deps, conformingId("entity", id), id)
-				if (signal.aborted) return decline("timeout")
+				if (signal.aborted) return stop(decline("timeout"))
 				type = known ? (known.get(id) ?? null) : spaceTypeOf(own)
 			}
-			if (type === null) return decline("empty")
+			if (type === null) return stop(decline("empty"))
 			let address: string | null | undefined
 			let topic: string | null | undefined
 			let topicGeo: string | null = null
 			try {
 				if (wantAddress && governance) {
 					const record = recordEntityId(SPACE_ADDRESS_KIND, [idPart(id)])
-					const held = await deps.geoDb.readCard({geoSpaceId: governance, entityId: record})
+					const held = await recordCard(governance, record)
 					address = recordColumn(held, SPACE_ADDRESS_COLUMNS.space, id, SPACE_ADDRESS_COLUMNS.address)
 					// spaces.address is never null in PostgreSQL: a record without it is a gap, not an answer.
-					if (!address) return decline("empty")
+					if (!address) return stop(decline("empty"))
 				}
 				if (wantTopic && governance) {
 					const record = recordEntityId(SPACE_TOPIC_KIND, [idPart(id)])
-					const held = await deps.geoDb.readCard({geoSpaceId: governance, entityId: record})
+					const held = await recordCard(governance, record)
 					topic = recordColumn(held, SPACE_TOPIC_COLUMNS.space, id, SPACE_TOPIC_COLUMNS.topic)
-					if (topic === undefined) return decline("empty")
+					if (topic === undefined) return stop(decline("empty"))
 					if (topic !== null) {
 						// The record references the topic by its geo-db id; a legacy id is held under a hash, so ask the map.
-						if (!deps.gaiaIdsOf) return decline("legacy_id")
+						if (!deps.gaiaIdsOf) return stop(decline("legacy_id"))
 						const gaia = (await deps.gaiaIdsOf([topic])).get(topic)
-						if (!gaia) return decline("legacy_id")
+						if (!gaia) return stop(decline("legacy_id"))
 						topicGeo = topic
 						topic = gaia
 					}
 				}
 			} catch (error) {
-				if (error instanceof Ambiguous) return decline("empty")
+				if (error instanceof Ambiguous) return stop(decline("empty"))
 				throw error
 			}
 			let voting: Record<VotingColumn, bigint | boolean> | null | undefined
 			if (wantVoting && governance) {
 				voting = await votingOf(deps, governance, id, type)
-				if (voting === undefined) return decline("empty")
+				if (voting === undefined) return stop(decline("empty"))
 			}
 			let roles: Record<Role, string[]> | null = null
 			if (wantRoles) {
 				const found = await rolesOf(deps, await membershipRowsOf(deps, membershipGovernance, id, own))
-				if (typeof found === "string") return decline(found)
+				if (typeof found === "string") return stop(decline(found))
 				roles = found
 			}
 			const entities: Record<string, Record<string, unknown> | null> = {}
@@ -647,25 +678,25 @@ export function createSpaceResolver(deps: SpaceServeDeps, root: typeof SPACE_ROO
 					geoId = topicGeo
 				} else {
 					const readTypeScan = deps.geoDb.readTypeScan?.bind(deps.geoDb)
-					if (!deps.typeScan || !readTypeScan) return decline("not_enabled")
+					if (!deps.typeScan || !readTypeScan) return stop(decline("not_enabled"))
 					const geoSpace = await deps.geoSpaceOf(id)
-					if (!geoSpace) return decline("unmapped_space")
+					if (!geoSpace) return stop(decline("unmapped_space"))
 					// spaces_page is LIMIT 1 with no ORDER BY: only a Space with exactly one such entity has one answer.
 					const found = await readTypeScan({geoSpaceIds: [geoSpace], typeIds: [PAGE_TYPE], first: 2})
-					if (found.length === 0) return decline("empty")
-					if (found.length > 1) return decline("selection")
+					if (found.length === 0) return stop(decline("empty"))
+					if (found.length > 1) return stop(decline("selection"))
 					geoId = found[0] as string
-					if (!deps.gaiaIdsOf) return decline("legacy_id")
+					if (!deps.gaiaIdsOf) return stop(decline("legacy_id"))
 					gaiaId = (await deps.gaiaIdsOf([geoId])).get(geoId) ?? null
-					if (!gaiaId) return decline("legacy_id")
+					if (!gaiaId) return stop(decline("legacy_id"))
 				}
-				if (!geoId) return decline("empty")
+				if (!geoId) return stop(decline("empty"))
 				const out: Record<string, unknown> = {}
 				const wantsText = f.sub.some((g) => g.name === "name" || g.name === "description")
 				let texts: GeoCardRow[] = []
 				if (wantsText) {
 					const read = await readEverySpaceCard(deps, geoId, false)
-					if (typeof read === "string") return decline(read)
+					if (typeof read === "string") return stop(decline(read))
 					texts = read
 				}
 				for (const g of f.sub) {
@@ -674,13 +705,13 @@ export function createSpaceResolver(deps: SpaceServeDeps, root: typeof SPACE_ROO
 					else {
 						// PostGraphile takes a name from an arbitrary Space: only a value every Space agrees on is its answer.
 						const value = onlyValue(texts, g.name === "name" ? NAME_PROPERTY : DESCRIPTION_PROPERTY)
-						if (value === null) return decline("selection")
+						if (value === null) return stop(decline("selection"))
 						out[g.key] = value
 					}
 				}
 				entities[f.key] = out
 			}
-			if (signal.aborted) return decline("timeout")
+			if (signal.aborted) return stop(decline("timeout"))
 			const item: Record<string, unknown> = {}
 			for (const f of plan.fields) {
 				if (f.name === "entity") item[f.key] = entities[f.key]
@@ -720,7 +751,32 @@ export function createSpaceResolver(deps: SpaceServeDeps, root: typeof SPACE_ROO
 										? topic
 										: spaceTypename()
 			}
-			items.push(item)
+			return {item}
+		}
+		// Spaces resolve with at most SPACE_READ_CONCURRENCY in flight (the pool is 4 a pod). The answer is the one the
+		// serial loop gave: the first Space in order that declines or throws decides, and no Space after it is started.
+		const outcomes: (Outcome | {error: unknown} | undefined)[] = new Array(order.length)
+		let next = 0
+		let firstStop = Number.POSITIVE_INFINITY
+		const worker = async () => {
+			for (;;) {
+				const at = next++
+				if (at >= order.length || at > firstStop) return
+				try {
+					outcomes[at] = await resolveOne(order[at] as string)
+				} catch (error) {
+					outcomes[at] = {error}
+				}
+				const out = outcomes[at]
+				if (out && ("stop" in out || "error" in out)) firstStop = Math.min(firstStop, at)
+			}
+		}
+		await Promise.all(Array.from({length: Math.min(SPACE_READ_CONCURRENCY, order.length)}, worker))
+		for (const out of outcomes) {
+			if (!out) break
+			if ("error" in out) throw out.error
+			if ("stop" in out) return out.stop
+			items.push(out.item)
 		}
 		return {ok: true, data: {[plan.key]: plan.root === SPACE_ROOT ? items[0] : items}}
 	}
