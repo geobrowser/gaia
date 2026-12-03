@@ -339,7 +339,11 @@ export async function rankAsServed(
 			),
 		)
 			.then((found) => exactNameHits(found, text))
-			.catch((): SearchHit[] => [])
+			.catch((error): SearchHit[] => {
+				// A shed leg ends the request: it is already counted skipped, so it must not also be compared or failed.
+				if (error instanceof ShadowShed) throw error
+				return []
+			})
 		const [scored, exact] = await Promise.all([bm25Search, exactLeg])
 		if (hooks.aborted?.()) return null
 		bm25 = await orderLikePostgres(mergeExact(scored, exact), text, first, tieKeys)

@@ -1374,6 +1374,26 @@ describe("every_space typeahead concurrency cap", () => {
 		})
 	})
 
+	it("counts a request shed on the serve-mode exact leg once, as skipped, not also compared", async () => {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const pg = ids(2)
+		const searchLexical = vi.fn(async () => pg.map(geo))
+		const searchLexicalScored = vi.fn(async () => pg.map((id) => ({entity: geo(id), score: 1, texts: []})))
+		const shadows = createSearchShadows({
+			search: {searchLexical, searchLexicalScored},
+			allGeoSpaces: async () => MANY_SPACES,
+			geoSpaceOf: async () => GEO_SPACE,
+			log,
+			maxEverySpaceTypeaheadInFlight: 0,
+		})
+		await run(shadows, "search", NO_SPACE_SEARCH, {data: {search: pg.map((id) => ({id}))}}, {q: "ada"})
+		expect(metric("gaia_api_gateway_shadow_skipped_total")).toEqual({
+			"field=search,reason=every_space_typeahead_cap": 1,
+		})
+		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({})
+		expect(metric("gaia_api_gateway_shadow_search_failed_total")).toEqual({})
+	})
+
 	it("releases the slot on completion and on rejection so no slots leak", async () => {
 		const log = {info: vi.fn(), warn: vi.fn()}
 		const first = deferred<string[]>()
