@@ -85,7 +85,7 @@ export function createMetrics(nowMs = Date.now()) {
 		),
 		deadLetters: counter(
 			"geodb_feeder_dead_letters_total",
-			"Messages or intents written to errors.jsonl and skipped, by kind (intent, host_pool: a single intent priced past the host pool).",
+			"Messages or intents written to errors.jsonl and skipped, by kind (intent, host_pool: a single intent priced past the host pool) and, for apply refusals, bounded error class (geodb-client error table or other).",
 		),
 		opsDetail: counter("geodb_feeder_translate_total", "Translator counters (skips, drops, predates-window)."),
 		spaceMapPublish: counter(
