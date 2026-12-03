@@ -48,9 +48,12 @@ describe("derived property parity across the property-ordered paths", () => {
 				const readCards = vi.fn(async () => [])
 				const deps = {geoDb: {readCards}} as unknown as Parameters<typeof checkPropertyOrder>[0]
 				const ids = [eid(1), eid(2), eid(3)]
-				expect(await checkPropertyOrder(deps, order(id), ids, "entities")).toEqual({result: "skip"})
+				expect(await checkPropertyOrder(deps, order(id), ids, "entities")).toEqual({
+					result: "skip",
+					cause: "derived_property",
+				})
 				expect(readCards).not.toHaveBeenCalled()
-				expect(judgePage(order(id), ids, [], "geo")).toEqual({result: "skip"})
+				expect(judgePage(order(id), ids, [], "geo")).toEqual({result: "skip", cause: "derived_property"})
 				const declined = (() => {
 					try {
 						planOrderedArgs(args(id))
