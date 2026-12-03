@@ -1205,6 +1205,7 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							relationsTypeFilter: geoDbCardConfig.relationsTypeFilter === true,
 							relationFacets: geoDbCardConfig.relationFacets === true,
 							relationGroupedFacets: geoDbCardConfig.relationGroupedFacets === true,
+							relationFacetsRootCap: geoDbCardConfig.relationFacetsRootCap === true,
 							relationsCount: geoDbCardConfig.relationsCount === true,
 							...(geoDbCardConfig.shadowPointReadTimeoutMs
 								? {shadowPointReadTimeoutMs: geoDbCardConfig.shadowPointReadTimeoutMs}

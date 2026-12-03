@@ -500,6 +500,13 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 		validate: isOnOff,
 	},
 	{
+		name: "GEODB_RELATION_FACETS_ROOT_CAP",
+		reader: "geodb/config.ts",
+		kind: "shadow",
+		recognised: '"on" | "off" (default off)',
+		validate: isOnOff,
+	},
+	{
 		name: "GEODB_NESTED_TARGET_VALUES_SHADOW",
 		reader: "geodb/config.ts",
 		kind: "shadow",

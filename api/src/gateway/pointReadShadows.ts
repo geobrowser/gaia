@@ -1474,7 +1474,9 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 				// The grouped distinct-count facet: one grouped relations read (relationFacetsShadow.ts).
 				const faceted =
 					deps.relationGroupedFacets === true
-						? analyzeRelationFacets(document, classification.operationName, params.variables)
+						? analyzeRelationFacets(document, classification.operationName, params.variables, {
+								capRoots: deps.relationFacetsRootCap === true,
+							})
 						: null
 				if (faceted?.ok) {
 					let facetBody: unknown
