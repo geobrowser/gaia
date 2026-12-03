@@ -64,3 +64,38 @@ tests:
                 The geo-db client pool was saturated and the governance queries shadow dropped 30 proposals comparisons
                 in 30m (reason=shed, not the pod's own cap). The shadow never changes a response; it compares less.
                 Compare governance:queries_shadow_unsupported:increase1h by reason.
+
+  # Threshold boundary: a steady trickle of about 4.2 sheds per 30m is under the >= 5 line and must stay silent; a
+  # non-shed reason moving fast does not count. The next case runs at 5.4 per 30m and fires, so lowering the threshold
+  # by one to >= 4 turns this case red.
+  - name: queries shadow shed just under the threshold and a non-shed reason stay silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_governance_queries_shadow_unsupported_total{namespace="gaia", pod="api-a", query="proposals", reason="shed"}'
+        values: '0+0.14x60'
+      - series: 'gaia_api_governance_queries_shadow_unsupported_total{namespace="gaia", pod="api-a", query="votes", reason="cap"}'
+        values: '0+10x60'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: GovernanceQueriesShadowShedGrowing, exp_alerts: []}
+      - {eval_time: 50m, alertname: GovernanceQueriesShadowShedGrowing, exp_alerts: []}
+
+  - name: queries shadow shed at 5.4 in 30m fires
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_governance_queries_shadow_unsupported_total{namespace="gaia", pod="api-a", query="proposals", reason="shed"}'
+        values: '0+0.18x60'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: GovernanceQueriesShadowShedGrowing
+        exp_alerts:
+          - exp_labels:
+              severity: info
+              service: api
+              namespace: gaia
+              query: proposals
+            exp_annotations:
+              summary: Governance queries shadow comparisons are being shed (proposals)
+              description: >-
+                The geo-db client pool was saturated and the governance queries shadow dropped 5.4 proposals comparisons
+                in 30m (reason=shed, not the pod's own cap). The shadow never changes a response; it compares less.
+                Compare governance:queries_shadow_unsupported:increase1h by reason.

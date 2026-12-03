@@ -1,0 +1,174 @@
+rule_files:
+  - __RULES__
+evaluation_interval: 1m
+tests:
+  # Seed case proving run.sh reaches monitoring/k8s/tests: an empty group with members fires nothing,
+  # a group with zero members fires KafkaConsumerGroupEmpty after 2m.
+  - name: KafkaConsumerGroupEmpty fires after 2m with zero members
+    interval: 1m
+    input_series:
+      - series: 'kafka_consumergroup_members{consumergroup="search-indexer-group", topic="t"}'
+        values: '0x10'
+      - series: 'kafka_consumergroup_members{consumergroup="healthy-group", topic="t"}'
+        values: '1x10'
+    alert_rule_test:
+      - {eval_time: 1m, alertname: KafkaConsumerGroupEmpty, exp_alerts: []}
+      - eval_time: 3m
+        alertname: KafkaConsumerGroupEmpty
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              consumergroup: search-indexer-group
+              topic: t
+            exp_annotations:
+              summary: Kafka consumer group search-indexer-group has no members
+              description: |
+                Consumer group search-indexer-group has zero active members
+                for over 2 minutes. Consumer pods are likely down or scaled to 0.
+
+  # KafkaConsumerGroupEmpty carve-out: geo-chat-gateway-* uses one group per pod,
+  # so abandoned pods sit at 0 members and must not page.
+  - name: KafkaConsumerGroupEmpty ignores geo-chat-gateway-* groups with zero members
+    interval: 1m
+    input_series:
+      - series: 'kafka_consumergroup_members{consumergroup="geo-chat-gateway-testnet-pod-0", topic="testnet.chat"}'
+        values: '0x10'
+    alert_rule_test:
+      - {eval_time: 5m, alertname: KafkaConsumerGroupEmpty, exp_alerts: []}
+
+  # KafkaConsumerStuck firing: lag 50 (> 10) with flat committed offset fires after 5m,
+  # stays quiet before the 5m for-window elapses. Uses 30s scrape interval so [1m] holds
+  # multiple samples for changes().
+  - name: KafkaConsumerStuck fires when lag > 10 and committed offset is flat for 5m
+    interval: 30s
+    input_series:
+      - series: 'kafka_consumergroup_lag{consumergroup="kg-indexer-group", topic="testnet.edits", partition="0"}'
+        values: '50x20'
+      - series: 'kafka_consumergroup_current_offset{consumergroup="kg-indexer-group", topic="testnet.edits", partition="0"}'
+        values: '1000x20'
+    alert_rule_test:
+      - {eval_time: 4m, alertname: KafkaConsumerStuck, exp_alerts: []}
+      - eval_time: 6m
+        alertname: KafkaConsumerStuck
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              consumergroup: kg-indexer-group
+              topic: testnet.edits
+              partition: "0"
+            exp_annotations:
+              summary: Kafka consumer group kg-indexer-group is stuck
+              description: |
+                Consumer group kg-indexer-group has not advanced its
+                committed offset for topic testnet.edits partition
+                0 in 5 minutes, but 50 messages
+                are unprocessed.
+
+  # KafkaConsumerStuck quiet carve-outs:
+  # - lag 2 (transactional commit markers on a quiet topic) and exact boundary lag 10;
+  # - lag 50 while committed offset is advancing every scrape (30s interval so [1m] sees changes > 0);
+  # - negative committed offset (-2 on an empty topic with bogus lag 1074, and -1);
+  # - geo-chat-gateway-* abandoned per-pod group.
+  - name: KafkaConsumerStuck stays quiet for commit-marker lag, boundary lag 10, advancing offset, negative offset, and geo-chat-gateway-*
+    interval: 30s
+    input_series:
+      # Lag 2 and flat (transactional commit markers on testnet.space.governance).
+      - series: 'kafka_consumergroup_lag{consumergroup="kg-indexer-group", topic="testnet.space.governance", partition="0"}'
+        values: '2x20'
+      - series: 'kafka_consumergroup_current_offset{consumergroup="kg-indexer-group", topic="testnet.space.governance", partition="0"}'
+        values: '500x20'
+      # Exact boundary lag 10 and flat (floor is strictly > 10).
+      - series: 'kafka_consumergroup_lag{consumergroup="kg-indexer-group", topic="testnet.edits", partition="1"}'
+        values: '10x20'
+      - series: 'kafka_consumergroup_current_offset{consumergroup="kg-indexer-group", topic="testnet.edits", partition="1"}'
+        values: '500x20'
+      # Lag 50 but committed offset is advancing each scrape (not stuck).
+      - series: 'kafka_consumergroup_lag{consumergroup="kg-indexer-group", topic="testnet.edits", partition="2"}'
+        values: '50x20'
+      - series: 'kafka_consumergroup_current_offset{consumergroup="kg-indexer-group", topic="testnet.edits", partition="2"}'
+        values: '100+10x20'
+      # Offset -2 with inflated lag 1074 (kafka_exporter v1.8.0 bug on empty topic).
+      - series: 'kafka_consumergroup_lag{consumergroup="geodb-feeder-space-topics-keyed-v1-testnet", topic="testnet.space.topics", partition="0"}'
+        values: '1074x20'
+      - series: 'kafka_consumergroup_current_offset{consumergroup="geodb-feeder-space-topics-keyed-v1-testnet", topic="testnet.space.topics", partition="0"}'
+        values: '-2x20'
+      # Offset -1 with lag > 10.
+      - series: 'kafka_consumergroup_lag{consumergroup="topology-indexer-group", topic="testnet.topology.canonical", partition="0"}'
+        values: '50x20'
+      - series: 'kafka_consumergroup_current_offset{consumergroup="topology-indexer-group", topic="testnet.topology.canonical", partition="0"}'
+        values: '-1x20'
+      # Abandoned geo-chat-gateway-* group with lag 50 and flat offset.
+      - series: 'kafka_consumergroup_lag{consumergroup="geo-chat-gateway-testnet-pod-0", topic="testnet.chat", partition="0"}'
+        values: '50x20'
+      - series: 'kafka_consumergroup_current_offset{consumergroup="geo-chat-gateway-testnet-pod-0", topic="testnet.chat", partition="0"}'
+        values: '200x20'
+    alert_rule_test:
+      - {eval_time: 8m, alertname: KafkaConsumerStuck, exp_alerts: []}
+
+  # KafkaConsumerPartitionNeverCommitted firing: offset -1 on a populated partition
+  # (head > oldest) stays quiet before 30m and fires after 30m.
+  - name: KafkaConsumerPartitionNeverCommitted fires after 30m for negative offset on a populated partition
+    interval: 1m
+    input_series:
+      - series: 'kafka_consumergroup_current_offset{consumergroup="topology-indexer-group", topic="testnet.topology.canonical", partition="1"}'
+        values: '-1x35'
+      - series: 'kafka_topic_partition_current_offset{topic="testnet.topology.canonical", partition="1"}'
+        values: '100x35'
+      - series: 'kafka_topic_partition_oldest_offset{topic="testnet.topology.canonical", partition="1"}'
+        values: '0x35'
+    alert_rule_test:
+      - {eval_time: 29m, alertname: KafkaConsumerPartitionNeverCommitted, exp_alerts: []}
+      - eval_time: 31m
+        alertname: KafkaConsumerPartitionNeverCommitted
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              consumergroup: topology-indexer-group
+              topic: testnet.topology.canonical
+              partition: "1"
+            exp_annotations:
+              summary: Kafka consumer group topology-indexer-group has no committed offset
+              description: |
+                Consumer group topology-indexer-group has never committed an
+                offset on topic testnet.topology.canonical partition 1,
+                although that partition holds messages. Lag cannot be measured, so
+                the other lag alerts cannot fire for it.
+
+  # KafkaConsumerPartitionNeverCommitted quiet carve-outs:
+  # - offset -1 on empty partition 0 of testnet.topology.canonical (head == oldest == 0);
+  # - offset -2 on an empty/expired topic (head == oldest == 1072);
+  # - offset 0 (committed) on a populated partition (boundary check for < 0);
+  # - geo-chat-gateway-* group with offset -1 on a populated partition.
+  - name: KafkaConsumerPartitionNeverCommitted stays quiet on empty partitions, offset 0, and geo-chat-gateway-*
+    interval: 1m
+    input_series:
+      # Empty partition 0 of testnet.topology.canonical (head == oldest == 0).
+      - series: 'kafka_consumergroup_current_offset{consumergroup="topology-indexer-group", topic="testnet.topology.canonical", partition="0"}'
+        values: '-1x35'
+      - series: 'kafka_topic_partition_current_offset{topic="testnet.topology.canonical", partition="0"}'
+        values: '0x35'
+      - series: 'kafka_topic_partition_oldest_offset{topic="testnet.topology.canonical", partition="0"}'
+        values: '0x35'
+      # Empty/expired topic with offset -2 (head == oldest == 1072).
+      - series: 'kafka_consumergroup_current_offset{consumergroup="geodb-feeder-space-topics-keyed-v1-testnet", topic="testnet.space.topics", partition="0"}'
+        values: '-2x35'
+      - series: 'kafka_topic_partition_current_offset{topic="testnet.space.topics", partition="0"}'
+        values: '1072x35'
+      - series: 'kafka_topic_partition_oldest_offset{topic="testnet.space.topics", partition="0"}'
+        values: '1072x35'
+      # Committed offset 0 on a populated partition (strictly < 0 required).
+      - series: 'kafka_consumergroup_current_offset{consumergroup="kg-indexer-group", topic="testnet.edits", partition="0"}'
+        values: '0x35'
+      - series: 'kafka_topic_partition_current_offset{topic="testnet.edits", partition="0"}'
+        values: '50x35'
+      - series: 'kafka_topic_partition_oldest_offset{topic="testnet.edits", partition="0"}'
+        values: '0x35'
+      # Abandoned geo-chat-gateway-* group with offset -1 on a populated partition.
+      - series: 'kafka_consumergroup_current_offset{consumergroup="geo-chat-gateway-testnet-pod-0", topic="testnet.chat", partition="0"}'
+        values: '-1x35'
+      - series: 'kafka_topic_partition_current_offset{topic="testnet.chat", partition="0"}'
+        values: '50x35'
+      - series: 'kafka_topic_partition_oldest_offset{topic="testnet.chat", partition="0"}'
+        values: '0x35'
+    alert_rule_test:
+      - {eval_time: 35m, alertname: KafkaConsumerPartitionNeverCommitted, exp_alerts: []}

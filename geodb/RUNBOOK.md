@@ -570,20 +570,38 @@ carry the same claims). Values geo-db lacks (time, schedule) are written whole t
   `geodb:` pin to the rolled one first, or serve refuses the claim keys and the whole edit.
 - **Order: after the pin roll and after the 69-Space backfill, and before `GEODB_VALUE_CLAIMS` goes on for the live feeder.**
   A replayed live `set` over a cell without its claims would otherwise be written without them.
+- **Image tag (`:latest` + `imagePullPolicy: Always`):** `geodb/k8s/v2/geodb-value-claims-job.yaml` commits
+  `geodb-feeder:latest` with `imagePullPolicy: Always` so the `sed` below always matches. Never apply the file without the
+  `sed -e "s|geodb-feeder:latest|geodb-feeder:$TAG|"` substitution and a recorded `$TAG`: skipping it silently pulls whatever
+  `main` last built rather than the intended image.
 - Final line `value-claims done`: `entities`, `valuesHeld`, `claimsToWrite` (what a real run writes), `claimsAlreadyHeld`,
-  `valuesMissing`, `cellsAmbiguous`, `entitiesAbsent`, `spacesUnmapped`, `claimsWritten`, `deadLettered` (must be 0).
-- Runtime (see the PR for the derivation): about 0.7k entities/s measured for the read-only card pass, so the dry run over the
-  mapped Spaces (~1.18M entities in the backfill's lists) is about 30 to 45 minutes; a real run 1 to 1.5 hours, at most about
-  2.5 hours if the public `entitiesConnection` counts (2.35M entity-in-Space pairs) are the real list sizes. The largest Space
-  (647,765 by that count) is about a quarter of it; `BACKFILL_MAX_ENTITIES` stages a first run.
+  `valuesMissing`, `cellsAmbiguous`, `entitiesAbsent`, `spacesUnmapped`, `claimsWritten`, `valuesWritten`, `deadLettered` (must be 0).
+- Runtime: the 2026-12-03 testnet run over all mapped Spaces (2,112,606 entities) took **5,642 s (1 h 34 m)** for the dry run
+  and **12,199 s (3 h 23 m)** for the real run — longer than the pre-run estimate (30–45 min dry, 1–1.5 h real, which assumed
+  ~1.18M entities). `BACKFILL_MAX_ENTITIES` stages a first run.
+- **Hold merges touching `geodb-feeder/` while the Job holds `geodb-feeder-state`.** The real run holds the ReadWriteOnce
+  `geodb-feeder-state` PVC with `deployment/geodb-feeder` scaled to `0`. Any merge to `main` touching `geodb-feeder/`
+  triggers `deploy-v2-on-merge.yml`, which re-applies `geodb/k8s/v2/geodb-feeder.yaml` (`replicas: 1`). Because the Job still
+  holds the RWO claim, the new feeder pod stays stuck in `Init:0/1` until the Job finishes (seen on 2026-12-03 when #2137
+  merged mid-run) and the rollout check stalls. Hold feeder-path merges until the Job finishes and is deleted, or add
+  `geodb-feeder` to `AUTO_DEPLOY_V2_SKIP` for the duration of the run.
 
 ```bash
 sed -e "s|geodb-feeder:latest|geodb-feeder:$TAG|" -e "s|geodb:73e7093303|geodb:$NEWPIN|" \
     -e "s|__DRY_RUN__|1|" -e "s|__SPACES__|mapped|" geodb/k8s/v2/geodb-value-claims-job.yaml | $K apply -f -
 $K logs -f job/geodb-value-claims   # "value-claims plan", per-Space lines, "value-claims done"
 $K delete job geodb-value-claims
-# real run: feeder to 0 (as §2b steps 0-1), same sed with __DRY_RUN__ -> 0, optionally BACKFILL_MAX_ENTITIES for a staged first run.
+# real run: hold geodb-feeder/ merges, feeder to 0 (as §2b steps 0-1), same sed with __DRY_RUN__ -> 0, optionally BACKFILL_MAX_ENTITIES for a staged first run.
 ```
+
+#### Record of the testnet run (12-03)
+
+- Dry run (`DRY_RUN=1`): `5,642 s` (1 h 34 m).
+- Real run (`DRY_RUN=0`): `12,199 s` (3 h 23 m); final counters: `entities=2,112,606`, `claimsWritten=363,620`,
+  `valuesWritten=403`, `deadLettered=0`.
+- Mid-run RWO PVC roll trap: #2137 merged while the Job was running and touched `geodb-feeder/`, causing
+  `deploy-v2-on-merge.yml` to re-apply `replicas: 1`; the replacement `geodb-feeder` pod remained `Init:0/1` waiting on the
+  RWO `geodb-feeder-state` claim until the Job completed.
 
 ### 2b-quater. Relation-seed (records for relations that predate GEODB_RELATION_POSITIONS)
 
@@ -2438,8 +2456,10 @@ StatefulSet, the Deployment `geodb-feeder`, the PVCs `data-geodb-0` and `geodb-f
 | --- | --- | --- |
 | `GeoDbFeederDown` | no feeder series, serve down, or consumer down for 10m | `$K get pod geodb-0` and `-l app=geodb-feeder`; `logs deploy/geodb-feeder`, `logs geodb-0`; Kafka credentials and ACL |
 | `GeoDbFeederStalled` | lag above 0 and nothing applied for 15m | the repeating error in the feeder log (`transient` = serve unreachable, `exhausted` = serve is out of capacity: `$K rollout restart statefulset/geodb`) |
+| `GeoDbFeederStalledBehindReadyServe` | `sts/geodb` Ready 1/1 (`kube_statefulset_status_replicas_ready{statefulset="geodb"} == 1`), yet for 15m either `geodb_feeder_consumer_lag > 0` with `changes(geodb_feeder_last_applied_timestamp_seconds[5m]) == 0`, or 15m increases > 0 in `geodb_feeder_chunks_total{result=~"retry\|pool_refused\|dead_letter"}`, `geodb_feeder_dead_letters_total`, or `geodb_feeder_applied_block_puts_total{result="failed"}` (silent at `sts/geodb` 0/0) | `$K logs deploy/geodb-feeder --tail=200`, `/data/feeder/errors.jsonl`, and `$K logs geodb-0 --tail=100`; action: identify which arm fired (refused writes, dead letters to replay per §2b-quater-replay, or checkpoint put failures) and fix the cause — do not manually restart `deploy/geodb-feeder` during a soak or cutover freeze window, and never restart `geodb-0` during a seed |
 | `GeoDbFeederLagHigh` | more than 5000 behind for 30m | expected once on first catch-up; otherwise throughput or a stall |
 | `GeoDbFeederDeadLetters` | an edit or intent was skipped | `errors.jsonl` on the volume (see above) |
+| `GeoDbFeederContainerRestarts` | any container in `pod=~"geodb-feeder-.*"` restarted in 15m (`increase(kube_pod_container_status_restarts_total[15m]) > 0`; silent at 0 replicas) | `$K describe pod -l app=geodb-feeder` (last state/reason, e.g. `OOMKilled`) and `$K logs -l app=geodb-feeder --previous`; check `GeoDbFeederMemoryHeadroom` below; action: a single restart safely replays from `/data/feeder/offsets.json`, so do not manually restart `deploy/geodb-feeder` during a soak or cutover freeze window; if restarts repeat, diagnose and fix the cause (or raise memory limit + `NODE_OPTIONS` heap together on OOM) before rolling |
 | `GeoDbFeederAppliedAgeHigh` | lag above 0 and nothing applied for 120s, for 10m | card-shadow `only_postgres` while this fires is feeder lag, not data loss; check `get deploy geodb-feeder` (0 replicas during a backfill looks the same), then the feeder log |
 | `GeoDbFeederDeadLettersGrowing` | more than 10 dead letters in 30m | `errors.jsonl`; `only_postgres` while this fires is lag or a skipped item, not proof of loss; skipped items are replayable (2b-quater-replay) |
 | `GeoDbFeederMembershipStalled` | `space.membership` lag above 0 for 30m | the repeating error in the feeder log; with `GEODB_RECORD_KEYS`, an `exhausted` founding of the governance Space (§2c-bis) |
@@ -2537,6 +2557,68 @@ What not to do:
   and can leave the seed to be re-run. Wait for the seed to finish first.
 - Do not restart the vote-indexer to clear the lag unless cause 1 is shown: the restart re-copies the whole table and adds load.
 - Do not flip `GEODB_DERIVED_MIRROR` or any serve, claim-source or read flag to silence the alert.
+
+### Roll-excluded windows: scorecard, recording rules, and alert muting
+
+An `api` Deployment rollout, a `geodb-0` pin roll or restart, or a `geodb-feeder` restart/scale-to-0 produces a short
+burst of reconnects, cold client pipes, and shadow `failed` or tail-latency (`timeout` / `client_failed`) samples. A roll
+window is recorded as a UTC `[start, end]` interval (`start` = ReplicaSet creation or workload stop, `end` = last new pod
+ready + 120 s grace). How those windows are handled differs intentionally between the offline scorecard, Prometheus
+recording rules/dashboards, and alert rules:
+
+#### 1. Scorecard vs. recording rules and dashboards
+
+- **Offline scorecard (minute-bucket exclusion, always paired with raw).** The read-only scorecard evaluates Prometheus
+  `query_range` at `step=60s` (`increase(...[60s])`) over the evaluation window for `gaia_api_gateway_shadow_total`,
+  `gaia_api_gateway_shadow_{geodb,postgres}_seconds_bucket`, `gaia_api_geodb_card_shadow_total`,
+  `gaia_api_{geodb,postgres}_card_read_seconds_bucket`, and `gaia_api_gateway_shadow_search_*`. Each 60 s step `t` covers
+  `(t-60, t]` and is excluded if it overlaps any listed roll window (`t > start` and `t - 60 < end`). The scorecard
+  always prints **RAW (all minutes)** and **EXCL (roll-excluded minutes)** side by side, together with total/excluded/clean
+  minute counts and raw vs. excluded failure counts, so exclusion never hides a sustained regression.
+- **Prometheus recording rules and Grafana dashboards stay raw.** Recording rules (`monitoring/k8s/v2/gateway-metrics.yaml`,
+  `geodb-freshness-alerts.yaml`, `geodb-serve-alerts.yaml`, `governance-shadow-alerts.yaml`) and the live scorecard
+  dashboard (`monitoring/k8s/v2/geodb-gateway-scorecard-dashboard.yaml`) aggregate unfiltered Prometheus series over
+  their lookback windows. Do **not** add roll-exclusion filters to recording rules:
+  1. Prometheus cannot distinguish a planned rollout from an unplanned crash loop or a bad deploy; filtering out pod churn
+     would silently erase the exact incident the series exists to measure.
+  2. Keeping recorded series raw preserves a single auditable TSDB ground truth; roll exclusion belongs at scorecard read
+     time where raw and excluded figures are inspected together.
+
+#### 2. Should alert rules mute during rolls?
+
+**No — do not add automatic roll-muting clauses to Prometheus alert rules.** A broken deploy or a serve crash loop looks
+the same in `kube-state-metrics` (unavailable replicas, new ReplicaSets, restarts) as a planned rollout, so muting rules
+on rollout state would blind on-call to regressions introduced by the roll itself.
+
+Instead, normal single rolls are absorbed by rule design, and longer planned maintenance uses explicit time-bounded
+Alertmanager silences:
+
+- **Absorbed by window and `for:` holds (no silence needed for a normal single roll):**
+  - Shadow quality and latency alerts (`monitoring/k8s/v2/geodb-gateway-serve-alerts.yaml`): `GatewayShadowFailing`,
+    `GatewayShadowFailedShareHigh`, `GatewayShadowMismatchRateHigh`, and `GatewayShadowSlowerThanPostgres` use 1 h or 6 h
+    windows with `for: 30m` (and minimum compared floors), which absorb a single ~5 min API roll without excluding roll
+    minutes. `GatewayShadowTimeoutShareHigh` (`15m` window, `for: 5m`) intentionally does not hide a prolonged post-roll
+    timeout burst.
+  - Serve health and reconnect alerts (`monitoring/k8s/v2/geodb-serve-alerts.yaml`): `GeoDbServeNotReady` (`for: 20m`,
+    and silent by construction while `sts/geodb` has `replicas == 0` during a migrate), `GeoDbSessionsAllGone` (`for: 30m`),
+    `GeoDbOutboxMirrorBacklog` (`for: 10m`), `GeoDbServeCrashLoop` (>= 2 restarts in 10 m; a single planned restart is 1),
+    `GeoDbServeRestarting` (>= 3 restarts in 30 m), and `GeoDbWireRefusedOther` (excludes `handshake_timeout|magic|header_crc`,
+    which are covered as `info` by `GeoDbWireRefusedProbeSustained`, `for: 30m`).
+  - Feeder and API capacity alerts (`monitoring/k8s/v2/geodb-feeder-alerts.yaml`, `api-capacity-alerts.yaml`):
+    `GeoDbFeederDown` (`for: 10m`), `GeoDbFeederStalled` / `GeoDbFeederStalledBehindReadyServe` (`for: 15m`),
+    `ApiReadinessFlapping` (>= 4 transitions in 30 m), and `ApiRestartingRepeatedly` (>= 3 restarts in 1 h).
+- **Never mute served-field or critical store alerts during rolls:** once a field is `"on"`, `GatewayServeFallbackHigh`,
+  `GatewayServeLatencyHigh`, `GatewayReadSourceAutoReverted`, `ApiGeoDbCardFallbackRateHigh`, `ApiGeoDbCardReadLatencyHigh`,
+  `GeoDbStoreFenced`, and `GeoDbServeCrashLoop` reflect live user impact or store health and must continue to fire (and
+  auto-revert if thresholds are crossed).
+- **Use a time-bounded Alertmanager silence only for planned maintenance longer than the `for:` hold:**
+  - Store persistent-revision migrations (§8a step 2, §8e): silence `GeoDbFeederDown`, `GeoDbFeederStalled`,
+    `GeoDbFeederLagHigh`, `ApiGeoDbCardShadowFailing`, and `GeoDbOutbox.*` for the planned window (`GeoDbServeNotReady`
+    stays silent automatically at 0 replicas).
+  - Backfills or repairs that scale `geodb-feeder` to 0 to free its RWO PVC (§2b, §2b-ter): silence `GeoDbFeederDown`,
+    `GeoDbFeederLagHigh`, and `GeoDbBehindPostgres` / `GeoDbBehindPostgresCritical` for the Job duration.
+  - Planned serve rolls that reopen a large store slower than 20 m: silence `GeoDbServeNotReady` by `alertname` for the
+    reopen window. Expire silences as soon as the maintenance window closes.
 
 ## 7. Operating notes
 
@@ -3562,11 +3644,53 @@ mirrored and verified (§13.1) and before the reader it feeds is on geo-db.
 | R1 | `WARMER_BLOCK_SOURCE=geodb` on Deployment `hermes-pipeline` (default `postgres`; only the exact value `geodb` selects geo-db, `hermes-pipeline/src/cache/postgres.rs:52`) | `postgres` | main `hermes/k8s/v2/hermes-pipeline.yaml:183`; live | `GEODB_META_BLOCK_SHADOW=1` on hermes-pipeline with a clean result (pending #1522; live `0`) and its geo-db key paths. The code refuses `geodb` without it (`postgres.rs:95`). Do R1 before `IPFS_CACHE_PG_WRITES` ever goes to 0 (manifest comment, line 182). |
 | R2 | `FEED_SIGNAL_CONFIG_SOURCE=configmap` on CronJob `ranking-indexer-feed-signals-sync` | `postgres` | main `ranking-indexer/k8s/v2/feed-signals-sync-cronjob.yaml:173`; live | The ConfigMap `ranking-config` applied (main `ranking-indexer/k8s/v2/ranking-config-configmap.yaml`, "on main, not applied" at 11-12 early). An absent ConfigMap blocks nothing but the twin then reads nothing. |
 | R3 | `STANCE_MAP_CONFIG_SOURCE=configmap` on CronJob `ranking-indexer-stance-map-shadow` | `postgres` | main `ranking-indexer/k8s/v2/stance-map-shadow-cronjob.yaml:85`; live | Same ConfigMap. |
-| R4 | `GRAPHQL_GATEWAY_FIELDS`: change `entity=shadow` to `entity=on`, leave every other entry `shadow`, on Deployment `api` | `entity=shadow,entities=shadow,relation=shadow,relations=shadow,relationsConnection=shadow,search=shadow,searchConnection=shadow,entitiesConnection=shadow,entitiesOrderedByProperty=shadow,entitiesOrderedByPropertyConnection=shadow,spaces=shadow,space=shadow,metas=shadow` | main `api/k8s/v2/api.yaml` (the `GRAPHQL_GATEWAY_FIELDS` entry); live. Modes `off|shadow|on` in `api/src/gateway/config.ts`. | Only `entity` has a registered geo-db resolver (`api/main.ts`, `ENTITY_FIELD`); `entities=on` and the rest would delegate to PostGraphile whatever their mode. `GRAPHQL_GATEWAY=on` is already set. A served `entity` still asks Postgres for the reverse id map (`gaiaIdsOf`, `api/src/geodb/idMap.ts`, migration 0116), so a Postgres read remains (§13.5). Timeout `GRAPHQL_GATEWAY_SERVE_TIMEOUT_MS` default 250; a fallback is counted in `gaia_api_gateway_serve_fallback_total{field,reason}`. |
-| R5 | `GEODB_ENTITY_CARDS=on` on Deployment `api` (modes `off`, `shadow`, `on`; §1 and §4 above) | `shadow` | main `api/k8s/v2/api.yaml:250`; live | R4 evidence. The route falls back to Postgres per request on a timeout or error, so Postgres must still be up; watch `ApiGeoDbCardFallbackRateHigh` (more than 5% for 10 m). |
+| R4 | ConfigMap `geodb-read-source` (`read-source.json`): set `.fields.<field>` from `"shadow"` to `"on"` (one field at a time, e.g. `entity`) and stamp `.lastFlipAt` (watched by Deployment `api` at `/etc/geodb/read-source/read-source.json`) | all 13 gateway fields `"shadow"` (`entity`, `entities`, `relation`, `relations`, `relationsConnection`, `search`, `searchConnection`, `entitiesConnection`, `entitiesOrderedByProperty`, `entitiesOrderedByPropertyConnection`, `spaces`, `space`, `metas`) | create-once `api/k8s/v2/geodb-read-source-configmap.yaml` (deliberately not in `api/k8s/v2/api.yaml` so `deploy-v2` does not overwrite flips or latches); `GRAPHQL_GATEWAY_FIELDS` in `api/k8s/v2/api.yaml` is the startup fallback only. Modes `off|shadow|on` in `api/src/gateway/readSourceSwitch.ts`. | ConfigMap `geodb-read-source` created once (`kubectl apply -f api/k8s/v2/geodb-read-source-configmap.yaml`). `GRAPHQL_GATEWAY=on` is already set and all 13 gateway fields are wired for runtime switching in `api/main.ts`; served reads still ask Postgres for the reverse id map (`gaiaIdsOf`, `api/src/geodb/idMap.ts`, migration 0116), so a Postgres read remains (§13.5). Timeout `GRAPHQL_GATEWAY_SERVE_TIMEOUT_MS` default 250; fallbacks count in `gaia_api_gateway_serve_fallback_total{field,reason}` and auto-revert latches on >10% failure-class fallbacks or served p99 > 250 ms over 15 m (min 100 ops/pod). |
+| R5 | ConfigMap `geodb-read-source` (`read-source.json`): set `.fields.entityCards` from `"shadow"` to `"on"` and stamp `.lastFlipAt` (watched by Deployment `api`; `GEODB_ENTITY_CARDS` in `api/k8s/v2/api.yaml` is the startup fallback only) | `"shadow"` | create-once `api/k8s/v2/geodb-read-source-configmap.yaml`; `api/src/gateway/readSourceSwitch.ts` (`ENTITY_CARDS_FIELD = "entityCards"`) | R4 evidence. The route falls back to Postgres per request on a timeout or error and shares the same `readSourceSwitch` auto-revert latch (`field="entityCards"`), so Postgres must still be up; watch `ApiGeoDbCardFallbackRateHigh` (more than 5% for 10 m) and `GatewayReadSourceAutoReverted`. |
 
-R4 and R5 are separate switches on the same Deployment: do R4 first (it carries the user traffic and the fallback counter),
-R5 second. One `set env` per rollout, never both.
+**Runtime flip, auto-revert latch, and 24 h freeze flow for R4 and R5 (`geodb-read-source` ConfigMap).**
+Do not use `kubectl set env` for R4 or R5. Both are controlled at runtime by the create-once ConfigMap `geodb-read-source`
+(`api/k8s/v2/geodb-read-source-configmap.yaml`, key `read-source.json`, mounted at `/etc/geodb/read-source/read-source.json`
+and polled every 2 s by `api/src/gateway/readSourceSwitch.ts` without a pod restart or deploy). It is deliberately omitted
+from `api/k8s/v2/api.yaml` so routine `deploy-v2` runs of `api` never overwrite live flips or auto-revert latches. Flip R4
+(one gateway field at a time) before R5 (`entityCards`), never multiple fields in one edit:
+
+```bash
+# Create once if not yet in the cluster (ships every field as "shadow"):
+kubectl apply -f api/k8s/v2/geodb-read-source-configmap.yaml
+
+# Manual flip (R4: FIELD=entity, or another approved gateway field; R5: FIELD=entityCards):
+FIELD=entity MODE=on; NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ); \
+  kubectl -n gaia get cm geodb-read-source -o jsonpath='{.data.read-source\.json}' \
+  | jq --arg f "$FIELD" --arg m "$MODE" --arg t "$NOW" '.fields[$f]=$m | .lastFlipAt=$t' \
+  | jq -Rs '{data:{"read-source.json":.}}' \
+  | kubectl -n gaia patch cm geodb-read-source --type=merge --patch-file /dev/stdin
+```
+
+- **Auto-revert `reverted` latch.** While a field is `"on"`, each `api` pod tracks served outcomes in a 15 m sliding window
+  (`GEODB_READ_SOURCE_WINDOW_MS=900000`, `GEODB_READ_SOURCE_MIN_SAMPLES=100` per pod). If failure-class fallbacks
+  (`timeout`, `overloaded`, `client_failed`, `bad_request`, `error`, `id_map`) exceed 10% (`GEODB_READ_SOURCE_MAX_ERROR_RATE=0.1`)
+  or served p99 exceeds 250 ms (`GEODB_READ_SOURCE_MAX_LATENCY_MS=250`), the pod latches immediately to Postgres (effective mode
+  `"off"`), logs once, bumps `gaia_api_gateway_read_source_auto_revert_total{field,reason}`, sets
+  `gaia_api_gateway_read_source_reverted{field}` to `1` (`GatewayReadSourceAutoReverted`), and patches
+  `"reverted": {"<field>": "<iso-ts> <reason>"}` into `read-source.json` so every replica and any restarted pod honours the
+  latch. A person resets the latch only after diagnosing the cause, by deleting the field's key under `"reverted"` (stamping
+  `lastFlipAt` in the same patch):
+
+```bash
+FIELD=entity; NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ); \
+  kubectl -n gaia get cm geodb-read-source -o jsonpath='{.data.read-source\.json}' \
+  | jq --arg f "$FIELD" --arg t "$NOW" 'del(.reverted[$f]) | .lastFlipAt=$t' \
+  | jq -Rs '{data:{"read-source.json":.}}' \
+  | kubectl -n gaia patch cm geodb-read-source --type=merge --patch-file /dev/stdin
+```
+
+- **24 h geodb roll freeze (`lastFlipAt`).** Every manual flip or revert MUST stamp `"lastFlipAt"` (ISO-8601 UTC) in
+  `read-source.json` in the same edit (as the one-liner above does). `.github/workflows/deploy-v2.yml` runs
+  `scripts/check-geodb-freeze.py` against the newest timestamp across `read-source.json.lastFlipAt`,
+  `read-source.json.reverted[<field>]`, and `metadata.annotations["geodb.gaia/last-flip-at"]`. For 24 h after that timestamp,
+  `deploy-v2` refuses `geodb-serve` and `geodb-feeder` deploys, and refuses any other service deploy that changes its
+  `geo/geodb:<tag>` image pin (routine deploys whose `geo/geodb:<tag>` pin is unchanged still pass). Only an explicit,
+  non-trivial `freeze_override` reason (`>= 8` chars) overrides an active freeze.
 
 #### Serve switches merged since the draft (all default off, none flipped)
 
@@ -3595,7 +3719,7 @@ Step order, if and when Patrick calls D1 (this draft's proposal; each step is on
 2. Client pin first. Before S4, confirm the `geodb-setup` image tag of `scoring-service` (and of any workload whose switch you flip) is at or after geo-db `c0f07d18f3`; today live `67b6974a5e` and main `8cba4da996` are. If it is not, land the pin PR (it deploys nothing) and let the next run pull it. For `GEODB_CLIENT_BIN` itself, the manifests set `/geodb/geodb-client`; the pin is the image the init container copies it from.
 3. S4, the scoring diff: no user read, falls back to Postgres.
 4. S6 with `applied_block` only, then S1 and S2 (each only after its shadow has comparisons and a gate Patrick names).
-5. R4 (`entity=on`), then R5, as above.
+5. R4 (one gateway field at a time via ConfigMap `geodb-read-source`, e.g. `entity`), then R5 (`entityCards`), as above.
 6. S3, last of the api reads: first `typeCounts` and `bestOrder` only after their gates are green, listed in `GEODB_RANKED_READS_SERVE` first and opted in at the gateway second, never both in one rollout; `entityColumns` after.
 7. S5, the notification claim, last of all: it moves a queue, not a read, and it needs the history check to be clean first.
 
@@ -3641,16 +3765,18 @@ can go on the day, each on Patrick's explicit go.
 ### 13.4 Post-checks and the 10-minute rollback, per step
 
 After every step: wait 10 minutes, then run its check. A red check is a rollback, not a debate. Keep one shell open on the
-step's workload log. The rollback is a manifest revert PR (merge, then the §1 deploy for that service), with the command
-below as the fast path for the first ten minutes only; a hand-set value is lost at the next deploy-v2, so land the revert PR
-the same hour.
+step's workload log. For env-backed switches (R1–R3, S1–S6, W1–W7), the rollback is a manifest revert PR (merge, then the §1
+deploy for that service), with the command below as the fast path for the first ten minutes only; a hand-set env value is lost
+at the next `deploy-v2`, so land the revert PR the same hour. For R4 and R5, the ConfigMap `geodb-read-source` is the live
+source of truth (never overwritten by `deploy-v2`), so patching `read-source.json` back to `"shadow"` with a fresh `lastFlipAt`
+IS the durable rollback and requires no pod restart or manifest PR.
 
 | Step | Post-check (10 min) | Rollback within 10 minutes | After the rollback |
 | -- | -- | -- | -- |
 | R1 | `geodb_meta_block_shadow_total{reader="hermes_pipeline_warmer_block"}`: `failed` about 0, `mismatch` a small rate. The warmer advances (hermes-pipeline log, no stall). | `$K set env deployment/hermes-pipeline WARMER_BLOCK_SOURCE=postgres`; `$K rollout status deployment/hermes-pipeline` | Nothing to heal: a read source only. |
 | R2, R3 | CronJob runs after the flip finish; the "twin matches" log line (`feed_signals_sync.rs:118`, `stance_map_shadow.rs:120`); no run reads an empty config. | `$K set env cronjob/<name> FEED_SIGNAL_CONFIG_SOURCE=postgres` (or `STANCE_MAP_CONFIG_SOURCE`) | Nothing: the table row is still there. |
-| R4 | `gaia_api_gateway_serve_fallback_total{field="entity"}` rate under the agreed share; api p99 and 503 shed rate no worse than the hour before; no `GRAPHQL_VALIDATION_FAILED`. | `$K set env deployment/api GRAPHQL_GATEWAY_FIELDS="entity=shadow,entities=shadow,relation=shadow,relations=shadow,relationsConnection=shadow,search=shadow,searchConnection=shadow,entitiesConnection=shadow,entitiesOrderedByProperty=shadow,entitiesOrderedByPropertyConnection=shadow,spaces=shadow,space=shadow,metas=shadow"`; `$K rollout status deployment/api` (or `rollout undo`) | Nothing. Confirm the value matches live main afterwards. |
-| R5 | `ApiGeoDbCardFallbackRateHigh` quiet; `sum by (reason) (rate(gaia_api_geodb_card_fallback_total[10m]))` low; `GeoDbFeederStalled` quiet. | `$K set env deployment/api GEODB_ENTITY_CARDS=shadow` (§5 says `off`, which un-mounts the route; use `shadow` to keep the evidence flowing) | Nothing. |
+| R4 | `sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="<field>"}[15m]))` vs `gaia_api_gateway_served_total{field="<field>"}` under gate; `GatewayServeFallbackHigh`, `GatewayServeLatencyHigh`, `GatewayReadSourceAutoReverted`, and `GatewayOnWithoutResolver` quiet; `gaia_api_gateway_read_source_reverted{field="<field>"} == 0` and `sum by (reason) (increase(gaia_api_gateway_read_source_auto_revert_total{field="<field>"}[15m])) == 0`; api p99 and 503 shed rate no worse than the hour before; no `GRAPHQL_VALIDATION_FAILED`. | Patch ConfigMap `geodb-read-source` back to `"shadow"` and stamp `lastFlipAt` (no pod restart): `FIELD=entity MODE=shadow; NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ); kubectl -n gaia get cm geodb-read-source -o jsonpath='{.data.read-source\.json}' \| jq --arg f "$FIELD" --arg m "$MODE" --arg t "$NOW" '.fields[$f]=$m \| .lastFlipAt=$t' \| jq -Rs '{data:{"read-source.json":.}}' \| kubectl -n gaia patch cm geodb-read-source --type=merge --patch-file /dev/stdin`. If auto-revert already set `reverted.<field>`, the field is already latched on Postgres; still patch `.fields[$f]="shadow"` and `.lastFlipAt=$t`, and clear `reverted.<field>` (`del(.reverted[$f])`) only once you are ready to return to `"shadow"` after diagnosing the cause. | Nothing to heal on Postgres. Confirm `kubectl -n gaia get cm geodb-read-source -o jsonpath='{.data.read-source\.json}'` shows `"shadow"` and the new `lastFlipAt`. Note that the 24 h geodb roll freeze (`scripts/check-geodb-freeze.py`) runs for 24 h from the latest `lastFlipAt` or `reverted` timestamp. |
+| R5 | `ApiGeoDbCardFallbackRateHigh` quiet; `sum by (reason) (rate(gaia_api_geodb_card_fallback_total[10m]))` low; `gaia_api_gateway_read_source_reverted{field="entityCards"} == 0` and `GatewayReadSourceAutoReverted` quiet; `GeoDbFeederStalled` quiet. | Patch ConfigMap `geodb-read-source` back to `"shadow"` and stamp `lastFlipAt` (no pod restart; use `"shadow"` rather than `"off"` to keep shadow evidence flowing): `FIELD=entityCards MODE=shadow; NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ); kubectl -n gaia get cm geodb-read-source -o jsonpath='{.data.read-source\.json}' \| jq --arg f "$FIELD" --arg m "$MODE" --arg t "$NOW" '.fields[$f]=$m \| .lastFlipAt=$t' \| jq -Rs '{data:{"read-source.json":.}}' \| kubectl -n gaia patch cm geodb-read-source --type=merge --patch-file /dev/stdin`. If auto-revert latched `reverted.entityCards`, clear it with `del(.reverted[$f])` only after diagnosing the cause. | Nothing to heal. Confirm `read-source.json` shows `"entityCards": "shadow"` and the new `lastFlipAt`; the 24 h geodb roll freeze applies for 24 h from that timestamp (or `reverted.entityCards`). |
 | S1, S2 | `gaia_api_geodb_serve_total{family,read}` rises and `gaia_api_geodb_serve_fallback_total{family,read,reason}` is dominated by `no_comparison` and `stale`, not `error`, `timeout` or `differs`; proposal pages no slower; no new `mismatch` in the family's shadow. | `$K set env deployment/api GEODB_GOVERNANCE_SERVE=0` (or `GEODB_VERSIONS_SERVE=0`); `$K rollout status deployment/api` | Nothing: Postgres answered every request it was not sure of. Land the revert PR the same hour. |
 | S3 | `gaia_api_ranked_read_serve_total{read,source="geodb"}` rises; `gaia_api_ranked_read_serve_fallback_total{read,reason}` has no steady `lag`, `lag_unknown`, `timeout` or `error`; `gaia_api_gateway_serve_fallback_total{reason="ranked_read_fallback"}` flat; api p99 and 503 shed rate no worse. | `$K set env deployment/api GEODB_RANKED_READS_SERVE=` (empty lists nothing), and put any `=on` gateway entry back to `shadow` | Nothing. |
 | S4 | The next `scoring-service` run finishes inside its budget; its log shows `geodb_scores_serve served table=...` and no `fallback`; memory under the limit. | `$K set env cronjob/scoring-service GEODB_SCORES_SERVE=0` | Nothing: the diff only chooses which rows the mirror resends. |
@@ -3670,6 +3796,69 @@ notification-indexer `..-governance-testnet-v1` and `..-knowledge-edits-testnet-
 
 If anything turns red and the cause is unclear: put every flag from the last step back first, then diagnose. If the
 whole day goes wrong, restore the pair from §9c, which reached serving in about 20 s; it is the only recovery source.
+Once a flipped field (R4 or R5) clears the 10-minute post-check above, follow [§13.4a](#134a-first-24-h-post-flip-watch-pack-dashboards-alerts-and-revert-criteria) for the first 24 h watch.
+
+#### 13.4a First 24 h post-flip watch pack (dashboards, alerts, and revert criteria)
+
+After flipping a gateway field (R4) or `entityCards` (R5) to `"on"` in ConfigMap `geodb-read-source`, hold for **24 h**
+before flipping another field. The 24 h watch aligns with the automatic geodb roll freeze (`scripts/check-geodb-freeze.py`
+reads `lastFlipAt` and `reverted` from `read-source.json` and blocks `geodb-serve`, `geodb-feeder`, and any `geo/geodb:<tag>`
+pin change for 24 h). Check at **T+10 m** (§13.4), **T+1 h** (first full 1 h rate/p99 window), **T+6 h**, and **T+24 h**
+(full diurnal cycle).
+
+**Dashboards to keep open:**
+
+| Dashboard (Grafana UID) | Manifest | What to watch in the first 24 h |
+| -- | -- | -- |
+| `gaia-overview` | `monitoring/k8s/gaia-overview-dashboard.yaml` | API traffic, Envoy upstream p99 (`api:gateway_p99_latency_seconds:5m`), 5xx ratio (`api:gateway_5xx_ratio:rate5m`), pod health, DB/GraphQL pool health. |
+| `geodb-feeder` (`geo-db feeder: lag, freshness and health`) | `monitoring/k8s/v2/geodb-feeder-dashboard.yaml` | `geodb:feeder_behind_seconds`, applied age, `geodb_feeder_serve_up`, `geodb_feeder_consumer_running`, edits and per-consumer lag, dead letters, container restarts, memory headroom. Mode `"on"` does not fall back when geo-db is merely behind, so freshness is a hard gate. |
+| `geodb-serve-u5` (`geo-db serve: U5 fold and Aura warm`) | `monitoring/k8s/v2/geodb-serve-dashboard.yaml` | `geodb_store_fold_refused_total`, Aura sync wait, Aura warm jobs. |
+| `geodb-gateway-scorecard` (`geo-db gateway: shadow scorecard (every field)`) | `monitoring/k8s/v2/geodb-gateway-scorecard-dashboard.yaml` | Pre-flip baseline and remaining shadowed fields. Once a field is `"on"`, its own shadow stops; watch its served series directly (`gaia_api_gateway_served_total`, `gaia_api_gateway_serve_fallback_total`, `gaia_api_gateway_serve_seconds`, or `gaia_api_geodb_card_*` for `entityCards`). |
+| `geodb-relations-shadow` (`geo-db gateway: relationsConnection shadow`) | `monitoring/k8s/v2/geodb-relations-shadow-dashboard.yaml` | Pre-flip / post-revert soak for `relationsConnection` (`relationsCount` and `relationGroupedFacets`). |
+
+**Alert pack to watch (all must stay quiet):**
+
+- **Flipped-field serve & auto-revert** (`monitoring/k8s/v2/geodb-gateway-serve-alerts.yaml`, `monitoring/k8s/v2/geodb-card-alerts.yaml`):
+  - `GatewayServeFallbackHigh` — failure-class fallbacks (`timeout|overloaded|client_failed|bad_request|error|id_map`) > 10% of `gaia_api_gateway_served_total` (>= 20 ops in 15m, `for: 5m`).
+  - `GatewayServeLatencyHigh` — served p99 (`gaia_api_gateway_serve_seconds_bucket{outcome="served"}`) > 250 ms (>= 20 served in 15m, `for: 5m`).
+  - `GatewayReadSourceAutoReverted` — `gaia_api_gateway_read_source_reverted > 0` (`for: 1m`); fires when a pod latches a field back to Postgres (> 10% failure-class fallbacks or served p99 > 250 ms over 15m, min 100 ops/pod).
+  - `GatewayOnWithoutResolver` — `gaia_api_gateway_on_without_resolver_total` increased in 10m (`for: 1m`).
+  - `ApiGeoDbCardFallbackRateHigh` (R5) — > 5% of card reads falling back (`gaia_api_geodb_card_fallback_total`) and fallback rate > 0.1/s over 10m (`for: 10m`).
+  - `ApiGeoDbCardReadLatencyHigh` (R5) — `gaia_api_geodb_card_read_seconds_bucket{outcome="ok"}` p99 > 250 ms (>= 20 reads in 10m, `for: 10m`).
+- **API capacity & worker handshakes** (`monitoring/k8s/v2/api-capacity-alerts.yaml`):
+  - `Api5xxRateHigh` (> 2% 5xx for 10m), `ApiHpaMaxedWithHighP99` (HPA at max and `api:gateway_p99_latency_seconds:5m > 5`, `for: 10m`), `ApiHpaAtMaxReplicas` (`for: 15m`), `ApiReadinessDegraded` (< 75% ready, `for: 5m`), `ApiReadinessFlapping` (>= 4 transitions in 30m, `for: 5m`), `ApiGeoDbWorkerHandshakeFailing` (`gaia_api_geodb_worker_start_failed_total` rate > 0 over 10m, `for: 10m`), `ApiRestartingRepeatedly` (>= 3 restarts in 1h, `for: 5m`), `ApiGatewayMetricsMissing` (`for: 10m`, guards against blind 5xx/p99 alerts).
+- **Freshness & feeder** (`monitoring/k8s/v2/geodb-freshness-alerts.yaml`, `monitoring/k8s/v2/geodb-feeder-alerts.yaml`):
+  - `GeoDbBehindPostgres` (`geodb:feeder_behind_seconds > 120`, `for: 2m`), `GeoDbBehindPostgresCritical` (`> 600`, `for: 2m`).
+  - `GeoDbFeederDown` (`for: 10m`), `GeoDbFeederStalled` (lag > 0 and last applied > 15m ago, `for: 5m`), `GeoDbFeederStalledBehindReadyServe` (`sts/geodb` Ready 1/1 yet stalled/retrying/dead-lettering for 15m), `GeoDbFeederLagHigh` (> 5000 msgs, `for: 30m`), `GeoDbFeederAppliedAgeHigh` (> 120s, `for: 10m`), `GeoDbFeederDeadLetters`, `GeoDbFeederDeadLettersGrowing` (> 10 in 30m), `GeoDbFeederContainerRestarts` (any restart in 15m).
+- **Serve health & saturation** (`monitoring/k8s/v2/geodb-serve-alerts.yaml`):
+  - `GeoDbServeCrashLoop` (>= 2 restarts in 10m, critical), `GeoDbServeRestarting` (>= 3 in 30m), `GeoDbServeNotReady` (`for: 20m`), `GeoDbStoreFenced` (`geodb_store_fenced == 1`, `for: 1m`, critical), `GeoDbRoomsAtCap` (`for: 5m`, critical), `GeoDbRoomsNearCap` (90%, `for: 10m`), `GeoDbWorkerPoolSaturated` (`for: 10m`), `GeoDbWorkerQueueGrowing` (`for: 10m`), `GeoDbClaimsRefused` (15m), `GeoDbParkWaitSustained` (> 100ms, `for: 10m`), `GeoDbLexicalTypeaheadShareRefusalsHigh` (> 60 in 15m, `for: 15m`, relevant for `search`/`searchConnection`), `GeoDbResourceExhaustedByReason` (15m).
+- **Remaining shadowed fields** (`monitoring/k8s/v2/geodb-gateway-serve-alerts.yaml`):
+  - `GatewayShadowFailedShareHigh` (> 1.5% failed over 1h, >= 100 compared, `for: 30m`), `GatewayShadowMismatchRateHigh` (> 0.1% mismatch over 6h, >= 1000 compared, `for: 30m`), `GatewayShadowTimeoutShareHigh` (> 50% of failures are timeouts over 15m, >= 10 failed, `for: 5m`), `GatewayShadowSlowerThanPostgres` (geo-db shadow p99 > 2x Postgres p99 for `search|spaces` over 1h, >= 100 compared, `for: 30m`). A regression on unflipped fields under the flipped field's traffic signals shared `geodb-0` contention.
+
+**Revert criteria tied to the scorecard bars:**
+
+Any row below turning red is a revert to `"shadow"` first, diagnose second.
+
+| Dimension | Pre-flip scorecard bar | Post-flip 24 h signal | Revert trigger |
+| -- | -- | -- | -- |
+| Auto-revert latch | — | `gaia_api_gateway_read_source_reverted{field}` / `GatewayReadSourceAutoReverted` | Any pod latches (> 10% failure-class fallbacks or served p99 > 250 ms over 15m, min 100 ops/pod). Traffic is already back on Postgres; patch `.fields.<field>` to `"shadow"` with fresh `lastFlipAt` and investigate before clearing `reverted.<field>`. |
+| Failure-class fallback rate | Failed `< 0.5%` on scorecard dashboard (`<= 1.5%` alert bar on `GatewayShadowFailedShareHigh`; `< 1%` for search) | `sum(increase(gaia_api_gateway_serve_fallback_total{field="<field>",reason=~"timeout\|overloaded\|client_failed\|bad_request\|error\|id_map"}[1h])) / sum(increase(gaia_api_gateway_served_total{field="<field>"}[1h]))` (R5: `gaia_api_geodb_card_fallback_total` share) | Sustained `> 1.5%` over 1 h (>= 100 ops), or `GatewayServeFallbackHigh` (> 10% / 15m), `ApiGeoDbCardFallbackRateHigh` (> 5% / 10m), or `GatewayOnWithoutResolver` firing. |
+| Served latency (p99) | `geo-db p99 <= 2x Postgres p99` (or `<= 250 ms` absolute floor on fast-PG fields); serve timeout 250 ms (`GRAPHQL_GATEWAY_SERVE_TIMEOUT_MS`) | `histogram_quantile(0.99, sum by (le) (rate(gaia_api_gateway_serve_seconds_bucket{field="<field>",outcome="served"}[15m])))` (R5: `gaia_api_geodb_card_read_seconds_bucket{outcome="ok"}`) vs pre-flip Postgres p99 | `GatewayServeLatencyHigh` or `ApiGeoDbCardReadLatencyHigh` (> 250 ms p99) firing, or served p99 > 2x pre-flip Postgres p99 (and > 250 ms) over 1 h, or `ApiHpaMaxedWithHighP99` firing. |
+| Freshness (staleness) | Feeder lag 0, `geodb:feeder_behind_seconds` ~0 (§13.1 check 2) | `geodb:feeder_behind_seconds`, `GeoDbBehindPostgres` (> 2m), `GeoDbBehindPostgresCritical` (> 10m), `GeoDbFeederDown`, `GeoDbFeederStalled`, `GeoDbFeederStalledBehindReadyServe` | `GeoDbBehindPostgresCritical` (> 10m behind) fires (revert immediately: mode `"on"` serves stale data without falling back), or `GeoDbFeederDown` / `GeoDbFeederStalledBehindReadyServe` persists past 15m. |
+| Correctness & API errors | Mismatch `< 0.1%` (`GatewayShadowMismatchRateHigh` > 0.1% / 6h; dashboard bar `< 0.5%`; search top1 >= 60%, degraded <= 20%, compared >= 95%) | `Api5xxRateHigh` (> 2% 5xx for 10m), `GRAPHQL_VALIDATION_FAILED` logs, user-reported wrong/missing data on the flipped field | Any confirmed wrong answer on the flipped field, or `Api5xxRateHigh` attributable to the flip. Shadow stops in mode `"on"`, so reverting to `"shadow"` is also how you re-measure mismatch % against Postgres. |
+| Serve & API capacity | No saturation or handshake failures | `GeoDbServeCrashLoop`, `GeoDbStoreFenced`, `GeoDbRoomsAtCap`, `GeoDbWorkerPoolSaturated`, `ApiGeoDbWorkerHandshakeFailing`, `ApiRestartingRepeatedly`, shadow alerts on remaining fields | Any critical serve alert (`GeoDbServeCrashLoop`, `GeoDbStoreFenced`, `GeoDbRoomsAtCap`), sustained `GeoDbWorkerPoolSaturated` or `ApiGeoDbWorkerHandshakeFailing`, or flipped-field load pushing remaining shadowed fields over their latency/failure bars. |
+
+**Revert command (durable, no pod restart, keeps shadow evidence flowing):**
+
+```bash
+FIELD=<field> MODE=shadow; NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ); \
+  kubectl -n gaia get cm geodb-read-source -o jsonpath='{.data.read-source\.json}' \
+  | jq --arg f "$FIELD" --arg m "$MODE" --arg t "$NOW" '.fields[$f]=$m | .lastFlipAt=$t' \
+  | jq -Rs '{data:{"read-source.json":.}}' \
+  | kubectl -n gaia patch cm geodb-read-source --type=merge --patch-file /dev/stdin
+```
+
+If auto-revert already set `reverted.<field>`, keep it in place while diagnosing and clear it (`del(.reverted[$f])`, as in §13.2) only once ready to resume `"shadow"`.
 
 ### 13.5 What stays on Postgres until D2
 

@@ -1851,7 +1851,7 @@ function onlyDerivedIn(light: LightCard, spaces: string[], emptyTextToo = false)
 }
 
 /** Most (Space, property) reads one narrowed light read makes. */
-const MAX_NARROWED_READS = 12
+export const MAX_NARROWED_READS = 12
 
 /**
  * The selected properties of a light answer, read alone in each Space (`.args.property`, one read each), for an entity whose

@@ -342,3 +342,249 @@ tests:
     alert_rule_test:
       - {eval_time: 15m, alertname: GeoDbFeederContainerRestarts, exp_alerts: []}
       - {eval_time: 45m, alertname: GeoDbFeederContainerRestarts, exp_alerts: []}
+
+  - name: feeder down, serve and consumer both healthy stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_serve_up{namespace="gaia", job="geodb-feeder"}'
+        values: '1x60'
+      - series: 'geodb_feeder_consumer_running{namespace="gaia", job="geodb-feeder"}'
+        values: '1x60'
+    alert_rule_test:
+      - {eval_time: 50m, alertname: GeoDbFeederDown, exp_alerts: []}
+
+  - name: feeder down, serve_up 0 fires only after 10m
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_serve_up{namespace="gaia", job="geodb-feeder"}'
+        values: '1x10 0x50'
+      - series: 'geodb_feeder_consumer_running{namespace="gaia", job="geodb-feeder"}'
+        values: '1x60'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: GeoDbFeederDown, exp_alerts: []}
+      - eval_time: 30m
+        alertname: GeoDbFeederDown
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: The geo-db feeder or geodb-serve is down
+              description: >-
+                Cards read from geo-db are going stale (mode on falls back to Postgres only when geo-db
+                errors, not when it is merely behind). Check kubectl -n gaia get pod geodb-0 and
+                the feeder pod (app=geodb-feeder), and their logs. serve_up 0 means serve is down or refusing; consumer_running 0
+                means Kafka (credentials, ACL on the group geodb-feeder-v1-testnet).
+
+  - name: feeder down, consumer_running 0 fires with serve up
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_serve_up{namespace="gaia", job="geodb-feeder"}'
+        values: '1x60'
+      - series: 'geodb_feeder_consumer_running{namespace="gaia", job="geodb-feeder"}'
+        values: '1x10 0x50'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: GeoDbFeederDown, exp_alerts: []}
+      - eval_time: 30m
+        alertname: GeoDbFeederDown
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: The geo-db feeder or geodb-serve is down
+              description: >-
+                Cards read from geo-db are going stale (mode on falls back to Postgres only when geo-db
+                errors, not when it is merely behind). Check kubectl -n gaia get pod geodb-0 and
+                the feeder pod (app=geodb-feeder), and their logs. serve_up 0 means serve is down or refusing; consumer_running 0
+                means Kafka (credentials, ACL on the group geodb-feeder-v1-testnet).
+
+  - name: feeder stalled, lag with a recent apply stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_consumer_lag{namespace="gaia", job="geodb-feeder", topic="t", partition="0"}'
+        values: '50x60'
+      - series: 'geodb_feeder_last_applied_timestamp_seconds{namespace="gaia", job="geodb-feeder"}'
+        values: '0+60x60'
+    alert_rule_test:
+      - {eval_time: 50m, alertname: GeoDbFeederStalled, exp_alerts: []}
+
+  - name: feeder stalled, no lag and an old apply stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_consumer_lag{namespace="gaia", job="geodb-feeder", topic="t", partition="0"}'
+        values: '0x60'
+      - series: 'geodb_feeder_last_applied_timestamp_seconds{namespace="gaia", job="geodb-feeder"}'
+        values: '0x60'
+    alert_rule_test:
+      - {eval_time: 50m, alertname: GeoDbFeederStalled, exp_alerts: []}
+
+  - name: feeder stalled, lag with no apply for over 15m fires after 5m more
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_consumer_lag{namespace="gaia", job="geodb-feeder", topic="t", partition="0"}'
+        values: '50x60'
+      - series: 'geodb_feeder_last_applied_timestamp_seconds{namespace="gaia", job="geodb-feeder"}'
+        values: '0x60'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: GeoDbFeederStalled, exp_alerts: []}
+      - eval_time: 40m
+        alertname: GeoDbFeederStalled
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: The geo-db feeder has work waiting and is applying nothing
+              description: >-
+                No message applied for 15m while the topic is ahead. The feeder retries a failing apply
+                forever instead of skipping it, so look at the feeder log for the repeating error
+                (kind transient = serve unreachable; exhausted = serve is out of a per-process resource and needs
+                kubectl -n gaia rollout restart statefulset/geodb, which drains it cleanly).
+
+  - name: feeder lag high, 5000 or fewer stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_consumer_lag{namespace="gaia", job="geodb-feeder", topic="t", partition="0"}'
+        values: '5000x90'
+    alert_rule_test:
+      - {eval_time: 80m, alertname: GeoDbFeederLagHigh, exp_alerts: []}
+
+  - name: feeder lag high, over 5000 summed across partitions fires after 30m
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_consumer_lag{namespace="gaia", job="geodb-feeder", topic="t", partition="0"}'
+        values: '3000x90'
+      - series: 'geodb_feeder_consumer_lag{namespace="gaia", job="geodb-feeder", topic="t", partition="1"}'
+        values: '3000x90'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: GeoDbFeederLagHigh, exp_alerts: []}
+      - eval_time: 40m
+        alertname: GeoDbFeederLagHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: The geo-db feeder is more than 5000 messages behind
+              description: >-
+                The replica lags the topic. Shadow comparisons will show only_postgres rows for recent
+                edits until it catches up. A first catch-up from the start of the topic is expected to
+                trip this once.
+
+  - name: space-entities stalled, lag with no handled events fires after 30m and clears when lag drops
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_space_entities_consumer_lag{namespace="gaia", job="geodb-feeder", partition="0"}'
+        values: '10x40 0x30'
+      - series: 'geodb_feeder_space_entity_events_total{namespace="gaia", job="geodb-feeder", outcome="applied"}'
+        values: '5x70'
+    alert_rule_test:
+      - {eval_time: 29m, alertname: GeoDbFeederSpaceEntitiesStalled, exp_alerts: []}
+      - eval_time: 30m
+        alertname: GeoDbFeederSpaceEntitiesStalled
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: The geo-db feeder's space-entities consumer has handled nothing for 30m
+              description: >-
+                space.creations messages are waiting. The space-entities consumer retries a failing message forever: a
+                failing write or unavailable serve holds the partition rather than skipping the family
+                (geodb/RUNBOOK.md 2b-ter). Read the feeder log for the repeating error.
+      - {eval_time: 45m, alertname: GeoDbFeederSpaceEntitiesStalled, exp_alerts: []}
+
+  - name: space-entities stalled, lag while events are advancing stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_space_entities_consumer_lag{namespace="gaia", job="geodb-feeder", partition="0"}'
+        values: '10x70'
+      - series: 'geodb_feeder_space_entity_events_total{namespace="gaia", job="geodb-feeder", outcome="applied"}'
+        values: '0+1x70'
+    alert_rule_test:
+      - {eval_time: 50m, alertname: GeoDbFeederSpaceEntitiesStalled, exp_alerts: []}
+
+  - name: edit-meta stalled, lag with no handled events fires after 30m and clears when lag drops
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_edit_meta_consumer_lag{namespace="gaia", job="geodb-feeder", partition="0"}'
+        values: '10x40 0x30'
+      - series: 'geodb_feeder_edit_meta_events_total{namespace="gaia", job="geodb-feeder", outcome="applied"}'
+        values: '5x70'
+    alert_rule_test:
+      - {eval_time: 29m, alertname: GeoDbFeederEditMetaStalled, exp_alerts: []}
+      - eval_time: 30m
+        alertname: GeoDbFeederEditMetaStalled
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: The geo-db feeder's edit-meta consumer has handled nothing for 30m
+              description: >-
+                knowledge.edits messages are waiting. The edit-meta consumer retries a failing message forever: a
+                ResourceExhausted founding or writing the governance system Space holds the partition rather than
+                skipping the family (geodb/RUNBOOK.md 2c-duodecies). Read the feeder log for the repeating error; if
+                founded is at the serve config's spaces, raise the cap (RUNBOOK 2d).
+      - {eval_time: 45m, alertname: GeoDbFeederEditMetaStalled, exp_alerts: []}
+
+  - name: edit-meta stalled, lag while events are advancing stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_edit_meta_consumer_lag{namespace="gaia", job="geodb-feeder", partition="0"}'
+        values: '10x70'
+      - series: 'geodb_feeder_edit_meta_events_total{namespace="gaia", job="geodb-feeder", outcome="applied"}'
+        values: '0+1x70'
+    alert_rule_test:
+      - {eval_time: 50m, alertname: GeoDbFeederEditMetaStalled, exp_alerts: []}
+
+  - name: deleteRelation-predates-window increase above 5 in 1h fires GeoDbFeederDeleteRelationPredatesWindow and clears after 1h
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_translate_total{namespace="gaia", job="geodb-feeder", counter="deleteRelation-predates-window"}'
+        values: '10x65 16x70'
+    alert_rule_test:
+      - {eval_time: 63m, alertname: GeoDbFeederDeleteRelationPredatesWindow, exp_alerts: []}
+      - eval_time: 70m
+        alertname: GeoDbFeederDeleteRelationPredatesWindow
+        exp_alerts:
+          - exp_labels: {severity: info, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: The geo-db feeder dropped more than 5 deleteRelation ops that predate the window in 1h
+              description: >-
+                geodb_feeder_translate_total{counter="deleteRelation-predates-window"} rose by more than 5 in 1h.
+                Each increment is a deleteRelation op for a statement id the feeder's journal never created, so the
+                translator skipped it rather than sending set_active=false to geo-db. A steady trickle is expected for
+                relations created before the backfill floor; a sustained rise points to a missing createRelation in the
+                journal or a backfill/replay gap. Inspect geodb_feeder_translate_total and the feeder logs.
+      - {eval_time: 135m, alertname: GeoDbFeederDeleteRelationPredatesWindow, exp_alerts: []}
+
+  - name: deleteRelation-predates-window increase of 4 in 1h and other translate counters stay silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_translate_total{namespace="gaia", job="geodb-feeder", counter="deleteRelation-predates-window"}'
+        values: '10x65 14x70'
+      - series: 'geodb_feeder_translate_total{namespace="gaia", job="geodb-feeder", counter="entity-predates-window"}'
+        values: '0x65 50x70'
+    alert_rule_test:
+      - {eval_time: 70m, alertname: GeoDbFeederDeleteRelationPredatesWindow, exp_alerts: []}
+      - {eval_time: 105m, alertname: GeoDbFeederDeleteRelationPredatesWindow, exp_alerts: []}
+
+  - name: deleteRelation-predates-window burst from an absent series fires above 5 and clears after 1h
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_translate_total{namespace="gaia", job="geodb-feeder", counter="deleteRelation-predates-window"}'
+        values: '_x10 6x70'
+    alert_rule_test:
+      - {eval_time: 8m, alertname: GeoDbFeederDeleteRelationPredatesWindow, exp_alerts: []}
+      - eval_time: 12m
+        alertname: GeoDbFeederDeleteRelationPredatesWindow
+        exp_alerts:
+          - exp_labels: {severity: info, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: The geo-db feeder dropped more than 5 deleteRelation ops that predate the window in 1h
+              description: >-
+                geodb_feeder_translate_total{counter="deleteRelation-predates-window"} rose by more than 5 in 1h.
+                Each increment is a deleteRelation op for a statement id the feeder's journal never created, so the
+                translator skipped it rather than sending set_active=false to geo-db. A steady trickle is expected for
+                relations created before the backfill floor; a sustained rise points to a missing createRelation in the
+                journal or a backfill/replay gap. Inspect geodb_feeder_translate_total and the feeder logs.
+      - {eval_time: 80m, alertname: GeoDbFeederDeleteRelationPredatesWindow, exp_alerts: []}
+
+  - name: deleteRelation-predates-window new series appearing at 4 stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_translate_total{namespace="gaia", job="geodb-feeder", counter="deleteRelation-predates-window"}'
+        values: '_x10 4x70'
+    alert_rule_test:
+      - {eval_time: 12m, alertname: GeoDbFeederDeleteRelationPredatesWindow, exp_alerts: []}
+      - {eval_time: 50m, alertname: GeoDbFeederDeleteRelationPredatesWindow, exp_alerts: []}
