@@ -131,6 +131,11 @@ const defaultRun: RunSearch = (config, args, timeoutMs) =>
 			{timeout: timeoutMs, maxBuffer: MAX_OUTPUT_BYTES, killSignal: "SIGKILL"},
 			(error, stdout, stderr) => {
 				if (!error) return resolve(stdout)
+				if ((error as {code?: string}).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+					return reject(
+						new GeoDbError("client_failed", `geo-db search output exceeded ${MAX_OUTPUT_BYTES} bytes`),
+					)
+				}
 				const killed = (error as {killed?: boolean}).killed === true
 				const detail = (stdout.trim() || stderr.trim() || String(error)).slice(0, 300)
 				reject(
