@@ -256,3 +256,56 @@ tests:
               description: >-
                 Pod api-flap changed its ready condition four or more times in 30 minutes. Check its
                 /health/readiness reasons and gaia_api_geodb_worker_start_failed_total.
+
+  # Maxed HPA (36/36) with p99 above 5s for the whole window: fires once the 10m `for` has elapsed, not before.
+  - name: hpa maxed with high p99 fires after 10m
+    interval: 1m
+    input_series:
+      - series: 'kube_horizontalpodautoscaler_spec_max_replicas{namespace="gaia", horizontalpodautoscaler="api"}'
+        values: '36x30'
+      - series: 'kube_horizontalpodautoscaler_status_current_replicas{namespace="gaia", horizontalpodautoscaler="api"}'
+        values: '36x30'
+      - series: 'api:gateway_p99_latency_seconds:5m'
+        values: '8x30'
+    alert_rule_test:
+      - {eval_time: 5m, alertname: ApiHpaMaxedWithHighP99, exp_alerts: []}
+      - eval_time: 15m
+        alertname: ApiHpaMaxedWithHighP99
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: api
+              namespace: gaia
+              horizontalpodautoscaler: api
+            exp_annotations:
+              summary: API HPA is maxed while p99 latency is high
+              description: >-
+                API is at max replicas with sustained p99 latency above 5s. Unlike
+                a bare max-replicas condition this means requests are actually
+                suffering, not merely that the autoscaler has hit its ceiling.
+
+  # Maxed but p99 under the 5s threshold (the ~4.4s steady state): silent.
+  - name: hpa maxed with p99 under 5s stays silent
+    interval: 1m
+    input_series:
+      - series: 'kube_horizontalpodautoscaler_spec_max_replicas{namespace="gaia", horizontalpodautoscaler="api"}'
+        values: '36x30'
+      - series: 'kube_horizontalpodautoscaler_status_current_replicas{namespace="gaia", horizontalpodautoscaler="api"}'
+        values: '36x30'
+      - series: 'api:gateway_p99_latency_seconds:5m'
+        values: '4.4x30'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: ApiHpaMaxedWithHighP99, exp_alerts: []}
+
+  # High p99 but the HPA still has headroom (20/36): silent.
+  - name: high p99 without a maxed hpa stays silent
+    interval: 1m
+    input_series:
+      - series: 'kube_horizontalpodautoscaler_spec_max_replicas{namespace="gaia", horizontalpodautoscaler="api"}'
+        values: '36x30'
+      - series: 'kube_horizontalpodautoscaler_status_current_replicas{namespace="gaia", horizontalpodautoscaler="api"}'
+        values: '20x30'
+      - series: 'api:gateway_p99_latency_seconds:5m'
+        values: '8x30'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: ApiHpaMaxedWithHighP99, exp_alerts: []}
