@@ -152,7 +152,10 @@ describe("spacesInOf", () => {
 	const row = (n: number, type: "DAO" | "PERSONAL" = "DAO"): SpaceRow => ({id: spaceId(n), type})
 	const withSpaces = (f: ReturnType<typeof fake>, table: Map<string, SpaceRow>) => ({
 		...(f.deps as object),
-		spacesOf: vi.fn(async (ids: string[]) => new Map(ids.flatMap((id) => (table.has(id) ? [[id, table.get(id) as SpaceRow]] : [])))),
+		spacesOf: vi.fn(
+			async (ids: string[]) =>
+				new Map(ids.flatMap((id) => (table.has(id) ? [[id, table.get(id) as SpaceRow]] : []))),
+		),
 	})
 
 	it("declines not_enabled without spacesOf", async () => {
@@ -186,7 +189,12 @@ describe("spacesInOf", () => {
 	it("gives an entity with no real holder an empty list", async () => {
 		const f = fake([{entity: "e1", space: "s1"}], [{entity: "e1", space: "s1", prop: CREATED_AT_PROPERTY}])
 		const found = await spacesInOf(withSpaces(f, new Map([["s1", row(1)]])) as never, ["e1", "e2"], live())
-		expect(found).toEqual({byGeo: new Map([["e1", []], ["e2", []]])})
+		expect(found).toEqual({
+			byGeo: new Map([
+				["e1", []],
+				["e2", []],
+			]),
+		})
 	})
 
 	it("declines unmapped_space when a held Space has no gaia row", async () => {
