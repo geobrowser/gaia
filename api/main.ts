@@ -27,6 +27,7 @@ import {createEntitiesOrderedByPropertyResolver} from "./src/gateway/entitiesOrd
 import {createEntitiesResolver} from "./src/gateway/entitiesServe"
 import {createEntityResolver} from "./src/gateway/entityServe"
 import {createEntityShadow, createHoldersGate, ENTITY_FIELD} from "./src/gateway/entityShadow"
+import {createDefaultFeederLagReader} from "./src/gateway/feederLag"
 import type {FieldResolver} from "./src/gateway/gateway"
 import {createGateway, createShadowTracker, fieldModeOf, type GatewayDeps} from "./src/gateway/gateway"
 import {createMetasResolver} from "./src/gateway/metasServe"
@@ -236,6 +237,9 @@ app.use("*", requestId())
 // OPTIONS round trip. Browsers clamp this to their own ceiling (Chrome 2h, Firefox 24h).
 app.use("*", cors({origin: "*", maxAge: 86400}))
 log.info("HTTP compression disabled in API (managed by ingress)")
+
+// The feeder's lag for the entity shadow's feeder_lag guard (reads the geodb-feeder Service's metrics).
+const feederLagReader = createDefaultFeederLagReader()
 
 // Per-IP rate limiting (skips /health internally). No-op if VALKEY_URL is
 // not set — see createRateLimiter.
@@ -1140,6 +1144,7 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 									createEntityShadow({
 										...sharedGeoDb,
 										log,
+										feederLagSeconds: feederLagReader,
 										budget: wideReadBudget,
 										multiSpace: geoDbCardConfig.multiSpaceReads === true,
 										backlinks: geoDbCardConfig.backlinkReads === true,
