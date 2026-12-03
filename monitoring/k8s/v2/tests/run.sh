@@ -6,6 +6,7 @@
 # Finally lint-series.sh checks the geodb_* series, their label keys and the label values geodb-serve-alerts.yaml
 # selects against the golden copy (geodb-metrics-golden.txt) and the pinned values (geodb-label-values.txt).
 # dashboard-check.sh validates geodb-serve-dashboard.yaml and geodb-relations-shadow-dashboard.yaml (JSON, promtool-parsed exprs, series lint).
+# check-runbook-refs.sh checks that every RUNBOOK section an alert cites is a real heading in geodb/RUNBOOK.md.
 # Needs promtool (brew install prometheus) and yq. Run from anywhere.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,6 +21,7 @@ for t in "${here}"/*.test.yaml; do
   promtool test rules "${work}/${name}.test.yaml" || status=1
 done
 "${here}/check-alerts-have-tests.sh" || status=1
+"${here}/check-runbook-refs.sh" || status=1
 "${here}/lint-series.sh" || status=1
 "${here}/dashboard-check.sh" || status=1
 exit "${status}"
