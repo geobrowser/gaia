@@ -1,7 +1,7 @@
 import {describe, expect, it} from "vitest"
 import type {GeoDbSearchClient, SearchHit} from "../../geodb/search"
 import {NAME_PROPERTY} from "../entityShadow"
-import {rankAsServed} from "../searchShadow"
+import {capBm25Text, MAX_BM25_WORDS, rankAsServed} from "../searchShadow"
 
 const id = (n: number) => `${String(n).padStart(8, "0")}00004000800000000000${String(n).padStart(4, "0")}`
 const A = id(1)
@@ -368,5 +368,48 @@ describe("rankAsServed long-query bm25 cap", () => {
 		const ten = "a1 b2 c3 d4 e5 f6 g7 h8 i9 j10"
 		await rankAsServed(search, {...args, text: ten})
 		expect(calls.find((c) => c.mode === "bm25")?.text).toBe(ten)
+	})
+
+	it("caps a comma-joined 12-word query for bm25 while keeping the full text on the exact-name leg", async () => {
+		const {calls, search} = seen()
+		const twelve = Array.from({length: 12}, (_, i) => `w${i + 1}`).join(",")
+		await rankAsServed(search, {...args, text: twelve})
+		expect(calls.find((c) => c.mode === "bm25")?.text).toBe("w1 w2 w3 w4 w5 w6 w7 w8 w9 w10")
+		expect(calls.find((c) => c.mode === "typeahead")?.text).toBe(twelve)
+	})
+})
+
+describe("capBm25Text boundaries and separators", () => {
+	const words = (n: number) => Array.from({length: n}, (_, i) => `w${i + 1}`)
+
+	it("leaves exactly 10 words untouched and caps 11 words to the first 10", () => {
+		const ten = words(MAX_BM25_WORDS).join(" ")
+		const eleven = words(MAX_BM25_WORDS + 1).join(" ")
+		expect(capBm25Text(ten)).toBe(ten)
+		expect(capBm25Text(eleven)).toBe(ten)
+	})
+
+	it("splits on tab, newline, and NBSP separators", () => {
+		const ten = "w1\tw2\nw3\u00a0w4\tw5\nw6\u00a0w7\tw8\nw9\u00a0w10"
+		const eleven = `${ten}\u00a0w11`
+		expect(capBm25Text(ten)).toBe(ten)
+		expect(capBm25Text(eleven)).toBe(words(MAX_BM25_WORDS).join(" "))
+	})
+
+	it("ignores leading and trailing whitespace when counting words", () => {
+		const tenPadded = `  \t\u00a0${words(MAX_BM25_WORDS).join(" ")}\n  `
+		const elevenPadded = `  \t\u00a0${words(MAX_BM25_WORDS + 1).join(" ")}\n  `
+		expect(capBm25Text(tenPadded)).toBe(tenPadded)
+		expect(capBm25Text(elevenPadded)).toBe(words(MAX_BM25_WORDS).join(" "))
+		expect(capBm25Text("   ")).toBe("   ")
+	})
+
+	it("splits on commas, semicolons, and pipes like finalToken so punctuation-joined queries cannot bypass the cap", () => {
+		const tenComma = words(MAX_BM25_WORDS).join(",")
+		const twelveComma = words(12).join(",")
+		const twelveMixed = "w1;w2|w3,w4;w5|w6,w7;w8|w9,w10;w11|w12"
+		expect(capBm25Text(tenComma)).toBe(tenComma)
+		expect(capBm25Text(twelveComma)).toBe(words(MAX_BM25_WORDS).join(" "))
+		expect(capBm25Text(twelveMixed)).toBe(words(MAX_BM25_WORDS).join(" "))
 	})
 })
