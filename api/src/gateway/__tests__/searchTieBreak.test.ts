@@ -162,6 +162,87 @@ describe("rankAsServed exact-case name first", () => {
 		expect(await rankAsServed(search, {...args, text: "Rock\u2019n\u2019Roll"})).toEqual([A, B])
 		expect(await rankAsServed(search, {...args, text: "rock\u2019n\u2019roll"})).toEqual([B, A])
 	})
+
+	// Non-ASCII accented capitals: PG's name_raw uses `apostrophe_folded_keyword` (no lowercase, no asciifolding);
+	// exact term matches code points verbatim (10x boost), while `case_insensitive: true` folds 1-to-1 Unicode case
+	// (É <-> é). Aligned with PG: both are exact-name hits and the exact-case hit leads regardless of score.
+	it("accented capitals: exact-case non-ASCII name beats differently-cased same-name hit", async () => {
+		const search = scored([hit(A, 135, "Caf\u00e9"), hit(B, 129, "caf\u00e9")])
+		const tieKeys = keys({[A]: {score: 0.9, id: "a"}, [B]: {score: 0.1, id: "b"}})
+		expect(await rankAsServed(search, {...args, text: "caf\u00e9"}, {tieKeys})).toEqual([B, A])
+
+		const searchUpper = scored([hit(A, 135, "\u00e9clair"), hit(B, 129, "\u00c9clair")])
+		expect(await rankAsServed(searchUpper, {...args, text: "\u00c9clair"}, {tieKeys})).toEqual([B, A])
+	})
+
+	// Turkish dotted/dotless I: PG's `name_raw` `case_insensitive: true` uses Lucene's locale-independent 1-to-1
+	// Unicode simple case mapping (İ U+0130 -> i, ı U+0131 -> I), so query "İstanbul" matches "istanbul" and query
+	// "ışık" matches "Işık" case-insensitively (with the exact-case hit winning via 10x boost).
+	// Divergence: JS `toLowerCase()` in `foldName` maps "İ" -> "i\u0307" (2 code units) and leaves "ı" != "i", so
+	// neither pair shares `exact = 1`; the exact-case hit still ranks first, but the other form drops to non-exact.
+	it("Turkish dotted/dotless I: exact-case leads; cross-form does not share the exact tier under JS toLowerCase", async () => {
+		const tieKeys = keys({[A]: {score: 0.9, id: "a"}, [B]: {score: 0.1, id: "b"}, [C]: {score: 0.5, id: "c"}})
+		const dotted = scored([hit(A, 135, "\u0130stanbul"), hit(B, 129, "istanbul"), hit(C, 130, "Istanbul")])
+		// "istanbul" (exact=1, cased=1) > "Istanbul" (exact=1, cased=0) > "İstanbul" (exact=0, non-exact)
+		expect(await rankAsServed(dotted, {...args, text: "istanbul"}, {tieKeys})).toEqual([B, C, A])
+		// Querying "İstanbul" gives "İstanbul" exact=1, cased=1; "istanbul" and "Istanbul" are non-exact
+		expect(await rankAsServed(dotted, {...args, text: "\u0130stanbul"}, {tieKeys})).toEqual([A, C, B])
+
+		const dotless = scored([hit(A, 135, "I\u015f\u0131k"), hit(B, 129, "\u0131\u015f\u0131k")])
+		expect(await rankAsServed(dotless, {...args, text: "\u0131\u015f\u0131k"}, {tieKeys})).toEqual([B, A])
+		expect(await rankAsServed(dotless, {...args, text: "I\u015f\u0131k"}, {tieKeys})).toEqual([A, B])
+	})
+
+	// German sharp s: PG's `name_raw` has no icu_folding or 1-to-2 full case folding. `ß` (U+00DF) and capital `ẞ`
+	// (U+1E9E) fold 1-to-1 under both Lucene `case_insensitive: true` and JS `toLowerCase()`, while `ß` and `ss`/`SS`
+	// do not match in either PG or `orderLikePostgres`. Aligned with PG.
+	it("German sharp s: exact-case beats ß/ẞ and Straße/straße; ß does not fold to SS", async () => {
+		const tieKeys = keys({[A]: {score: 0.9, id: "a"}, [B]: {score: 0.1, id: "b"}, [C]: {score: 0.8, id: "c"}})
+		const sharp = scored([hit(A, 135, "STRA\u1e9eE"), hit(B, 129, "stra\u00dfe"), hit(C, 134, "Stra\u00dfe")])
+		expect(await rankAsServed(sharp, {...args, text: "stra\u00dfe"}, {tieKeys})).toEqual([B, A, C])
+		expect(await rankAsServed(sharp, {...args, text: "Stra\u00dfe"}, {tieKeys})).toEqual([C, A, B])
+
+		// "STRASSE" is non-exact against "Straße" (same as PG: no 1-to-2 ß <-> ss folding)
+		const ssVsSharp = scored([hit(A, 140, "STRASSE"), hit(B, 129, "Stra\u00dfe"), hit(C, 135, "stra\u00dfe")])
+		expect(await rankAsServed(ssVsSharp, {...args, text: "Stra\u00dfe"}, {tieKeys})).toEqual([B, C, A])
+	})
+
+	// Leading/trailing whitespace: PG trims the query (`opensearch.ts` / `graphqlSearchOpenSearchPlugin.ts`), while
+	// `name_raw` uses `apostrophe_folded_keyword` with NO trim filter, so a stored name with surrounding spaces never
+	// matches `name_raw` (neither exact nor case-insensitive).
+	// Aligned when exact untrimmed name exists ("apple" beats " apple " because `foldApostrophes` does not trim).
+	// Divergence: `foldName` trims, so " apple " gets `exact = 1, cased = 0` and competes on score with "Apple"
+	// (in PG "Apple" matches `name_raw` case-insensitively while " apple " misses `name_raw` entirely).
+	it("leading/trailing whitespace: exact untrimmed name beats padded name; padded name still shares exact=1 tier", async () => {
+		const tieKeys = keys({[A]: {score: 0.9, id: "a"}, [B]: {score: 0.1, id: "b"}})
+		const paddedVsExact = scored([hit(A, 135, "  apple  "), hit(B, 129, "apple")])
+		expect(await rankAsServed(paddedVsExact, {...args, text: "apple"}, {tieKeys})).toEqual([B, A])
+
+		// Divergence from PG: both "  apple  " and "Apple" have exact=1, cased=0, so score breaks the tie.
+		const paddedVsCased = scored([hit(A, 135, "  apple  "), hit(B, 129, "Apple")])
+		expect(await rankAsServed(paddedVsCased, {...args, text: "apple"}, {tieKeys})).toEqual([A, B])
+	})
+
+	// NFC vs NFD: PG's `name_raw` has NO Unicode normalizer (`apostrophe_folded_keyword` only folds apostrophes),
+	// so NFC "caf\u00e9" and NFD "cafe\u0301" are distinct terms in OpenSearch and never match each other on `name_raw`.
+	// Aligned when both forms exist: `foldApostrophes` does not normalize, so the query's own form gets `cased = 1`
+	// and beats the other form.
+	// Divergence: `foldName` applies NFKC, so the other normalization form still gets `exact = 1, cased = 0` and
+	// competes on score with a differently-cased NFC hit (which in PG gets the `name_raw` case-insensitive boost).
+	it("NFC vs NFD: exact normalization form beats the other form; other form still shares exact=1 tier", async () => {
+		const nfc = "caf\u00e9"
+		const nfd = "cafe\u0301"
+		const nfcUpper = "Caf\u00e9"
+		const tieKeys = keys({[A]: {score: 0.9, id: "a"}, [B]: {score: 0.1, id: "b"}})
+
+		const both = scored([hit(A, 135, nfd), hit(B, 129, nfc)])
+		expect(await rankAsServed(both, {...args, text: nfc}, {tieKeys})).toEqual([B, A])
+		expect(await rankAsServed(both, {...args, text: nfd}, {tieKeys})).toEqual([A, B])
+
+		// Divergence from PG: for NFC query, NFD "cafe\u0301" gets exact=1, cased=0 (same tier as NFC "Caf\u00e9").
+		const nfdVsUpperNfc = scored([hit(A, 135, nfd), hit(B, 129, nfcUpper)])
+		expect(await rankAsServed(nfdVsUpperNfc, {...args, text: nfc}, {tieKeys})).toEqual([A, B])
+	})
 })
 
 describe("rankAsServed exact-name leg", () => {
