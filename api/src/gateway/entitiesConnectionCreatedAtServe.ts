@@ -65,7 +65,9 @@ export type CreatedAtPlan = {
 	after: {seconds: number; id: string} | null
 }
 
-const decline = (reason: string): ResolveResult => ({ok: false, reason})
+const decline = (reason: string, shape?: string): ResolveResult => ({ok: false, reason, ...(shape ? {shape} : {})})
+const truncatedShape = (plan: CreatedAtPlan) =>
+	plan.gte !== null || plan.lt !== null ? "createdAt_range" : "createdAt_order"
 const given = (value: unknown) => value !== undefined && value !== null
 const ARGS = new Set(["spaceId", "spaceIds", "typeId", "typeIds", "first", "offset", "after", "filter", "orderBy"])
 const SECONDS = /^\d{10}$/
@@ -322,7 +324,7 @@ export async function serveCreatedAt(
 	}
 	// The window and its lookahead row: whether anything follows the page.
 	const needed = plan.offset + plan.first + 1
-	if (needed > MAX_PAGE) return decline("truncated")
+	if (needed > MAX_PAGE) return decline("truncated", truncatedShape(plan))
 	// The cursor's own second stays in range (rows of it before the cursor's id are dropped below).
 	let gte = plan.gte
 	let lt = plan.lt
@@ -374,11 +376,11 @@ export async function serveCreatedAt(
 	if (!full) hasNextPage = kept.length > plan.offset + plan.first
 	else {
 		// A full read may have more rows than it holds. The id order is not the read's order, so only the whole set serves it.
-		if (!plan.order) return decline("truncated")
+		if (!plan.order) return decline("truncated", truncatedShape(plan))
 		// The window and its lookahead must sit in whole equal-createdAt groups: the lookahead starts a later one.
 		const last = kept[needed - 1]
 		const next = kept[needed]
-		if (!last || !next || last.seconds === next.seconds) return decline("truncated")
+		if (!last || !next || last.seconds === next.seconds) return decline("truncated", truncatedShape(plan))
 		hasNextPage = true
 	}
 	const page = kept.slice(plan.offset, plan.offset + plan.first)

@@ -15,7 +15,13 @@ import {
 } from "./metrics"
 import {isGeoDbErrorReason, type ReadSourceSwitch} from "./readSourceSwitch"
 import {createServeBreakers, type ServeBreakers} from "./serveBreaker"
-import {activateServeMetrics, observeServe, recordServeFallback, recordServeSource} from "./serveMetrics"
+import {
+	activateServeMetrics,
+	observeServe,
+	recordServeFallback,
+	recordServeSource,
+	recordServeTruncated,
+} from "./serveMetrics"
 
 /**
  * The GraphQL gateway: a strangler in front of PostGraphile.
@@ -79,7 +85,7 @@ export type ResolveContext = {
  * exact; anything it cannot answer exactly it declines, and PostGraphile answers instead. It may also throw (a
  * thrown error with a string `reason`, such as a GeoDbError, is counted under that reason).
  */
-export type ResolveResult = {ok: true; data: Record<string, unknown>} | {ok: false; reason: string}
+export type ResolveResult = {ok: true; data: Record<string, unknown>} | {ok: false; reason: string; shape?: string}
 
 export type FieldResolver = (context: ResolveContext) => Promise<ResolveResult>
 
@@ -413,6 +419,7 @@ export function createGateway<Ctx>(deps: GatewayDeps<Ctx>): Delegate<Ctx> {
 			else if (result.reason !== "circuit_open") breaker.release()
 			observeServe(route.field, seconds, "fallback")
 			recordServeFallback(route.field, result.reason)
+			if (result.reason === "truncated") recordServeTruncated(route.field, result.shape)
 			recordServeSource(route.field, "postgres")
 			// The breaker's own skip is not a geo-db failure: counting it would latch the field off for good.
 			if (result.reason !== "circuit_open")
