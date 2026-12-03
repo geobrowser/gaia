@@ -114,6 +114,9 @@ export const SKIPPED_REASONS = [
 	/** A search shadow's type-exclusion card read failed, so the comparison was skipped rather than counted failed. */
 	"type_filter_failed",
 ] as const
+/** Why an empty answer was not probed. Fixed set: it is a metric label. */
+export const EMPTY_SHAPES = ["paged", "first_zero", "backlink", "no_space", "too_many", "other"] as const
+export type EmptyShape = (typeof EMPTY_SHAPES)[number]
 export type SkippedReason = (typeof SKIPPED_REASONS)[number]
 
 /**
@@ -358,8 +361,12 @@ export function recordGatewayMismatchParts(field: string, parts: Iterable<Mismat
 }
 
 /** Counts a sampled operation for `field` that was not compared because the gateway already ran its most shadows at once. */
-export function recordGatewayShadowSkipped(field: string, reason: SkippedReason = "in_flight"): void {
-	bump(skipped, `${field}\t${reason}`)
+export function recordGatewayShadowSkipped(
+	field: string,
+	reason: SkippedReason = "in_flight",
+	shape: EmptyShape = "other",
+): void {
+	bump(skipped, reason === "empty_answer" ? `${field}\t${reason}\t${shape}` : `${field}\t${reason}`)
 }
 
 /** Counts an operation for a field set to "on" that has no serve resolver, so is answered by Postgres and shadowed. */
@@ -479,10 +486,19 @@ export function renderGatewayMetrics(): string {
 		"# TYPE gaia_api_gateway_shadow_skipped_total counter",
 	)
 	for (const field of fields)
-		for (const reason of SKIPPED_REASONS)
+		for (const reason of SKIPPED_REASONS) {
+			if (reason === "empty_answer") {
+				// empty_answer also says why it was not probed; the other reasons have no shape.
+				for (const shape of EMPTY_SHAPES)
+					lines.push(
+						`gaia_api_gateway_shadow_skipped_total{field="${field}",reason="${reason}",shape="${shape}"} ${skipped.get(`${field}\t${reason}\t${shape}`) ?? 0}`,
+					)
+				continue
+			}
 			lines.push(
 				`gaia_api_gateway_shadow_skipped_total{field="${field}",reason="${reason}"} ${skipped.get(`${field}\t${reason}`) ?? 0}`,
 			)
+		}
 	for (const [name, help, map] of [
 		[
 			"gaia_api_gateway_shadow_postgres_seconds",
