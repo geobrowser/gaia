@@ -246,8 +246,12 @@ describe("the light entity selection (news app)", () => {
 				"derived read refused: refused: ResourceExhausted ResourceExhausted requested 70000 limit 4096",
 			)
 		// The whole-card read is refused; a read of one property returns that property's rows alone.
-		const hub = (outputs: Record<string, string>) => {
-			const s = setup(outputs)
+		const hub = (
+			outputs: Record<string, string>,
+			options: {budget?: ReturnType<typeof createReadBudget>; relationsTypeFilter?: boolean} = {},
+		) => {
+			const s = setup(outputs, options.budget)
+			if (options.relationsTypeFilter) (s.deps as Record<string, unknown>).relationsTypeFilter = true
 			s.deps.geoDb.readCard = vi.fn(async () => {
 				throw refused()
 			}) as never
@@ -269,6 +273,19 @@ describe("the light entity selection (news app)", () => {
 			)
 			;(s.deps.geoDb as Record<string, unknown>).readCards = readCards
 			return {s, readCards, entity: createEntityShadow(s.deps as never)}
+		}
+		const propUuid = (n: number) => `11111111-1111-4111-8111-${String(n).padStart(12, "0")}`
+		const withProps = (count: number, spaceIds = [SPACE_A]): Entity => {
+			const e = clone(ENTITY)
+			e.spaceIds = spaceIds
+			e.lightRels.nodes = []
+			e.heavyRels.nodes = []
+			e.values.nodes = Array.from({length: count}, (_, i) => ({
+				property: {id: propUuid(i + 1), name: `Prop ${i + 1}`},
+				text: `val-${i + 1}`,
+				datetime: null,
+			}))
+			return e
 		}
 
 		it("reads the selected properties alone and compares them, leaving the rest uncompared", async () => {
@@ -331,6 +348,134 @@ describe("the light entity selection (news app)", () => {
 			delete (w.s.deps.geoDb as Record<string, unknown>).readCards
 			await call(w.entity as never, FIXTURE.request.query, {}, {data: {entity: ENTITY}})
 			expect(results()).toEqual({failed: 1})
+		})
+
+		it("narrows up to 12 selected properties and refuses a 13-property selection", async () => {
+			const twelve = withProps(12)
+			const ok = hub({[geoSpace(SPACE_A)]: geoOutput(twelve)})
+			await call(ok.entity as never, FIXTURE.request.query, {}, {data: {entity: twelve}})
+			expect(ok.readCards).toHaveBeenCalledTimes(12)
+			expect(results()).toEqual({match: 1})
+			expect(uncompared()).toMatchObject({partial_values: 1})
+
+			__resetGatewayMetricsForTests()
+			const thirteen = withProps(13)
+			const over = hub({[geoSpace(SPACE_A)]: geoOutput(thirteen)})
+			await call(over.entity as never, FIXTURE.request.query, {}, {data: {entity: thirteen}})
+			expect(over.readCards).not.toHaveBeenCalled()
+			expect(results()).toEqual({failed: 1})
+		})
+
+		it("counts (Space, property) reads against the 12-read cap and the read budget", async () => {
+			const wide = withProps(7, [SPACE_A, SPACE_B])
+			const over = hub({[geoSpace(SPACE_A)]: geoOutput(wide), [geoSpace(SPACE_B)]: geoOutput(wide)})
+			await call(over.entity as never, FIXTURE.request.query, {}, {data: {entity: wide}})
+			expect(over.readCards).not.toHaveBeenCalled()
+			expect(results()).toEqual({failed: 1})
+
+			__resetGatewayMetricsForTests()
+			const small = withProps(3)
+			// 2 units left: readWide takes 1, leaving 1, which is short of the 3 narrowed reads.
+			const budget = createReadBudget({perSecond: 1, burst: 2, now: () => 0})
+			const tight = hub({[geoSpace(SPACE_A)]: geoOutput(small)}, {budget})
+			await call(tight.entity as never, FIXTURE.request.query, {}, {data: {entity: small}})
+			expect(tight.readCards).not.toHaveBeenCalled()
+			expect(results()).toEqual({failed: 1})
+		})
+
+		it("never narrows when the answer holds a filtered/unselected list or target values", async () => {
+			const p1 = propUuid(1)
+			const p2 = propUuid(2)
+			const t1 = "7ed45f2b-c48b-419e-8e46-64d5ff680b0d"
+			const outputs = {
+				[geoSpace(SPACE_A)]:
+					`${conformingId("entity", p1)}\tv1\ts1\t${HEX}\t-\t-\t1\n` +
+					`${conformingId("entity", p2)}\tv2\ts2\t${HEX}\t-\t-\t1\n` +
+					`${conformingId("entity", p2)}\t${conformingId("entity", t1)}\ts3\t${HEX}\t-\t-\t1\n`,
+			}
+			const cases: {name: string; extraField: string; extraData: Record<string, unknown>}[] = [
+				{
+					name: "propertyId-filtered values list without propertyId",
+					extraField: `filtered: valuesList(first: 10, filter: {propertyId: {in: ["${p2}"]}}) { spaceId text }`,
+					extraData: {filtered: [{spaceId: SPACE_A, text: "v2"}]},
+				},
+				{
+					name: "propertyId-notIn values list without propertyId",
+					extraField: `placed: valuesList(first: 10, filter: {propertyId: {notIn: ["${p2}"]}}) { spaceId }`,
+					extraData: {placed: [{spaceId: SPACE_A}]},
+				},
+				{
+					name: "typeId-filtered relations list without typeId",
+					extraField: `rels: relationsList(first: 10, filter: {typeId: {in: ["${p2}"]}}) { spaceId toEntityId }`,
+					extraData: {rels: [{spaceId: SPACE_A, toEntityId: t1}]},
+				},
+				{
+					name: "type-only relations list without toEntityId",
+					extraField: `rels: relationsList(first: 10) { spaceId typeId toEntity { name } }`,
+					extraData: {rels: [{spaceId: SPACE_A, typeId: p2, toEntity: {name: "T"}}]},
+				},
+				{
+					name: "relations list selecting target values",
+					extraField: `rels: relationsList(first: 10) { spaceId typeId toEntityId toEntity { id valuesList(first: 5) { propertyId text } } }`,
+					extraData: {
+						rels: [
+							{
+								spaceId: SPACE_A,
+								typeId: p2,
+								toEntityId: t1,
+								toEntity: {id: t1, valuesList: [{propertyId: p1, text: "tv"}]},
+							},
+						],
+					},
+				},
+			]
+			for (const c of cases) {
+				__resetGatewayMetricsForTests()
+				const query = `{
+					entity(id: "${HEX}") {
+						id
+						spaceIds
+						values(first: 10) { nodes { property { id } text } }
+						${c.extraField}
+					}
+				}`
+				const body = {
+					data: {
+						entity: {
+							id: HEX,
+							spaceIds: [SPACE_A],
+							values: {nodes: [{property: {id: p1}, text: "v1"}]},
+							...c.extraData,
+						},
+					},
+				}
+				const w = hub(outputs, {relationsTypeFilter: true})
+				await call(w.entity as never, query, {}, body)
+				expect(w.readCards, c.name).not.toHaveBeenCalled()
+				expect(results(), c.name).toEqual({failed: 1})
+			}
+		})
+
+		it("does not fall back on non-ResourceExhausted errors", async () => {
+			const errors = [
+				() => new GeoDbError("client_failed", "derived read refused: invalid request"),
+				() => new GeoDbError("bad_request", "invalid property"),
+				() => new GeoDbError("overloaded", "queue full"),
+				() => new Error("unexpected failure"),
+			]
+			const original = refused
+			try {
+				for (const makeError of errors) {
+					__resetGatewayMetricsForTests()
+					refused = makeError as typeof refused
+					const w = hub({[geoSpace(SPACE_A)]: geoOutput(ENTITY)})
+					await call(w.entity as never, FIXTURE.request.query, {}, {data: {entity: ENTITY}})
+					expect(w.readCards).not.toHaveBeenCalled()
+					expect(results()).toEqual({failed: 1})
+				}
+			} finally {
+				refused = original
+			}
 		})
 	})
 
