@@ -1,0 +1,27 @@
+rule_files:
+  - __RULES__
+evaluation_interval: 1m
+tests:
+  # Seed case proving run.sh reaches monitoring/k8s/tests: an empty group with members fires nothing,
+  # a group with zero members fires KafkaConsumerGroupEmpty after 2m.
+  - name: KafkaConsumerGroupEmpty fires after 2m with zero members
+    interval: 1m
+    input_series:
+      - series: 'kafka_consumergroup_members{consumergroup="search-indexer-group", topic="t"}'
+        values: '0x10'
+      - series: 'kafka_consumergroup_members{consumergroup="healthy-group", topic="t"}'
+        values: '1x10'
+    alert_rule_test:
+      - {eval_time: 1m, alertname: KafkaConsumerGroupEmpty, exp_alerts: []}
+      - eval_time: 3m
+        alertname: KafkaConsumerGroupEmpty
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              consumergroup: search-indexer-group
+              topic: t
+            exp_annotations:
+              summary: Kafka consumer group search-indexer-group has no members
+              description: |
+                Consumer group search-indexer-group has zero active members
+                for over 2 minutes. Consumer pods are likely down or scaled to 0.

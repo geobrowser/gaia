@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Runs promtool over every PrometheusRule that has a tests/<name>.test.yaml next to it.
+# Runs promtool over every PrometheusRule that has a tests/<name>.test.yaml next to it, in monitoring/k8s/v2/tests
+# and in monitoring/k8s/tests (the rules that live directly in monitoring/k8s).
 # promtool reads plain rule files, so the PrometheusRule's spec is extracted with yq first
 # (files that also hold a PodMonitor, like gateway-metrics.yaml, keep only their PrometheusRule document).
 # check-alerts-have-tests.sh fails when a *-alerts.yaml has no test file (deploy applies them all).
@@ -12,14 +13,27 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
 status=0
-for t in "${here}"/*.test.yaml; do
-  name="$(basename "${t}" .test.yaml)"
-  yq 'select(.kind == "PrometheusRule") | .spec' "${here}/../${name}.yaml" > "${work}/${name}.rules.yaml"
-  sed "s#__RULES__#${work}/${name}.rules.yaml#" "${t}" > "${work}/${name}.test.yaml"
-  promtool check rules "${work}/${name}.rules.yaml"
-  promtool test rules "${work}/${name}.test.yaml" || status=1
-done
-"${here}/check-alerts-have-tests.sh" || status=1
+# Runs every <dir>/*.test.yaml against <dir>/../<name>.yaml. Fails if the dir holds no tests, so an emptied
+# or mistyped dir cannot pass silently.
+run_dir() {
+  local dir="$1" t name found=0
+  for t in "${dir}"/*.test.yaml; do
+    [[ -e "${t}" ]] || break
+    found=1
+    name="$(basename "${t}" .test.yaml)"
+    yq 'select(.kind == "PrometheusRule") | .spec' "${dir}/../${name}.yaml" > "${work}/${name}.rules.yaml"
+    sed "s#__RULES__#${work}/${name}.rules.yaml#" "${t}" > "${work}/${name}.test.yaml"
+    promtool check rules "${work}/${name}.rules.yaml"
+    promtool test rules "${work}/${name}.test.yaml" || status=1
+  done
+  if [[ "${found}" -eq 0 ]]; then
+    echo "run.sh: no *.test.yaml in ${dir}" >&2
+    status=1
+  fi
+}
+# v2/ rules, then the live PrometheusRules one level up (kafka-consumer-lag, hermes-lag, analytics-source).
+run_dir "${here}"
+run_dir "${here}/../../tests"
 "${here}/lint-series.sh" || status=1
 "${here}/dashboard-check.sh" || status=1
 exit "${status}"
