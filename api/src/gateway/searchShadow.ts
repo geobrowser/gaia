@@ -967,12 +967,16 @@ function createSearchShadow(
 			try {
 				body = await response.json()
 			} catch {
+				recordGatewayShadowSkipped(field, "response_unreadable")
 				return
 			}
 			const postgres = extractRankedIds(body, plan, analysis.idKey ?? "id", analysis.nodesKey)
 			compareMs += performance.now() - parseStart
 			if (!postgres) {
 				deps.log.info(`${label} skipped: PostGraphile answer not comparable`, {})
+				const root = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : null
+				const noData = !root || root.errors !== undefined || !root.data || typeof root.data !== "object"
+				recordGatewayShadowSkipped(field, noData ? "answer_errors" : "unreadable_row")
 				return
 			}
 			const started = performance.now()
@@ -1122,6 +1126,7 @@ function createSearchShadow(
 					const cause = error.cause
 					const unavailable = cause instanceof GeoDbError && cause.reason === "bad_request"
 					recordTypeFilter(field, unavailable ? "unavailable" : "error")
+					recordGatewayShadowSkipped(field, "type_filter_failed")
 					deps.log.warn(`${label} type filter read failed`, {
 						reason: cause instanceof GeoDbError ? cause.reason : "error",
 						error: String(cause),
@@ -1179,6 +1184,7 @@ function createSearchShadow(
 				} catch (error) {
 					const unavailable = error instanceof GeoDbError && error.reason === "bad_request"
 					recordTypeFilter(field, unavailable ? "unavailable" : "error")
+					recordGatewayShadowSkipped(field, "type_filter_failed")
 					deps.log.warn(`${label} type filter read failed`, {
 						reason: error instanceof GeoDbError ? error.reason : "error",
 						error: String(error),
