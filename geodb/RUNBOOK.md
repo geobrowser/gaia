@@ -2721,6 +2721,54 @@ Alertmanager silences:
   load signal (how often the share is taken), not a read failure; the warn line "refused by geo-db: its every-Space
   typeahead share is taken" carries it. Any other `ResourceExhausted` (one that names `opening` or a `claim`, or a
   bound's figures) and any other `client_failed` still count `failed`. Only the search shadow emits the label today.
+- Gateway shadow mismatch parts (`gaia_api_gateway_shadow_mismatch_total{field,part}`; the alert's `top_part`
+  annotation names the leading one over 6h). One operation counts each part once, so the parts can sum to more than
+  `mismatch`. The closed set is `MISMATCH_PARTS` in `api/src/gateway/metrics.ts`; a test fails when a part is missing
+  from this table. Look at feeder lag and dead letters before treating any part as a defect: most parts are transient
+  while the feeder is behind.
+
+  | part | meaning | first thing to check |
+  | --- | --- | --- |
+  | `statements_missing` | Postgres has a statement (value or relation) geo-db's card lacks. | Feeder lag (`geodb_feeder_lag`), then whether the edit sits in the dead letters (`errors.jsonl`) or the replay list; a recurring id means a lost edit, a transient one means lag. |
+  | `statements_extra` | geo-db holds a statement Postgres does not. | An edit applied to geo-db but reverted or never written in Postgres (geo-db-only deletes); check the entity's Space and the edit's block. |
+  | `name` | The entity name differs. | Whether the name's value claim is the latest on both sides; feeder lag first, then a name edit in a Space the read does not cover. |
+  | `description` | The entity description differs. | As for `name`: latest description claim on both sides and feeder lag. |
+  | `types` | The entity's type ids differ. | The Types relations of the entity in both stores; a type added or removed in the last minutes is lag. |
+  | `types_names` | The names resolved for the entity's types differ. | The type entities' own names (a `name` mismatch on the type), then the Space the name is read from. |
+  | `space_ids` | The set of Spaces holding the entity differs. | Whether the entity has statements in a Space the feeder has not founded or has dead-lettered (`space_cap`). |
+  | `updated_at` | The entity's updatedAt differs. | The newest edit time on both sides; a lagging feeder shows an older geo-db value. |
+  | `created_at` | The entity's createdAt differs. | The oldest edit time on both sides; edits from before the backfill floor read differently. |
+  | `all_values_list` | The `allValuesList` derived list differs. | The statement lists first (`statements_missing` / `statements_extra`); this part usually follows them. |
+  | `property_names` | Resolved property names differ. | The property entities' names, then feeder lag on the property's Space. |
+  | `type_names` | Resolved type names differ. | The type entities' names, then feeder lag. |
+  | `to_entity_names` | Resolved names of relation target entities differ. | The target entities' names and their Spaces. |
+  | `from_entity_names` | Resolved names of relation source entities differ. | The source entities' names and their Spaces. |
+  | `nested_entity` | A nested entity inside the answer differs. | Read the detail's `nestedMismatches` keys: each names the nested entity and the part that differed. |
+  | `property_info` | A property's data type or info differs. | The property entity's data type claim on both sides. |
+  | `relations_membership` | The set of relations on an entity differs. | Relation ids in the detail; check the relation edits against feeder lag and dead letters. |
+  | `relation_count` | A relation count differs (per root or per entity). | The detail's differing roots; compare the relation lists of one of them. |
+  | `relation_facets` | Grouped relation facets (counts per type or property) differ. | The differing roots in the detail; then as for `relation_count`. |
+  | `relation_edge` | A single relation's edge fields (from, to, type, position) differ. | The one relation by id in both stores; positions are backfilled separately (relation-seed). |
+  | `relation_from_entity` | The from-entity attached to a relation differs. | The relation's from entity and its Space in both stores. |
+  | `backlink_rows` | The backlink row set differs. | The relation rows pointing at the entity: onlyPostgres versus onlyGeoDb in the detail, then feeder lag. |
+  | `unmet_filter` | A returned row does not satisfy the request's filter. | The filter in the request against the row's claims; a row from the wrong Space shows here. |
+  | `not_in_space` | An entity the answer returns is not in the Space the request names. | Whether the entity has statements in that Space on each side. |
+  | `filter_breach` | A filtered request returned a row outside its filter. | The filter, and whether the breach is on the geo-db or the Postgres side. |
+  | `ordered_page` | An ordered page differs in order or membership. | The order key and the page window; ties and the cursor first, then lag. |
+  | `type_scan` | A type-scan page differs. | The type id's membership list on both sides; lag on the type's Spaces. |
+  | `property_order` | Order by a property differs. | The ordering property's claims on the differing rows; null versus missing ordering. |
+  | `absent_in_postgres` | geo-db holds the entity or Space, Postgres does not. | The entity in Postgres through the api; a deleted-in-Postgres or geo-db-only entity. |
+  | `space_type` | A Space's type differs. | The Space row's type in Postgres and the Space entity's claim in geo-db. |
+  | `space_address` | A Space's address differs. | The Space's address records on both sides (the keyed space-addresses mirror). |
+  | `space_topic_id` | A Space's topic id differs. | The Space topics mirror (`GEODB_SPACE_TOPICS`) and its feeder lag. |
+  | `space_members` | A Space's member list differs. | Feeder lag on the membership consumer first, then the Space's governance entity: it holds one role per account, so an account that is both member and editor shows in only one list. |
+  | `space_editors` | A Space's editor list differs. | As for `space_members`: membership consumer lag, then the governance entity. |
+  | `space_voting` | A Space's voting settings differ. | The keyed space-voting-settings record (`GEODB_SPACE_VOTING_SETTINGS`); a DAO with no record yet reads as differing. |
+  | `page_info` | `pageInfo.hasNextPage` differs on a createdAt page. | The page size and total on both sides; a one-row difference at the boundary is usually lag. |
+  | `page_cursor` | `pageInfo.endCursor` differs on a createdAt page. | The last row of each page; if the rows differ see `ordered_page`. |
+  | `datatype` | A value renders as a different datatype (text, boolean, reference). | The property's data type on both sides and the raw value. |
+  | `count_total` | A totalCount-only entitiesConnection differs. | The root's count on both sides; the topic page counters are the usual caller. |
+  | `other` | A mismatch no named part explains. | Read the full detail line in the api log; a new detail key without a part lands here, so add the part. |
 - Upgrading geo-db: build a new image tag, change the pinned tag in `geodb/k8s/v2/geodb.yaml` and
   `api/k8s/v2/api.yaml` together, and redeploy. Read the geo-db release notes for store-format changes first. A change of the store's persistent revision needs §8 first.
 
