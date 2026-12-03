@@ -81,7 +81,7 @@ describe("unsupported log", () => {
 			.map((line) => ({shape: /shape="([^"]*)"/.exec(line)?.[1] ?? "", count: Number(line.split(" ").pop())}))
 
 	it("labels the 151st distinct shape `other` in the log, and every document is still counted", () => {
-		activateGatewayMetrics()
+		activateGatewayMetrics("entities")
 		const log = {warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn()}
 		const note = (i: number) =>
 			noteUnsupported(
@@ -108,7 +108,7 @@ describe("unsupported log", () => {
 	})
 
 	it("logs at most 200 distinct documents per process but counts every one", () => {
-		activateGatewayMetrics()
+		activateGatewayMetrics("entities")
 		const log = {warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn()}
 		// one shape, 205 operation names: only the name differs, so each is a new dedupe key
 		for (let i = 0; i < 205; i++)
