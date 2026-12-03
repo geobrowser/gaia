@@ -3,6 +3,7 @@
 #   - geodb-serve-dashboard.yaml (geodb-serve-u5.json)
 #   - geodb-relations-shadow-dashboard.yaml (geodb-relations-shadow.json)
 #   - geodb-gateway-scorecard-dashboard.yaml (geodb-gateway-scorecard.json)
+#   - geodb-feeder-dashboard.yaml (geodb-feeder.json)
 # Checks that each embedded JSON parses, panel ids are unique, every non-row/non-text panel has a PromQL
 # expr that promtool parses (as a throwaway recording rule), any geodb_* series pass lint-series.py, and
 # every required series is charted. Then proves the check bites on negative cases.
@@ -12,12 +13,14 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 serve_dash="${here}/../geodb-serve-dashboard.yaml"
 relations_dash="${here}/../geodb-relations-shadow-dashboard.yaml"
 scorecard_dash="${here}/../geodb-gateway-scorecard-dashboard.yaml"
+feeder_dash="${here}/../geodb-feeder-dashboard.yaml"
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
 
 serve_required="geodb_store_fold_refused_total geodb_aura_sync_wait_ns_total geodb_store_aura_warm_jobs_total geodb_store_fenced geodb_wire_refused_total geodb_start_phase_seconds geodb_requests_refused_by_reason_total kube_statefulset_status_replicas_ready kube_pod_container_status_restarts_total"
 relations_required="gaia_api_gateway_shadow_total gaia_api_gateway_shadow_unsupported_total gaia_api_gateway_shadow_failed_total gaia_api_gateway_shadow_mismatch_total gaia_api_gateway_shadow_geodb_seconds_bucket gaia_api_gateway_shadow_postgres_seconds_bucket relationsConnection"
 scorecard_required="gaia_api_gateway_shadow_total gaia_api_gateway_shadow_mismatch_total gaia_api_gateway_shadow_geodb_seconds_bucket gaia_api_gateway_shadow_postgres_seconds_bucket gaia_api_gateway_shadow_search_total"
+feeder_required="geodb:feeder_behind_seconds geodb_feeder_serve_up geodb_feeder_consumer_running geodb_feeder_consumer_lag geodb_feeder_last_applied_timestamp_seconds geodb_feeder_membership_consumer_lag geodb_feeder_votes_consumer_lag geodb_feeder_proposal_votes_consumer_lag geodb_feeder_proposal_actions_consumer_lag geodb_feeder_proposal_versions_consumer_lag geodb_feeder_proposal_status_consumer_lag geodb_feeder_subspaces_consumer_lag geodb_feeder_space_voting_settings_consumer_lag geodb_feeder_space_topics_consumer_lag geodb_feeder_space_addresses_consumer_lag geodb_feeder_ranks_consumer_lag geodb_feeder_vote_events_total geodb_feeder_proposal_vote_events_total geodb_feeder_proposal_action_events_total geodb_feeder_proposal_version_events_total geodb_feeder_proposal_status_events_total geodb_feeder_subspace_events_total geodb_feeder_space_voting_settings_events_total geodb_feeder_space_topics_events_total geodb_feeder_space_addresses_events_total geodb_feeder_ranks_events_total geodb_feeder_dead_letters_total geodb_feeder_chunks_total geodb_feeder_applied_block_puts_total kube_pod_container_status_restarts_total container_memory_working_set_bytes kube_pod_container_resource_limits"
 
 # check_json FILE REQUIRED_TOKENS: prints problems, returns non-zero on any.
 check_json() {
@@ -58,6 +61,9 @@ check_json "${work}/geodb-relations-shadow.json" "${relations_required}"
 yq -r '.data["geodb-gateway-scorecard.json"]' "${scorecard_dash}" > "${work}/geodb-gateway-scorecard.json"
 check_json "${work}/geodb-gateway-scorecard.json" "${scorecard_required}"
 
+yq -r '.data["geodb-feeder.json"]' "${feeder_dash}" > "${work}/geodb-feeder.json"
+check_json "${work}/geodb-feeder.json" "${feeder_required}"
+
 expect_fail() {
   local src="$1" required="$2" label="$3" filter="$4"
   jq "${filter}" "${src}" > "${work}/neg.json"
@@ -79,3 +85,8 @@ expect_fail "${work}/geodb-gateway-scorecard.json" "${scorecard_required}" "scor
 expect_fail "${work}/geodb-gateway-scorecard.json" "${scorecard_required}" "scorecard duplicate panel id" '.panels[2].id = .panels[1].id'
 expect_fail "${work}/geodb-gateway-scorecard.json" "${scorecard_required}" "scorecard latency series dropped" '.panels[1].targets |= map(select(.refId != "D" and .refId != "E" and .refId != "F"))'
 expect_fail "${work}/geodb-gateway-scorecard.json" "${scorecard_required}" "scorecard search panel dropped" '.panels |= map(select(.id != 4))'
+expect_fail "${work}/geodb-feeder.json" "${feeder_required}" "feeder unparsable PromQL" '.panels[7].targets[0].expr = "max(geodb:feeder_behind_seconds"'
+expect_fail "${work}/geodb-feeder.json" "${feeder_required}" "feeder duplicate panel id" '.panels[2].id = .panels[1].id'
+expect_fail "${work}/geodb-feeder.json" "${feeder_required}" "feeder behind-Postgres series dropped" '.panels |= map(select(.id != 4 and .id != 8))'
+expect_fail "${work}/geodb-feeder.json" "${feeder_required}" "feeder per-consumer lag panel dropped" '.panels |= map(select(.id != 13))'
+expect_fail "${work}/geodb-feeder.json" "${feeder_required}" "feeder memory headroom panel dropped" '.panels |= map(select(.id != 19))'
