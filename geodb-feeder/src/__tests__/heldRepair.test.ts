@@ -1,4 +1,5 @@
-import {existsSync, mkdtempSync, rmSync} from "node:fs"
+import {createHash} from "node:crypto"
+import {existsSync, mkdtempSync, readdirSync, readFileSync, rmSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 import {describe, expect, it} from "vitest"
@@ -85,12 +86,33 @@ function world() {
 	return {reader, db, applied}
 }
 
-const store = () => {
+function snapshotDir(root: string): Record<string, string> {
+	const out: Record<string, string> = {}
+	const walk = (dir: string, rel: string) => {
+		for (const entry of readdirSync(dir, {withFileTypes: true}).sort((a, b) => a.name.localeCompare(b.name))) {
+			const full = join(dir, entry.name)
+			const key = rel ? `${rel}/${entry.name}` : entry.name
+			if (entry.isDirectory()) {
+				out[`${key}/`] = "dir"
+				walk(full, key)
+			} else {
+				out[key] = createHash("sha256").update(readFileSync(full)).digest("hex")
+			}
+		}
+	}
+	walk(root, "")
+	return out
+}
+
+const store = (journaled = [1, 2]) => {
 	const s = new Store(mkdtempSync(join(tmpdir(), "held-")))
 	s.spaces[SPACE] = {geo: GEO, nonce: "n", keyed: true}
 	s.saveSpaces()
-	// entities 1 and 2 are journaled (the Space backfill wrote them), 3 is not.
-	s.commitMarks([`${SPACE}|${hex(1)}`, `${SPACE}|${hex(2)}`], [])
+	// by default entities 1 and 2 are journaled (the Space backfill wrote them), 3 is not.
+	s.commitMarks(
+		journaled.map((n) => `${SPACE}|${hex(n)}`),
+		[],
+	)
 	return s
 }
 
@@ -217,14 +239,28 @@ describe("runHeldRepair", () => {
 		expect(w.applied.join("\n")).not.toContain(`.space = "${GEO}"`)
 	})
 
-	it("a dry run counts and writes nothing: no apply, no cursor, no list file", async () => {
-		const s = store()
+	it("a dry run counts and writes nothing: no apply, no cursor, no list file, no journal mark", async () => {
+		// Leave entity 1 unjournaled while geo-db holds it, so the pass stages an overlay mark that dryRun must not commit.
+		const s = store([2])
+		const before = snapshotDir(s.dir)
 		const w = world()
 		const stats = await runHeldRepair(mk(s, source(), w), {...OPTS, dryRun: true})
-		expect(stats).toMatchObject({dryRun: true, entitiesToRepair: 1, valuesToWrite: 1, valuesWritten: 0})
+		expect(stats).toMatchObject({
+			dryRun: true,
+			entities: 3,
+			entitiesToRepair: 1,
+			entitiesAbsent: 1,
+			valuesSharing: 3,
+			valuesAlreadyHeld: 1,
+			valuesToWrite: 1,
+			valuesWritten: 0,
+			intents: 0,
+		})
 		expect(w.applied).toEqual([])
 		expect(existsSync(`${s.dir}/held-repair`)).toBe(false)
 		expect(existsSync(`${s.dir}/backfill`)).toBe(false)
+		expect(s.hasEntity(SPACE, cid("entity", hex(1)))).toBe(false)
+		expect(snapshotDir(s.dir)).toEqual(before)
 	})
 
 	it("is idempotent: a rerun on the same cursor, and one after the cursor is gone, write nothing more", async () => {

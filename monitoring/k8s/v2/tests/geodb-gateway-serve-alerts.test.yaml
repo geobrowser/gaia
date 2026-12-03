@@ -14,6 +14,7 @@ tests:
       - {eval_time: 30m, alertname: GatewayReadSourceAutoReverted, exp_alerts: []}
       - {eval_time: 30m, alertname: GatewayShadowFailing, exp_alerts: []}
       - {eval_time: 30m, alertname: GatewayShadowSlowerThanPostgres, exp_alerts: []}
+      - {eval_time: 30m, alertname: GatewaySearchComparedLow, exp_alerts: []}
       - {eval_time: 30m, alertname: GatewayOnWithoutResolver, exp_alerts: []}
 
   # Registered at zero when the field is switched on, before any traffic.
@@ -40,6 +41,7 @@ tests:
       - {eval_time: 30m, alertname: GatewayReadSourceAutoReverted, exp_alerts: []}
       - {eval_time: 30m, alertname: GatewayShadowFailing, exp_alerts: []}
       - {eval_time: 30m, alertname: GatewayShadowSlowerThanPostgres, exp_alerts: []}
+      - {eval_time: 30m, alertname: GatewaySearchComparedLow, exp_alerts: []}
       - {eval_time: 30m, alertname: GatewayOnWithoutResolver, exp_alerts: []}
 
   # search: 10 operations a minute, 3 of them fall back on a geo-db timeout, 7 are answered by geo-db.
@@ -80,7 +82,7 @@ tests:
               summary: More than 10% of served search operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="search"}[15m])).
                 RUNBOOK section 13.
 
@@ -156,6 +158,42 @@ tests:
                 timeout (GRAPHQL_GATEWAY_SERVE_TIMEOUT_MS, default 250), so operations are near the point
                 where they hand over to Postgres. See histogram_quantile(0.99, sum by (le)
                 (rate(gaia_api_gateway_serve_seconds_bucket{field="entities", outcome="served"}[15m]))).
+                RUNBOOK section 13.
+
+  # A tripped serve breaker answers every read from Postgres with reason circuit_open: failure-class, fires.
+  # queue_full and queue_timeout (local search concurrency shed) stay silent at the same volume.
+  - name: circuit_open fallbacks fire and queue_full or queue_timeout stay silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="search", source="postgres"}'
+        values: '0+10x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="search", source="geodb"}'
+        values: '0+0x60'
+      - series: 'gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", field="search", reason="circuit_open"}'
+        values: '0+10x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="spaces", source="postgres"}'
+        values: '0+10x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="spaces", source="geodb"}'
+        values: '0+0x60'
+      - series: 'gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", field="spaces", reason="queue_full"}'
+        values: '0+5x60'
+      - series: 'gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", field="spaces", reason="queue_timeout"}'
+        values: '0+5x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: GatewayServeFallbackHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              field: search
+            exp_annotations:
+              summary: More than 10% of served search operations are falling back to Postgres on a geo-db failure
+              description: >-
+                The field is in mode on but geo-db is failing queries it could have answered (timeout,
+                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
+                sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="search"}[15m])).
                 RUNBOOK section 13.
 
   # refused_busy and definite_refusal are non-failure declines and must never fire GatewayServeFallbackHigh.
@@ -238,7 +276,7 @@ tests:
               summary: More than 10% of served entity operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entity"}[15m])).
                 RUNBOOK section 13.
       - eval_time: 36m
@@ -249,7 +287,7 @@ tests:
               summary: More than 10% of served entity operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map). Break it down with
+                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entity"}[15m])).
                 RUNBOOK section 13.
       - {eval_time: 37m, alertname: GatewayServeFallbackHigh, exp_alerts: []}
@@ -502,6 +540,43 @@ tests:
                 RUNBOOK section 13.
       - {eval_time: 26m, alertname: GatewayOnWithoutResolver, exp_alerts: []}
 
+  # GatewayShadowComparedStalled: >= 200 shadow requests in 1h and nothing compared in that hour, sustained 15m.
+  # search: 10 requests/min all shed (refused_busy), compared flat -> 200 requests reached after 20m, fires after the 15m hold (silent at 10m).
+  # entity: 10 requests/min, 2 compared/min -> healthy. space: 1 request/min (60 in 1h) with nothing compared -> low traffic, silent.
+  # metas: compared counter exists but requests stopped climbing (flat) -> silent.
+  - name: shadow compared stall fires for a busy field that compares nothing and ignores healthy and low traffic fields
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api", field="search", pod="api-0"}'
+        values: '0+10x180'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="search", result="refused_busy", pod="api-0"}'
+        values: '0+10x180'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="search", result="match", pod="api-0"}'
+        values: '5x180'
+      - series: 'gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api", field="entity", pod="api-0"}'
+        values: '0+10x180'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="match", pod="api-0"}'
+        values: '0+2x180'
+      - series: 'gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api", field="space", pod="api-0"}'
+        values: '0+1x180'
+      - series: 'gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api", field="metas", pod="api-0"}'
+        values: '500x180'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: GatewayShadowComparedStalled, exp_alerts: []}
+      - eval_time: 90m
+        alertname: GatewayShadowComparedStalled
+        exp_alerts:
+          - exp_labels: {severity: warning, service: api, namespace: gaia, field: search}
+            exp_annotations:
+              summary: Shadow reads for search keep arriving but none were compared in the last hour
+              description: >-
+                At least 200 operations of search reached its shadow in the last hour and not one
+                was compared (no match, mismatch, both_empty or postgres_empty). Every sample was skipped, shed,
+                failed or unsupported, so the compared count the Friday 10k bar needs has stopped growing. Break
+                it down with sum by (result) (increase(gaia_api_gateway_shadow_total{field="search"}[1h])).
+                gaia_api_gateway_shadow_requests_total counts only fields with a shadow mounted, so a field in
+                mode off or on does not alert. RUNBOOK section 7.
+
   # GatewayShadowMismatchRateHigh: per-field mismatch share > 0.1% of compared (match|mismatch|failed) over 6h,
   # with >= 1000 compared, sustained 30m, annotated with the top mismatch part via a second annotation query.
   # entity: 5 compared/m across two pods, 0.01 mismatch/m (0.2% > 0.1%), 1800 compared in 6h -> fires with top_part statements_missing.
@@ -584,8 +659,9 @@ tests:
   # search: geo-db answers land in (0.25, 1] s, Postgres in 0.25 s or less (ratio about 4), 120 compared an hour: fires.
   # The 1h rate reaches 100 compared about 50m in and the rule then holds 30m, so it is checked at 100m.
   # spaces: both sides in 0.25 s (ratio 1): silent.
-  # entity: geo-db slow but not a field this bar covers: silent.
-  - name: shadow p99 ratio fires for search or spaces above 2x with enough volume only
+  # entity: geo-db slow (ratio about 4), a field outside the old search|spaces regex: fires too.
+  # metas: both sides in 0.25 s, also outside the old regex: silent.
+  - name: shadow p99 ratio fires for any field above 2x with enough volume only
     interval: 1m
     input_series:
       - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", field="search", le="0.25"}'
@@ -630,6 +706,20 @@ tests:
         values: '0+2x120'
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="match"}'
         values: '0+2x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", field="metas", le="0.25"}'
+        values: '0+2x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", field="metas", le="1"}'
+        values: '0+2x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", field="metas", le="+Inf"}'
+        values: '0+2x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", field="metas", le="0.25"}'
+        values: '0+2x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", field="metas", le="1"}'
+        values: '0+2x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", field="metas", le="+Inf"}'
+        values: '0+2x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="metas", result="match"}'
+        values: '0+2x120'
     alert_rule_test:
       - {eval_time: 10m, alertname: GatewayShadowSlowerThanPostgres, exp_alerts: []}
       - eval_time: 100m
@@ -640,10 +730,21 @@ tests:
               summary: geo-db shadow p99 for search is over 2x the Postgres p99 (1h, at least 100 compared)
               description: >-
                 The geo-db shadow read p99 for the field has been more than twice the Postgres p99 over the
-                last hour for 30m, with at least 100 compared. This is the Friday latency bar for search and
-                spaces. Compare the two with
+                last hour for 30m, with at least 100 compared. This is the Friday latency bar for every
+                shadowed field. Compare the two with
                 histogram_quantile(0.99, sum by (le) (rate(gaia_api_gateway_shadow_geodb_seconds_bucket{field="search"}[1h]))) and
                 histogram_quantile(0.99, sum by (le) (rate(gaia_api_gateway_shadow_postgres_seconds_bucket{field="search"}[1h]))).
+                A geo-db p99 of 5 s is the top histogram bucket, so the true ratio is at least this.
+                RUNBOOK section 7.
+          - exp_labels: {severity: warning, service: api, namespace: gaia, field: entity}
+            exp_annotations:
+              summary: geo-db shadow p99 for entity is over 2x the Postgres p99 (1h, at least 100 compared)
+              description: >-
+                The geo-db shadow read p99 for the field has been more than twice the Postgres p99 over the
+                last hour for 30m, with at least 100 compared. This is the Friday latency bar for every
+                shadowed field. Compare the two with
+                histogram_quantile(0.99, sum by (le) (rate(gaia_api_gateway_shadow_geodb_seconds_bucket{field="entity"}[1h]))) and
+                histogram_quantile(0.99, sum by (le) (rate(gaia_api_gateway_shadow_postgres_seconds_bucket{field="entity"}[1h]))).
                 A geo-db p99 of 5 s is the top histogram bucket, so the true ratio is at least this.
                 RUNBOOK section 7.
 
@@ -931,3 +1032,52 @@ tests:
                 overloaded, client_failed, bad_request, error, id_map). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entityCards"}[15m])).
                 RUNBOOK section 13.
+
+  # GatewaySearchComparedLow: compared / (search outcomes + shadow_total for search) under 0.95 over 30m, floor 100, for 30m.
+  # Per minute 87 compared, 3 empty side and 10 failed (shadow_total) is 87%: fires. 96% stays silent, and 87%
+  # under the 100-read floor stays silent.
+  - name: search compared share under 95 percent fires
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search", origin="organic", outcome="compared"}'
+        values: '0+87x120'
+      - series: 'gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search", origin="organic", outcome="geodb_empty"}'
+        values: '0+3x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="search", result="failed"}'
+        values: '0+10x120'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: GatewaySearchComparedLow, exp_alerts: []}
+      - eval_time: 90m
+        alertname: GatewaySearchComparedLow
+        exp_alerts:
+          - exp_labels: {severity: warning, service: api, namespace: gaia, field: search}
+            exp_annotations:
+              summary: Less than 95% of search shadow reads were compared over 30m
+              description: >-
+                Fewer than 95% of the field's shadow reads reached a comparison in the last 30m, for 30m, with at
+                least 100 shadow reads. This is the Friday search compared bar. The rest were failed, refused_busy,
+                unsupported_selection or an empty side. Break it down with
+                sum by (outcome) (increase(gaia_api_gateway_shadow_search_total{field="search"}[30m])) and
+                sum by (result) (increase(gaia_api_gateway_shadow_total{field="search"}[30m])).
+                A roll in the window drags the share down; check the roll-exclude list before acting.
+                RUNBOOK section 7.
+
+  - name: search compared share at 96 percent stays silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search", origin="organic", outcome="compared"}'
+        values: '0+96x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="search", result="failed"}'
+        values: '0+4x120'
+    alert_rule_test:
+      - {eval_time: 90m, alertname: GatewaySearchComparedLow, exp_alerts: []}
+
+  - name: search compared share at 87 percent under the 100-read floor stays silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search", origin="organic", outcome="compared"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="search", result="failed"}'
+        values: '0+0.15x120'
+    alert_rule_test:
+      - {eval_time: 90m, alertname: GatewaySearchComparedLow, exp_alerts: []}

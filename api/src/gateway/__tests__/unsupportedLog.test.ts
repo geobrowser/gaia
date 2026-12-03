@@ -1,5 +1,6 @@
 import {parse} from "graphql"
 import {beforeEach, describe, expect, it, vi} from "vitest"
+import {createGateway, createShadowTracker} from "../gateway"
 import {__resetUnsupportedNotedForTests, noteUnsupported, redactedQuery} from "../lightShadow"
 import {
 	__resetGatewayMetricsForTests,
@@ -7,6 +8,7 @@ import {
 	MAX_UNSUPPORTED_SHAPES,
 	renderGatewayMetrics,
 } from "../metrics"
+import {createPointReadShadows, RELATIONS_CONNECTION_FIELD} from "../pointReadShadows"
 
 const UUID = "5093b6ab-1b48-4111-9dd3-1275b5413ddb"
 const QUERY = `{ entities(filter: {id: {in: ["${UUID}", "x"]}}, first: 50) { id name(x: "secret") valuesList { text } } }`
@@ -138,5 +140,108 @@ describe("unsupported log", () => {
 		expect(fields.query.length).toBe(4000)
 		expect(JSON.stringify(fields)).not.toContain(PRIVATE_SPACE)
 		expect(Object.keys(fields)).not.toContain("variables")
+	})
+
+	it("logs clientIp and userAgent on the warn when caller metadata is passed, and null when absent", () => {
+		const log = {warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn()}
+		noteUnsupported({log} as never, "entities", "selection", parse(QUERY), null, {}, undefined, {
+			clientIp: "203.0.113.42",
+			userAgent: "crawler/1.0",
+		})
+		noteUnsupported({log} as never, "entities", "selection", parse(`{ entities(first: 5) { id } }`), null)
+		expect(log.warn).toHaveBeenCalledTimes(2)
+		const [, first] = log.warn.mock.calls[0] ?? []
+		expect(first.clientIp).toBe("203.0.113.42")
+		expect(first.userAgent).toBe("crawler/1.0")
+		const [, second] = log.warn.mock.calls[1] ?? []
+		expect(second.clientIp).toBeNull()
+		expect(second.userAgent).toBeNull()
+	})
+
+	it("extracts rightmost X-Forwarded-For clientIp and user-agent through the gateway onto the relationsConnection unsupported warn, rate-limited per shape", async () => {
+		const log = {warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn()}
+		const shadows = createPointReadShadows(
+			{
+				log,
+				client: {readCard: vi.fn(), readCards: vi.fn(), readEntities: vi.fn()},
+				spaceIdMap: {spaceIdOf: () => undefined, allSpaceIds: () => []},
+			} as never,
+			[RELATIONS_CONNECTION_FIELD],
+		)
+		const tracker = createShadowTracker()
+		const handle = createGateway({
+			config: {
+				mode: "on",
+				fieldModes: new Map([[RELATIONS_CONNECTION_FIELD, "shadow"]]),
+				serveTimeoutMs: 500,
+				shadowSampleRate: 1,
+			},
+			shadows,
+			trackShadow: tracker.track,
+			random: () => 0,
+			delegate: async () =>
+				new Response(
+					JSON.stringify({data: {relationsConnection: {edges: [], pageInfo: {hasNextPage: false}}}}),
+					{
+						status: 200,
+						headers: {"content-type": "application/json"},
+					},
+				),
+		})
+
+		const exportQuery = `{
+			relationsConnection(filter: {toEntityId: {is: "${UUID}"}}, first: 500, after: "cur") {
+				edges { node { id entityId typeId fromEntityId fromEntity { name } typeEntity { name } spaceId position } }
+				pageInfo { hasNextPage endCursor }
+			}
+		}`
+		const post = (query: string, headers: Record<string, string>) =>
+			handle(
+				new Request("http://localhost/graphql", {
+					method: "POST",
+					headers: {"content-type": "application/json", ...headers},
+					body: JSON.stringify({query}),
+				}),
+				{},
+			)
+
+		// Spoofed leftmost X-Forwarded-For and X-Real-IP are ignored; rightmost X-Forwarded-For wins.
+		await post(exportQuery, {
+			"x-forwarded-for": "198.51.100.1, 203.0.113.42",
+			"x-real-ip": "192.0.2.99",
+			"user-agent": "bulk-exporter/2.0",
+		})
+		// A second request with the same shape is deduplicated so the warn does not flood.
+		await post(exportQuery, {
+			"x-forwarded-for": "203.0.113.99",
+			"user-agent": "bulk-exporter/2.0",
+		})
+		// A distinct shape with no XFF / UA logs explicit nulls; an overlong UA is truncated.
+		await post(`{ relationsConnection(first: 10) { edges { node { id position } } } }`, {})
+		const longUa = "a".repeat(400)
+		await post(`{ relationsConnection(first: 10, after: "c") { edges { node { id position } } } }`, {
+			"x-forwarded-for": "198.51.100.7",
+			"user-agent": longUa,
+		})
+		await tracker.settled()
+
+		const unsupportedCalls = log.warn.mock.calls.filter(([msg]) => msg === "gateway shadow unsupported")
+		expect(unsupportedCalls).toHaveLength(3)
+		expect(unsupportedCalls[0]?.[1]).toMatchObject({
+			field: RELATIONS_CONNECTION_FIELD,
+			reason: "selection",
+			clientIp: "203.0.113.42",
+			userAgent: "bulk-exporter/2.0",
+		})
+		expect(unsupportedCalls[1]?.[1]).toMatchObject({
+			field: RELATIONS_CONNECTION_FIELD,
+			clientIp: null,
+			userAgent: null,
+		})
+		expect(unsupportedCalls[2]?.[1]).toMatchObject({
+			field: RELATIONS_CONNECTION_FIELD,
+			clientIp: "198.51.100.7",
+			userAgent: `${"a".repeat(256)}…`,
+		})
 	})
 })

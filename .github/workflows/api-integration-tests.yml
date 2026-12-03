@@ -138,6 +138,7 @@ jobs:
           src/geodb/__tests__/rankedReadsShadow.test.ts
           src/kg/__tests__/entityComputedTextFilterPlugin.test.ts
           src/geodb/rankedReads/__tests__/
+          src/versioned/v2/__tests__/
         env:
           IPFS_KEY: "test-key"
           IPFS_GATEWAY_WRITE: "https://ipfs.io"

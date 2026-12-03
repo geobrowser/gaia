@@ -1,3 +1,4 @@
+import {readFileSync} from "node:fs"
 import {parse} from "graphql"
 import {beforeEach, describe, expect, it, vi} from "vitest"
 import {rowsFromGeoDbOutput} from "../../geodb/card"
@@ -398,6 +399,29 @@ describe("gaia_api_gateway_shadow_postgres_seconds and gaia_api_gateway_shadow_g
 		await sleep(20)
 		expect(count("gaia_api_gateway_shadow_postgres_seconds", "entity")).toBe(1)
 		expect(count("gaia_api_gateway_shadow_geodb_seconds", "entity")).toBe(1)
+	})
+})
+
+describe("RUNBOOK section 7 mismatch parts table", () => {
+	const runbook = readFileSync(new URL("../../../../geodb/RUNBOOK.md", import.meta.url), "utf8")
+	// A table row opens with the part in backticks; collect every such first cell.
+	const documented = new Set([...runbook.matchAll(/^\s*\| `([a-z_]+)` \|/gm)].map((m) => m[1]))
+
+	it("names every MISMATCH_PARTS entry, so a new part cannot ship undocumented", () => {
+		const missing = MISMATCH_PARTS.filter((part) => !documented.has(part))
+		expect(missing).toEqual([])
+	})
+
+	it("lists no part that MISMATCH_PARTS no longer has", () => {
+		const known = new Set<string>(MISMATCH_PARTS)
+		const section = runbook.slice(
+			runbook.indexOf("Gateway shadow mismatch parts"),
+			runbook.indexOf("- Upgrading geo-db"),
+		)
+		const stale = [...section.matchAll(/^\s*\| `([a-z_]+)` \|/gm)]
+			.map((m) => m[1] as string)
+			.filter((part) => !known.has(part))
+		expect(stale).toEqual([])
 	})
 })
 
