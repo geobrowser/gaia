@@ -6,6 +6,7 @@ import {
 	DERIVED_PROPERTIES,
 	diffCards,
 	entitySpacesFromGeoDbOutput,
+	instantNanos,
 	isEmptyDiff,
 	MEMBERSHIP_PROPERTIES,
 	pageRowsFromGeoDbOutput,
@@ -15,6 +16,7 @@ import {
 	timeOnlySpaces,
 	typeScanIdsFromGeoDbOutput,
 	type ValueRow,
+	valueKey,
 } from "../card"
 import {parseMode, readGeoDbCardConfig} from "../config"
 import {__resetGeoDbMetricsForTests, activateGeoDbMetrics, renderGeoDbCardMetrics} from "../metrics"
@@ -392,5 +394,89 @@ describe("entitySpacesFromGeoDbOutput", () => {
 		expect(entitySpacesFromGeoDbOutput("", new Set([E]))).toEqual([])
 		expect(() => entitySpacesFromGeoDbOutput(`${row}\n`, new Set(["1".repeat(32)]))).toThrow(/not a Space/)
 		expect(() => entitySpacesFromGeoDbOutput(["-", "nope", "-", E].join("\t"), new Set([E]))).toThrow(/not a Space/)
+	})
+})
+
+describe("valueKey edge cases", () => {
+	it("keeps an empty text value as an empty text statement", () => {
+		expect(valueKey(value({text: ""}))).toEqual({kind: "text", norm: ""})
+	})
+
+	it("cannot carry a row with no column set, or with two set", () => {
+		expect(valueKey(value({}))).toBeNull()
+		expect(valueKey(value({text: "a", integer: 1}))).toBeNull()
+		expect(valueKey(value({integer: 1, decimal: "1"}))).toBeNull()
+	})
+
+	it("normalises numbers by value: leading zeros, trailing decimal zeros, exponents, negative zero", () => {
+		expect(valueKey(value({integer: "007"}))).toEqual({kind: "num", norm: "7"})
+		expect(valueKey(value({decimal: "1.5000"}))).toEqual({kind: "num", norm: "1.5"})
+		expect(valueKey(value({float: "1e21"}))).toEqual({kind: "num", norm: "1e+21"})
+		expect(valueKey(value({float: 2.5e-7}))).toEqual({kind: "num", norm: "2.5e-7"})
+		expect(valueKey(value({decimal: 0}))).toEqual({kind: "num", norm: "0"})
+	})
+
+	it("keeps a non-numeric number string as written", () => {
+		expect(valueKey(value({decimal: "NaN"}))).toEqual({kind: "num", norm: "NaN"})
+	})
+
+	it("renders booleans as text, false included", () => {
+		expect(valueKey(value({boolean: true}))).toEqual({kind: "text", norm: "true"})
+		expect(valueKey(value({boolean: false}))).toEqual({kind: "text", norm: "false"})
+	})
+
+	it("renders a date with or without the Z, and keeps an unparsable one as written", () => {
+		expect(valueKey(value({date: "2024-03-05"}))).toEqual({kind: "text", norm: "date:2024-03-05"})
+		expect(valueKey(value({date: "2024-03-05Z"}))).toEqual({kind: "text", norm: "date:2024-03-05"})
+		expect(valueKey(value({date: "0044-03-15"}))).toEqual({kind: "text", norm: "date:44-03-15"})
+		expect(valueKey(value({date: "March"}))).toEqual({kind: "text", norm: "March"})
+	})
+
+	it("renders a datetime as an instant with nine nanosecond digits, before the epoch too", () => {
+		expect(valueKey(value({datetime: "2024-03-05T10:20:30.123Z"}))).toEqual({
+			kind: "text",
+			norm: "instant:1709634030.123000000",
+		})
+		expect(valueKey(value({datetime: "1970-01-01T00:00:00Z"}))).toEqual({kind: "text", norm: "instant:0.000000000"})
+		expect(valueKey(value({datetime: "1969-12-31T23:59:59.500Z"}))).toEqual({
+			kind: "text",
+			norm: "instant:-1.500000000",
+		})
+	})
+
+	it("skips a malformed point instead of carrying it, and counts it as skipped", () => {
+		expect(valueKey(value({point: "nope"}))).toBeNull()
+		expect(valueKey(value({point: "1,2,3,4"}))).toBeNull()
+		expect(statementsFromPostgres([value({point: "nope"})], [])).toEqual({statements: [], skipped: 1})
+	})
+
+	it("keeps one statement per row, so a multi-valued property stays multi-valued", () => {
+		const {statements, skipped} = statementsFromPostgres(
+			[value({text: "a"}), value({text: "b"}), value({text: "a"})],
+			[],
+		)
+		expect(statements.map((s) => s.norm)).toEqual(["a", "b", "a"])
+		expect(skipped).toBe(0)
+	})
+})
+
+describe("instantNanos", () => {
+	it("reads the instant row's seconds and nanoseconds, before the epoch too", () => {
+		expect(instantNanos("instant:1709634030.123000000")).toBe(1_709_634_030_123_000_000n)
+		expect(instantNanos("instant:0.000000001")).toBe(1n)
+		expect(instantNanos("instant:-1.500000000")).toBe(-500_000_000n)
+	})
+
+	it("returns null for any other text, including a short fraction", () => {
+		for (const raw of [
+			"",
+			"instant:",
+			"instant:1.5",
+			"instant:1.1234567890",
+			"date:2024-03-05",
+			"1709634030.123000000",
+		]) {
+			expect(instantNanos(raw)).toBeNull()
+		}
 	})
 })

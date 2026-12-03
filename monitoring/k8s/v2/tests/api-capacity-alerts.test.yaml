@@ -202,3 +202,57 @@ tests:
                 monitoring/envoy-gateway-proxy-metrics and the httproute/gaia/api/rule/* cluster name in
                 monitoring/k8s/v2/gateway-metrics.yaml.
       - {eval_time: 17m, alertname: ApiGatewayMetricsMissing, exp_alerts: []}
+
+  # Handshake failures sustained for the 10m `for`: fires; none: silent.
+  - name: geodb worker handshake failures fire after 10m
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_worker_start_failed_total{namespace="gaia", job="api", reason="exit", pod="api-a"}'
+        values: '0+1x30'
+      - series: 'gaia_api_geodb_worker_start_failed_total{namespace="gaia", job="api", reason="broken", pod="api-b"}'
+        values: '0x30'
+    alert_rule_test:
+      - {eval_time: 5m, alertname: ApiGeoDbWorkerHandshakeFailing, exp_alerts: []}
+      - eval_time: 20m
+        alertname: ApiGeoDbWorkerHandshakeFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+            exp_annotations:
+              summary: geodb-client workers are failing their handshake
+              description: >-
+                API geodb-client workers ended before handshaking for 10 minutes. Break it down with
+                sum by (reason) (rate(gaia_api_geodb_worker_start_failed_total[10m])): exit means the process died,
+                broken means it printed something other than ready, timeout means a read's timer killed a worker still
+                starting. Pods stay out of the Service until the geo-db readiness wait passes.
+
+  - name: no handshake failures stays silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_worker_start_failed_total{namespace="gaia", job="api", reason="exit", pod="api-a"}'
+        values: '0x30'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: ApiGeoDbWorkerHandshakeFailing, exp_alerts: []}
+
+  # A pod flipping ready/not-ready every few minutes fires; one clean roll (not ready, then ready) does not.
+  - name: a flapping api pod fires, one roll does not
+    interval: 1m
+    input_series:
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-flap"}'
+        values: '1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-roll"}'
+        values: '0 0 0 1x27'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ApiReadinessFlapping
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              pod: api-flap
+            exp_annotations:
+              summary: An API pod's readiness is flapping
+              description: >-
+                Pod api-flap changed its ready condition four or more times in 30 minutes. Check its
+                /health/readiness reasons and gaia_api_geodb_worker_start_failed_total.

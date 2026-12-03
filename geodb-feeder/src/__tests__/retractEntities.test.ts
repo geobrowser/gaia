@@ -161,10 +161,10 @@ describe("retract args and file", () => {
 		writeFileSync(path, `${e(1)}\r\n\r\n${e(2)}\r\nnot-a-valid-uuid\r\n`, "utf8")
 
 		let readCalls = 0
-		const countingReader: EntityReader = {
-			entityRows: async (g, ent) => {
+		const countingReader: ValueClaimReader = {
+			entityValueClaimRows: async (g, ent) => {
 				readCalls++
-				return w.deps.reader.entityRows(g, ent)
+				return w.deps.reader.entityValueClaimRows(g, ent)
 			},
 			reset: () => {},
 		}
@@ -256,10 +256,10 @@ describe("retract apply", () => {
 	it("retracting duplicate ids from a file reads and deletes each entity only once", async () => {
 		const w = world({1: resurrected(1), 2: resurrected(2)})
 		const reads: string[] = []
-		const trackingReader: EntityReader = {
-			entityRows: async (g, ent) => {
+		const trackingReader: ValueClaimReader = {
+			entityValueClaimRows: async (g, ent) => {
 				reads.push(ent)
-				return w.deps.reader.entityRows(g, ent)
+				return w.deps.reader.entityValueClaimRows(g, ent)
 			},
 			reset: () => {},
 		}
