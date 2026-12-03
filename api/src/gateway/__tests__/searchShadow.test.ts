@@ -1492,9 +1492,7 @@ describe("every_space typeahead concurrency cap", () => {
 		const log = {info: vi.fn(), warn: vi.fn()}
 		const pg = ids(3)
 		const searchLexical = vi.fn(async () => pg.map(geo))
-		const searchLexicalScored = vi.fn(async () =>
-			pg.map((id) => ({entity: geo(id), score: 1, texts: ["ada"]})),
-		)
+		const searchLexicalScored = vi.fn(async () => pg.map((id) => ({entity: geo(id), score: 1, texts: ["ada"]})))
 		const tieKeys = vi.fn(() => new Promise<never>(() => {}))
 		const shadows = createSearchShadows({
 			search: {searchLexical, searchLexicalScored},

@@ -353,10 +353,11 @@ export async function rankAsServed(
 		hooks.tieKeys &&
 		((ids) => {
 			const read = (signal?: {readonly aborted: boolean}) =>
-				timedSearchCall("tie_keys", () => hooks.tieKeys?.(ids, args.scopeSpaceId, signal) as ReturnType<TieKeys>)
-			return hooks.tieKeysDeadlineMs === undefined
-				? read()
-				: withTieKeysDeadline(read, hooks.tieKeysDeadlineMs)
+				timedSearchCall(
+					"tie_keys",
+					() => hooks.tieKeys?.(ids, args.scopeSpaceId, signal) as ReturnType<TieKeys>,
+				)
+			return hooks.tieKeysDeadlineMs === undefined ? read() : withTieKeysDeadline(read, hooks.tieKeysDeadlineMs)
 		})
 	let bm25: string[]
 	if (search.searchLexicalScored) {
@@ -897,7 +898,9 @@ function createSearchShadow(
 									...(plan.spaceId ? {scopeSpaceId: plan.spaceId} : {}),
 								},
 								{
-									...(deps.tieKeys ? {tieKeys: deps.tieKeys, tieKeysDeadlineMs: TIE_KEYS_DEADLINE_MS} : {}),
+									...(deps.tieKeys
+										? {tieKeys: deps.tieKeys, tieKeysDeadlineMs: TIE_KEYS_DEADLINE_MS}
+										: {}),
 									...(exclude ? {exclude} : {}),
 									typeaheadLeg: async (run) => {
 										if (!everySpace) return run()
