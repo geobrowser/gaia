@@ -2211,25 +2211,25 @@ export async function checkCard(
 	if (datatypes?.mismatches.length) wrong.push("datatype")
 	if (facets?.uncompared && !uncompared.includes("relation_facets")) uncompared.push("relation_facets")
 	if (facets?.mismatches.length) wrong.push("relationFacets")
-	return {
-		result: isEmptyDiff(diff) && wrong.length === 0 ? "match" : "mismatch",
-		uncompared,
-		detail: {
-			entityId,
-			spaceId: plan.spaceId,
-			spaces: spaces.length,
-			...(datatypes?.mismatches.length ? {datatypeMismatches: datatypes.mismatches} : {}),
-			...(facets?.mismatches.length ? {relationFacets: facets.mismatches.slice(0, SAMPLE)} : {}),
-			onlyPostgres: diff.onlyPostgres.length,
-			onlyGeoDb: diff.onlyGeoDb.length,
-			skipped: diff.skipped,
-			derivedMismatches: wrong,
-			...(derived.typesDetail ? {typesDetail: derived.typesDetail} : {}),
-			samplePostgres: diff.onlyPostgres.slice(0, SAMPLE),
-			sampleGeoDb: diff.onlyGeoDb.slice(0, SAMPLE),
-			geoDbMs: read.ms,
-		},
+	const result = isEmptyDiff(diff) && wrong.length === 0 ? "match" : "mismatch"
+	const detail: Record<string, unknown> = {
+		entityId,
+		spaceId: plan.spaceId,
+		spaces: spaces.length,
+		...(datatypes?.mismatches.length ? {datatypeMismatches: datatypes.mismatches} : {}),
+		...(facets?.mismatches.length ? {relationFacets: facets.mismatches.slice(0, SAMPLE)} : {}),
+		onlyPostgres: diff.onlyPostgres.length,
+		onlyGeoDb: diff.onlyGeoDb.length,
+		skipped: diff.skipped,
+		derivedMismatches: wrong,
+		...(derived.typesDetail ? {typesDetail: derived.typesDetail} : {}),
+		samplePostgres: diff.onlyPostgres.slice(0, SAMPLE),
+		sampleGeoDb: diff.onlyGeoDb.slice(0, SAMPLE),
+		geoDbMs: read.ms,
 	}
+	// The mismatching parts, as the light path's detail lists them, so a breakdown query reads either path alike.
+	if (result === "mismatch") detail.parts = mismatchPartsOf(detail)
+	return {result, uncompared, detail}
 }
 
 /** Counts a light outcome under `field`, and logs a mismatch or failure. */
