@@ -9,6 +9,7 @@ export const SEARCH_CALLS = [
 	"tie_keys",
 	"tie_keys_id_map",
 	"tie_keys_derived_get",
+	"names",
 	"typeahead_fallback",
 	"card_exclude_fallback",
 ] as const
@@ -103,7 +104,7 @@ export function recordCardExcludeHitIds(
 export function renderSearchCallMetrics(): string {
 	const name = "gaia_api_search_geo_call_seconds"
 	const lines = [
-		`# HELP ${name} Wall time of each geo-db call inside one ranked search (serve and shadow), by call: bm25, exact_leg (the exact-name typeahead beside bm25), card_exclude (type-exclusion card read), tie_keys (global-score reads, id map plus derived gets), tie_keys_id_map and tie_keys_derived_get (the two stages inside tie_keys, to tell a Postgres id-map miss from a slow or cold derived reader), typeahead_fallback (final-token typeahead when the window is short), card_exclude_fallback. A failed or timed-out call is included.`,
+		`# HELP ${name} Wall time of each geo-db call inside one ranked search (serve and shadow), by call: bm25, exact_leg (the exact-name typeahead beside bm25), card_exclude (type-exclusion card read), tie_keys (global-score reads, id map plus derived gets), tie_keys_id_map and tie_keys_derived_get (the two stages inside tie_keys, to tell a Postgres id-map miss from a slow or cold derived reader), names (Name reads for the non-exact rerank's coverage), typeahead_fallback (final-token typeahead when the window is short), card_exclude_fallback. A failed or timed-out call is included.`,
 		`# TYPE ${name} histogram`,
 	]
 	for (const call of SEARCH_CALLS) {
