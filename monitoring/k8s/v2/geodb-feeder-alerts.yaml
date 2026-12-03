@@ -12,6 +12,7 @@
 #   GeoDbFeederContainerRestarts  any geodb-feeder container restarted in 15m (silent at replicas 0)
 #   GeoDbFeederAppliedAgeHigh  lag waiting and last applied message over 120s old for 10m (card-shadow only_postgres then is lag)
 #   GeoDbFeederDeadLettersGrowing  more than 10 dead letters in 30m (replayable; only_postgres then is not proof of loss)
+#   GeoDbFeederDeleteRelationPredatesWindow  more than 5 deleteRelation-predates-window drops in 1h (info)
 #   GeoDbFeederMembershipStalled  space.membership messages have waited unapplied for 30m
 #   GeoDbFeederVotesStalled  curation.votes messages waiting and none applied for 30m
 #   GeoDbFeederProposalVotesStalled  space.governance messages waiting and none handled by the proposal-votes consumer for 30m
@@ -23,7 +24,11 @@
 #   GeoDbFeederProposalVersionsStalled same, for the proposal-versions consumer
 #   GeoDbFeederProposalStatusStalled  same, for the proposal-status consumer
 #   GeoDbFeederRanksStalled           same, for the ranks consumer
+#   GeoDbFeederSpaceEntitiesStalled   same, for the space-entities consumer (space.creations)
+#   GeoDbFeederEditMetaStalled        same, for the edit-meta consumer (knowledge.edits)
 #   GeoDbFeederMemoryHeadroom         the feeder container's working set is over 90% of its memory limit for 15m
+#   GeoDbFeederConsumerStartFailed    an enabled optional consumer threw at boot and failed to start for 10m
+#   GeoDbFeederOffsetGaps             Kafka broker skipped offsets on knowledge.edits in the last 15m
 #
 #   kubectl apply -f monitoring/k8s/v2/geodb-feeder-alerts.yaml
 apiVersion: monitoring.coreos.com/v1
@@ -286,6 +291,43 @@ spec:
               the family (geodb/RUNBOOK.md 2c-decies). Read the feeder log for the repeating error; if founded is
               at the serve config's spaces, raise the cap (RUNBOOK 2d).
 
+        - alert: GeoDbFeederSpaceEntitiesStalled
+          # Same shape as RanksStalled: every space.creations message counts as handled (ignored and pending ones too).
+          # Do not alert on geodb_feeder_space_entities_pending: Spaces registered on space.creations before any edit
+          # founds them in geo-db stay parked in pending.json by design (4 in prod), so a non-zero gauge is normal.
+          expr: |
+            sum(geodb_feeder_space_entities_consumer_lag{namespace="gaia", job="geodb-feeder"}) > 0
+            unless sum(increase(geodb_feeder_space_entity_events_total{namespace="gaia", job="geodb-feeder"}[30m])) > 0
+          for: 30m
+          labels:
+            severity: warning
+            service: geodb-feeder
+            namespace: gaia
+          annotations:
+            summary: The geo-db feeder's space-entities consumer has handled nothing for 30m
+            description: >-
+              space.creations messages are waiting. The space-entities consumer retries a failing message forever: a
+              failing write or unavailable serve holds the partition rather than skipping the family
+              (geodb/RUNBOOK.md 2b-ter). Read the feeder log for the repeating error.
+
+        - alert: GeoDbFeederEditMetaStalled
+          # Same shape as RanksStalled: every knowledge.edits message counts as handled (ignored ones too).
+          expr: |
+            sum(geodb_feeder_edit_meta_consumer_lag{namespace="gaia", job="geodb-feeder"}) > 0
+            unless sum(increase(geodb_feeder_edit_meta_events_total{namespace="gaia", job="geodb-feeder"}[30m])) > 0
+          for: 30m
+          labels:
+            severity: warning
+            service: geodb-feeder
+            namespace: gaia
+          annotations:
+            summary: The geo-db feeder's edit-meta consumer has handled nothing for 30m
+            description: >-
+              knowledge.edits messages are waiting. The edit-meta consumer retries a failing message forever: a
+              ResourceExhausted founding or writing the governance system Space holds the partition rather than
+              skipping the family (geodb/RUNBOOK.md 2c-duodecies). Read the feeder log for the repeating error; if
+              founded is at the serve config's spaces, raise the cap (RUNBOOK 2d).
+
         - alert: GeoDbFeederMemoryHeadroom
           # cAdvisor working set over kube-state-metrics' limit, both for the feeder container only (the pod name
           # keeps the seed/backfill Jobs out). Warning only: it never pages. The Node heap
@@ -455,3 +497,41 @@ spec:
               /data/feeder/errors.jsonl and can be replayed (geodb/RUNBOOK.md 2b-quater-replay). Read it with
               kubectl -n gaia exec deploy/geodb-feeder -- tail /data/feeder/errors.jsonl, fix the cause (usually
               serve refusing or a Space cap), then replay.
+
+        - alert: GeoDbFeederOffsetGaps
+          # Unlabelled counter (Series.render() emits 0 from startup). Any increase means the broker skipped
+          # offsets on knowledge.edits (retention or compaction) ahead of the feeder's last applied offset.
+          expr: sum(increase(geodb_feeder_offset_gaps_total{namespace="gaia", job="geodb-feeder"}[15m])) > 0
+          labels:
+            severity: warning
+            service: geodb-feeder
+            namespace: gaia
+          annotations:
+            summary: The geo-db feeder saw Kafka offset gaps on knowledge.edits
+            description: >-
+              geodb_feeder_offset_gaps_total increased in the last 15m, meaning the Kafka broker skipped one or
+              more offsets on knowledge.edits (retention or compaction) ahead of the feeder's last applied offset.
+              Any skipped edits were never applied to geo-db and can cause card-shadow only_postgres diffs. Check
+              kubectl -n gaia logs deploy/geodb-feeder and Kafka topic retention for knowledge.edits.
+        - alert: GeoDbFeederDeleteRelationPredatesWindow
+          # A steady trickle of deleteRelation-predates-window is expected for relations created before the
+          # backfill floor; a rise above 5 in 1h surfaces a missing createRelation in the journal or a replay gap.
+          # Same absent-series arm as GeoDbFeederDeadLetters so a burst on a brand-new counter series still fires.
+          expr: |
+            sum(increase(geodb_feeder_translate_total{namespace="gaia", job="geodb-feeder", counter="deleteRelation-predates-window"}[1h])) > 5
+            or
+            sum(geodb_feeder_translate_total{namespace="gaia", job="geodb-feeder", counter="deleteRelation-predates-window"}) > 5
+            unless
+            sum(geodb_feeder_translate_total{namespace="gaia", job="geodb-feeder", counter="deleteRelation-predates-window"} offset 1h)
+          labels:
+            severity: info
+            service: geodb-feeder
+            namespace: gaia
+          annotations:
+            summary: The geo-db feeder dropped more than 5 deleteRelation ops that predate the window in 1h
+            description: >-
+              geodb_feeder_translate_total{counter="deleteRelation-predates-window"} rose by more than 5 in 1h.
+              Each increment is a deleteRelation op for a statement id the feeder's journal never created, so the
+              translator skipped it rather than sending set_active=false to geo-db. A steady trickle is expected for
+              relations created before the backfill floor; a sustained rise points to a missing createRelation in the
+              journal or a backfill/replay gap. Inspect geodb_feeder_translate_total and the feeder logs.

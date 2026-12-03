@@ -32,3 +32,12 @@ export function createReadBudget({perSecond, burst, now = () => performance.now(
 		},
 	}
 }
+
+/**
+ * A budget setting from the environment: the value when it is a finite number above zero, capped at `max`; otherwise
+ * `fallback` (unset, empty, non-numeric, zero or negative).
+ */
+export function budgetNumber(raw: string | undefined, fallback: number, max: number): number {
+	const n = Number(raw)
+	return Number.isFinite(n) && n > 0 ? Math.min(n, max) : fallback
+}

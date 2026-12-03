@@ -18,6 +18,7 @@ import {
 	encodeVoteData,
 	isEligibleToVote,
 	isVotingOpen,
+	makeDaoSpaceResolver,
 	type ProposalTally,
 	readChainTimeSeconds,
 	readProposalTally,
@@ -482,5 +483,67 @@ describe("resolveDaoSpaceAddress", () => {
 		)
 		expect(failure._tag).toBe("InfraError")
 		expect((failure as {message: string}).message).toContain("not registered")
+	})
+})
+
+describe("makeDaoSpaceResolver", () => {
+	const OTHER_SPACE = "0x00000000000000000000000000000002" as Hex
+	const OTHER_ADDR = "0x2222222222222222222222222222222222222222"
+	const ZERO = "0x0000000000000000000000000000000000000000"
+
+	function countingWallet(answer: (spaceId: unknown) => Promise<unknown>) {
+		const calls: unknown[] = []
+		const wallet = fakeWallet({
+			readContract: async (args) => {
+				calls.push(args.args[0])
+				return answer(args.args[0])
+			},
+		})
+		return {wallet, calls}
+	}
+
+	test("a second call for the same space makes no readContract", async () => {
+		const {wallet, calls} = countingWallet(async () => DAO_SPACE_ADDR)
+		const resolve = makeDaoSpaceResolver(wallet, REGISTRY)
+		const a = await Effect.runPromise(resolve(SPACE_BYTES16 as Hex))
+		const b = await Effect.runPromise(resolve(SPACE_BYTES16 as Hex))
+		expect(a).toBe(DAO_SPACE_ADDR)
+		expect(b).toBe(DAO_SPACE_ADDR)
+		expect(calls.length).toBe(1)
+	})
+
+	test("a zero address is not cached, so the next call retries", async () => {
+		let registered = false
+		const {wallet, calls} = countingWallet(async () => (registered ? DAO_SPACE_ADDR : ZERO))
+		const resolve = makeDaoSpaceResolver(wallet, REGISTRY)
+		const failure = await Effect.runPromise(Effect.flip(resolve(SPACE_BYTES16 as Hex)))
+		expect(failure._tag).toBe("InfraError")
+		registered = true
+		expect(await Effect.runPromise(resolve(SPACE_BYTES16 as Hex))).toBe(DAO_SPACE_ADDR)
+		expect(calls.length).toBe(2)
+	})
+
+	test("a thrown read error is not cached, so the next call retries", async () => {
+		let fail = true
+		const {wallet, calls} = countingWallet(async () => {
+			if (fail) throw new Error("rpc down")
+			return DAO_SPACE_ADDR
+		})
+		const resolve = makeDaoSpaceResolver(wallet, REGISTRY)
+		const failure = await Effect.runPromise(Effect.flip(resolve(SPACE_BYTES16 as Hex)))
+		expect(failure._tag).toBe("InfraError")
+		fail = false
+		expect(await Effect.runPromise(resolve(SPACE_BYTES16 as Hex))).toBe(DAO_SPACE_ADDR)
+		expect(calls.length).toBe(2)
+	})
+
+	test("two spaces are cached independently", async () => {
+		const {wallet, calls} = countingWallet(async (id) => (id === OTHER_SPACE ? OTHER_ADDR : DAO_SPACE_ADDR))
+		const resolve = makeDaoSpaceResolver(wallet, REGISTRY)
+		expect(await Effect.runPromise(resolve(SPACE_BYTES16 as Hex))).toBe(DAO_SPACE_ADDR)
+		expect(await Effect.runPromise(resolve(OTHER_SPACE))).toBe(OTHER_ADDR)
+		expect(await Effect.runPromise(resolve(SPACE_BYTES16 as Hex))).toBe(DAO_SPACE_ADDR)
+		expect(await Effect.runPromise(resolve(OTHER_SPACE))).toBe(OTHER_ADDR)
+		expect(calls.length).toBe(2)
 	})
 })

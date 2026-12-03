@@ -681,7 +681,21 @@ describe("space / spaces members, editors and voting settings", () => {
 		expect(m('part="space_members"')).toBe(1)
 		expect(m('part="space_editors"')).toBe(1)
 		expect(m('part="space_voting"')).toBe(1)
-		const logged = JSON.stringify(d.log.warn.mock.calls)
+		// Account ids appear only under the bounded sample keys, never anywhere else in the log line.
+		const {
+			membersSampleExtraInGeoDb,
+			membersSampleMissingInGeoDb,
+			editorsSampleExtraInGeoDb,
+			editorsSampleMissingInGeoDb,
+			...rest
+		} = d.log.warn.mock.calls[0]?.[1] as Record<string, unknown>
+		void [
+			membersSampleExtraInGeoDb,
+			membersSampleMissingInGeoDb,
+			editorsSampleExtraInGeoDb,
+			editorsSampleMissingInGeoDb,
+		]
+		const logged = JSON.stringify([d.log.warn.mock.calls[0]?.[0], rest])
 		for (const v of [M1, M2, M3]) expect(logged).not.toContain(v)
 	})
 	it("reports how many members PostgreSQL holds that geo-db lacks and the reverse, counts only", async () => {
@@ -694,6 +708,48 @@ describe("space / spaces members, editors and voting settings", () => {
 		})
 		await run(d, served({members: {totalCount: 2}}))
 		expect(d.log.warn.mock.calls[0]?.[1]).toMatchObject({membersMissingInGeoDb: 1, membersExtraInGeoDb: 0})
+	})
+	it("samples up to three differing ids per role and side, sorted, and nothing else", async () => {
+		const pgOnly = [0, 1, 2, 3, 4].map((i) =>
+			`${"0".repeat(11)}${i}4000800000000000000${"0".repeat(0)}`.slice(0, 32),
+		)
+		const geoOnly = [5, 6, 7, 8, 9].map((i) =>
+			`${"1".repeat(11)}${i}4111811111111111111${"1".repeat(0)}`.slice(0, 32),
+		)
+		const all = [...pgOnly, ...geoOnly]
+		const d = make({
+			roles: [
+				...geoOnly.map((g): [string, string] => [MEMBER, g]),
+				...geoOnly.map((g): [string, string] => [EDITOR, g]),
+			],
+			voting: votingRows(),
+		})
+		d.gaiaIdsOf.mockImplementation(async (ids: readonly string[]) => {
+			const out = new Map<string, string>()
+			for (const i of ids) for (const g of all) if (geoOf(g) === i) out.set(i, g)
+			return out
+		})
+		await run(
+			d,
+			served({
+				members: {totalCount: 5},
+				editors: {totalCount: 5},
+				membersList: pgOnly.map((g) => ({memberSpaceId: g})),
+				editorsList: pgOnly.map((g) => ({memberSpaceId: g})),
+			}),
+		)
+		const detail = d.log.warn.mock.calls[0]?.[1] as Record<string, unknown>
+		const first3 = (xs: string[]) => [...xs].sort().slice(0, 3)
+		expect(detail).toMatchObject({
+			membersMissingInGeoDb: 5,
+			membersExtraInGeoDb: 5,
+			membersSampleMissingInGeoDb: first3(pgOnly),
+			membersSampleExtraInGeoDb: first3(geoOnly),
+			editorsSampleMissingInGeoDb: first3(pgOnly),
+			editorsSampleExtraInGeoDb: first3(geoOnly),
+		})
+		const logged = JSON.stringify(d.log.warn.mock.calls)
+		for (const id of [...pgOnly.slice(3), ...geoOnly.slice(3)]) expect(logged).not.toContain(id)
 	})
 	it("reads members and editors from the governance Space when the keyed records hold them (the Space's own card is frozen)", async () => {
 		// The Space's own card still lists M3 as a member (revoked since the switch) and lacks M2 (granted since).
@@ -1702,6 +1758,51 @@ describe("concurrent shadow reads when idmap rejects while cards succeed", () =>
 		})
 	})
 
+	it("spaces root: Space 1 throws a non-unmapped read error while Space 2's keyed and voting reads reject later -> one failed record, no unhandled rejection", async () => {
+		await trackUnhandled(async () => {
+			const space2Keyed = deferred<GeoCardRow[]>()
+			const space2Voting = deferred<GeoCardRow[]>()
+			const space2Own = deferred<GeoCardRow[]>()
+			const votingRecB = recordEntityId(SPACE_VOTING_KIND, [idPart(SPACE_B)])
+			const readCard = vi.fn(async ({geoSpaceId, entityId}: {geoSpaceId: string; entityId: string}) => {
+				if (entityId === conformingId("entity", SPACE_A) && geoSpaceId !== GOV)
+					throw new Error("space 1 card read failed")
+				if (geoSpaceId === GOV && entityId === conformingId("entity", SPACE_B)) return space2Keyed.promise
+				if (geoSpaceId === GOV && entityId === votingRecB) return space2Voting.promise
+				return space2Own.promise
+			})
+			const log = {info: vi.fn(), warn: vi.fn()}
+			const q = `query L($ids: [UUID!]!) { spaces(filter: {id: {in: $ids}}) { id membersList { memberSpaceId } spaceVotingSetting { quorum } } }`
+			const row = (id: string) => ({id, membersList: [{memberSpaceId: M1}], spaceVotingSetting: {quorum: "2"}})
+
+			await createSpacesShadow({
+				geoDb: {readCard} as never,
+				geoSpaceOf: vi.fn(async (id: string) => `geo-${id}`),
+				systemSpaceOf: vi.fn(async () => GOV),
+				gaiaIdsOf: vi.fn(async (ids: readonly string[]) => new Map(ids.map((i) => [i, M1]))),
+				log,
+			})({
+				classification: {operationName: null, operationType: "query", rootFields: ["spaces"]},
+				params: {query: q, operationName: null, variables: {ids: [SPACE_A, SPACE_B]}},
+				document: parse(q),
+				response: new Response(JSON.stringify({data: {spaces: [row(SPACE_A), row(SPACE_B)]}}), {
+					headers: {"content-type": "application/json"},
+				}),
+			})
+
+			// Space 2's prefetched reads settle after the run has already failed on Space 1; nobody awaits them.
+			space2Keyed.reject(new Error("detached space 2 keyed failure"))
+			space2Voting.reject(new Error("detached space 2 voting failure"))
+			space2Own.reject(new Error("detached space 2 own card failure"))
+
+			expect(resultCount("spaces", "failed")).toBe(1)
+			expect(resultCount("spaces", "match")).toBe(0)
+			expect(resultCount("spaces", "mismatch")).toBe(0)
+			expect(log.warn).toHaveBeenCalledTimes(1)
+			expect(log.warn.mock.calls[0]?.[0]).toBe("gateway spaces shadow errored")
+		})
+	})
+
 	it("space root: topicId card read succeeds and reverse idmap rejects -> one failed record with idmap and cards stages", async () => {
 		await trackUnhandled(async () => {
 			let now = 4000
@@ -2003,5 +2104,66 @@ describe("unsupported_selection reason table (spaces and space)", () => {
 		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="unsupported_selection"')).toBe(1)
 		expect(metric("gaia_api_gateway_shadow_unsupported_total", 'field="space",reason="unmapped_space"')).toBe(1)
 		expect(d.readCard).not.toHaveBeenCalled()
+	})
+})
+
+describe("shadow errored log fields", () => {
+	const HUGE = `secret-request-value-${"x".repeat(5000)}`
+	const warned = (log: {warn: ReturnType<typeof vi.fn>}) => {
+		expect(log.warn).toHaveBeenCalledTimes(1)
+		const [message, fields] = log.warn.mock.calls[0] as [string, Record<string, unknown>]
+		return {message, fields}
+	}
+
+	it.each([
+		["spaces", QUERY, "gateway spaces shadow errored"],
+		["space", `query S($id: UUID!) { space(id: $id) { id page { id name } } }`, "gateway space shadow errored"],
+	] as const)("%s: carries class, reason-free capped text and no raw error string", async (field, query, message) => {
+		const d = deps({fail: true})
+		d.readCard.mockImplementation(async () => {
+			throw new Error(HUGE)
+		})
+		const body = field === "spaces" ? {data: {spaces: [space(SPACE_A)]}} : {data: {space: space(SPACE_A)}}
+		const shadow = field === "spaces" ? createSpacesShadow(d) : createSpaceShadow(d)
+		await shadow({
+			classification: {operationName: null, operationType: "query", rootFields: [field]},
+			params: {query, operationName: null, variables: {id: SPACE_A}},
+			document: parse(query),
+			response: new Response(JSON.stringify(body)),
+		})
+		const w = warned(d.log)
+		expect(w.message).toBe(message)
+		expect(w.fields.errorClass).toBe("Error")
+		expect((w.fields.errorMessage as string).length).toBe(300)
+		expect(w.fields).not.toHaveProperty("error")
+		expect(JSON.stringify(w.fields).length).toBeLessThan(400)
+	})
+
+	it("metas: an outer failure is logged with the 200-char cap and counted failed", async () => {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const q = `{ metas { nodes { id blockNumber } } }`
+		const boom = {
+			get: vi.fn(async () => {
+				throw new Error(HUGE)
+			}),
+			close: vi.fn(),
+		}
+		await createMetasShadow({log, reader: boom})({
+			classification: {operationName: null, operationType: "query", rootFields: ["metas"]},
+			// Reading the variables throws, which only the outer catch sees.
+			params: {
+				query: q,
+				operationName: null,
+				get variables(): Record<string, unknown> {
+					throw new Error(HUGE)
+				},
+			},
+			document: parse(q),
+			response: new Response("{}"),
+		})
+		const w = warned(log)
+		expect(w.message).toBe("gateway metas shadow errored")
+		expect((w.fields.errorMessage as string).length).toBeLessThanOrEqual(200)
+		expect(metric("gaia_api_gateway_shadow_total", 'field="metas",result="failed"')).toBe(1)
 	})
 })

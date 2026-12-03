@@ -40,7 +40,7 @@
 import {type FieldNode, Kind, type SelectionSetNode, valueFromASTUntyped} from "graphql"
 import {conformingId} from "../geodb/card"
 import {type GeoDbCardClient, GeoDbError} from "../geodb/client"
-import {noteReadFailure} from "../geodb/failReason"
+import {errorLogFields, noteReadFailure} from "../geodb/failReason"
 import {
 	type GeoDbSearchClient,
 	type GeoDbSearchMode,
@@ -253,6 +253,31 @@ const foldApostrophes = (text: string): string => text.replace(/[\u2018\u2019\u0
  */
 export const TIE_KEYS_DEADLINE_MS = 400
 
+/** The tie-keys read outlived its deadline (as opposed to rejecting by itself). */
+class TieKeysTimeout extends Error {}
+
+/**
+ * What one `rankAsServed` did, for a log line that must say whether the ranking ran. Enums and counts only.
+ *   tieKeys: ok (read), timeout (deadline missed, geo-db order kept), failed (rejected, geo-db order kept), none (no rerank needed or no reader).
+ *   names: ok / failed (the non-exact rerank's Name read), none (not attempted).
+ *   exactLeg: ran (answered), skipped (every search slot was busy), failed (rejected), off (text too long, or the client reports no scores).
+ */
+export type RankTrace = {
+	tieKeys: "ok" | "timeout" | "failed" | "none"
+	names: "ok" | "failed" | "none"
+	exactLeg: "ran" | "skipped" | "failed" | "off"
+	/** Hits whose matched text is the query itself, after the exact leg was merged in. */
+	exactCount: number
+	restReranked: boolean
+}
+export const newRankTrace = (): RankTrace => ({
+	tieKeys: "none",
+	names: "none",
+	exactLeg: "off",
+	exactCount: 0,
+	restReranked: false,
+})
+
 function withTieKeysDeadline<T>(
 	start: (signal: {aborted: boolean}) => Promise<T>,
 	ms: number,
@@ -265,7 +290,7 @@ function withTieKeysDeadline<T>(
 		timer = setTimeout(() => {
 			signal.aborted = true
 			recordTieKeysTimeout(path)
-			reject(new Error(`tie keys took longer than ${ms} ms`))
+			reject(new TieKeysTimeout(`tie keys took longer than ${ms} ms`))
 		}, ms)
 	})
 	// The read keeps running after the deadline; its late rejection must not go unhandled.
@@ -293,6 +318,7 @@ export async function orderLikePostgres(
 	first: number,
 	tieKeys?: TieKeys,
 	names?: NameReader,
+	trace?: RankTrace,
 ): Promise<string[]> {
 	const want = foldName(text)
 	const wantRaw = foldApostrophes(text)
@@ -309,9 +335,10 @@ export async function orderLikePostgres(
 			b.cased - a.cased ||
 			(Number.isNaN(a.hit.score) || Number.isNaN(b.hit.score) ? a.i - b.i : b.hit.score - a.hit.score),
 	)
+	const exactEnd = rows.findIndex((r) => r.exact === 0)
+	const exactCount = exactEnd === -1 ? rows.length : exactEnd
+	if (trace) trace.exactCount = exactCount
 	if (tieKeys) {
-		const exactEnd = rows.findIndex((r) => r.exact === 0)
-		const exactCount = exactEnd === -1 ? rows.length : exactEnd
 		const exactRun = exactCount > 1 ? rows.slice(0, Math.min(exactCount, EXACT_RERANK_MAX)) : []
 		// Below the exact-name hits Postgres still adds the global score to the text score, so the best non-exact hits
 		// (bm25 order) are re-ranked the same way; only those that start inside `first` need it.
@@ -321,22 +348,27 @@ export async function orderLikePostgres(
 		const restReranked = restRun.length > 0 && !restNaN
 		const exactNaN = exactRun.some((r) => Number.isNaN(r.hit.score))
 		const reranked = exactRun.length > 0 && !exactNaN
+		if (trace) trace.restReranked = restReranked
 		if (reranked || restReranked) {
 			let keys: ReadonlyMap<string, TieKey> | null = null
 			try {
 				keys = await tieKeys(
 					[...(reranked ? exactRun : []), ...(restReranked ? restRun : [])].map((r) => r.hit.entity),
 				)
+				if (trace) trace.tieKeys = "ok"
 			} catch (error) {
 				keys = null
+				if (trace) trace.tieKeys = error instanceof TieKeysTimeout ? "timeout" : "failed"
 			}
 			// The Names of the hits being reranked, for their coverage; a failed read leaves them on their matched texts.
 			let nameOf: ReadonlyMap<string, string> = new Map()
 			if (keys && restReranked && names) {
 				try {
 					nameOf = await names(restRun.map((r) => r.hit.entity))
+					if (trace) trace.names = "ok"
 				} catch {
 					nameOf = new Map()
+					if (trace) trace.names = "failed"
 				}
 			}
 			if (keys) {
@@ -445,6 +477,8 @@ export async function rankAsServed(
 		tieKeysPath?: TieKeysPath
 		/** Reads Names for the non-exact rerank's coverage; absent or failing, coverage comes from the matched texts. */
 		names?: NameReader
+		/** Filled with what this ranking did (see RankTrace); serve leaves it out. */
+		trace?: RankTrace
 	} = {},
 ): Promise<string[] | null> {
 	const {geoSpaceIds, text, first} = args
@@ -477,6 +511,8 @@ export async function rankAsServed(
 		// when hundreds of hits tie, the entity named like the query can sit outside bm25's window, and the
 		// typeahead of the whole text finds it by its Name. It is `optional`: it only runs on a free slot and never
 		// queues, so a request holds one place in the pod's search queue, not two. A failed or skipped leg adds nothing.
+		let legSkipped = false
+		let legFailed = false
 		const bm25Search = timedSearchCall(
 			"bm25",
 			() => search.searchLexicalScored?.({...base, text: capBm25Text(text), mode: "bm25"}) ?? Promise.resolve([]),
@@ -495,6 +531,9 @@ export async function rankAsServed(
 									mode: "typeahead",
 									prop: NAME_PROPERTY,
 									optional: true,
+									onOptionalSkipped: () => {
+										legSkipped = true
+									},
 								}) ?? Promise.resolve([]),
 						),
 					)
@@ -504,11 +543,14 @@ export async function rankAsServed(
 			.catch((error): SearchHit[] => {
 				// A shed leg ends the request: it is already counted skipped, so it must not also be compared or failed.
 				if (error instanceof ShadowShed) throw error
+				legFailed = true
 				return []
 			})
 		const [scored, exact] = await Promise.all([bm25Search, exactLeg])
 		if (hooks.aborted?.()) return null
-		bm25 = await orderLikePostgres(mergeExact(scored, exact), text, first, tieKeys, names)
+		if (hooks.trace && exactLegApplies(text))
+			hooks.trace.exactLeg = legSkipped ? "skipped" : legFailed ? "failed" : "ran"
+		bm25 = await orderLikePostgres(mergeExact(scored, exact), text, first, tieKeys, names, hooks.trace)
 	} else
 		bm25 = await timedSearchCall("bm25", () =>
 			search.searchLexical({...base, text: capBm25Text(text), mode: "bm25"}),
@@ -849,7 +891,7 @@ export function extractTop1Name(body: unknown, plan: SearchPlan, nodesKey?: stri
 }
 
 /** The Names geo-db holds for the given entities (geo ids), one read; undefined when the read is unavailable or fails. */
-async function readTop1Names(
+export async function readTop1Names(
 	readCards: NonNullable<GeoDbCardClient["readCards"]>,
 	geoSpaceIds: string[],
 	entityIds: string[],
@@ -930,7 +972,7 @@ function createSearchShadow(
 	activateGatewayShadowStages(field)
 	const label = `gateway ${field} shadow`
 	const mode = deps.mode ?? "serve"
-	return async ({params, document, classification, response, probe}) => {
+	return async ({params, document, classification, response, probe, caller}) => {
 		const origin: SearchOrigin = probe === true ? "probe" : "organic"
 		// Split the run's time: `read` is every wait on geo-db, `compare` is the api's own parsing and comparison.
 		let readMs = 0
@@ -952,7 +994,16 @@ function createSearchShadow(
 				recordGatewayShadow(field, "unsupported_selection")
 				recordGatewayUnsupported(field, analysis.reason)
 				// The argument shape (names and filter operators, no values) says which filters clients really send.
-				noteUnsupported(deps, field, analysis.reason, document, classification.operationName, params.variables)
+				noteUnsupported(
+					deps,
+					field,
+					analysis.reason,
+					document,
+					classification.operationName,
+					params.variables,
+					undefined,
+					caller,
+				)
 				return
 			}
 			const {plan} = analysis
@@ -982,6 +1033,7 @@ function createSearchShadow(
 				return
 			}
 			let geodb: string[]
+			const rankTrace = newRankTrace()
 			let searched: string[] = []
 			let spaces = 1
 			let served = false
@@ -1054,6 +1106,7 @@ function createSearchShadow(
 									...(plan.spaceId ? {scopeSpaceId: plan.spaceId} : {}),
 								},
 								{
+									trace: rankTrace,
 									...(deps.tieKeys ? {tieKeys: deps.tieKeys, tieKeysPath: "shadow"} : {}),
 									...(deps.readCards
 										? {
@@ -1239,6 +1292,8 @@ function createSearchShadow(
 					geodbTop1: geodb[0],
 					geodbRankOfPostgresTop1: geodb.indexOf(postgres[0] as string),
 					postgresRankOfGeodbTop1: postgres.indexOf(geodb[0] as string),
+					// What the ranking did for this request, so a miss from a skipped rerank reads differently from a healthy one.
+					...rankTrace,
 				})
 			// Organic only: why does geo-db return nothing where PostGraphile has hits? Lengths and flags only, no query text.
 			// warn, not info: info is only a Sentry breadcrumb, and only warn and error reach stdout (services/telemetry.ts).
@@ -1301,7 +1356,7 @@ function createSearchShadow(
 		} catch (error) {
 			try {
 				recordGatewayShadow(field, "failed")
-				deps.log.warn(`${label} errored`, {error: String(error)})
+				deps.log.warn(`${label} errored`, errorLogFields(error))
 			} catch {}
 		} finally {
 			try {

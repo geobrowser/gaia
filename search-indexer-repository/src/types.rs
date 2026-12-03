@@ -413,3 +413,266 @@ pub struct BatchOperationSummary {
     /// Server-side processing time reported by OpenSearch in milliseconds.
     pub took_ms: u64,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    const ENTITY: &str = "entity-1";
+    const SPACE: &str = "space-1";
+    const DOC: &str = "entity-1_space-1";
+
+    /// The variant's position, by an exhaustive match with no `_` arm: a new `EntityOperation`
+    /// variant stops this test compiling until it is given a row in `every_variant` below.
+    fn position(op: &EntityOperation) -> usize {
+        match op {
+            EntityOperation::Update(_) => 0,
+            EntityOperation::Delete(_) => 1,
+            EntityOperation::Unset(_) => 2,
+            EntityOperation::RemoveRelationById(_) => 3,
+            EntityOperation::UpdateEntityGlobalScore(_) => 4,
+            EntityOperation::UpdateSpaceScore(_) => 5,
+            EntityOperation::UpdateEntitySpaceScore(_) => 6,
+            EntityOperation::UpdateEntityGlobalScoreByDoc(_) => 7,
+            EntityOperation::UpdateSpaceScoreByDoc(_) => 8,
+            EntityOperation::RemoveRelationByDoc(_) => 9,
+            EntityOperation::UpdateSpaceTopicEntityId(_) => 10,
+            EntityOperation::UpdateSpaceTopicEntityIdByDoc(_) => 11,
+            EntityOperation::ClearSpaceTopicEntityId(_) => 12,
+            EntityOperation::ClearSpaceTopicEntityIdByDoc(_) => 13,
+            EntityOperation::UpdateInCanonicalGraph(_) => 14,
+            EntityOperation::UpdateInCanonicalGraphByDoc(_) => 15,
+            EntityOperation::RetireEmptyDoc(_) => 16,
+        }
+    }
+
+    const VARIANT_COUNT: usize = 17;
+
+    fn update_request() -> UpdateEntityRequest {
+        UpdateEntityRequest {
+            entity_id: ENTITY.to_string(),
+            space_id: SPACE.to_string(),
+            name: None,
+            description: None,
+            avatar: None,
+            cover: None,
+            image_url: None,
+            add_relation: None,
+            entity_global_score: None,
+            space_score: None,
+            entity_space_score: None,
+            deleted: None,
+            space_topic_entity_id: None,
+            in_canonical_graph: None,
+        }
+    }
+
+    /// One instance of every variant with its expected `(entity_id, space_id, operation_type)`:
+    /// the id-bearing variants return their ids, the by-doc and relation variants return "".
+    fn every_variant() -> Vec<(EntityOperation, &'static str, &'static str, &'static str)> {
+        let doc = || DOC.to_string();
+        let entity = || ENTITY.to_string();
+        let space = || SPACE.to_string();
+        vec![
+            (
+                EntityOperation::Update(Box::new(update_request())),
+                ENTITY,
+                SPACE,
+                "Update",
+            ),
+            (
+                EntityOperation::Delete(DeleteEntityRequest {
+                    entity_id: entity(),
+                    space_id: space(),
+                }),
+                ENTITY,
+                SPACE,
+                "Delete",
+            ),
+            (
+                EntityOperation::Unset(UnsetEntityPropertiesRequest {
+                    entity_id: entity(),
+                    space_id: space(),
+                    property_keys: vec!["name".to_string()],
+                }),
+                ENTITY,
+                SPACE,
+                "Unset",
+            ),
+            (
+                EntityOperation::RemoveRelationById(RemoveRelationData {
+                    relation_id: "rel-1".to_string(),
+                }),
+                "",
+                "",
+                "RemoveRelationById",
+            ),
+            (
+                EntityOperation::UpdateEntityGlobalScore(UpdateEntityGlobalScoreRequest {
+                    entity_id: entity(),
+                    score: 1.0,
+                }),
+                ENTITY,
+                "",
+                "UpdateEntityGlobalScore",
+            ),
+            (
+                EntityOperation::UpdateSpaceScore(UpdateSpaceScoreRequest {
+                    space_id: space(),
+                    score: 1.0,
+                }),
+                "",
+                SPACE,
+                "UpdateSpaceScore",
+            ),
+            (
+                EntityOperation::UpdateEntitySpaceScore(UpdateEntitySpaceScoreRequest {
+                    entity_id: entity(),
+                    space_id: space(),
+                    score: 1.0,
+                }),
+                ENTITY,
+                SPACE,
+                "UpdateEntitySpaceScore",
+            ),
+            (
+                EntityOperation::UpdateEntityGlobalScoreByDoc(
+                    UpdateEntityGlobalScoreByDocRequest {
+                        doc_id: doc(),
+                        score: 1.0,
+                    },
+                ),
+                "",
+                "",
+                "UpdateEntityGlobalScoreByDoc",
+            ),
+            (
+                EntityOperation::UpdateSpaceScoreByDoc(UpdateSpaceScoreByDocRequest {
+                    doc_id: doc(),
+                    score: 1.0,
+                }),
+                "",
+                "",
+                "UpdateSpaceScoreByDoc",
+            ),
+            (
+                EntityOperation::RemoveRelationByDoc(RemoveRelationByDocRequest {
+                    doc_id: doc(),
+                    relation_id: "rel-1".to_string(),
+                }),
+                "",
+                "",
+                "RemoveRelationByDoc",
+            ),
+            (
+                EntityOperation::UpdateSpaceTopicEntityId(UpdateSpaceTopicEntityIdRequest {
+                    space_id: space(),
+                    topic_entity_id: "topic-1".to_string(),
+                }),
+                "",
+                SPACE,
+                "UpdateSpaceTopicEntityId",
+            ),
+            (
+                EntityOperation::UpdateSpaceTopicEntityIdByDoc(
+                    UpdateSpaceTopicEntityIdByDocRequest {
+                        doc_id: doc(),
+                        topic_entity_id: "topic-1".to_string(),
+                    },
+                ),
+                "",
+                "",
+                "UpdateSpaceTopicEntityIdByDoc",
+            ),
+            (
+                EntityOperation::ClearSpaceTopicEntityId(ClearSpaceTopicEntityIdRequest {
+                    space_id: space(),
+                }),
+                "",
+                SPACE,
+                "ClearSpaceTopicEntityId",
+            ),
+            (
+                EntityOperation::ClearSpaceTopicEntityIdByDoc(
+                    ClearSpaceTopicEntityIdByDocRequest { doc_id: doc() },
+                ),
+                "",
+                "",
+                "ClearSpaceTopicEntityIdByDoc",
+            ),
+            (
+                EntityOperation::UpdateInCanonicalGraph(UpdateInCanonicalGraphRequest {
+                    space_id: space(),
+                    in_canonical_graph: true,
+                }),
+                "",
+                SPACE,
+                "UpdateInCanonicalGraph",
+            ),
+            (
+                EntityOperation::UpdateInCanonicalGraphByDoc(UpdateInCanonicalGraphByDocRequest {
+                    doc_id: doc(),
+                    in_canonical_graph: true,
+                }),
+                "",
+                "",
+                "UpdateInCanonicalGraphByDoc",
+            ),
+            (
+                EntityOperation::RetireEmptyDoc(RetireEmptyDocRequest { doc_id: doc() }),
+                "",
+                "",
+                "RetireEmptyDoc",
+            ),
+        ]
+    }
+
+    #[test]
+    fn table_holds_one_instance_of_every_variant() {
+        let positions: HashSet<usize> = every_variant()
+            .iter()
+            .map(|(op, ..)| position(op))
+            .collect();
+        assert_eq!(every_variant().len(), VARIANT_COUNT);
+        assert_eq!(positions, (0..VARIANT_COUNT).collect::<HashSet<usize>>());
+    }
+
+    #[test]
+    fn entity_id_is_the_id_for_id_bearing_variants_and_empty_for_the_rest() {
+        for (op, entity_id, _, name) in every_variant() {
+            assert_eq!(op.entity_id(), entity_id, "entity_id of {name}");
+        }
+    }
+
+    #[test]
+    fn space_id_is_the_id_for_id_bearing_variants_and_empty_for_the_rest() {
+        for (op, _, space_id, name) in every_variant() {
+            assert_eq!(op.space_id(), space_id, "space_id of {name}");
+        }
+    }
+
+    #[test]
+    fn operation_type_is_the_variant_name_and_unique() {
+        let mut seen = HashSet::new();
+        for (op, _, _, name) in every_variant() {
+            assert_eq!(op.operation_type(), name);
+            assert!(
+                seen.insert(op.operation_type()),
+                "{name} repeats an operation_type"
+            );
+        }
+        assert_eq!(seen.len(), VARIANT_COUNT);
+    }
+
+    #[test]
+    fn operation_type_matches_the_debug_name_of_the_variant() {
+        for (op, _, _, _) in every_variant() {
+            let debug = format!("{op:?}");
+            assert!(
+                debug.starts_with(op.operation_type()),
+                "{debug} does not start with its operation_type"
+            );
+        }
+    }
+}

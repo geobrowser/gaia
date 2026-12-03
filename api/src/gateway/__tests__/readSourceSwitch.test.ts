@@ -181,6 +181,67 @@ describe("readSourceSwitch", () => {
 		expect(warn).toHaveBeenCalledTimes(2)
 	})
 
+	it("warns once per outage: three failed reloads of an unchanged bad file count 3, a success re-arms the warning", async () => {
+		let now = 1_000
+		const warn = vi.fn()
+		writeConfig({fields: {entity: "on"}})
+		const sw = createReadSourceSwitch({
+			path: filePath,
+			defaults: new Map([["entity", "shadow"]]),
+			refreshMs: 1_000,
+			now: () => now,
+			log: {info: vi.fn(), warn},
+		})
+		await sw.refreshIfDue()
+		writeConfig("{broken", 2_000)
+		// The file is not edited between refreshes: a failed reload never records the stamp, so each refresh fails again.
+		for (let i = 0; i < 3; i++) {
+			now += 2_000
+			await sw.refreshIfDue()
+		}
+		expect(warn).toHaveBeenCalledTimes(1)
+		expect(metric("gaia_api_gateway_read_source_reload_failed_total", 'reason="malformed"')).toBe(3)
+		expect(sw.effectiveMode("entity")).toBe("on")
+
+		writeConfig({fields: {entity: "off"}}, 4_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(sw.effectiveMode("entity")).toBe("off")
+		expect(warn).toHaveBeenCalledTimes(1)
+
+		writeConfig("{broken again", 6_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(warn).toHaveBeenCalledTimes(2)
+		expect(metric("gaia_api_gateway_read_source_reload_failed_total", 'reason="malformed"')).toBe(4)
+	})
+
+	it("a different failure reason inside one outage warns again, once per reason change", async () => {
+		let now = 1_000
+		const warn = vi.fn()
+		writeConfig({fields: {entity: "on"}})
+		const sw = createReadSourceSwitch({
+			path: filePath,
+			defaults: new Map([["entity", "shadow"]]),
+			refreshMs: 1_000,
+			now: () => now,
+			log: {info: vi.fn(), warn},
+		})
+		await sw.refreshIfDue()
+		writeConfig("{broken", 2_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		rmSync(filePath)
+		now += 2_000
+		await sw.refreshIfDue()
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(warn.mock.calls.map((c) => (c[1] as {reason: string}).reason)).toEqual(["malformed", "missing"])
+		expect(metric("gaia_api_gateway_read_source_reload_failed_total", 'reason="malformed"')).toBe(1)
+		expect(metric("gaia_api_gateway_read_source_reload_failed_total", 'reason="missing"')).toBe(2)
+		expect(sw.effectiveMode("entity")).toBe("on")
+	})
+
 	it("counts a missing file under a separate bounded reason", async () => {
 		const warn = vi.fn()
 		const sw = createReadSourceSwitch({

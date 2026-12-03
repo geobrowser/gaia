@@ -27,6 +27,10 @@ env:
   WEBHOOK_SECRET: test-e2e-secret
   ENVIRONMENT: production
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   e2e-test:
     name: Run E2E Tests
