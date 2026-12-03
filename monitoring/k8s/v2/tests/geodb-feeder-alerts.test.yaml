@@ -342,3 +342,137 @@ tests:
     alert_rule_test:
       - {eval_time: 15m, alertname: GeoDbFeederContainerRestarts, exp_alerts: []}
       - {eval_time: 45m, alertname: GeoDbFeederContainerRestarts, exp_alerts: []}
+
+  - name: membership stalled, no lag stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_membership_consumer_lag{namespace="gaia", job="geodb-feeder"}'
+        values: '0x80'
+    alert_rule_test:
+      - {eval_time: 70m, alertname: GeoDbFeederMembershipStalled, exp_alerts: []}
+
+  - name: membership stalled, lag above 0 fires only after 30m
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_membership_consumer_lag{namespace="gaia", job="geodb-feeder"}'
+        values: '0x5 12x75'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: GeoDbFeederMembershipStalled, exp_alerts: []}
+      - eval_time: 50m
+        alertname: GeoDbFeederMembershipStalled
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: "The geo-db feeder's membership consumer has applied nothing for 30m"
+              description: "space.membership messages are waiting. Membership retries a failing message forever: with GEODB_RECORD_KEYS a ResourceExhausted founding the governance system Space holds the partition rather than skipping the family (geodb/RUNBOOK.md 2c-bis). Read the feeder log for the repeating error; if founded is at the serve config's spaces, raise the cap (RUNBOOK 2d)."
+
+  - name: votes stalled, lag while events are still counted stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_votes_consumer_lag{namespace="gaia", job="geodb-feeder"}'
+        values: '12x80'
+      - series: 'geodb_feeder_vote_events_total{namespace="gaia", job="geodb-feeder"}'
+        values: '0+1x80'
+    alert_rule_test:
+      - {eval_time: 70m, alertname: GeoDbFeederVotesStalled, exp_alerts: []}
+
+  - name: votes stalled, no lag and a flat counter stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_votes_consumer_lag{namespace="gaia", job="geodb-feeder"}'
+        values: '0x80'
+      - series: 'geodb_feeder_vote_events_total{namespace="gaia", job="geodb-feeder"}'
+        values: '7x80'
+    alert_rule_test:
+      - {eval_time: 70m, alertname: GeoDbFeederVotesStalled, exp_alerts: []}
+
+  - name: votes stalled, lag with a flat counter fires after 30m
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_votes_consumer_lag{namespace="gaia", job="geodb-feeder"}'
+        values: '12x80'
+      - series: 'geodb_feeder_vote_events_total{namespace="gaia", job="geodb-feeder"}'
+        values: '7x80'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: GeoDbFeederVotesStalled, exp_alerts: []}
+      - eval_time: 70m
+        alertname: GeoDbFeederVotesStalled
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: "The geo-db feeder's votes consumer has applied nothing for 30m"
+              description: "curation.votes messages are waiting. The votes consumer retries a failing message forever: a ResourceExhausted founding the votes system Space holds the partition rather than skipping the family (geodb/RUNBOOK.md 2c-ter). Read the feeder log for the repeating error; if founded is at the serve config's spaces, raise the cap (RUNBOOK 2d)."
+
+  - name: proposal votes stalled, lag while events are still counted stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_proposal_votes_consumer_lag{namespace="gaia", job="geodb-feeder"}'
+        values: '12x80'
+      - series: 'geodb_feeder_proposal_vote_events_total{namespace="gaia", job="geodb-feeder"}'
+        values: '0+1x80'
+    alert_rule_test:
+      - {eval_time: 70m, alertname: GeoDbFeederProposalVotesStalled, exp_alerts: []}
+
+  - name: proposal votes stalled, no lag and a flat counter stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_proposal_votes_consumer_lag{namespace="gaia", job="geodb-feeder"}'
+        values: '0x80'
+      - series: 'geodb_feeder_proposal_vote_events_total{namespace="gaia", job="geodb-feeder"}'
+        values: '7x80'
+    alert_rule_test:
+      - {eval_time: 70m, alertname: GeoDbFeederProposalVotesStalled, exp_alerts: []}
+
+  - name: proposal votes stalled, lag with a flat counter fires after 30m
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_proposal_votes_consumer_lag{namespace="gaia", job="geodb-feeder"}'
+        values: '12x80'
+      - series: 'geodb_feeder_proposal_vote_events_total{namespace="gaia", job="geodb-feeder"}'
+        values: '7x80'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: GeoDbFeederProposalVotesStalled, exp_alerts: []}
+      - eval_time: 70m
+        alertname: GeoDbFeederProposalVotesStalled
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: "The geo-db feeder's proposal-votes consumer has handled nothing for 30m"
+              description: "space.governance messages are waiting. The proposal-votes consumer retries a failing message forever: a ResourceExhausted founding the votes system Space holds the partition rather than skipping the family (geodb/RUNBOOK.md 2c-quater). Read the feeder log for the repeating error; if founded is at the serve config's spaces, raise the cap (RUNBOOK 2d)."
+
+  - name: proposal actions stalled, lag while events are still counted stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_proposal_actions_consumer_lag{namespace="gaia", job="geodb-feeder"}'
+        values: '12x80'
+      - series: 'geodb_feeder_proposal_action_events_total{namespace="gaia", job="geodb-feeder"}'
+        values: '0+1x80'
+    alert_rule_test:
+      - {eval_time: 70m, alertname: GeoDbFeederProposalActionsStalled, exp_alerts: []}
+
+  - name: proposal actions stalled, no lag and a flat counter stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_proposal_actions_consumer_lag{namespace="gaia", job="geodb-feeder"}'
+        values: '0x80'
+      - series: 'geodb_feeder_proposal_action_events_total{namespace="gaia", job="geodb-feeder"}'
+        values: '7x80'
+    alert_rule_test:
+      - {eval_time: 70m, alertname: GeoDbFeederProposalActionsStalled, exp_alerts: []}
+
+  - name: proposal actions stalled, lag with a flat counter fires after 30m
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_proposal_actions_consumer_lag{namespace="gaia", job="geodb-feeder"}'
+        values: '12x80'
+      - series: 'geodb_feeder_proposal_action_events_total{namespace="gaia", job="geodb-feeder"}'
+        values: '7x80'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: GeoDbFeederProposalActionsStalled, exp_alerts: []}
+      - eval_time: 70m
+        alertname: GeoDbFeederProposalActionsStalled
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: "The geo-db feeder's proposal-actions consumer has handled nothing for 30m"
+              description: "space.governance messages are waiting. The proposal-actions consumer retries a failing message forever: a ResourceExhausted founding the governance system Space holds the partition rather than skipping the family (geodb/RUNBOOK.md 2c-quinquies). Read the feeder log for the repeating error; if founded is at the serve config's spaces, raise the cap (RUNBOOK 2d)."
