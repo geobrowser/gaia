@@ -1,11 +1,13 @@
-import {describe, expect, it, vi} from "vitest"
+import {beforeEach, describe, expect, it, vi} from "vitest"
 import type {GeoDbCardConfig} from "../config"
 import {
+	__resetSearchOptionalSkippedForTests,
 	createCliGeoDbSearchClient,
 	DEFAULT_SEARCH_MAX_CONCURRENT,
 	DEFAULT_SEARCH_MAX_QUEUE,
 	DEFAULT_SEARCH_QUEUE_TIMEOUT_MS,
 	readGeoDbSearchConfig,
+	renderSearchOptionalSkippedMetrics,
 	searchQueueFull,
 	searchQueueTimeout,
 } from "../search"
@@ -24,6 +26,53 @@ const config: GeoDbCardConfig = {
 	timeoutMs: 500,
 	poolSize: 2,
 }
+
+describe("optional search skipped counter", () => {
+	beforeEach(() => __resetSearchOptionalSkippedForTests())
+	const skipped = (mode: string) =>
+		Number(
+			new RegExp(`gaia_api_geodb_search_optional_skipped_total\\{mode="${mode}"\\} (\\d+)`).exec(
+				renderSearchOptionalSkippedMetrics(),
+			)?.[1],
+		)
+
+	it("renders nothing until a search client exists, then both modes at 0", () => {
+		expect(renderSearchOptionalSkippedMetrics()).toBe("")
+		createCliGeoDbSearchClient(config, {run: vi.fn(async () => "")})
+		expect([skipped("typeahead"), skipped("bm25")]).toEqual([0, 0])
+	})
+
+	it("counts an optional search skipped on busy slots; a free slot and a waiting non-optional search do not count", async () => {
+		const releases: ((output: string) => void)[] = []
+		const run = vi.fn(
+			() =>
+				new Promise<string>((resolve) => {
+					releases.push(resolve)
+				}),
+		)
+		const client = createCliGeoDbSearchClient(config, {run, maxConcurrent: 1, maxQueue: 8, queueTimeoutMs: 500})
+		const ask = {geoSpaceIds: [GEO_SPACE], text: "one", mode: "bm25" as const, limit: 5}
+
+		const held = client.searchLexical(ask)
+		expect(await client.searchLexical({...ask, optional: true})).toEqual([])
+		expect(skipped("bm25")).toBe(1)
+		expect(await client.searchLexicalScored?.({...ask, mode: "typeahead", optional: true})).toEqual([])
+		expect([skipped("bm25"), skipped("typeahead")]).toEqual([1, 1])
+
+		const waiting = client.searchLexical(ask)
+		expect([skipped("bm25"), skipped("typeahead")]).toEqual([1, 1])
+		releases[0]?.("")
+		await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
+		releases[1]?.("")
+		await Promise.all([held, waiting])
+
+		const optionalFree = client.searchLexical({...ask, optional: true})
+		expect(run).toHaveBeenCalledTimes(3)
+		expect(skipped("bm25")).toBe(1)
+		releases[2]?.("")
+		await optionalFree
+	})
+})
 
 describe("readGeoDbSearchConfig", () => {
 	it("keeps default concurrency cap at 2 and bounded queue defaults when unset", () => {
