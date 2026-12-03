@@ -1,0 +1,66 @@
+rule_files:
+  - __RULES__
+evaluation_interval: 1m
+tests:
+  - name: shed growth on the list surface fires an info alert after 10m; cap alone never does
+    interval: 1m
+    input_series:
+      # two pods, shed grows 1 per 3m each on list: well over 5 in 30m
+      - series: 'gaia_api_governance_shadow_unsupported_total{namespace="gaia", pod="api-a", surface="list", reason="shed"}'
+        values: '0+1x40'
+      - series: 'gaia_api_governance_shadow_unsupported_total{namespace="gaia", pod="api-b", surface="list", reason="shed"}'
+        values: '0+1x40'
+      # cap climbs fast on detail; must not alert
+      - series: 'gaia_api_governance_shadow_unsupported_total{namespace="gaia", pod="api-a", surface="detail", reason="cap"}'
+        values: '0+50x40'
+      # detail shed flat
+      - series: 'gaia_api_governance_shadow_unsupported_total{namespace="gaia", pod="api-a", surface="detail", reason="shed"}'
+        values: '3x40'
+    alert_rule_test:
+      - {eval_time: 5m, alertname: GovernanceShadowShedGrowing, exp_alerts: []}
+      - eval_time: 30m
+        alertname: GovernanceShadowShedGrowing
+        exp_alerts:
+          - exp_labels:
+              severity: info
+              service: api
+              namespace: gaia
+              surface: list
+            exp_annotations:
+              summary: Governance shadow comparisons are being shed (list)
+              description: >-
+                The geo-db client pool was saturated and the proposal-status shadow dropped 60 list comparisons in 30m
+                (reason=shed, not the pod's own cap). The shadow never changes a response; it compares less. Compare
+                governance:shadow_unsupported:increase1h by reason, and check gaia_api_geodb_queue_wait_seconds before
+                reading the match rate.
+    promql_expr_test:
+      - expr: governance:shadow_unsupported:increase1h{reason="cap"}
+        eval_time: 40m
+        exp_samples:
+          - labels: 'governance:shadow_unsupported:increase1h{surface="detail", reason="cap"}'
+            value: 2000
+
+  - name: queries shadow shed fires per query; a trickle under 5 in 30m does not
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_governance_queries_shadow_unsupported_total{namespace="gaia", pod="api-a", query="proposals", reason="shed"}'
+        values: '0+1x40'
+      - series: 'gaia_api_governance_queries_shadow_unsupported_total{namespace="gaia", pod="api-a", query="proposal", reason="shed"}'
+        values: '0+0x40 1x0'
+      - series: 'gaia_api_governance_queries_shadow_unsupported_total{namespace="gaia", pod="api-a", query="votes", reason="cap"}'
+        values: '0+10x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: GovernanceQueriesShadowShedGrowing
+        exp_alerts:
+          - exp_labels:
+              severity: info
+              service: api
+              namespace: gaia
+              query: proposals
+            exp_annotations:
+              summary: Governance queries shadow comparisons are being shed (proposals)
+              description: >-
+                The geo-db client pool was saturated and the governance queries shadow dropped 30 proposals comparisons
+                in 30m (reason=shed, not the pod's own cap). The shadow never changes a response; it compares less.
+                Compare governance:queries_shadow_unsupported:increase1h by reason.

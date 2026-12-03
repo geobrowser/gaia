@@ -2,6 +2,7 @@ import {readFileSync} from "node:fs"
 import {parse} from "graphql"
 import {beforeEach, describe, expect, it, vi} from "vitest"
 import {backlinkRowsFromGeoDbOutput, conformingId} from "../../geodb/card"
+import {stripWhitespace} from "../../test-support/stripWhitespace"
 import {analyzeBacklinks, BACKLINKS_LIMIT, createBacklinkTypesReader, readBacklinkFilter} from "../backlinksShadow"
 import {createEntityShadow} from "../entityShadow"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
@@ -396,11 +397,11 @@ describe("entity shadow, backlinks", () => {
 		])
 		expect(execute).toHaveBeenCalledTimes(1)
 
-		const main = readFileSync(new URL("../../../main.ts", import.meta.url), "utf8")
-		const start = main.indexOf("createEntityShadow({")
+		const main = stripWhitespace(readFileSync(new URL("../../../main.ts", import.meta.url), "utf8"))
+		const start = main.indexOf(stripWhitespace("createEntityShadow({"))
 		expect(start).toBeGreaterThan(0)
-		const block = main.slice(start, main.indexOf("createPointReadShadows(", start))
-		expect(block).toContain("backlinkTypesOf: createBacklinkTypesReader(db)")
+		const block = main.slice(start, main.indexOf(stripWhitespace("createPointReadShadows("), start))
+		expect(block).toContain(stripWhitespace("backlinkTypesOf: createBacklinkTypesReader(db)"))
 	})
 
 	it("ignores the feeder's record columns only geo-db holds (Space topic, address, by-address)", async () => {

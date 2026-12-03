@@ -235,6 +235,7 @@ describe("analyzePointRead: relation and relations", () => {
 				limit: 100,
 				slice: null,
 				probe: null,
+				paged: false,
 			})
 			// The space is pinned by the filter, so the edge is checkable without selecting it.
 			expect(a.plan.relation.fixed).toEqual({spaceId: hex(SPACE)})
@@ -1410,6 +1411,62 @@ describe("relationsConnection shadow", () => {
 			expect(uncompared().page_info ?? 0).toBe(0)
 		})
 
+		const slice = (nodes: unknown[], totalCount: number, hasNextPage: boolean) => ({
+			data: {relationsConnection: {nodes, totalCount, pageInfo: {hasNextPage}}},
+		})
+		const sliceVars = (first: number) => ({f: FROM, t: REL_TYPE, s: SPACE, first})
+		const SLICE_AFTER = SLICE_PAGE.replace("$first: Int!)", "$first: Int!, $after: Cursor)").replace(
+			"first: $first,",
+			"first: $first, after: $after,",
+		)
+
+		it("first=1 with one row and one in geo-db is a page filled to its first, so totals stay uncompared", async () => {
+			const {shadows} = setup(geo(TARGET))
+			await go(shadows, SLICE_PAGE, slice([{toEntityId: TARGET}], 1, false), sliceVars(1))
+			expect(totals("relationsConnection")).toEqual({match: 1})
+			expect(uncompared()).toMatchObject({relation_count: 1, page_info: 1})
+		})
+
+		it("exactly first rows remain with hasNextPage false stays uncompared, not a mismatch", async () => {
+			const {shadows} = setup(geo(TARGET, PERSON))
+			await go(shadows, SLICE_PAGE, slice([{toEntityId: TARGET}, {toEntityId: PERSON}], 2, false), sliceVars(2))
+			expect(totals("relationsConnection")).toEqual({match: 1})
+			expect(mismatchParts()).toEqual({})
+			expect(uncompared()).toMatchObject({relation_count: 1, page_info: 1})
+		})
+
+		it("an empty answer with totalCount 0 against an empty geo-db slice does not mismatch", async () => {
+			const {shadows} = setup(geo())
+			await go(shadows, SLICE_PAGE, slice([], 0, false), sliceVars(5))
+			expect(totals("relationsConnection")).not.toHaveProperty("mismatch")
+		})
+
+		it("an empty answer with totalCount 0 while geo-db holds a row is a mismatch", async () => {
+			const {shadows} = setup(geo(TARGET))
+			await go(shadows, SLICE_PAGE, slice([], 0, false), sliceVars(5))
+			expect(totals("relationsConnection")).toEqual({mismatch: 1})
+		})
+
+		it("an after-cursor page is judged as contained in geo-db, never as the first page", async () => {
+			const {shadows} = setup(geo(TARGET, PERSON))
+			await go(shadows, SLICE_AFTER, slice([{toEntityId: PERSON}], 2, false), {
+				...sliceVars(5),
+				after: "WyJwcmltYXJ5X2tleV9hc2MiLFsiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAwIl1d",
+			})
+			// The later page holds a subset of geo-db's rows: no false "missing", and the counts are left uncompared.
+			expect(totals("relationsConnection")).toEqual({match: 1})
+			expect(uncompared()).toMatchObject({relation_count: 1, filter_completeness: 1, page_info: 1})
+		})
+
+		it("an after-cursor page holding a row geo-db lacks is a loud mismatch, not a match", async () => {
+			const {shadows} = setup(geo(TARGET))
+			await go(shadows, SLICE_AFTER, slice([{toEntityId: PERSON}], 2, false), {
+				...sliceVars(5),
+				after: "WyJwcmltYXJ5X2tleV9hc2MiLFsiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAwIl1d",
+			})
+			expect(totals("relationsConnection")).toEqual({mismatch: 1})
+		})
+
 		it("keeps totalCount and hasNextPage uncompared when Postgres filled the page (truncated)", async () => {
 			const {shadows} = setup(geo(TARGET, PERSON))
 			await go(
@@ -2133,6 +2190,11 @@ describe("relationsConnection shadow: every sampled exit is counted, never dropp
     nodes { fromEntityId typeId toEntityId }
   }
 }`
+	// The selection names no toEntityId, so a one-from-entity slice is not checked edge by edge: an empty page is all there is.
+	const SLICE_NO_EDGE = NODES.replace(
+		"nodes { fromEntityId typeId toEntityId }",
+		`nodes { fromEntityId typeId entity { ${CARD} } }`,
+	)
 	const FACETS = `query { facets: relationsConnection(filter: {typeId: {is: "${TYPE}"}, fromEntityId: {in: ["${FROM}"]}, spaceId: {is: "${SPACE}"}}) { groupedAggregates(groupBy: [TO_ENTITY_ID]) { keys distinctCount { fromEntityId } } } }`
 	const COUNT = `query { n: relationsConnection(filter: {typeId: {is: "${TYPE}"}, toEntityId: {in: ["${T1}"]}, spaceId: {is: "${SPACE}"}}) { totalCount } }`
 	// Rows of one type pointing at one entity: not a slice, so an empty page leaves nothing to judge.
@@ -2204,6 +2266,44 @@ describe("relationsConnection shadow: every sampled exit is counted, never dropp
 			expect(skipped()).toEqual({})
 			// one slice read per from entity
 			expect(readCards).toHaveBeenCalledTimes(2)
+		})
+
+		it("a single from entity in one Space with types (the slice shape) is asked too: one read, both_empty", async () => {
+			const readCards = await probe([], vars, SLICE_NO_EDGE)
+			expect(totals("relationsConnection")).toEqual({both_empty: 1})
+			expect(skipped()).toEqual({})
+			expect(readCards).toHaveBeenCalledTimes(1)
+		})
+
+		it("a slice-shaped empty answer that geo-db holds rows for is postgres_empty", async () => {
+			await probe([`${TYPE}\t${T1}\ts1\t${FROM.replaceAll("-", "")}\t1`], vars, SLICE_NO_EDGE)
+			expect(totals("relationsConnection")).toEqual({postgres_empty: 1})
+		})
+
+		it("skipped empty_answer carries a bounded shape label", async () => {
+			const shapeOf = () =>
+				renderGatewayMetrics()
+					.split("\n")
+					.filter(
+						(l) =>
+							l.startsWith(
+								'gaia_api_gateway_shadow_skipped_total{field="relationsConnection",reason="empty_answer"',
+							) && !l.endsWith(" 0"),
+					)
+			await probe([], rankerVars, RANKERS)
+			expect(shapeOf()).toEqual([
+				'gaia_api_gateway_shadow_skipped_total{field="relationsConnection",reason="empty_answer",shape="backlink"} 1',
+			])
+			__resetGatewayMetricsForTests()
+			await probe([], two, NODES.replace("first: 100,", "first: 0,"))
+			expect(shapeOf()).toEqual([
+				'gaia_api_gateway_shadow_skipped_total{field="relationsConnection",reason="empty_answer",shape="first_zero"} 1',
+			])
+			__resetGatewayMetricsForTests()
+			await probe([], two, NODES.replace("first: 100,", 'first: 100, after: "abc",'))
+			expect(shapeOf()).toEqual([
+				'gaia_api_gateway_shadow_skipped_total{field="relationsConnection",reason="empty_answer",shape="paged"} 1',
+			])
 		})
 
 		it("postgres_empty when geo-db holds relations Postgres returned none of", async () => {

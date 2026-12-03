@@ -62,9 +62,28 @@ describe("foldName", () => {
 		}
 	})
 
-	// Known gap against geo-db's NFKC_Casefold: toLowerCase is not a full casefold. Pinned so a
-	// change on either side is a deliberate decision. foldName is not changed here.
-	it("differs from full casefold on sharp s (documented gap)", () => {
-		expect(foldName("Straße")).toBe("straße")
+	// Parity with geo-db's NFKC_Casefold, where toLowerCase alone is not a full casefold.
+	it("applies full casefolds that toLowerCase misses", () => {
+		expect(foldName("Straße")).toBe("strasse")
+		expect(foldName("STRASSE")).toBe(foldName("Straße"))
+		expect(foldName("\u1e9e")).toBe("ss") // capital sharp s
+		expect(foldName("ΟΔΟΣ")).toBe(foldName("οδος")) // final sigma folds to sigma
+		expect(foldName("οδοσ")).toBe(foldName("οδος"))
+		expect(foldName("\u1f88")).toBe("\u1f00\u03b9") // iota-subscript Greek expands
+		expect(foldName("\u1c80")).toBe("\u0432") // Cyrillic small rounded ve
+		expect(foldName("\u0345")).toBe("\u03b9") // combining ypogegrammeni
+	})
+
+	it("folds Cherokee to capitals", () => {
+		expect(foldName("\uab70")).toBe("\u13a0")
+		expect(foldName("\u13a0")).toBe("\u13a0")
+		expect(foldName("\u13f8")).toBe("\u13f0")
+		expect(foldName("\u13f0")).toBe("\u13f0")
+	})
+
+	it("removes default-ignorable code points", () => {
+		expect(foldName("co\u00adop")).toBe("coop") // soft hyphen
+		expect(foldName("a\u200bb")).toBe("ab") // zero-width space
+		expect(foldName(" \u200b ")).toBe("")
 	})
 })

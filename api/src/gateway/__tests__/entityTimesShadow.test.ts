@@ -228,6 +228,14 @@ describe("compareDerived on updatedAt and createdAt", () => {
 		).toBe("mismatch")
 	})
 
+	it("createdAt: exactly the lag window earlier is inconclusive, one second more is a mismatch", () => {
+		const at = (seconds: number) =>
+			check([time(CREATED_AT_PROPERTY, PG_CREATED - seconds)], {createdAt: PG_CREATED, updatedAt: null}).checks
+				.createdAt
+		expect(at(TIME_LAG_SECONDS)).toBe("inconclusive")
+		expect(at(TIME_LAG_SECONDS + 1)).toBe("mismatch")
+	})
+
 	it("two Spaces: the greatest updatedAt and least createdAt decide", () => {
 		const geo = [
 			time(UPDATED_AT_PROPERTY, PG_UPDATED - 10),
