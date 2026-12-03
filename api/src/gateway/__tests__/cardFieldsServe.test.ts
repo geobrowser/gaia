@@ -1,9 +1,9 @@
-import {type FieldNode, Kind, parse} from "graphql"
+import {type FieldNode, Kind, parse, type SelectionSetNode} from "graphql"
 import {describe, expect, it, vi} from "vitest"
 import {
 	type CardField,
-	type CardFieldsDeps,
 	MAX_CARD_PAGE,
+	type NodeCardsDeps,
 	planCardField,
 	readCardFields,
 	readNodeCards,
@@ -14,7 +14,7 @@ const live = () => new AbortController().signal
 const id = (n: number) => `${n.toString(16).padStart(12, "0")}4000a${n.toString(16).padStart(15, "0")}`
 const gaiaOf = (geo: string) => `gaia-${geo}`
 
-const fieldOf = (selection: string): {field: FieldNode; fragments: Map<string, never>} => {
+const fieldOf = (selection: string): {field: FieldNode; fragments: Map<string, SelectionSetNode>} => {
 	const doc = parse(`{ ${selection} }`)
 	const op = doc.definitions[0]
 	if (op?.kind !== Kind.OPERATION_DEFINITION) throw new Error("no operation")
@@ -91,7 +91,7 @@ const TYPES: CardField = {
 	],
 }
 
-const make = (rows: Row[], extra: Partial<CardFieldsDeps> = {}) => {
+const make = (rows: Row[], extra: Partial<NodeCardsDeps> = {}) => {
 	const readCards = vi.fn(async (args: {entityIds: string[]; property?: string}) =>
 		rows.filter(
 			(r) => args.entityIds.includes(r.entity) && (args.property === undefined || r.prop === args.property),
