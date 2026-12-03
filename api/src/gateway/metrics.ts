@@ -425,20 +425,20 @@ export function observeGatewayShadowStage(
 	observe(stageLatency, `${field}\t${stage}\t${scope}`, seconds)
 }
 
-export function recordGatewayUnsupported(field: string, reason: UnsupportedReason): void {
-	bump(unsupported, `${field}\t${reason}`)
-}
-
-export function recordGatewayUncompared(field: string, reason: UncomparedReason): void {
-	bump(uncompared, `${field}\t${reason}`)
-}
-
 /**
  * The observe-only feeder-lag guard would have turned a space/spaces comparison's mismatch (only members or editors Postgres holds
  * and geo-db lacks, while the feeder lagged >= 60 s) into `uncompared{feeder_lag}`. The mismatch is still counted as before.
  */
 export function recordSpacesShadowFeederLagWouldUncompare(field: string): void {
 	bump(spacesFeederLagWouldUncompare, field)
+}
+
+export function recordGatewayUnsupported(field: string, reason: UnsupportedReason): void {
+	bump(unsupported, `${field}\t${reason}`)
+}
+
+export function recordGatewayUncompared(field: string, reason: UncomparedReason): void {
+	bump(uncompared, `${field}\t${reason}`)
 }
 
 /** A compared page whose named property order was not checked, and why (see ORDER_SKIP_CAUSES). */
