@@ -1702,6 +1702,51 @@ describe("concurrent shadow reads when idmap rejects while cards succeed", () =>
 		})
 	})
 
+	it("spaces root: Space 1 throws a non-unmapped read error while Space 2's keyed and voting reads reject later -> one failed record, no unhandled rejection", async () => {
+		await trackUnhandled(async () => {
+			const space2Keyed = deferred<GeoCardRow[]>()
+			const space2Voting = deferred<GeoCardRow[]>()
+			const space2Own = deferred<GeoCardRow[]>()
+			const votingRecB = recordEntityId(SPACE_VOTING_KIND, [idPart(SPACE_B)])
+			const readCard = vi.fn(async ({geoSpaceId, entityId}: {geoSpaceId: string; entityId: string}) => {
+				if (entityId === conformingId("entity", SPACE_A) && geoSpaceId !== GOV)
+					throw new Error("space 1 card read failed")
+				if (geoSpaceId === GOV && entityId === conformingId("entity", SPACE_B)) return space2Keyed.promise
+				if (geoSpaceId === GOV && entityId === votingRecB) return space2Voting.promise
+				return space2Own.promise
+			})
+			const log = {info: vi.fn(), warn: vi.fn()}
+			const q = `query L($ids: [UUID!]!) { spaces(filter: {id: {in: $ids}}) { id membersList { memberSpaceId } spaceVotingSetting { quorum } } }`
+			const row = (id: string) => ({id, membersList: [{memberSpaceId: M1}], spaceVotingSetting: {quorum: "2"}})
+
+			await createSpacesShadow({
+				geoDb: {readCard} as never,
+				geoSpaceOf: vi.fn(async (id: string) => `geo-${id}`),
+				systemSpaceOf: vi.fn(async () => GOV),
+				gaiaIdsOf: vi.fn(async (ids: readonly string[]) => new Map(ids.map((i) => [i, M1]))),
+				log,
+			})({
+				classification: {operationName: null, operationType: "query", rootFields: ["spaces"]},
+				params: {query: q, operationName: null, variables: {ids: [SPACE_A, SPACE_B]}},
+				document: parse(q),
+				response: new Response(JSON.stringify({data: {spaces: [row(SPACE_A), row(SPACE_B)]}}), {
+					headers: {"content-type": "application/json"},
+				}),
+			})
+
+			// Space 2's prefetched reads settle after the run has already failed on Space 1; nobody awaits them.
+			space2Keyed.reject(new Error("detached space 2 keyed failure"))
+			space2Voting.reject(new Error("detached space 2 voting failure"))
+			space2Own.reject(new Error("detached space 2 own card failure"))
+
+			expect(resultCount("spaces", "failed")).toBe(1)
+			expect(resultCount("spaces", "match")).toBe(0)
+			expect(resultCount("spaces", "mismatch")).toBe(0)
+			expect(log.warn).toHaveBeenCalledTimes(1)
+			expect(log.warn.mock.calls[0]?.[0]).toBe("gateway spaces shadow errored")
+		})
+	})
+
 	it("space root: topicId card read succeeds and reverse idmap rejects -> one failed record with idmap and cards stages", async () => {
 		await trackUnhandled(async () => {
 			let now = 4000
