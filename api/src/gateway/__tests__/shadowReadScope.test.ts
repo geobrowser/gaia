@@ -75,7 +75,7 @@ describe("the shadow read scope", () => {
 	it("renders every field x reason x scope at zero, a closed set", () => {
 		activateGatewayMetrics("entity")
 		const series = lines("gaia_api_gateway_shadow_failed_total").filter((l) => l.includes('field="entity"'))
-		expect(series).toHaveLength(4 * 2)
+		expect(series).toHaveLength(5 * 2)
 		expect(series.every((l) => l.endsWith(" 0"))).toBe(true)
 		expect(
 			lines("gaia_api_gateway_shadow_geodb_seconds_count").filter((l) => l.includes('field="entity"')),

@@ -88,13 +88,18 @@ async function notedAfter(client: ReturnType<typeof fakePipe>, reads = 1) {
 
 describe("failReason", () => {
 	it("keeps the label set fixed", () => {
-		expect([...FAIL_REASONS]).toEqual(["timeout", "client_failed", "cooling_down", "other"])
+		expect([...FAIL_REASONS]).toEqual(["timeout", "client_failed", "cooling_down", "revision_skew", "other"])
 	})
 
 	it("classifies one error per reason, and every unknown error as other", () => {
 		expect(failReason(new GeoDbError("timeout", "slow"))).toBe("timeout")
 		expect(failReason(new GeoDbError("client_failed", "worker died"))).toBe("client_failed")
 		expect(failReason(new GeoDbError("client_failed", BACKING_OFF_MESSAGE))).toBe("cooling_down")
+		expect(
+			failReason(new GeoDbError("client_failed", "serve refused wire revision 17 (this client speaks 12..16)")),
+		).toBe("revision_skew")
+		expect(failReason(new GeoDbError("client_failed", "refused: DefiniteRefusal X"))).toBe("client_failed")
+		expect(failReason(new GeoDbError("timeout", "serve refused wire revision 17"))).toBe("timeout")
 		expect(failReason(new GeoDbError("overloaded", "queue full"))).toBe("other")
 		expect(failReason(new GeoDbError("bad_request", "ids"))).toBe("other")
 		expect(failReason(new Error("anything at all, never a label"))).toBe("other")
@@ -194,11 +199,12 @@ describe("gaia_api_geodb_card_shadow_failed_total", () => {
 			new GeoDbError("timeout", "slow"),
 			new GeoDbError("client_failed", "died"),
 			new GeoDbError("client_failed", BACKING_OFF_MESSAGE),
+			new GeoDbError("client_failed", "serve refused wire revision 17 (this client speaks 12..16)"),
 			new Error("odd"),
 		])
 			await (await resolveCard(deps(error), ENTITY, "11111111111141118111111111111111")).shadow
 		for (const reason of FAIL_REASONS) expect(series(reason)).toBe("1")
-		expect(renderGeoDbCardMetrics()).toContain('gaia_api_geodb_card_shadow_total{result="failed"} 4')
+		expect(renderGeoDbCardMetrics()).toContain('gaia_api_geodb_card_shadow_total{result="failed"} 5')
 	})
 })
 
@@ -217,6 +223,7 @@ describe("gaia_api_profile_shadow_failed_total", () => {
 			new GeoDbError("timeout", "slow"),
 			new GeoDbError("client_failed", "died"),
 			new GeoDbError("client_failed", BACKING_OFF_MESSAGE),
+			new GeoDbError("client_failed", "serve refused wire revision 17 (this client speaks 12..16)"),
 			new Error("odd"),
 		]
 		let next = 0
@@ -239,7 +246,7 @@ describe("gaia_api_profile_shadow_failed_total", () => {
 		}
 		for (const reason of FAIL_REASONS) expect(count("address", reason)).toBe(1)
 		expect(renderProfileShadowMetrics()).toContain(
-			'gaia_api_profile_shadow_total{surface="address",result="failed"} 4',
+			'gaia_api_profile_shadow_total{surface="address",result="failed"} 5',
 		)
 	})
 })
