@@ -1696,9 +1696,16 @@ export type WideRead =
 	| {ok: false; result: "failed"; exhausted?: true}
 	| {ok: false; result: "unsupported"; reason: UnsupportedReason}
 
-/** Whether geo-db refused a read for its read budget (`ResourceExhausted`): the card is too large for one read. */
+const READ_BUDGET_REFUSAL = /\bResourceExhausted\b.*\brequested \d+ limit \d+\b/
+
+/**
+ * Whether geo-db refused a read for its read budget: the card is too large for one read. The refusal names the size and
+ * the limit (`refused: ResourceExhausted ResourceExhausted requested N limit M`). A `ResourceExhausted` with a stage
+ * (`opening`, `claim <class>`) or no diagnostics is the serve shedding load, not a card's size, so a narrower read would
+ * not help and stays a failure.
+ */
 export function isReadExhausted(error: unknown): boolean {
-	return error instanceof GeoDbError && error.reason === "client_failed" && /ResourceExhausted/.test(error.message)
+	return error instanceof GeoDbError && error.reason === "client_failed" && READ_BUDGET_REFUSAL.test(error.message)
 }
 
 /**
