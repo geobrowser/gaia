@@ -12,7 +12,7 @@ import {createLock} from "./apply.js"
 import {type Config, loadConfig} from "./config.js"
 import {createAppliedBlockWriter} from "./appliedBlock.js"
 import {GeoDb, spawnRunner} from "./geodb.js"
-import {type Decode, handleMessage} from "./handle.js"
+import {type Decode, editsBatchHandler} from "./handle.js"
 import {errorFields, log} from "./log.js"
 import {compareMembership} from "./membershipShadow.js"
 import {MembershipState} from "./membership.js"
@@ -45,7 +45,7 @@ import {startVotesConsumer} from "./votesConsumer.js"
 import {votesKeyedEnabled, votesOffsetsDir} from "./votesKeyed.js"
 import {PendingSpaces} from "./spaceEntities.js"
 import {startSpaceEntityConsumer} from "./spaceEntitiesConsumer.js"
-import {createMetrics, observeFreshness} from "./metrics.js"
+import {createMetrics} from "./metrics.js"
 import {PipeReader} from "./geodbPipe.js"
 import {ReadOnlyPg, readMembershipIds} from "./pgSource.js"
 import {shadowComparePg} from "./shadowComparePg.js"
@@ -184,62 +184,24 @@ async function main(config: Config): Promise<void> {
 	await consumer.run({
 		autoCommit: false,
 		partitionsConsumedConcurrently: 1,
-		eachBatch: async ({batch, resolveOffset, heartbeat}) => {
-			for (const m of batch.messages) {
-				if (abort.signal.aborted) return
-				const offset = Number(m.offset)
-				const last = store.lastDone(batch.partition)
-				if (last !== null && offset <= last) {
-					resolveOffset(m.offset)
-					await commits.done(batch.partition, offset)
-					continue
-				}
-				if (last !== null && offset > last + 1) metrics.offsetGaps.inc({}, offset - last - 1)
-				const deps = {
-					...spaceDeps,
-					lock,
-					beat: heartbeat,
-					signal: abort.signal,
-					decode,
-					chunk: config.chunk,
-					positions: config.relationPositions,
-					facets: config.relationFacets,
-					entityTimes: config.entityTimes,
-					legacyMap: config.legacyIdMap,
-					valueClaims: config.valueClaims,
-					appliedBlock,
-				}
-				let outcome: string
-				for (;;) {
-					try {
-						outcome = await handleMessage(deps, batch.partition, m)
-						break
-					} catch (e) {
-						if (abort.signal.aborted) return
-						log("error", "message failed, retrying (never skipped)", {
-							partition: batch.partition,
-							offset,
-							...errorFields(e),
-						})
-						await sleep(5000)
-						await heartbeat()
-					}
-				}
-				store.markDone(batch.partition, offset)
-				metrics.edits.inc({outcome})
-				observeFreshness(metrics.freshness, m.timestamp)
-				metrics.lastApplied.set({}, Date.now() / 1000)
-				metrics.lastOffset.set({partition: String(batch.partition)}, offset)
-				const sentMs = Number(m.timestamp)
-				if (Number.isFinite(sentMs) && sentMs > 0)
-					metrics.appliedMessageTimestamp.set({partition: String(batch.partition)}, sentMs / 1000)
-				resolveOffset(m.offset)
-				await heartbeat()
-				await commits.done(batch.partition, offset)
-			}
-			await commits.flush()
-			await appliedBlock?.flush()
-		},
+		eachBatch: editsBatchHandler({
+			deps: {
+				...spaceDeps,
+				lock,
+				decode,
+				chunk: config.chunk,
+				positions: config.relationPositions,
+				facets: config.relationFacets,
+				entityTimes: config.entityTimes,
+				legacyMap: config.legacyIdMap,
+				valueClaims: config.valueClaims,
+				appliedBlock,
+			},
+			abort,
+			commits,
+			appliedBlock,
+			sleep,
+		}),
 	})
 	consumerRunning = true
 	metrics.consumerUp.set({}, 1)

@@ -40,7 +40,7 @@
 import {type FieldNode, Kind, type SelectionSetNode, valueFromASTUntyped} from "graphql"
 import {conformingId} from "../geodb/card"
 import {type GeoDbCardClient, GeoDbError} from "../geodb/client"
-import {noteReadFailure} from "../geodb/failReason"
+import {errorLogFields, noteReadFailure} from "../geodb/failReason"
 import {
 	type GeoDbSearchClient,
 	type GeoDbSearchMode,
@@ -972,7 +972,7 @@ function createSearchShadow(
 	activateGatewayShadowStages(field)
 	const label = `gateway ${field} shadow`
 	const mode = deps.mode ?? "serve"
-	return async ({params, document, classification, response, probe}) => {
+	return async ({params, document, classification, response, probe, caller}) => {
 		const origin: SearchOrigin = probe === true ? "probe" : "organic"
 		// Split the run's time: `read` is every wait on geo-db, `compare` is the api's own parsing and comparison.
 		let readMs = 0
@@ -994,7 +994,16 @@ function createSearchShadow(
 				recordGatewayShadow(field, "unsupported_selection")
 				recordGatewayUnsupported(field, analysis.reason)
 				// The argument shape (names and filter operators, no values) says which filters clients really send.
-				noteUnsupported(deps, field, analysis.reason, document, classification.operationName, params.variables)
+				noteUnsupported(
+					deps,
+					field,
+					analysis.reason,
+					document,
+					classification.operationName,
+					params.variables,
+					undefined,
+					caller,
+				)
 				return
 			}
 			const {plan} = analysis
@@ -1347,7 +1356,7 @@ function createSearchShadow(
 		} catch (error) {
 			try {
 				recordGatewayShadow(field, "failed")
-				deps.log.warn(`${label} errored`, {error: String(error)})
+				deps.log.warn(`${label} errored`, errorLogFields(error))
 			} catch {}
 		} finally {
 			try {
