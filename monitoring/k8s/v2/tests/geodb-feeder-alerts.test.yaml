@@ -343,6 +343,38 @@ tests:
       - {eval_time: 15m, alertname: GeoDbFeederContainerRestarts, exp_alerts: []}
       - {eval_time: 45m, alertname: GeoDbFeederContainerRestarts, exp_alerts: []}
 
+  - name: consumer start failed, no series at all stays silent
+    interval: 1m
+    input_series:
+      - series: 'up{namespace="gaia", job="geodb-feeder"}'
+        values: '1x40'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: GeoDbFeederConsumerStartFailed, exp_alerts: []}
+
+  - name: consumer start failed, a started optional consumer (gauge 0) stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_consumer_start_failed{namespace="gaia", job="geodb-feeder", consumer="votes"}'
+        values: '0x40'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: GeoDbFeederConsumerStartFailed, exp_alerts: []}
+
+  - name: consumer start failed, a failed consumer fires per consumer after 10m
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_consumer_start_failed{namespace="gaia", job="geodb-feeder", consumer="votes"}'
+        values: '0x5 1x35'
+      - series: 'geodb_feeder_consumer_start_failed{namespace="gaia", job="geodb-feeder", consumer="ranks"}'
+        values: '0x40'
+    alert_rule_test:
+      - {eval_time: 12m, alertname: GeoDbFeederConsumerStartFailed, exp_alerts: []}
+      - eval_time: 30m
+        alertname: GeoDbFeederConsumerStartFailed
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia, consumer: votes}
+            exp_annotations:
+              summary: "The geo-db feeder's votes consumer failed to start"
+              description: "An enabled optional consumer threw at boot and is not running (the edits consumer is unaffected). It has no lag series, so its stall alert cannot fire. The expected cause is a missing Kafka ACL on its topic or consumer group (geodb/RUNBOOK.md 2c-bis / 2c-ter activation steps). Read the feeder log for \"consumer failed to start\", fix the cause, then restart the feeder."
   - name: feeder down, serve and consumer both healthy stays silent
     interval: 1m
     input_series:
@@ -622,6 +654,63 @@ tests:
         values: '0+1x70'
     alert_rule_test:
       - {eval_time: 50m, alertname: GeoDbFeederRanksStalled, exp_alerts: []}
+  - name: offset gaps, a flat counter stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_offset_gaps_total{namespace="gaia", job="geodb-feeder"}'
+        values: '3x40'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: GeoDbFeederOffsetGaps, exp_alerts: []}
+
+  - name: offset gaps, an increase fires and clears after the 15m window
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_offset_gaps_total{namespace="gaia", job="geodb-feeder"}'
+        values: '0x10 2x40'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: GeoDbFeederOffsetGaps, exp_alerts: []}
+      - eval_time: 12m
+        alertname: GeoDbFeederOffsetGaps
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: The geo-db feeder saw Kafka offset gaps on knowledge.edits
+              description: >-
+                geodb_feeder_offset_gaps_total increased in the last 15m, meaning the Kafka broker skipped one or
+                more offsets on knowledge.edits (retention or compaction) ahead of the feeder's last applied offset.
+                Any skipped edits were never applied to geo-db and can cause card-shadow only_postgres diffs. Check
+                kubectl -n gaia logs deploy/geodb-feeder and Kafka topic retention for knowledge.edits.
+      - {eval_time: 30m, alertname: GeoDbFeederOffsetGaps, exp_alerts: []}
+
+  - name: consumer start failed, labelled series at 1 fires after 10m and clears on recovery
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_consumer_start_failed{namespace="gaia", job="geodb-feeder", consumer="votes"}'
+        values: '0x5 1x20 0x20'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: GeoDbFeederConsumerStartFailed, exp_alerts: []}
+      - eval_time: 16m
+        alertname: GeoDbFeederConsumerStartFailed
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia, consumer: votes}
+            exp_annotations:
+              summary: "The geo-db feeder's votes consumer failed to start"
+              description: >-
+                An enabled optional consumer threw at boot and is not running (the edits consumer is unaffected).
+                It has no lag series, so its stall alert cannot fire. The expected cause is a missing Kafka ACL on
+                its topic or consumer group (geodb/RUNBOOK.md 2c-bis / 2c-ter activation steps). Read the feeder log
+                for "consumer failed to start", fix the cause, then restart the feeder.
+      - {eval_time: 30m, alertname: GeoDbFeederConsumerStartFailed, exp_alerts: []}
+
+  - name: consumer start failed, 0 or unlabelled series stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_consumer_start_failed{namespace="gaia", job="geodb-feeder", consumer="membership_keyed"}'
+        values: '0x30'
+      - series: 'geodb_feeder_consumer_start_failed{namespace="gaia", job="geodb-feeder"}'
+        values: '1x30'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: GeoDbFeederConsumerStartFailed, exp_alerts: []}
   - name: deleteRelation-predates-window increase above 5 in 1h fires GeoDbFeederDeleteRelationPredatesWindow and clears after 1h
     interval: 1m
     input_series:

@@ -27,6 +27,8 @@
 #   GeoDbFeederSpaceEntitiesStalled   same, for the space-entities consumer (space.creations)
 #   GeoDbFeederEditMetaStalled        same, for the edit-meta consumer (knowledge.edits)
 #   GeoDbFeederMemoryHeadroom         the feeder container's working set is over 90% of its memory limit for 15m
+#   GeoDbFeederConsumerStartFailed    an enabled optional consumer threw at boot and failed to start for 10m
+#   GeoDbFeederOffsetGaps             Kafka broker skipped offsets on knowledge.edits in the last 15m
 #
 #   kubectl apply -f monitoring/k8s/v2/geodb-feeder-alerts.yaml
 apiVersion: monitoring.coreos.com/v1
@@ -496,6 +498,21 @@ spec:
               kubectl -n gaia exec deploy/geodb-feeder -- tail /data/feeder/errors.jsonl, fix the cause (usually
               serve refusing or a Space cap), then replay.
 
+        - alert: GeoDbFeederOffsetGaps
+          # Unlabelled counter (Series.render() emits 0 from startup). Any increase means the broker skipped
+          # offsets on knowledge.edits (retention or compaction) ahead of the feeder's last applied offset.
+          expr: sum(increase(geodb_feeder_offset_gaps_total{namespace="gaia", job="geodb-feeder"}[15m])) > 0
+          labels:
+            severity: warning
+            service: geodb-feeder
+            namespace: gaia
+          annotations:
+            summary: The geo-db feeder saw Kafka offset gaps on knowledge.edits
+            description: >-
+              geodb_feeder_offset_gaps_total increased in the last 15m, meaning the Kafka broker skipped one or
+              more offsets on knowledge.edits (retention or compaction) ahead of the feeder's last applied offset.
+              Any skipped edits were never applied to geo-db and can cause card-shadow only_postgres diffs. Check
+              kubectl -n gaia logs deploy/geodb-feeder and Kafka topic retention for knowledge.edits.
         - alert: GeoDbFeederDeleteRelationPredatesWindow
           # A steady trickle of deleteRelation-predates-window is expected for relations created before the
           # backfill floor; a rise above 5 in 1h surfaces a missing createRelation in the journal or a replay gap.
