@@ -1,0 +1,122 @@
+rule_files:
+  - __RULES__
+evaluation_interval: 1m
+tests:
+  # Series exist only on api pods with GEODB_PROFILE_SHADOW enabled. With the flag off nothing is exported.
+  - name: silent when no profile-shadow series exist
+    interval: 1m
+    input_series:
+      - series: 'up{namespace="gaia", job="api"}'
+        values: '1x60'
+    alert_rule_test:
+      - {eval_time: 40m, alertname: ApiProfileShadowFailedHigh, exp_alerts: []}
+
+  - name: silent at zero
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_profile_shadow_total{namespace="gaia", job="api", surface="address", result="match"}'
+        values: '0x60'
+      - series: 'gaia_api_profile_shadow_total{namespace="gaia", job="api", surface="address", result="failed"}'
+        values: '0x60'
+      - series: 'gaia_api_profile_shadow_failed_total{namespace="gaia", job="api", surface="address", reason="timeout"}'
+        values: '0x60'
+    alert_rule_test:
+      - {eval_time: 40m, alertname: ApiProfileShadowFailedHigh, exp_alerts: []}
+
+  # 20% failed on address (2 timeout + 2 client_failed vs 16 match per minute -> 600 attempted in 30m) fires after 15m.
+  # space at 5% failed (1 failed, 19 match per minute) stays silent.
+  - name: failed ratio over 10% with sufficient traffic fires per surface after 15m
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_profile_shadow_total{namespace="gaia", job="api", surface="address", result="match"}'
+        values: '0+16x60'
+      - series: 'gaia_api_profile_shadow_total{namespace="gaia", job="api", surface="address", result="failed"}'
+        values: '0+4x60'
+      - series: 'gaia_api_profile_shadow_failed_total{namespace="gaia", job="api", surface="address", reason="timeout"}'
+        values: '0+2x60'
+      - series: 'gaia_api_profile_shadow_failed_total{namespace="gaia", job="api", surface="address", reason="client_failed"}'
+        values: '0+2x60'
+      - series: 'gaia_api_profile_shadow_total{namespace="gaia", job="api", surface="space", result="match"}'
+        values: '0+19x60'
+      - series: 'gaia_api_profile_shadow_total{namespace="gaia", job="api", surface="space", result="failed"}'
+        values: '0+1x60'
+      - series: 'gaia_api_profile_shadow_failed_total{namespace="gaia", job="api", surface="space", reason="timeout"}'
+        values: '0+1x60'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: ApiProfileShadowFailedHigh, exp_alerts: []}
+      - eval_time: 30m
+        alertname: ApiProfileShadowFailedHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              surface: address
+            exp_annotations:
+              summary: More than 10% of profile shadow reads are failing (address)
+              description: >-
+                Profile shadow geo-db reads failed for more than 10% of attempted comparisons on address
+                over 30m (at least 20 attempted, excluding unsupported reasons). The shadow runs in the
+                background and never changes or delays a profile response, so Postgres answers remain
+                unaffected, but the comparison is blind while reads fail. Break down by reason (timeout,
+                client_failed, cooling_down, revision_skew, other) with
+                sum by (reason) (increase(gaia_api_profile_shadow_failed_total{surface="address"}[30m])).
+
+  # Quiet case: 5% failed (1 cooling_down, 19 match per minute -> 600 attempted in 30m) is under the 10% threshold.
+  - name: failed ratio under 10% stays silent even with high traffic
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_profile_shadow_total{namespace="gaia", job="api", surface="batch", result="match"}'
+        values: '0+19x60'
+      - series: 'gaia_api_profile_shadow_total{namespace="gaia", job="api", surface="batch", result="failed"}'
+        values: '0+1x60'
+      - series: 'gaia_api_profile_shadow_failed_total{namespace="gaia", job="api", surface="batch", reason="cooling_down"}'
+        values: '0+1x60'
+    alert_rule_test:
+      - {eval_time: 40m, alertname: ApiProfileShadowFailedHigh, exp_alerts: []}
+
+  # Min-traffic guard: 50% failed, but only 15 attempted in 30m (0.25 match + 0.25 failed per minute < 20 floor).
+  - name: high failed ratio under the 20-comparison min-traffic guard stays silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_profile_shadow_total{namespace="gaia", job="api", surface="address", result="match"}'
+        values: '0+0.25x60'
+      - series: 'gaia_api_profile_shadow_total{namespace="gaia", job="api", surface="address", result="failed"}'
+        values: '0+0.25x60'
+      - series: 'gaia_api_profile_shadow_failed_total{namespace="gaia", job="api", surface="address", reason="revision_skew"}'
+        values: '0+0.25x60'
+    alert_rule_test:
+      - {eval_time: 45m, alertname: ApiProfileShadowFailedHigh, exp_alerts: []}
+
+  # Unsupported comparisons (e.g. no_front_page, unmapped_space, ambiguous, busy) do not dilute the denominator:
+  # 20% failed of 30 attempted in 30m (0.2 failed + 0.8 match per minute) still fires alongside 100/min unsupported.
+  - name: unsupported comparisons do not dilute the failed ratio
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_profile_shadow_total{namespace="gaia", job="api", surface="space", result="match"}'
+        values: '0+0.8x60'
+      - series: 'gaia_api_profile_shadow_total{namespace="gaia", job="api", surface="space", result="failed"}'
+        values: '0+0.2x60'
+      - series: 'gaia_api_profile_shadow_total{namespace="gaia", job="api", surface="space", result="unsupported"}'
+        values: '0+100x60'
+      - series: 'gaia_api_profile_shadow_failed_total{namespace="gaia", job="api", surface="space", reason="other"}'
+        values: '0+0.2x60'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: ApiProfileShadowFailedHigh, exp_alerts: []}
+      - eval_time: 45m
+        alertname: ApiProfileShadowFailedHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              surface: space
+            exp_annotations:
+              summary: More than 10% of profile shadow reads are failing (space)
+              description: >-
+                Profile shadow geo-db reads failed for more than 10% of attempted comparisons on space
+                over 30m (at least 20 attempted, excluding unsupported reasons). The shadow runs in the
+                background and never changes or delays a profile response, so Postgres answers remain
+                unaffected, but the comparison is blind while reads fail. Break down by reason (timeout,
+                client_failed, cooling_down, revision_skew, other) with
+                sum by (reason) (increase(gaia_api_profile_shadow_failed_total{surface="space"}[30m])).

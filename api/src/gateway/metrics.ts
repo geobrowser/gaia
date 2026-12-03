@@ -15,7 +15,9 @@ import {
 	READ_SCOPES,
 	type ReadScope,
 } from "../geodb/failReason"
+import {__resetSearchOptionalSkippedForTests, renderSearchOptionalSkippedMetrics} from "../geodb/search"
 import {__resetSearchCacheMetricsForTests, renderSearchCacheMetrics} from "../geodb/searchCache"
+import {__resetEmptyProbeForTests, renderEmptyProbe} from "./emptyProbeMetrics"
 import {__resetSearchCallMetricsForTests, renderSearchCallMetrics} from "./searchCallMetrics"
 import {__resetSearchMetricsForTests, renderSearchMetrics} from "./searchMetrics"
 
@@ -460,7 +462,7 @@ function renderOnWithoutResolver(): string {
 
 export function renderGatewayMetrics(): string {
 	if (fields.size === 0)
-		return `${renderFieldRequests()}${renderSearchMetrics()}${renderSearchCallMetrics()}${renderSearchCacheMetrics()}${renderOnWithoutResolver()}`
+		return `${renderFieldRequests()}${renderSearchMetrics()}${renderSearchCallMetrics()}${renderSearchCacheMetrics()}${renderSearchOptionalSkippedMetrics()}${renderOnWithoutResolver()}`
 	const build = geodbBuildLabel()
 	const lines = [
 		"# HELP gaia_api_gateway_shadow_total Gateway shadow comparisons by root field and result: match, mismatch, unsupported_selection (geo-db cannot answer the selection), refused_busy (the serve refused the read at once because its share of the worker pool for it was taken; not a read failure), failed (geo-db read failed), both_empty (relationsConnection: Postgres answered no rows and geo-db holds none either) or postgres_empty (Postgres answered no rows but geo-db holds some). Carries geodb_build, the geo-db pin the pod runs against.",
@@ -603,6 +605,10 @@ export function renderGatewayMetrics(): string {
 			lines.push(
 				`gaia_api_gateway_shadow_order_check_skipped_total{field="${field}",cause="${cause}"} ${orderCheckSkipped.get(`${field}\t${cause}`) ?? 0}`,
 			)
+	{
+		const probe = renderEmptyProbe()
+		if (probe) lines.push(probe.trimEnd())
+	}
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_unsupported_shape_total Unsupported shadowed operations by root field, reason and argument shape (argument names and filter keys with their operators, no values).",
 		"# TYPE gaia_api_gateway_shadow_unsupported_shape_total counter",
@@ -613,7 +619,7 @@ export function renderGatewayMetrics(): string {
 			`gaia_api_gateway_shadow_unsupported_shape_total{field="${field}",reason="${reason}",shape="${shape}"} ${count}`,
 		)
 	}
-	return `${lines.join("\n")}\n${renderFieldRequests()}${renderSearchMetrics()}${renderSearchCallMetrics()}${renderSearchCacheMetrics()}${renderOnWithoutResolver()}`
+	return `${lines.join("\n")}\n${renderFieldRequests()}${renderSearchMetrics()}${renderSearchCallMetrics()}${renderSearchCacheMetrics()}${renderSearchOptionalSkippedMetrics()}${renderOnWithoutResolver()}`
 }
 
 /** Reset accumulated state. Tests only. */
@@ -635,7 +641,9 @@ export function __resetGatewayMetricsForTests(): void {
 	geodbLatency.clear()
 	stageLatency.clear()
 	stageFields.clear()
+	__resetEmptyProbeForTests()
 	__resetSearchMetricsForTests()
 	__resetSearchCallMetricsForTests()
 	__resetSearchCacheMetricsForTests()
+	__resetSearchOptionalSkippedForTests()
 }

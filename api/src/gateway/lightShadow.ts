@@ -82,6 +82,7 @@ import {
 	type WideRead,
 	widenCrossSpace,
 } from "./entityShadow"
+import type {ShadowCaller} from "./gateway"
 import {
 	type MismatchPart,
 	type OrderSkipCause,
@@ -93,7 +94,7 @@ import {
 import {mismatchPartsOf} from "./mismatchParts"
 import {checkOrderedPage} from "./orderPickShadow"
 import {checkPropertyInfo, checkRelationsMembership, collectPropertyInfo, type PropertyInfos} from "./propertyInfo"
-import {checkPropertyOrder} from "./propertyOrderShadow"
+import {checkPropertyOrder, type PropertyOrderCheck} from "./propertyOrderShadow"
 import {checkTypeScan} from "./typeScanShadow"
 
 /** Most distinct relation targets whose own values one entity's comparison reads (two batch reads). */
@@ -305,6 +306,7 @@ export function noteUnsupported(
 	operationName: string | null,
 	variables: Record<string, unknown> = {},
 	cause?: string,
+	caller?: ShadowCaller,
 ): void {
 	try {
 		let shape = shapeOfRoot(document, operationName, variables, field)
@@ -342,6 +344,8 @@ export function noteUnsupported(
 			operationName,
 			shape,
 			...(cause ? {cause} : {}),
+			clientIp: caller?.clientIp ?? null,
+			userAgent: caller?.userAgent ?? null,
 			roots,
 			query: redactedQuery(operation),
 		})
@@ -2441,6 +2445,38 @@ async function checkBacklinkRows(
 	)
 }
 
+/** Most entity ids carried in a light list mismatch's `sampledIds` field. */
+export const MAX_MISMATCH_SAMPLE_IDS = 5
+
+function sampledMismatchIds(
+	mismatched: {id: string}[],
+	pageIds: string[],
+	propertyOrder: PropertyOrderCheck,
+	filterBreach: Record<string, unknown> | null,
+	includePageFallback: boolean,
+): string[] {
+	const picked = new Set<string>()
+	const add = (id: unknown) => {
+		if (typeof id === "string" && picked.size < MAX_MISMATCH_SAMPLE_IDS) picked.add(id)
+	}
+	if (propertyOrder.result === "mismatch") {
+		const firstBreak = asRecord(propertyOrder.detail.firstBreak)
+		const index = typeof firstBreak?.index === "number" ? firstBreak.index : -1
+		if (index >= 0) {
+			add(pageIds[index])
+			add(pageIds[index + 1])
+		}
+	}
+	for (const c of mismatched) add(c.id)
+	if (filterBreach && Array.isArray(filterBreach.strayIds)) {
+		for (const id of filterBreach.strayIds) add(id)
+	}
+	if (includePageFallback || picked.size === 0) {
+		for (const id of pageIds) add(id)
+	}
+	return [...picked]
+}
+
 /** Runs the comparison of a light plan over PostGraphile's parsed answer. Never throws. */
 export async function runLight(
 	deps: EntityShadowDeps,
@@ -2551,6 +2587,19 @@ export async function runLight(
 			detail: {
 				entities: checks.length,
 				mismatches: mismatched.length,
+				...(plan.kind === "entities"
+					? {
+							sampledIds: sampledMismatchIds(
+								mismatched,
+								pageIds,
+								propertyOrder,
+								filterBreach,
+								propertyOrder.result === "mismatch" ||
+									page.result === "mismatch" ||
+									scan.result === "mismatch",
+							),
+						}
+					: {}),
 				filterBreach,
 				orderedPage: page.result === "mismatch" ? page.detail : undefined,
 				typeScan: scan.result === "mismatch" ? scan.detail : undefined,

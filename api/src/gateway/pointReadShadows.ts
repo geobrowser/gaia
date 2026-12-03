@@ -52,7 +52,7 @@ import {
 	statementsFromPostgres,
 } from "../geodb/card"
 import {GeoDbError, MAX_LINE_SPACES} from "../geodb/client"
-import {noteEverySpaceRead} from "../geodb/failReason"
+import {errorLogFields, noteEverySpaceRead} from "../geodb/failReason"
 import {readRelationEntityScoped} from "../geodb/relationScope"
 import {
 	askGeoDb,
@@ -63,6 +63,7 @@ import {
 } from "../geodb/service"
 import {defaultLimitForDepth} from "../kg/paginationCapPlugin"
 import {isValidUuid, normalizeUuid} from "../utils/uuid"
+import {recordEmptyProbe} from "./emptyProbeMetrics"
 import {
 	asRecord,
 	type CardCheck,
@@ -215,19 +216,24 @@ export type RelationListPlan = {
 	/** One from entity, one space, the types: the answer is compared as that slice of the card. */
 	slice: {fromEntityId: string; spaceId: string; typeIds: string[]} | null
 	/**
-	 * A first-page from-entity or backlink shape (single Space, multi-Space, or every Space): when Postgres answers it
-	 * empty, geo-db is asked the same question to tell both_empty from postgres_empty. Null for any other shape (nothing is asked).
+	 * A small from-entity list in one space and types, from the first page: when Postgres answers it empty, geo-db is
+	 * asked the same slices to tell both_empty from postgres_empty. Null for any other shape (nothing is asked).
 	 */
-	probe: RelationEmptyProbe | null
+	probe: {fromEntityIds: string[]; spaceId: string; typeIds: string[]} | null
+	/**
+	 * The wider first-page shapes (no Space, several Spaces, a backlink), asked only by the observe-only extended empty
+	 * probe (`GEODB_EMPTY_PROBE_EXTENDED`), after the old path counted the answer skipped `empty_answer`.
+	 */
+	extProbe: RelationEmptyProbe | null
 	/** A cursor page: starts wherever Postgres' cursor says, so it is never probed. */
 	paged: boolean
 }
 
-/** Most from/to entities one empty `relationsConnection` answer reads from geo-db (summed over its roots). */
+/** Most from entities one empty `relationsConnection` answer reads from geo-db (summed over its roots). */
 export const EMPTY_PROBE_MAX_ENTITIES = 4
-/** Backlinks read limit when probing an untyped backlink empty answer (past any excluded/time properties). */
+/** Backlinks read limit when the extended probe asks an untyped backlink empty answer (past any excluded/time properties). */
 const BACKLINK_EMPTY_PROBE_LIMIT = 32
-/** Backlinks read limit when probing a typed backlink empty answer via `readBacklinks` fallback. */
+/** Backlinks read limit when the extended probe asks a typed backlink empty answer via the `readBacklinks` fallback. */
 const BACKLINK_TYPED_PROBE_LIMIT = 128
 
 export type RelationPlan = {
@@ -433,13 +439,29 @@ function planRelationList(args: Args, filter: RelationFilter, connection = false
 			? {fromEntityId, spaceId, typeIds}
 			: null
 	const fromList = filter.fromEntityId ?? []
+	// A single from entity (the slice shape) is probed too: one read, the same bound as a list.
+	const probe =
+		// first: 0 asks for no rows, so an empty answer proves nothing about geo-db.
+		limit > 0 &&
+		fromList.length > 0 &&
+		fromList.length <= EMPTY_PROBE_MAX_ENTITIES &&
+		spaceId &&
+		typeIds.length > 0 &&
+		offset === 0 &&
+		!paged &&
+		!partial &&
+		!filter.id &&
+		!filter.entityId &&
+		!filter.toEntityId
+			? {fromEntityIds: fromList, spaceId, typeIds}
+			: null
 	const toList = filter.toEntityId ?? []
 	// first: 0 asks for no rows, so an empty answer proves nothing about geo-db; a cursor page or partial filter cannot be probed.
 	const canProbe = limit > 0 && offset === 0 && !paged && !partial && !filter.id && !filter.entityId
-	let probe: RelationEmptyProbe | null = null
+	let extProbe: RelationEmptyProbe | null = null
 	if (canProbe) {
 		if (fromList.length > 0 && fromList.length <= EMPTY_PROBE_MAX_ENTITIES) {
-			probe = {
+			extProbe = {
 				kind: "from",
 				fromEntityIds: fromList,
 				spaceIds: filter.spaceId ?? null,
@@ -447,7 +469,7 @@ function planRelationList(args: Args, filter: RelationFilter, connection = false
 				...(toList.length > 0 ? {toEntityIds: toList} : {}),
 			}
 		} else if (fromList.length === 0 && toList.length > 0 && toList.length <= EMPTY_PROBE_MAX_ENTITIES) {
-			probe = {
+			extProbe = {
 				kind: "backlink",
 				toEntityIds: toList,
 				spaceIds: filter.spaceId ?? null,
@@ -455,7 +477,7 @@ function planRelationList(args: Args, filter: RelationFilter, connection = false
 			}
 		}
 	}
-	return {filter, limit, slice, probe, paged}
+	return {filter, limit, slice, probe, extProbe, paged}
 }
 
 /** A relation selection must be checkable in at least one way, else it has nothing geo-db can settle. */
@@ -1206,32 +1228,72 @@ async function probeOneEmpty(
 }
 
 /**
- * Postgres answered a `relationsConnection` with no rows. When every root pins a small first-page from-entity or
- * backlink filter (single Space, multi-Space, or every Space), geo-db is asked the same question: `both_empty` if it
- * holds none (agreement, match-equivalent), `postgres_empty` if it holds some Postgres did not return (the
- * disagreement), `failed` if a read failed (skipped). Null when any root has another shape (a cursor page, too many
- * entities, or an unprobed scope/budget): nothing is asked and the caller skips it.
- * Search's `both_empty` / `postgres_empty` outcomes are the model.
+ * Observe-only, run after the old path counted an empty `relationsConnection` answer skipped `empty_answer`: when every
+ * root has a first-page from-entity or backlink shape (single Space, several Spaces, or every Space), asks geo-db the
+ * same question and counts the result on `gaia_api_gateway_shadow_empty_probe_total{shape,result}`. It never changes the
+ * shadow's outcome. Its reads draw on the shared budgets, so it runs only under `GEODB_EMPTY_PROBE_EXTENDED=on`.
  */
-async function probeEmpty(
+async function probeEmptyExtended(
 	deps: EntityShadowDeps,
 	plans: RelationsPointPlan[],
-	_label: string,
-): Promise<"both_empty" | "postgres_empty" | "failed" | null> {
-	const probes = plans.map((p) => p.list?.probe ?? null)
-	if (probes.length === 0 || probes.some((p) => p === null)) return null
+	shape: EmptyShape,
+): Promise<void> {
+	const probes = plans.map((p) => p.list?.extProbe ?? null)
+	if (probes.length === 0 || probes.some((p) => p === null)) return
 	const valid = probes as RelationEmptyProbe[]
 	const totalEntities = valid.reduce(
 		(sum, p) => sum + (p.kind === "from" ? p.fromEntityIds.length : p.toEntityIds.length),
 		0,
 	)
-	if (totalEntities > EMPTY_PROBE_MAX_ENTITIES) return null
+	if (totalEntities > EMPTY_PROBE_MAX_ENTITIES) return
 	try {
 		const sliceReads = new Map<string, ReturnType<typeof sliceRead>>()
 		const outcomes = await Promise.all(valid.map((p) => probeOneEmpty(deps, p, sliceReads)))
-		if (outcomes.some((o) => o === "postgres_empty")) return "postgres_empty"
-		if (outcomes.some((o) => o === null)) return null
-		return "both_empty"
+		if (outcomes.some((o) => o === "postgres_empty")) recordEmptyProbe(shape, "postgres_empty")
+		else if (outcomes.some((o) => o === null)) recordEmptyProbe(shape, "unprobed")
+		else recordEmptyProbe(shape, "both_empty")
+	} catch {
+		recordEmptyProbe(shape, "failed")
+	}
+}
+
+/**
+ * Postgres answered a `relationsConnection` with no rows. When every root pins a small from-entity list, one Space and
+ * its Types, geo-db is asked the same slices: `both_empty` if it holds none (agreement, match-equivalent),
+ * `postgres_empty` if it holds some Postgres did not return (the disagreement), `failed` if a read failed (skipped). Null when
+ * any root has another shape (a backlink page, no Space, a cursor page): nothing is asked and the caller skips it.
+ * Search's `both_empty` / `postgres_empty` outcomes are the model.
+ */
+async function probeEmpty(
+	deps: EntityShadowDeps,
+	plans: RelationsPointPlan[],
+	label: string,
+): Promise<"both_empty" | "postgres_empty" | "failed" | null> {
+	const probes = plans.map((p) => p.list?.probe ?? null)
+	if (probes.length === 0 || probes.some((p) => p === null)) return null
+	const asks = (probes as NonNullable<(typeof probes)[number]>[]).flatMap((p) =>
+		p.fromEntityIds.map((id) => ({id, spaceId: p.spaceId, typeIds: p.typeIds})),
+	)
+	if (asks.length > EMPTY_PROBE_MAX_ENTITIES) return null
+	// A derived relation type (ranking position) is never held by geo-db: an empty read of it says nothing.
+	if (asks.some((a) => a.typeIds.every((t) => DERIVED_PROPERTIES.has(conformingId("entity", t))))) return null
+	try {
+		const reads = new Map<string, ReturnType<typeof sliceRead>>()
+		const found = await Promise.all(
+			asks.map(async (a) => {
+				const key = `${a.id}\t${a.spaceId}\t${a.typeIds.join(",")}`
+				let read = reads.get(key)
+				if (!read) {
+					read = sliceRead(deps, a.id, a.spaceId, [
+						...new Set(a.typeIds.map((t) => conformingId("entity", t))),
+					])
+					reads.set(key, read)
+				}
+				const types = new Set(a.typeIds.map((t) => conformingId("entity", t)))
+				return (await read).some((row) => types.has(row.prop))
+			}),
+		)
+		return found.some(Boolean) ? "postgres_empty" : "both_empty"
 	} catch {
 		// Not counted as a failed shadow (that feeds GatewayShadowFailing) and not logged per probe: the caller counts it
 		// as skipped empty_probe_failed, so a slow geo-db cannot fire the alert from probe-only load.
@@ -1648,7 +1710,7 @@ export async function checkRelationsRoots(
 function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ_FIELDS)[number]): FieldShadow {
 	activateGatewayMetrics(field)
 	const label = `gateway ${field} shadow`
-	const shadow: FieldShadow = async ({params, document, classification, response, timing}) => {
+	const shadow: FieldShadow = async ({params, document, classification, response, timing, caller}) => {
 		try {
 			const analysis = analyzePointRead(field, document, classification.operationName, params.variables)
 			if (!analysis.ok && analysis.reason === "count_only" && field === RELATIONS_CONNECTION_FIELD) {
@@ -1719,7 +1781,16 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 							: analysis.reason
 				recordGatewayShadow(field, "unsupported_selection")
 				recordGatewayUnsupported(field, reason)
-				noteUnsupported(deps, field, reason, document, classification.operationName, params.variables)
+				noteUnsupported(
+					deps,
+					field,
+					reason,
+					document,
+					classification.operationName,
+					params.variables,
+					undefined,
+					caller,
+				)
 				return
 			}
 			if (!analysis.ok) {
@@ -1750,7 +1821,16 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 				const reason = generic && light && !light.ok ? light.reason : analysis.reason
 				recordGatewayShadow(field, "unsupported_selection")
 				recordGatewayUnsupported(field, reason)
-				noteUnsupported(deps, field, reason, document, classification.operationName, params.variables)
+				noteUnsupported(
+					deps,
+					field,
+					reason,
+					document,
+					classification.operationName,
+					params.variables,
+					undefined,
+					caller,
+				)
 				return
 			}
 			const {plan} = analysis
@@ -1785,7 +1865,12 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 				const emptiness = roots ? await probeEmpty(deps, roots, label) : null
 				if (emptiness === "failed") recordGatewayShadowSkipped(field, "empty_probe_failed")
 				else if (emptiness) recordGatewayShadow(field, emptiness)
-				else recordGatewayShadowSkipped(field, "empty_answer", emptyShape(roots))
+				else {
+					const shape = emptyShape(roots)
+					recordGatewayShadowSkipped(field, "empty_answer", shape)
+					// Observe-only: the outcome above stands; the wider probe only moves its own counter.
+					if (roots && deps.emptyProbeExtended === true) await probeEmptyExtended(deps, roots, shape)
+				}
 				return
 			}
 			const {reads, cardReads} = prefetchSpaceCards(deps, collected.items)
@@ -1832,7 +1917,7 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 			// The response is already gone; count it and move on.
 			try {
 				recordGatewayShadow(field, "failed")
-				deps.log.warn(`${label} errored`, {error: String(error)})
+				deps.log.warn(`${label} errored`, errorLogFields(error))
 			} catch {}
 		}
 	}

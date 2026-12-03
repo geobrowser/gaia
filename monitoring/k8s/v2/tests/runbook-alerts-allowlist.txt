@@ -20,8 +20,6 @@ KgIndexerMetricsMissing # kg-indexer-alerts: non-geodb kg-indexer service rule
 #
 # geo-db and shadow alerts pending RUNBOOK.md entries (baseline snapshot; remove as documented):
 ApiGeoDbCardShadowDiffs # geodb-card-alerts: baseline undocumented alert pending RUNBOOK row
-GeoDbAdmissionCeiling # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
-GeoDbAdmissionClaimOverClamp # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbApiServeFallbackHigh # geodb-serve-fallback-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbClaimsShort # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbDeliveryWorkerLeaseLost # geodb-serve-fallback-alerts: baseline undocumented alert pending RUNBOOK row
@@ -29,15 +27,12 @@ GeoDbDerivedImageNotUsed # geodb-serve-alerts: baseline undocumented alert pendi
 GeoDbDerivedRefusedCap # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbDerivedViewFailures # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbFeederDeleteRelationPredatesWindow # geodb-feeder-alerts: baseline undocumented alert pending RUNBOOK row
-GeoDbFeederEditMetaStalled # geodb-feeder-alerts: baseline undocumented alert pending RUNBOOK row
-GeoDbFeederSpaceEntitiesStalled # geodb-feeder-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbHostPoolHeadroomLow # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbHostPoolRefused # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbMigrateJobFailed # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbRankedReadsServeFallbackHigh # geodb-serve-fallback-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbSearchIndexerServeFallbackHigh # geodb-serve-fallback-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbSessionsAtOldestRevision # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
-GeoDbSnapshot4hStale # geodb-snapshot-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbSpacesNearCap # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbStoreFoldRefused # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbWorkOpenRowsHigh # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row

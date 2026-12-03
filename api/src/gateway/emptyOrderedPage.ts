@@ -20,7 +20,7 @@ import {observeGeoDbRead} from "../geodb/metrics"
 import {cursorOffset} from "./entitiesOrderedByPropertyConnectionServe"
 import {type OrderedPlan, readOrderedSet} from "./entitiesOrderedByPropertyServe"
 import type {EntityShadowDeps} from "./entityShadow"
-import type {LightEntitiesPlan, LightOutcome} from "./lightShadow"
+import {type LightEntitiesPlan, type LightOutcome, MAX_MISMATCH_SAMPLE_IDS} from "./lightShadow"
 
 const EXACT_DATA_TYPES = new Set(["integer", "float", "decimal", "boolean", "date", "datetime"])
 /** PostGraphile's pagination cap on the connection, which serving declines past. */
@@ -87,6 +87,7 @@ export async function checkEmptyOrderedPage(
 			detail: {
 				entities: 0,
 				mismatches: 0,
+				sampledIds: page.slice(0, MAX_MISMATCH_SAMPLE_IDS).map((p) => p.gaiaId),
 				orderedPage: {
 					reason: "postgres_empty_geodb_rows",
 					postgres: 0,

@@ -259,6 +259,162 @@ describe("runRelationSeed", () => {
 		expect(rest.entities).toBe(2)
 		expect(new Store(s.dir).relationOf(sidOf(4))).toBeDefined()
 	})
+
+	it("does not record a relation whose statement is closed (absent from geo-db's open card read)", async () => {
+		const s = new Store(mkdtempSync(join(tmpdir(), "seed-closed-")))
+		s.spaces[SPACE] = {geo: GEO, nonce: "n", keyed: true}
+		s.saveSpaces()
+		const deps: RelationSeedDeps = {
+			source: {
+				listRelationEntities: async () => [ent(10)],
+				readRelations: async () => [relRow(10)],
+			},
+			reader: {
+				entityClaimRows: async () => [],
+				reset: () => {},
+			},
+			store: s,
+			guard: async () => {},
+			sleep: async () => {},
+		}
+		const stats = await runRelationSeed(deps, OPTS)
+		expect(stats).toMatchObject({relations: 1, notOpen: 1, toSeed: 0, seeded: 0, statementsMarked: 0})
+		expect(s.relationOf(sidOf(10))).toBeUndefined()
+		expect(s.hasStatement(sidOf(10))).toBe(false)
+		expect(existsSync(`${s.dir}/known-relations.log`)).toBe(false)
+		expect(existsSync(`${s.dir}/known-statements.log`)).toBe(false)
+		expect(readFileSync(`${s.dir}/relation-seed/not-open-${SPACE}.txt`, "utf8").trim()).toBe(ent(10))
+	})
+
+	it("does not record a relation when geo-db holds an open statement on the same entity and property under a differing id", async () => {
+		const s = new Store(mkdtempSync(join(tmpdir(), "seed-diff-id-")))
+		s.spaces[SPACE] = {geo: GEO, nonce: "n", keyed: true}
+		s.saveSpaces()
+		const differingId = cid("relation-position", `${sidOf(11)}b1`)
+		const deps: RelationSeedDeps = {
+			source: {
+				listRelationEntities: async () => [ent(11)],
+				readRelations: async () => [relRow(11)],
+			},
+			reader: {
+				entityClaimRows: async () => [
+					{
+						prop: typ,
+						statement: differingId,
+						entity: cid("entity", hex(11)),
+						claimProp: RELATION_FACET_PROPERTY.toSpace,
+						claimRaw: hex(40),
+					},
+					{
+						prop: typ,
+						statement: differingId,
+						entity: cid("entity", hex(11)),
+						claimProp: RELATION_FACET_PROPERTY.verified,
+						claimRaw: "true",
+					},
+				],
+				reset: () => {},
+			},
+			store: s,
+			guard: async () => {},
+			sleep: async () => {},
+		}
+		const stats = await runRelationSeed(deps, OPTS)
+		expect(stats).toMatchObject({
+			relations: 1,
+			notOpen: 1,
+			toSeed: 0,
+			seeded: 0,
+			withFacets: 0,
+			statementsMarked: 0,
+		})
+		expect(s.relationOf(sidOf(11))).toBeUndefined()
+		expect(s.hasStatement(sidOf(11))).toBe(false)
+		expect(existsSync(`${s.dir}/known-relations.log`)).toBe(false)
+		expect(existsSync(`${s.dir}/known-statements.log`)).toBe(false)
+		expect(readFileSync(`${s.dir}/relation-seed/not-open-${SPACE}.txt`, "utf8").trim()).toBe(ent(11))
+	})
+
+	it("never replaces a held relation record or its facet claims even when geo-db holds different claims under the derived id", async () => {
+		const s = new Store(mkdtempSync(join(tmpdir(), "seed-held-")))
+		s.spaces[SPACE] = {geo: GEO, nonce: "n", keyed: true}
+		s.saveSpaces()
+		const heldRecord = {
+			from: cid("entity", hex(12)),
+			prop: typ,
+			current: "moved-stmt-12",
+			facets: {toSpace: hex(41), verified: "true"},
+		}
+		s.commitMarks([], [sidOf(12)], new Map([[sidOf(12), heldRecord]]))
+		const beforeRelLog = readFileSync(`${s.dir}/known-relations.log`, "utf8")
+		const deps: RelationSeedDeps = {
+			source: {
+				listRelationEntities: async () => [ent(12)],
+				readRelations: async () => [relRow(12)],
+			},
+			reader: {
+				entityClaimRows: async () => [
+					row(12, 12, [RELATION_FACET_PROPERTY.toSpace, hex(42)]),
+					row(12, 12, [RELATION_FACET_PROPERTY.fromSpace, hex(43)]),
+				],
+				reset: () => {},
+			},
+			store: s,
+			guard: async () => {},
+			sleep: async () => {},
+		}
+		const stats = await runRelationSeed(deps, OPTS)
+		expect(stats).toMatchObject({
+			relations: 1,
+			alreadyRecorded: 1,
+			notOpen: 0,
+			toSeed: 0,
+			seeded: 0,
+			withFacets: 0,
+			statementsMarked: 0,
+		})
+		expect(s.relationOf(sidOf(12))).toEqual(heldRecord)
+		expect(readFileSync(`${s.dir}/known-relations.log`, "utf8")).toBe(beforeRelLog)
+		expect(new Store(s.dir).relationOf(sidOf(12))).toEqual(heldRecord)
+	})
+
+	it("writes known-statements.log for a seeded statement the journal lacked and does not duplicate one already journaled", async () => {
+		const s = new Store(mkdtempSync(join(tmpdir(), "seed-stmts-")))
+		s.spaces[SPACE] = {geo: GEO, nonce: "n", keyed: true}
+		s.saveSpaces()
+		// Relation 14's statement is already in known-statements.log (e.g. created before GEODB_RELATION_POSITIONS);
+		// relation 13's statement is missing from the journal. Neither has a RelationRecord yet.
+		s.commitMarks([], [sidOf(14)])
+		const deps: RelationSeedDeps = {
+			source: {
+				listRelationEntities: async () => [ent(13)],
+				readRelations: async () => [relRow(13, 13), relRow(14, 13)],
+			},
+			reader: {
+				entityClaimRows: async () => [row(13, 13), row(14, 13)],
+				reset: () => {},
+			},
+			store: s,
+			guard: async () => {},
+			sleep: async () => {},
+		}
+		const stats = await runRelationSeed(deps, OPTS)
+		expect(stats).toMatchObject({
+			relations: 2,
+			alreadyRecorded: 0,
+			notOpen: 0,
+			toSeed: 2,
+			seeded: 2,
+			statementsMarked: 1,
+		})
+		expect(s.relationOf(sidOf(13))).toEqual({from: cid("entity", hex(13)), prop: typ, current: sidOf(13)})
+		expect(s.relationOf(sidOf(14))).toEqual({from: cid("entity", hex(13)), prop: typ, current: sidOf(14)})
+		const stmtLines = readFileSync(`${s.dir}/known-statements.log`, "utf8").split("\n").filter(Boolean)
+		expect(stmtLines).toEqual([sidOf(14), sidOf(13)])
+		const reloaded = new Store(s.dir)
+		expect(reloaded.hasStatement(sidOf(13))).toBe(true)
+		expect(reloaded.hasStatement(sidOf(14))).toBe(true)
+	})
 })
 
 describe("claims read", () => {
