@@ -28,6 +28,7 @@ import {
 	asRecord,
 	type EntityShadowDeps,
 	fieldsOf,
+	isReadExhausted,
 	parseOperation,
 	responseKeyOf,
 	scopeOfSpaces,
@@ -583,6 +584,8 @@ export async function compareBacklinks(
 			reason,
 			error: String(error),
 		})
+		// Refused for its size: no rows came back to judge (#2097). A shed refusal and a timeout stay failed.
+		if (isReadExhausted(error)) return {result: "unsupported", reason: "read_budget"}
 		return {result: "failed"}
 	}
 	const geoSet = new Set<string>()
@@ -775,6 +778,7 @@ export async function compareBacklinkCount(
 			reason,
 			error: String(error),
 		})
+		if (isReadExhausted(error)) return {result: "unsupported", reason: "read_budget"}
 		return {result: "failed"}
 	}
 	if (geoTruncated) {

@@ -22,7 +22,7 @@
 import {conformingId} from "../geodb/card"
 import {GeoDbError, MAX_LINE_SPACES, MAX_TYPE_SCAN, MAX_TYPE_SCAN_TYPES} from "../geodb/client"
 import {observeGeoDbRead} from "../geodb/metrics"
-import type {EntityShadowDeps} from "./entityShadow"
+import {type EntityShadowDeps, isReadExhausted} from "./entityShadow"
 import type {LightEntitiesPlan} from "./lightShadow"
 import type {UncomparedReason, UnsupportedReason} from "./metrics"
 
@@ -106,6 +106,8 @@ export async function checkTypeScan(
 			reason: error instanceof GeoDbError ? error.reason : "error",
 			error: String(error),
 		})
+		// Refused for its size: no ids came back to judge (#2097). A shed refusal and a timeout stay failed.
+		if (isReadExhausted(error)) return {result: "unsupported", reason: "read_budget"}
 		return {result: "failed"}
 	}
 	const geoIds = typeScanWindow(scanned, shape)
