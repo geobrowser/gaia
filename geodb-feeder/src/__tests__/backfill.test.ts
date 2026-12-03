@@ -207,6 +207,32 @@ describe("pgAdapter", () => {
 	})
 })
 
+describe("excludeFrom", () => {
+	const A = "41e851610e13a19441c4d980f2f2ce6b"
+
+	it("unset, empty and whitespace-only mean the derived properties", () => {
+		const want = new Set(DERIVED_PROPERTIES)
+		expect(excludeFrom(undefined)).toEqual(want)
+		expect(excludeFrom("")).toEqual(want)
+		expect(excludeFrom("   ")).toEqual(want)
+	})
+
+	it("normalises a dashed uppercase uuid to the compact lowercase id", () => {
+		expect(excludeFrom("41E85161-0E13-A194-41C4-D980F2F2CE6B")).toEqual(new Set([A]))
+	})
+
+	it("drops empty and whitespace entries and collapses duplicates", () => {
+		const ids = excludeFrom(` ${A} , ,,41e85161-0e13-a194-41c4-d980f2f2ce6b,\t`)
+		expect(ids).toEqual(new Set([A]))
+	})
+
+	it("keeps several distinct ids and treats padded none as none", () => {
+		const B = "b".repeat(32)
+		expect(excludeFrom(`${A},${B}`)).toEqual(new Set([A, B]))
+		expect(excludeFrom("  none ").size).toBe(0)
+	})
+})
+
 describe("parseScope", () => {
 	it("accepts mapped, all, and space lists; refuses the placeholder", () => {
 		expect(parseScope("mapped")).toEqual({kind: "mapped"})
