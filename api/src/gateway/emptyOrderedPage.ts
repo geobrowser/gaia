@@ -1,0 +1,109 @@
+/**
+ * An empty `entitiesOrderedByProperty(Connection)` page from Postgres, held to the page geo-db serves.
+ *
+ * An empty answer is a real answer, not a missing comparison: when serving would answer this request from geo-db
+ * (entitiesOrderedByPropertyServe.ts / entitiesOrderedByPropertyConnectionServe.ts), the shadow issues that same read,
+ * with the same arguments and the same window (`readOrderedSet`, `offset + first`, or the whole set when the selection
+ * asks for `totalCount` or `hasNextPage`), and judges the page serving would return:
+ * - empty too: a match;
+ * - rows: a mismatch (`ordered_page`), with the rows geo-db would have served.
+ *
+ * A request serving would decline (several Spaces or Types, a vote or id narrowing, `includeWithoutValue`, a derived
+ * property, text order, `after` with `offset`, ...) has no served page to compare, and a read that serving would decline
+ * (`truncated`, an unmapped Space, an unmapped id) proves nothing; both return null and stay `empty_answer`. No cheaper
+ * scoped read is substituted. Never throws.
+ */
+
+import {conformingId, DERIVED_PROPERTIES} from "../geodb/card"
+import {GeoDbError, MAX_PAGE} from "../geodb/client"
+import {observeGeoDbRead} from "../geodb/metrics"
+import {cursorOffset} from "./entitiesOrderedByPropertyConnectionServe"
+import {type OrderedPlan, readOrderedSet} from "./entitiesOrderedByPropertyServe"
+import type {EntityShadowDeps} from "./entityShadow"
+import type {LightEntitiesPlan, LightOutcome} from "./lightShadow"
+
+const EXACT_DATA_TYPES = new Set(["integer", "float", "decimal", "boolean", "date", "datetime"])
+/** PostGraphile's pagination cap on the connection, which serving declines past. */
+const PAGINATION_CAP = 1000
+
+/** The plan serving would build for this request, or null when it would decline. */
+function servedPlan(plan: LightEntitiesPlan): {ordered: OrderedPlan; start: number; ask: number} | null {
+	const order = plan.propertyOrder
+	const serve = plan.orderedServe
+	if (!order || !serve) return null
+	if (order.spaceIds.length !== 1 || !order.typeIds || order.typeIds.length !== 1) return null
+	if (!EXACT_DATA_TYPES.has(order.dataType) || order.includeWithoutValue) return null
+	if (DERIVED_PROPERTIES.has(conformingId("entity", order.propertyId))) return null
+	// Vote and id narrowing, and any filter, are not served.
+	if (serve.narrowed) return null
+	if (plan.first === null || plan.first < 1) return null
+	let start = plan.offset ?? 0
+	if (serve.after !== null) {
+		if (!serve.connection || plan.offset !== null) return null
+		try {
+			start = cursorOffset(serve.after)
+		} catch {
+			return null
+		}
+	}
+	if (serve.connection && (plan.first > PAGINATION_CAP || start > PAGINATION_CAP)) return null
+	const ordered: OrderedPlan = {
+		propertyId: order.propertyId,
+		spaceId: order.spaceIds[0] as string,
+		typeId: order.typeIds[0] as string,
+		dataType: order.dataType,
+		direction: order.direction,
+		first: plan.first,
+		offset: start,
+	}
+	return {ordered, start, ask: serve.wholeSet ? MAX_PAGE : start + plan.first}
+}
+
+export async function checkEmptyOrderedPage(
+	deps: EntityShadowDeps,
+	plan: LightEntitiesPlan,
+	label: string,
+): Promise<LightOutcome | null> {
+	const served = servedPlan(plan)
+	if (!served) return null
+	if (deps.budget && !deps.budget.tryAcquire(1)) return null
+	const started = performance.now()
+	try {
+		const signal = AbortSignal.timeout(deps.shadowPointReadTimeoutMs ?? 5000)
+		const read = await readOrderedSet(
+			{...deps, orderPick: deps.orderPick === true},
+			served.ordered,
+			signal,
+			served.ask,
+		)
+		observeGeoDbRead((performance.now() - started) / 1000, "ok")
+		if (!read.ok) return null
+		const page = read.scored.slice(served.start, served.start + served.ordered.first)
+		const uncompared = plan.uncompared.filter((r) => r !== "order_completeness" && r !== "sampled_rows")
+		if (page.length === 0) return {result: "match", uncompared, detail: {entities: 0, emptyPage: true}}
+		return {
+			result: "mismatch",
+			uncompared,
+			detail: {
+				entities: 0,
+				mismatches: 0,
+				orderedPage: {
+					reason: "postgres_empty_geodb_rows",
+					postgres: 0,
+					geoDb: page.length,
+					geoDbIds: page.slice(0, 3).map((p) => p.gaiaId),
+				},
+				parts: ["ordered_page"],
+			},
+		}
+	} catch (error) {
+		observeGeoDbRead((performance.now() - started) / 1000, "error")
+		try {
+			deps.log.warn(`${label} empty ordered page read failed`, {
+				reason: error instanceof GeoDbError ? error.reason : "error",
+				error: String(error),
+			})
+		} catch {}
+		return {result: "failed"}
+	}
+}

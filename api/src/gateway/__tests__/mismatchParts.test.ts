@@ -24,6 +24,27 @@ const series = (name: string) =>
 beforeEach(() => __resetGatewayMetricsForTests())
 
 describe("mismatchPartsOf", () => {
+	it("does not read a backlink-only operation as statements_missing (no double count)", () => {
+		// The shape lightShadow builds for a backlink row mismatch: `first` is the backlink check's detail
+		// (onlyPostgres / onlyGeoDb lists), `parts` already names it backlink_rows.
+		const detail = {
+			entities: 1,
+			mismatches: 1,
+			first: {onlyPostgres: [{id: "r1"}], onlyGeoDb: []},
+			parts: ["backlink_rows"],
+		}
+		expect(mismatchPartsOf(detail)).toEqual(["backlink_rows"])
+	})
+
+	it("names a totalCount-only entitiesConnection mismatch count_total, not other", () => {
+		const detail = {
+			countOnly: true,
+			roots: 1,
+			differing: [{root: 0, postgres: 5, geoDb: 0, scanned: 9, scope: "every"}],
+		}
+		expect(mismatchPartsOf(detail)).toEqual(["count_total"])
+	})
+
 	it("names statements only one side holds", () => {
 		expect(mismatchPartsOf({onlyPostgres: 1, onlyGeoDb: 0, derivedMismatches: []})).toEqual(["statements_missing"])
 		expect(mismatchPartsOf({onlyPostgres: 0, onlyGeoDb: 2})).toEqual(["statements_extra"])

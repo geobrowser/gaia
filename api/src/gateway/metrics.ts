@@ -8,6 +8,7 @@
 import {geodbBuildLabel} from "../geodb/build"
 import {FAIL_REASONS, notedFailReason, notedReadScope, READ_SCOPES, type ReadScope} from "../geodb/failReason"
 import {__resetSearchCacheMetricsForTests, renderSearchCacheMetrics} from "../geodb/searchCache"
+import {__resetSearchCallMetricsForTests, renderSearchCallMetrics} from "./searchCallMetrics"
 import {__resetSearchMetricsForTests, renderSearchMetrics} from "./searchMetrics"
 
 /**
@@ -55,6 +56,8 @@ export const UNSUPPORTED_REASONS = [
 	"count_only_edge_space",
 	/** A `totalCount`-only `entitiesConnection` lowered to geo-db's count form that the serve refused (`.args.count` with `.where` is geo-db DR-154 item 8 or later): the serve has not rolled yet. */
 	"count_refused",
+	/** A count form with a reference-term `.where` (`totalCount`-only `entitiesConnection`, distinct-count `relationsConnection`): geo-db answers members 0 where Postgres has rows until its count fix rolls, so serve and shadow decline it together (COUNT_WHERE_GUARD). */
+	"count_where_declined",
 	/** A `totalCount`-only `entitiesConnection` lowered to the count form whose walk did not reach the end within the pages the tool fetched, so the sum is not the count. */
 	"count_incomplete",
 	/** A `search` / `searchConnection` text the serve's lexical search refused (`DefiniteRefusal`): the pin takes no typeahead of 65 to 250 code points, nor one that folds under 2. Counted with `queryLength` in the warn line. */
@@ -207,6 +210,8 @@ export const MISMATCH_PARTS = [
 	"page_cursor",
 	/** A value geo-db's datatype renders as one thing (text, boolean, reference) and PostGraphile holds as another (a text that reads as an id against a relation, a column of another type). */
 	"datatype",
+	/** A totalCount-only `entitiesConnection` (the topic page's counters): a root's count differed from geo-db's count form. */
+	"count_total",
 	"other",
 ] as const
 
@@ -391,7 +396,7 @@ function renderOnWithoutResolver(): string {
 
 export function renderGatewayMetrics(): string {
 	if (fields.size === 0)
-		return `${renderFieldRequests()}${renderSearchMetrics()}${renderSearchCacheMetrics()}${renderOnWithoutResolver()}`
+		return `${renderFieldRequests()}${renderSearchMetrics()}${renderSearchCallMetrics()}${renderSearchCacheMetrics()}${renderOnWithoutResolver()}`
 	const build = geodbBuildLabel()
 	const lines = [
 		"# HELP gaia_api_gateway_shadow_total Gateway shadow comparisons by root field and result: match, mismatch, unsupported_selection (geo-db cannot answer the selection), refused_busy (the serve refused the read at once because its share of the worker pool for it was taken; not a read failure) or failed (geo-db read failed). Carries geodb_build, the geo-db pin the pod runs against.",
@@ -520,7 +525,7 @@ export function renderGatewayMetrics(): string {
 			`gaia_api_gateway_shadow_unsupported_shape_total{field="${field}",reason="${reason}",shape="${shape}"} ${count}`,
 		)
 	}
-	return `${lines.join("\n")}\n${renderFieldRequests()}${renderSearchMetrics()}${renderSearchCacheMetrics()}${renderOnWithoutResolver()}`
+	return `${lines.join("\n")}\n${renderFieldRequests()}${renderSearchMetrics()}${renderSearchCallMetrics()}${renderSearchCacheMetrics()}${renderOnWithoutResolver()}`
 }
 
 /** Reset accumulated state. Tests only. */
@@ -542,5 +547,6 @@ export function __resetGatewayMetricsForTests(): void {
 	stageLatency.clear()
 	stageFields.clear()
 	__resetSearchMetricsForTests()
+	__resetSearchCallMetricsForTests()
 	__resetSearchCacheMetricsForTests()
 }

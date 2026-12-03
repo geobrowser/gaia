@@ -711,7 +711,7 @@ describe("space / spaces members, editors and voting settings", () => {
 		expect(peak).toBeGreaterThanOrEqual(3)
 		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="match"')).toBe(1)
 	})
-	it("starts the sampled Spaces' reads together on the spaces root", async () => {
+	it("starts the sampled Spaces' reads together (up to the per-run cap) on the spaces root", async () => {
 		const d = make({roles, keyed: roles, voting: votingRows()})
 		let inFlight = 0
 		let peak = 0
@@ -734,8 +734,46 @@ describe("space / spaces members, editors and voting settings", () => {
 		if (!a.ok) throw new Error("no plan")
 		const outcome = await runSpaces({...d, geoDb}, a.plan, {data: {spaces: rows}})
 		expect(outcome.result).not.toBe("failed")
-		// Three Spaces, each a Space card and a governance membership card: the old loop never had more than one in flight.
-		expect(peak).toBeGreaterThanOrEqual(6)
+		// Three Spaces, each a Space card and a governance membership card: the old loop never had more than one in flight;
+		// now up to the per-run cap (4) are, across Spaces.
+		expect(peak).toBe(4)
+	})
+	it("caps one run's in-flight geo-db reads at 4 on a FullSpace-shaped spaces query, with the same read count", async () => {
+		const d = make({roles, keyed: roles, voting: votingRows()})
+		let inFlight = 0
+		let peak = 0
+		let started = 0
+		const inner = d.readCard
+		const geoDb = {
+			readCard: async (args: Parameters<typeof inner>[0]) => {
+				inFlight++
+				started++
+				peak = Math.max(peak, inFlight)
+				try {
+					await new Promise((r) => setTimeout(r, 10))
+					return await inner(args)
+				} finally {
+					inFlight--
+				}
+			},
+		} as never
+		const q = `query S { spaces { id type topicId address membersList { memberSpaceId } spaceVotingSetting { quorum } page { id name } } }`
+		const a = analyze(q)
+		if (!a.ok) throw new Error("no plan")
+		const rows = [1, 2, 3].map(() => ({
+			id: SPACE_A,
+			type: "DAO",
+			topicId: null,
+			address: null,
+			membersList: [{memberSpaceId: M2}, {memberSpaceId: M1}],
+			spaceVotingSetting: {quorum: "2"},
+			page: {id: PAGE_A, name: "Alpha"},
+		}))
+		await runSpaces({...d, geoDb}, a.plan, {data: {spaces: rows}})
+		// Per Space: card, membership, voting, address, topic record, page card = 6 reads; three Spaces = 18.
+		expect(started).toBe(18)
+		expect(peak).toBeLessThanOrEqual(4)
+		expect(peak).toBeGreaterThanOrEqual(2)
 	})
 	it("gives the governance membership read the shadow timeout, like its sibling reads", async () => {
 		const d = make({roles, keyed: roles, voting: votingRows()})

@@ -79,18 +79,21 @@ export function notedFailReason(): FailReason {
 	return scope.getStore()?.reason ?? "other"
 }
 
-/** The longest error message a failure log carries. */
+/** The longest error message a failure log carries by default. */
 export const ERROR_LOG_MAX = 300
 
 /**
- * What a failure log says about an error, and nothing else: the message cut to {@link ERROR_LOG_MAX}, the class
- * (`name`) and, when it has one, the string `code`. Log-only; never a metric label.
+ * What a failure log says about an error, and nothing else: the message cut to `maxLength` (default
+ * {@link ERROR_LOG_MAX}), the class (`name`) and, when it has one, the string `code`. Log-only; never a metric label.
  */
-export function errorLogFields(error: unknown): {errorMessage: string; errorClass: string; errorCode?: string} {
+export function errorLogFields(
+	error: unknown,
+	maxLength: number = ERROR_LOG_MAX,
+): {errorMessage: string; errorClass: string; errorCode?: string} {
 	const message = error instanceof Error ? error.message : String(error)
 	const code = (error as {code?: unknown} | null)?.code
 	return {
-		errorMessage: message.slice(0, ERROR_LOG_MAX),
+		errorMessage: message.slice(0, maxLength),
 		errorClass: error instanceof Error ? error.name : typeof error,
 		...(typeof code === "string" ? {errorCode: code} : {}),
 	}

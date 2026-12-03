@@ -58,7 +58,7 @@ const CURSOR_ARGS = new Set(["after"])
 const PAGINATION_CAP = 1000
 
 /** The offset an `after` cursor names: `["natural", n]` with `n` a whole number; anything else is PostGraphile's to refuse. */
-function cursorOffset(value: unknown): number {
+export function cursorOffset(value: unknown): number {
 	if (typeof value !== "string") throw new Unsupported("args")
 	let parsed: unknown
 	try {

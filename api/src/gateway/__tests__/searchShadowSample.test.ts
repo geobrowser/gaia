@@ -54,7 +54,7 @@ describe("shipped sample for fields short of the compared bar", () => {
 			metas: 0.15,
 			entitiesConnection: 0.25,
 			space: 0.1,
-			spaces: 0.1,
+			spaces: 0.25, // 12-03: raised for the 10k compared bar (W-AG3: ~9.4k at 0.1)
 			relations: 0.6,
 			relationsConnection: 1,
 			entitiesOrderedByProperty: 0.2,

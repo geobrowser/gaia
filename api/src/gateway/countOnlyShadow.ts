@@ -22,6 +22,13 @@ import {observeGeoDbRead} from "../geodb/metrics"
 import type {EntityShadowDeps} from "./entityShadow"
 import type {CountOnlyPlan, CountOnlyRoot, LightOutcome} from "./lightShadow"
 
+/**
+ * geo-db's count form with a reference-term `.where` answers `members: 0, complete: true` where Postgres has rows (W-ZBDA:
+ * `*` 0 against Postgres 4504). Until its count fix is rolled, serve and shadow both decline every count that carries one,
+ * so the shadow judges exactly what serving answers. Set `declined` to `false` (or delete this object and its three uses) when the fix rolls.
+ */
+export const COUNT_WHERE_GUARD = {declined: true}
+
 /** Minimum gap between lowered-document logs on `client_failed`: one line per minute per pod. */
 export const CLIENT_FAILED_LOG_WINDOW_MS = 60_000
 /** Upper bound on the logged lowered document string. */
@@ -119,6 +126,8 @@ async function readRoot(
 ): Promise<{ok: true; count: TypeCount} | {ok: false; outcome: LightOutcome}> {
 	const readTypeCount = deps.geoDb.readTypeCount?.bind(deps.geoDb)
 	if (!readTypeCount) return {ok: false, outcome: {result: "skip"}}
+	if (COUNT_WHERE_GUARD.declined && root.edge)
+		return {ok: false, outcome: {result: "unsupported", reason: "count_where_declined"}}
 	const scope = await geoScopeOf(deps, root.spaceIds)
 	if (!scope.ok) return scope
 	const geoSpaceIds = scope.geoSpaceIds
@@ -173,7 +182,16 @@ export async function checkCountOnly(
 ): Promise<LightOutcome> {
 	const postgres = totalCountsOf(body, plan)
 	if (!postgres) return {result: "skip"}
-	const differing: {root: number; postgres: number; geoDb: number; scanned: number}[] = []
+	const differing: {
+		root: number
+		postgres: number
+		geoDb: number
+		scanned: number
+		scope: "every" | "spaces"
+		typeId: string
+		propertyId?: string
+		targets?: string[]
+	}[] = []
 	let unread: LightOutcome | null = null
 	for (const [at, root] of plan.roots.entries()) {
 		const read = await readRoot(deps, root, label, plan.roots.length)
@@ -187,7 +205,22 @@ export async function checkCountOnly(
 		}
 		const expected = postgres.get(root.key) as number
 		if (read.count.members !== expected)
-			differing.push({root: at, postgres: expected, geoDb: read.count.members, scanned: read.count.scanned})
+			differing.push({
+				root: at,
+				postgres: expected,
+				geoDb: read.count.members,
+				scanned: read.count.scanned,
+				// Which reading answered: every Space (a `*` line) or the named ones, so a mismatch class can be told by scope.
+				scope: root.spaceIds === null ? "every" : "spaces",
+				// Ids only (never a name or a value): enough to replay the lowered count against geo-db.
+				typeId: conformingId("entity", root.typeId),
+				...(root.edge
+					? {
+							propertyId: conformingId("entity", root.edge.typeId),
+							targets: [...new Set(root.edge.targets.map((id) => conformingId("entity", id)))],
+						}
+					: {}),
+			})
 	}
 	if (differing.length > 0)
 		return {result: "mismatch", uncompared: [], detail: {countOnly: true, roots: plan.roots.length, differing}}

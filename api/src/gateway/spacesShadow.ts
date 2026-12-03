@@ -72,6 +72,12 @@ export const SPACE_FIELD = "space"
 
 /** Most Spaces of one answer compared. */
 export const MAX_SAMPLED_SPACES = 3
+/**
+ * Most geo-db reads one run keeps in flight. A FullSpace selection wants up to 7 reads per sampled Space (21 in all)
+ * from a pool of 8 geo-db workers shared with every other request; started all at once they queue behind each other
+ * and behind live traffic. The reads still start in the loop's own order, so the first Space's are never held back.
+ */
+export const SHADOW_READ_CONCURRENCY = 4
 
 const NAME = conformingId("entity", SystemIds.NAME_PROPERTY)
 
@@ -417,6 +423,21 @@ export async function runSpaces(
 		)
 		const governance = needGov ? ((await deps.systemSpaceOf?.("governance")) ?? null) : null
 		const timeout = deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}
+		// At most SHADOW_READ_CONCURRENCY reads in flight; the rest wait their turn in the order they were issued.
+		let active = 0
+		const waiting: (() => void)[] = []
+		const limited = async <T>(work: () => Promise<T>): Promise<T> => {
+			if (active >= SHADOW_READ_CONCURRENCY) await new Promise<void>((resolve) => waiting.push(resolve))
+			else active++
+			try {
+				return await work()
+			} finally {
+				// Hand the slot straight to the next waiter (active stays), else free it.
+				const next = waiting.shift()
+				if (next) next()
+				else active--
+			}
+		}
 		// Every sampled Space's reads start now and run together; the loop below only awaits them, in its old order.
 		const prefetched = spaces.map((space): Prefetch | null => {
 			const record = space as Record<string, unknown> | null
@@ -425,7 +446,7 @@ export async function runSpaces(
 			const held = timed("idmap", () => deps.geoSpaceOf(spaceId))
 			// A Space geo-db does not hold gets no reads (the loop skips it before it would await one).
 			const gated = <T>(work: () => Promise<T>): Promise<T> =>
-				held.then((id) => (id ? timed("cards", work) : (undefined as T)))
+				held.then((id) => (id ? timed("cards", () => limited(work)) : (undefined as T)))
 			const out: Prefetch = {held, parts: {}}
 			if (plan.settings.typeKey || plan.roles.length > 0 || plan.voting)
 				out.rows = gated(() => askGeoDb(deps, conformingId("entity", spaceId), spaceId, timeout))

@@ -38,7 +38,6 @@
  */
 
 import {type FieldNode, Kind, type SelectionSetNode, valueFromASTUntyped} from "graphql"
-
 import {conformingId} from "../geodb/card"
 import {type GeoDbCardClient, GeoDbError} from "../geodb/client"
 import {noteReadFailure} from "../geodb/failReason"
@@ -72,6 +71,7 @@ import {
 	recordGatewayShadowSkipped,
 	recordGatewayUnsupported,
 } from "./metrics"
+import {recordTypeaheadFallback, type SearchCall, timedSearchCall} from "./searchCallMetrics"
 import {
 	activateSearchMetrics,
 	compareRanked,
@@ -119,8 +119,11 @@ export const finalToken = (text: string): string | null => {
 
 /** What Postgres's search knows of an entity beyond its text score: the global score and the id it breaks the last tie by. */
 export type TieKey = {score: number; id: string}
-/** Reads TieKeys for geo-db ids; an id left out has none (it counts as unscored and sorts after the keyed ones). */
-export type TieKeys = (geoIds: string[]) => Promise<ReadonlyMap<string, TieKey>>
+/**
+ * Reads TieKeys for geo-db ids; an id left out has none (it counts as unscored and sorts after the keyed ones). With
+ * `scopeSpace` (gaia Space id) the score is the entity's score in that Space, not its global score.
+ */
+export type TieKeys = (geoIds: string[], scopeSpace?: string) => Promise<ReadonlyMap<string, TieKey>>
 
 /** Postgres's default for an entity with no global score, and its clamp (opensearch.ts DEFAULT_AVERAGE_SCORE, MAX_SCORE_THRESHOLD). */
 const UNSCORED = 0.08
@@ -134,12 +137,30 @@ const foldName = (text: string): string =>
 		.replace(/\s+/g, " ")
 		.toLowerCase()
 
+/** Postgres's global-score boost on a hit is (clamp(score, 0, 1) + 1) * 75, added to its text score (opensearch.ts SCORE_SHIFT, SCORE_BOOST). */
+const SCORE_SHIFT = 1
+const SCORE_BOOST = 75
+/** At most this many exact-name hits (best bm25 first) are re-ranked by global score; the rest follow in bm25 order. */
+const EXACT_RERANK_MAX = 50
+/** Likewise for the non-exact hits that follow them. */
+const NON_EXACT_RERANK_MAX = 50
+
+/** The `apostrophe_folded_keyword` normalizer of Postgres's name_raw: Unicode apostrophes to ASCII, nothing else (no case fold, no trim). */
+const foldApostrophes = (text: string): string => text.replace(/[\u2018\u2019\u02bc]/g, "'")
+
 /**
  * Orders geo-db's bm25 hits the way Postgres's search orders them (opensearch.ts): an entity whose matched text is the
- * query itself, case-insensitively (the `name_raw` exact and case-insensitive clauses), first; then bm25 score, as geo-db
- * ranked; then, among exactly equal scores, the entity's global score (clamped to 1, unscored 0.08), then the entity id
- * ascending (`buildResultSort`'s last key; its canonical-graph key before it is not known here). Only runs of equal
- * score that start inside `first` need scores, so only those are read; a failed read keeps geo-db's order.
+ * query itself, case-insensitively (the `name_raw` exact and case-insensitive clauses), first, and among those the ones
+ * named exactly like the query, case included (the case-sensitive `name_raw` term, boost 10 x idf, about 80 on a rare
+ * name: more than the whole global-score range, so "python" beats "Python" whatever their global scores). Postgres adds the
+ * entity's global score to its text score (function_score, score_mode sum), so among the exact-name hits the order is
+ * bm25 plus (global score, clamped to 1, unscored 0.08, plus 1) times 75, then the entity id ascending
+ * (`buildResultSort`'s last key; its canonical-graph key before it is not known here). A global-score gap of 0.1 is
+ * worth 7.5 points, more than the bm25 noise (length norm, stems) that separates same-named entities, which is why
+ * the score is not only an equal-score tie-break there. Below the exact-name hits the same sum orders the best 50
+ * non-exact hits (equal sums: the id); beyond them the order is bm25 as geo-db ranked. Only hits that start inside `first` need scores, so only
+ * those are read; a failed read keeps geo-db's order. Serving and the shadow both rank through `rankAsServed`, so they
+ * apply this identically.
  */
 export async function orderLikePostgres(
 	hits: SearchHit[],
@@ -148,38 +169,38 @@ export async function orderLikePostgres(
 	tieKeys?: TieKeys,
 ): Promise<string[]> {
 	const want = foldName(text)
-	const rows = hits.map((hit, i) => ({
-		hit,
-		i,
-		exact: want !== "" && hit.texts.some((t) => foldName(t) === want) ? 1 : 0,
-	}))
+	const wantRaw = foldApostrophes(text)
+	const rows = hits.map((hit, i) => {
+		const exact = want !== "" && hit.texts.some((t) => foldName(t) === want) ? 1 : 0
+		// The case-sensitive name_raw term: the name is the query character for character (apostrophes folded).
+		const cased = exact === 1 && hit.texts.some((t) => foldApostrophes(t) === wantRaw) ? 1 : 0
+		return {hit, i, exact, cased}
+	})
 	// Array.sort is stable: equal exactness and score keep geo-db's order.
 	rows.sort(
 		(a, b) =>
 			b.exact - a.exact ||
+			b.cased - a.cased ||
 			(Number.isNaN(a.hit.score) || Number.isNaN(b.hit.score) ? a.i - b.i : b.hit.score - a.hit.score),
 	)
 	if (tieKeys) {
-		const runs: (typeof rows)[] = []
-		let at = 0
-		while (at < rows.length) {
-			let end = at + 1
-			const head = rows[at]
-			while (
-				head &&
-				!Number.isNaN(head.hit.score) &&
-				end < rows.length &&
-				rows[end]?.exact === head.exact &&
-				rows[end]?.hit.score === head.hit.score
-			)
-				end++
-			if (end - at > 1 && at < first) runs.push(rows.slice(at, end))
-			at = end
-		}
-		if (runs.length > 0) {
+		const exactEnd = rows.findIndex((r) => r.exact === 0)
+		const exactCount = exactEnd === -1 ? rows.length : exactEnd
+		const exactRun = exactCount > 1 ? rows.slice(0, Math.min(exactCount, EXACT_RERANK_MAX)) : []
+		// Below the exact-name hits Postgres still adds the global score to the text score, so the best non-exact hits
+		// (bm25 order) are re-ranked the same way; only those that start inside `first` need it.
+		const restEnd = Math.min(rows.length, exactCount + NON_EXACT_RERANK_MAX)
+		const restRun = restEnd - exactCount > 1 && exactCount < first ? rows.slice(exactCount, restEnd) : []
+		const restNaN = restRun.some((r) => Number.isNaN(r.hit.score))
+		const restReranked = restRun.length > 0 && !restNaN
+		const exactNaN = exactRun.some((r) => Number.isNaN(r.hit.score))
+		const reranked = exactRun.length > 0 && !exactNaN
+		if (reranked || restReranked) {
 			let keys: ReadonlyMap<string, TieKey> | null = null
 			try {
-				keys = await tieKeys(runs.flatMap((run) => run.map((r) => r.hit.entity)))
+				keys = await tieKeys(
+					[...(reranked ? exactRun : []), ...(restReranked ? restRun : [])].map((r) => r.hit.entity),
+				)
 			} catch {
 				keys = null
 			}
@@ -190,17 +211,34 @@ export async function orderLikePostgres(
 						? UNSCORED
 						: Math.min(MAX_GLOBAL_SCORE, Math.max(0, score))
 				}
-				for (const run of runs) {
-					const sorted = [...run].sort((a, b) => {
+				if (reranked) {
+					const combined = (r: (typeof rows)[number]) =>
+						r.hit.score + (global(r.hit.entity) + SCORE_SHIFT) * SCORE_BOOST
+					const sorted = [...exactRun].sort((a, b) => {
 						const ka = keys.get(a.hit.entity)
 						const kb = keys.get(b.hit.entity)
-						if (!ka || !kb) return !ka && !kb ? a.i - b.i : ka ? -1 : 1
 						return (
-							global(b.hit.entity) - global(a.hit.entity) || (ka.id < kb.id ? -1 : ka.id > kb.id ? 1 : 0)
+							b.cased - a.cased ||
+							combined(b) - combined(a) ||
+							(ka && kb ? (ka.id < kb.id ? -1 : ka.id > kb.id ? 1 : 0) : 0) ||
+							a.i - b.i
 						)
 					})
-					const start = rows.indexOf(run[0] as (typeof rows)[number])
-					rows.splice(start, run.length, ...sorted)
+					rows.splice(0, exactRun.length, ...sorted)
+				}
+				if (restReranked) {
+					const combined = (r: (typeof rows)[number]) =>
+						r.hit.score + (global(r.hit.entity) + SCORE_SHIFT) * SCORE_BOOST
+					const sorted = [...restRun].sort((a, b) => {
+						const ka = keys.get(a.hit.entity)
+						const kb = keys.get(b.hit.entity)
+						return (
+							combined(b) - combined(a) ||
+							(ka && kb ? (ka.id < kb.id ? -1 : ka.id > kb.id ? 1 : 0) : 0) ||
+							a.i - b.i
+						)
+					})
+					rows.splice(exactCount, restRun.length, ...sorted)
 				}
 			}
 		}
@@ -237,7 +275,15 @@ export function mergeExact(bm25: SearchHit[], exact: SearchHit[]): SearchHit[] {
  */
 export async function rankAsServed(
 	search: GeoDbSearchClient,
-	args: {geoSpaceIds: string[]; text: string; first: number; everySpace?: boolean; filtered?: boolean},
+	args: {
+		geoSpaceIds: string[]
+		text: string
+		first: number
+		everySpace?: boolean
+		filtered?: boolean
+		/** Gaia id of the one Space the search is scoped to: ties break by the Space-local score, as Postgres's SPACE_SINGLE does. */
+		scopeSpaceId?: string
+	},
 	hooks: {
 		exclude?: (hits: string[], limit: number) => Promise<string[]>
 		aborted?: () => boolean
@@ -249,7 +295,12 @@ export async function rankAsServed(
 	// A Type filter drops most hits, so it asks for the most one search returns.
 	const ask = args.filtered ? SERVE_MAX_ASK : Math.min(SERVE_MAX_ASK, Math.max(SERVE_MIN_ASK, first * 3))
 	const base = {geoSpaceIds, limit: ask, ...(args.everySpace ? {everySpace: true} : {})}
-	const keep = hooks.exclude ?? (async (hits: string[], limit: number) => hits.slice(0, limit))
+	const exclude = hooks.exclude ?? (async (hits: string[], limit: number) => hits.slice(0, limit))
+	const keep = (hits: string[], limit: number, call: SearchCall = "card_exclude") =>
+		hooks.exclude ? timedSearchCall(call, () => exclude(hits, limit)) : exclude(hits, limit)
+	const tieKeys: TieKeys | undefined =
+		hooks.tieKeys &&
+		((ids) => timedSearchCall("tie_keys", () => hooks.tieKeys?.(ids, args.scopeSpaceId) as ReturnType<TieKeys>))
 	let bm25: string[]
 	if (search.searchLexicalScored) {
 		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())
@@ -257,29 +308,46 @@ export async function rankAsServed(
 		// when hundreds of hits tie, the entity named like the query can sit outside bm25's window, and the
 		// typeahead of the whole text finds it by its Name. It is `optional`: it only runs on a free slot and never
 		// queues, so a request holds one place in the pod's search queue, not two. A failed or skipped leg adds nothing.
-		const bm25Search = search.searchLexicalScored({...base, text, mode: "bm25"})
-		const exactLeg = leg(
-			() =>
-				search.searchLexicalScored?.({...base, text, mode: "typeahead", prop: NAME_PROPERTY, optional: true}) ??
-				Promise.resolve([]),
+		const bm25Search = timedSearchCall(
+			"bm25",
+			() => search.searchLexicalScored?.({...base, text, mode: "bm25"}) ?? Promise.resolve([]),
+		)
+		const exactLeg = leg(() =>
+			timedSearchCall(
+				"exact_leg",
+				() =>
+					search.searchLexicalScored?.({
+						...base,
+						text,
+						mode: "typeahead",
+						prop: NAME_PROPERTY,
+						optional: true,
+					}) ?? Promise.resolve([]),
+			),
 		)
 			.then((found) => exactNameHits(found, text))
 			.catch((): SearchHit[] => [])
 		const [scored, exact] = await Promise.all([bm25Search, exactLeg])
 		if (hooks.aborted?.()) return null
-		bm25 = await orderLikePostgres(mergeExact(scored, exact), text, first, hooks.tieKeys)
-	} else bm25 = await search.searchLexical({...base, text, mode: "bm25"})
+		bm25 = await orderLikePostgres(mergeExact(scored, exact), text, first, tieKeys)
+	} else bm25 = await timedSearchCall("bm25", () => search.searchLexical({...base, text, mode: "bm25"}))
 	if (hooks.aborted?.()) return null
 	const hits = await keep(bm25, first)
 	const token = finalToken(text)
+	recordTypeaheadFallback(hits.length < first && token !== null ? "fired" : "not_needed")
 	if (hits.length < first && token !== null) {
 		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())
-		const typeahead = await leg(() => search.searchLexical({...base, text: token, mode: "typeahead"}))
+		const typeahead = await leg(() =>
+			timedSearchCall("typeahead_fallback", () =>
+				search.searchLexical({...base, text: token, mode: "typeahead"}),
+			),
+		)
 		if (hooks.aborted?.()) return null
 		const seen = new Set(bm25)
 		const kept = await keep(
 			typeahead.filter((id) => !seen.has(id)),
 			first,
+			"card_exclude_fallback",
 		)
 		hits.push(...kept.slice(0, first - hits.length))
 	}
@@ -371,9 +439,12 @@ export function parseSearchFilter(filter: unknown): SearchTypeFilter | null {
 	return {typeIds: [...new Set(ids)], all: only === "contains"}
 }
 
+/** Ids read past `limit` in the first card read of an unfiltered exclude. */
+const EXCLUDE_READ_MARGIN = 10
+
 /**
  * `hits` without the entities that hold an excluded Type, in order, and at most `limit`. Reads the hits' Type statements alone (no other
- * property's detached value is read) in one read (the `every_space` scope past MAX_LINE_SPACES Spaces). An entity whose card shows no Type is kept.
+ * property's detached value is read) in one read, or two when the head of an unfiltered list is mostly excluded (the `every_space` scope past MAX_LINE_SPACES Spaces). An entity whose card shows no Type is kept.
  * With a `typeFilter`, only the entities holding its Types (any, or all) are kept, an entity with no Type is dropped, and a Type
  * the filter names is not excluded.
  */
@@ -390,21 +461,23 @@ export async function withoutExcludedTypes(
 	// Past one line's Spaces the search ran in every Space, so the cards are read in the `every_space` scope (one read,
 	// not two lines holding two claims: geo-db DR-177-583).
 	const scope = scopeOfSpaces(geoSpaceIds)
-	const answer = await readCards({
-		geoSpaceIds: scope,
-		entityIds: hits,
-		property: TYPES_PROPERTY,
-		...(scope === "every" && everySpaceTimeoutMs ? {timeoutMs: everySpaceTimeoutMs} : {}),
-	})
 	const mentioned = new Set(typeFilter?.typeIds ?? [])
 	const excluded = new Set<string>()
 	const held = new Map<string, Set<string>>()
-	for (const row of answer) {
-		if (row.prop !== TYPES_PROPERTY || row.entity === undefined) continue
-		if (EXCLUDED_TYPES.has(row.raw) && !mentioned.has(row.raw)) excluded.add(row.entity)
-		const types = held.get(row.entity) ?? new Set<string>()
-		types.add(row.raw)
-		held.set(row.entity, types)
+	const read = async (ids: string[]): Promise<void> => {
+		const answer = await readCards({
+			geoSpaceIds: scope,
+			entityIds: ids,
+			property: TYPES_PROPERTY,
+			...(scope === "every" && everySpaceTimeoutMs ? {timeoutMs: everySpaceTimeoutMs} : {}),
+		})
+		for (const row of answer) {
+			if (row.prop !== TYPES_PROPERTY || row.entity === undefined) continue
+			if (EXCLUDED_TYPES.has(row.raw) && !mentioned.has(row.raw)) excluded.add(row.entity)
+			const types = held.get(row.entity) ?? new Set<string>()
+			types.add(row.raw)
+			held.set(row.entity, types)
+		}
 	}
 	const matches = (id: string): boolean => {
 		if (!typeFilter) return true
@@ -413,6 +486,14 @@ export async function withoutExcludedTypes(
 		return typeFilter.all
 			? typeFilter.typeIds.every((t) => types.has(t))
 			: typeFilter.typeIds.some((t) => types.has(t))
+	}
+	// Unfiltered, only the head of the list can reach the answer unless many are excluded: read `limit` plus a margin
+	// first (a card read costs about 100 ms at 10 ids and 300+ at 100) and the rest only if too few survive. The answer
+	// is the same as one read of everything: the survivors are taken in hit order either way.
+	const head = typeFilter ? hits.length : Math.min(hits.length, limit + EXCLUDE_READ_MARGIN)
+	await read(hits.slice(0, head))
+	if (head < hits.length && hits.slice(0, head).filter((id) => !excluded.has(id)).length < limit) {
+		await read(hits.slice(head))
 	}
 	return hits.filter((id) => !excluded.has(id) && matches(id)).slice(0, limit)
 }
@@ -742,6 +823,7 @@ function createSearchShadow(
 									first: GEODB_LIMIT,
 									everySpace,
 									...(plan.typeFilter ? {filtered: true} : {}),
+									...(plan.spaceId ? {scopeSpaceId: plan.spaceId} : {}),
 								},
 								{
 									...(deps.tieKeys ? {tieKeys: deps.tieKeys} : {}),

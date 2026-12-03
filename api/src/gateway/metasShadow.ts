@@ -22,7 +22,7 @@
 
 import type {SelectionSetNode} from "graphql"
 import type {DerivedReader, DerivedScanReader} from "../geodb/derived"
-import {type FailReason, failReason, noteReadFailure} from "../geodb/failReason"
+import {errorLogFields, type FailReason, failReason, noteReadFailure} from "../geodb/failReason"
 import {argsOf, fieldsOf, parseOperation, responseKeyOf, Unsupported} from "./entityShadow"
 import type {FieldShadow} from "./gateway"
 import {noteUnsupported} from "./lightShadow"
@@ -122,8 +122,11 @@ const ERROR_MESSAGE_MAX = 200
 
 /** A failed read as the outcome carries it: the closed class and the message cut short (no id, cursor or block). */
 function failed(error: unknown): {result: "failed"; errorClass: FailReason; errorMessage: string} {
-	const message = error instanceof Error ? error.message : String(error)
-	return {result: "failed", errorClass: failReason(error), errorMessage: message.slice(0, ERROR_MESSAGE_MAX)}
+	return {
+		result: "failed",
+		errorClass: failReason(error),
+		errorMessage: errorLogFields(error, ERROR_MESSAGE_MAX).errorMessage,
+	}
 }
 
 /** `<decimal block>:<cursor>` as the mirror writes it, or null when the bytes are not that. */

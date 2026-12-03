@@ -54,6 +54,7 @@ export function mismatchPartsOf(detail: Record<string, unknown> | undefined): Mi
 			if (d.edge !== undefined) out.add("relation_edge")
 			if (d.relationFromEntity !== undefined) out.add("relation_from_entity")
 			if (some(d.unmetFilter)) out.add("unmet_filter")
+			if (d.countOnly === true && some(d.differing)) out.add("count_total")
 			if (d.notInSpace === true) out.add("not_in_space")
 			if (d.absentInPostgres === true) out.add("absent_in_postgres")
 		}
@@ -62,7 +63,10 @@ export function mismatchPartsOf(detail: Record<string, unknown> | undefined): Mi
 		if (d.typeScan !== undefined) out.add("type_scan")
 		if (d.propertyOrder !== undefined) out.add("property_order")
 		if (isRecord(d.rootRelations)) read(d.rootRelations)
-		if (isRecord(d.first)) read(d.first)
+		// An operation that lists its own `parts` already folded every entity's parts in (a backlink check's detail
+		// carries onlyPostgres/onlyGeoDb lists that would otherwise read as statements_missing/extra on top of
+		// backlink_rows); `first` is only a sample of one of them.
+		if (isRecord(d.first) && !Array.isArray(d.parts)) read(d.first)
 	}
 	if (detail) read(detail)
 	return out.size === 0 ? ["other"] : [...out]

@@ -1163,6 +1163,9 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							budget: wideReadBudget,
 							multiSpace: geoDbCardConfig.multiSpaceReads === true,
 							backlinks: geoDbCardConfig.backlinkReads === true,
+							...(geoDbCardConfig.backlinkReads === true
+								? {backlinkTypesOf: createBacklinkTypesReader(db)}
+								: {}),
 							entitiesBatch: geoDbCardConfig.entitiesBatch === true,
 							derivedFields: geoDbCardConfig.derivedFields === true,
 							orderPick: geoDbCardConfig.orderPick === true,
@@ -1207,6 +1210,9 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										budget: wideReadBudget,
 										multiSpace: geoDbCardConfig.multiSpaceReads === true,
 										backlinks: geoDbCardConfig.backlinkReads === true,
+										...(geoDbCardConfig.backlinkReads === true
+											? {backlinkTypesOf: createBacklinkTypesReader(db)}
+											: {}),
 										entitiesBatch: geoDbCardConfig.entitiesBatch === true,
 										derivedFields: geoDbCardConfig.derivedFields === true,
 										orderPick: geoDbCardConfig.orderPick === true,

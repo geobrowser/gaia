@@ -218,8 +218,9 @@ describe("cacheSearchClient", () => {
 
 		const uncached = makeClient()
 		const expected = await rankAsServed(uncached.client, req, {tieKeys})
-		// Exact-name leg puts EXACT first, then higher bm25 score (C), then tied bm25 ordered by global score (B before A).
-		expect(expected).toEqual([EXACT, C, B, A])
+		// Exact-name leg puts EXACT first; the non-exact hits then rank by bm25 + (global + 1) * 75 like Postgres:
+		// B 42 + 1.9*75 = 184.5, C (unscored, 0.08) 50 + 1.08*75 = 131, A 42 + 1.1*75 = 124.5.
+		expect(expected).toEqual([EXACT, B, C, A])
 
 		const wrapped = makeClient()
 		const cached = cacheSearchClient(wrapped.client, {ttlMs: 30_000, maxEntries: 10})
