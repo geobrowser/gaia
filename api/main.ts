@@ -104,9 +104,12 @@ import {
 } from "./src/geodb/proposalDiffShadow"
 import {
 	createAppliedBlockFreshness,
+	createAppliedBlockLagSeconds,
 	createPostgresScoresPorts,
 	createRankedReadsServe,
+	DEFAULT_FEEDER_LAG_CACHE_MS,
 	readPgHeadBlock,
+	readPgOldestUnappliedSeconds,
 	readRankedReadsServeConfig,
 } from "./src/geodb/rankedReadsServe"
 import {
@@ -1118,6 +1121,19 @@ if (sharedGeoDb) {
 		)
 	}
 }
+// Feeder lag in seconds from the applied-block row (GEODB_APPLIED_BLOCK=1) against public.edit_versions:
+// shared by the entity and point-read card shadows so Postgres-only diffs during a feeder outage (>= 60 s)
+// count as uncompared{feeder_lag} instead of false mismatches.
+const entityShadowFeederLag =
+	gatewayShadowsAny &&
+	sharedGeoDb &&
+	(gatewayShadowFields.has(ENTITY_FIELD) || POINT_READ_FIELDS.some((field) => gatewayShadowFields.has(field)))
+		? createAppliedBlockLagSeconds({
+				reader: createDerivedReader(geoDbCardConfig),
+				oldestUnappliedSeconds: (afterBlock) => readPgOldestUnappliedSeconds(db, afterBlock),
+				cacheMs: DEFAULT_FEEDER_LAG_CACHE_MS,
+			})
+		: undefined
 const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 	config: gatewayConfig,
 	readSourceSwitch,
@@ -1141,6 +1157,7 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										...sharedGeoDb,
 										log,
 										budget: wideReadBudget,
+										feederLagSeconds: entityShadowFeederLag,
 										multiSpace: geoDbCardConfig.multiSpaceReads === true,
 										backlinks: geoDbCardConfig.backlinkReads === true,
 										...(geoDbCardConfig.backlinkReads === true
@@ -1175,6 +1192,7 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							...sharedGeoDb,
 							log,
 							budget: wideReadBudget,
+							feederLagSeconds: entityShadowFeederLag,
 							multiSpace: geoDbCardConfig.multiSpaceReads === true,
 							backlinks: geoDbCardConfig.backlinkReads === true,
 							...(geoDbCardConfig.backlinkReads === true
