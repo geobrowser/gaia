@@ -557,6 +557,93 @@ describe("readSourceSwitch", () => {
 		expect(pod2.effectiveMode("entity")).toBe("on")
 	})
 
+	it("reverts only the tripped field: a sibling field stays on, its window and gauge untouched, and a later reload keeps it that way", async () => {
+		const now = 10_000
+		writeConfig({fields: {entity: "on", entityCards: "on"}})
+		const sw = createReadSourceSwitch({
+			path: filePath,
+			defaults: new Map([
+				["entity", "shadow"],
+				["entityCards", "shadow"],
+			]),
+			refreshMs: 1_000,
+			now: () => now,
+			autoRevert: {windowMs: 60_000, minSamples: 3, maxErrorRate: 0.25, maxLatencyMs: 250},
+		})
+		await sw.refreshIfDue()
+
+		sw.recordOutcome("entityCards", {kind: "served", latencyMs: 10})
+		for (let i = 0; i < 3; i++) sw.recordOutcome("entity", {kind: "failure", latencyMs: 10})
+
+		expect(sw.isReverted("entity")).toBe(true)
+		expect(sw.effectiveMode("entity")).toBe("off")
+		expect(sw.isReverted("entityCards")).toBe(false)
+		expect(sw.effectiveMode("entityCards")).toBe("on")
+		expect(metric("gaia_api_gateway_read_source_reverted", 'field="entity"')).toBe(1)
+		expect(metric("gaia_api_gateway_read_source_reverted", 'field="entityCards"')).toBe(0)
+		expect(
+			metric("gaia_api_gateway_read_source_auto_revert_total", 'field="entityCards",reason="error_rate"'),
+		).toBe(0)
+
+		// Outcomes for the reverted field are ignored, the sibling keeps its own window and can still trip alone.
+		sw.recordOutcome("entityCards", {kind: "failure", latencyMs: 10})
+		sw.recordOutcome("entityCards", {kind: "failure", latencyMs: 10})
+		expect(sw.isReverted("entityCards")).toBe(true)
+		expect(metric("gaia_api_gateway_read_source_auto_revert_total", 'field="entity",reason="error_rate"')).toBe(1)
+		expect(
+			metric("gaia_api_gateway_read_source_auto_revert_total", 'field="entityCards",reason="error_rate"'),
+		).toBe(1)
+
+		// Resetting one field leaves the other latched.
+		sw.reset("entity")
+		expect(sw.effectiveMode("entity")).toBe("on")
+		expect(sw.effectiveMode("entityCards")).toBe("off")
+	})
+
+	it("keeps a latch whose ConfigMap persist failed across a reload that changes another field, until a reset token or an observed key deletion", async () => {
+		let now = 10_000
+		writeConfig({fields: {entity: "on", entityCards: "shadow"}})
+		const sw = createReadSourceSwitch({
+			path: filePath,
+			defaults: new Map([
+				["entity", "shadow"],
+				["entityCards", "shadow"],
+			]),
+			refreshMs: 1_000,
+			now: () => now,
+			autoRevert: {windowMs: 60_000, minSamples: 3, maxErrorRate: 0.25, maxLatencyMs: 250},
+			persistRevert: async () => {
+				throw new Error("kube api unavailable")
+			},
+			log: {info: vi.fn(), warn: vi.fn()},
+		})
+		await sw.refreshIfDue()
+		for (let i = 0; i < 3; i++) sw.recordOutcome("entity", {kind: "failure", latencyMs: 10})
+		await new Promise((r) => setTimeout(r, 10))
+		expect(sw.effectiveMode("entity")).toBe("off")
+
+		// An operator flips a different field: the file changes, entity is still "on" in it, and the latch holds.
+		writeConfig({fields: {entity: "on", entityCards: "on"}}, 5_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(sw.configuredMode("entityCards")).toBe("on")
+		expect(sw.configuredMode("entity")).toBe("on")
+		expect(sw.isReverted("entity")).toBe(true)
+		expect(sw.effectiveMode("entity")).toBe("off")
+
+		// Even after the sliding window has long expired.
+		now += 600_000
+		writeConfig({fields: {entity: "on", entityCards: "on"}, unrelated: 1}, 10_000)
+		await sw.refreshIfDue()
+		expect(sw.effectiveMode("entity")).toBe("off")
+
+		// The documented reset (a new token for that field) clears it.
+		writeConfig({fields: {entity: "on", entityCards: "on"}, reset: {entity: "2026-12-03T05:00:00Z"}}, 15_000)
+		now += 2_000
+		await sw.refreshIfDue()
+		expect(sw.effectiveMode("entity")).toBe("on")
+	})
+
 	it("preserves no_resolver delegate reason for runtimeResolvers until a field flips to on, and enables searchServe via switch", async () => {
 		let now = 1_000
 		writeConfig({fields: {search: "shadow"}})
