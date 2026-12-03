@@ -29,6 +29,70 @@ describe("config", () => {
 		expect(c.relations).toBe(20)
 		expect(c.intervalMs).toBe(60_000)
 	})
+
+	it("is off, and starts no timer, under the prod shadow ConfigMap keys with no probe keys", () => {
+		const prodShadowEnv = {
+			GRAPHQL_GATEWAY: "on",
+			GRAPHQL_GATEWAY_FIELDS: "metas=shadow,relation=shadow",
+			GRAPHQL_GATEWAY_SHADOW_SAMPLE: "0.01",
+		}
+		const config = readGatewayProbeConfig(prodShadowEnv)
+		expect(config.enabled).toBe(false)
+		const timer = vi.spyOn(globalThis, "setInterval")
+		try {
+			const stop = createGatewayProbe({config, db: ids([]), send: async () => new Response(""), log}).start()
+			expect(timer).not.toHaveBeenCalled()
+			stop()
+		} finally {
+			timer.mockRestore()
+		}
+	})
+
+	it("stays off for an empty, blank or unrecognised flag", () => {
+		for (const flag of ["", " ", "0", "off", "false", "no", "enabled", "2"]) {
+			expect(readGatewayProbeConfig({GATEWAY_PROBE: flag}).enabled).toBe(false)
+		}
+	})
+
+	it("falls back to the default, never to a tight loop, for a malformed interval or rate", () => {
+		for (const raw of ["", " ", "0", "-5", "1.5", "abc", "NaN", "Infinity", "1,000"]) {
+			const c = readGatewayProbeConfig({
+				GATEWAY_PROBE: "1",
+				GATEWAY_PROBE_INTERVAL_MS: raw,
+				GATEWAY_PROBE_RELATIONS: raw,
+			})
+			expect(c.intervalMs).toBe(60_000)
+			expect(c.relations).toBe(3)
+		}
+		const huge = readGatewayProbeConfig({GATEWAY_PROBE_INTERVAL_MS: "999999999999"})
+		expect(huge.intervalMs).toBe(86_400_000)
+	})
+
+	it("asks nothing of a field in off mode: no shadow runs for the probe's operations", async () => {
+		const shadow = vi.fn(async () => {})
+		const gateway = createGateway({
+			config: {
+				...readGatewayConfig({GRAPHQL_GATEWAY: "on", GRAPHQL_GATEWAY_FIELDS: "metas=off,relation=off"}),
+				shadowSampleRate: 1,
+			},
+			delegate: async () =>
+				new Response(JSON.stringify({data: {}}), {headers: {"content-type": "application/json"}}),
+			shadows: new Map([
+				["metas", shadow],
+				["relation", shadow],
+			]),
+			random: () => 0,
+		})
+		const probe = createGatewayProbe({
+			config: {enabled: true, intervalMs: 1, relations: 2},
+			db: ids(["a", "b"]),
+			send: (r) => gateway(r, {}),
+			log,
+		})
+		await probe.runOnce()
+		await new Promise((r) => setTimeout(r, 10))
+		expect(shadow).not.toHaveBeenCalled()
+	})
 })
 
 describe("probe operations", () => {
