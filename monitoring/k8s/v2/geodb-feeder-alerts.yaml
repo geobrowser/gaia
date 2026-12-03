@@ -23,6 +23,8 @@
 #   GeoDbFeederProposalVersionsStalled same, for the proposal-versions consumer
 #   GeoDbFeederProposalStatusStalled  same, for the proposal-status consumer
 #   GeoDbFeederRanksStalled           same, for the ranks consumer
+#   GeoDbFeederSpaceEntitiesStalled   same, for the space-entities consumer (space.creations)
+#   GeoDbFeederEditMetaStalled        same, for the edit-meta consumer (knowledge.edits)
 #   GeoDbFeederMemoryHeadroom         the feeder container's working set is over 90% of its memory limit for 15m
 #
 #   kubectl apply -f monitoring/k8s/v2/geodb-feeder-alerts.yaml
@@ -285,6 +287,43 @@ spec:
               ResourceExhausted founding or writing the votes system Space holds the partition rather than skipping
               the family (geodb/RUNBOOK.md 2c-decies). Read the feeder log for the repeating error; if founded is
               at the serve config's spaces, raise the cap (RUNBOOK 2d).
+
+        - alert: GeoDbFeederSpaceEntitiesStalled
+          # Same shape as RanksStalled: every space.creations message counts as handled (ignored and pending ones too).
+          # Do not alert on geodb_feeder_space_entities_pending: Spaces registered on space.creations before any edit
+          # founds them in geo-db stay parked in pending.json by design (4 in prod), so a non-zero gauge is normal.
+          expr: |
+            sum(geodb_feeder_space_entities_consumer_lag{namespace="gaia", job="geodb-feeder"}) > 0
+            unless sum(increase(geodb_feeder_space_entity_events_total{namespace="gaia", job="geodb-feeder"}[30m])) > 0
+          for: 30m
+          labels:
+            severity: warning
+            service: geodb-feeder
+            namespace: gaia
+          annotations:
+            summary: The geo-db feeder's space-entities consumer has handled nothing for 30m
+            description: >-
+              space.creations messages are waiting. The space-entities consumer retries a failing message forever: a
+              failing write or unavailable serve holds the partition rather than skipping the family
+              (geodb/RUNBOOK.md 2b-ter). Read the feeder log for the repeating error.
+
+        - alert: GeoDbFeederEditMetaStalled
+          # Same shape as RanksStalled: every knowledge.edits message counts as handled (ignored ones too).
+          expr: |
+            sum(geodb_feeder_edit_meta_consumer_lag{namespace="gaia", job="geodb-feeder"}) > 0
+            unless sum(increase(geodb_feeder_edit_meta_events_total{namespace="gaia", job="geodb-feeder"}[30m])) > 0
+          for: 30m
+          labels:
+            severity: warning
+            service: geodb-feeder
+            namespace: gaia
+          annotations:
+            summary: The geo-db feeder's edit-meta consumer has handled nothing for 30m
+            description: >-
+              knowledge.edits messages are waiting. The edit-meta consumer retries a failing message forever: a
+              ResourceExhausted founding or writing the governance system Space holds the partition rather than
+              skipping the family (geodb/RUNBOOK.md 2c-duodecies). Read the feeder log for the repeating error; if
+              founded is at the serve config's spaces, raise the cap (RUNBOOK 2d).
 
         - alert: GeoDbFeederMemoryHeadroom
           # cAdvisor working set over kube-state-metrics' limit, both for the feeder container only (the pod name

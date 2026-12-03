@@ -463,3 +463,66 @@ tests:
                 The replica lags the topic. Shadow comparisons will show only_postgres rows for recent
                 edits until it catches up. A first catch-up from the start of the topic is expected to
                 trip this once.
+
+  - name: space-entities stalled, lag with no handled events fires after 30m and clears when lag drops
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_space_entities_consumer_lag{namespace="gaia", job="geodb-feeder", partition="0"}'
+        values: '10x40 0x30'
+      - series: 'geodb_feeder_space_entity_events_total{namespace="gaia", job="geodb-feeder", outcome="applied"}'
+        values: '5x70'
+    alert_rule_test:
+      - {eval_time: 29m, alertname: GeoDbFeederSpaceEntitiesStalled, exp_alerts: []}
+      - eval_time: 30m
+        alertname: GeoDbFeederSpaceEntitiesStalled
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: The geo-db feeder's space-entities consumer has handled nothing for 30m
+              description: >-
+                space.creations messages are waiting. The space-entities consumer retries a failing message forever: a
+                failing write or unavailable serve holds the partition rather than skipping the family
+                (geodb/RUNBOOK.md 2b-ter). Read the feeder log for the repeating error.
+      - {eval_time: 45m, alertname: GeoDbFeederSpaceEntitiesStalled, exp_alerts: []}
+
+  - name: space-entities stalled, lag while events are advancing stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_space_entities_consumer_lag{namespace="gaia", job="geodb-feeder", partition="0"}'
+        values: '10x70'
+      - series: 'geodb_feeder_space_entity_events_total{namespace="gaia", job="geodb-feeder", outcome="applied"}'
+        values: '0+1x70'
+    alert_rule_test:
+      - {eval_time: 50m, alertname: GeoDbFeederSpaceEntitiesStalled, exp_alerts: []}
+
+  - name: edit-meta stalled, lag with no handled events fires after 30m and clears when lag drops
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_edit_meta_consumer_lag{namespace="gaia", job="geodb-feeder", partition="0"}'
+        values: '10x40 0x30'
+      - series: 'geodb_feeder_edit_meta_events_total{namespace="gaia", job="geodb-feeder", outcome="applied"}'
+        values: '5x70'
+    alert_rule_test:
+      - {eval_time: 29m, alertname: GeoDbFeederEditMetaStalled, exp_alerts: []}
+      - eval_time: 30m
+        alertname: GeoDbFeederEditMetaStalled
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: The geo-db feeder's edit-meta consumer has handled nothing for 30m
+              description: >-
+                knowledge.edits messages are waiting. The edit-meta consumer retries a failing message forever: a
+                ResourceExhausted founding or writing the governance system Space holds the partition rather than
+                skipping the family (geodb/RUNBOOK.md 2c-duodecies). Read the feeder log for the repeating error; if
+                founded is at the serve config's spaces, raise the cap (RUNBOOK 2d).
+      - {eval_time: 45m, alertname: GeoDbFeederEditMetaStalled, exp_alerts: []}
+
+  - name: edit-meta stalled, lag while events are advancing stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_edit_meta_consumer_lag{namespace="gaia", job="geodb-feeder", partition="0"}'
+        values: '10x70'
+      - series: 'geodb_feeder_edit_meta_events_total{namespace="gaia", job="geodb-feeder", outcome="applied"}'
+        values: '0+1x70'
+    alert_rule_test:
+      - {eval_time: 50m, alertname: GeoDbFeederEditMetaStalled, exp_alerts: []}
