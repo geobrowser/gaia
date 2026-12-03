@@ -54,7 +54,7 @@ const geoRows = (id: string, name: string) => [
 /** geo-db's pipe output by (conformed) entity id; entities not listed have no statements. */
 function setup(
 	outputs: Record<string, string[]> = {[hex(A)]: geoRows(A, "Ada"), [hex(B)]: geoRows(B, "Bob")},
-	extra: {shadowPointReadTimeoutMs?: number} = {},
+	extra: {shadowPointReadTimeoutMs?: number; feederLagObserve?: () => Promise<number | null>} = {},
 ) {
 	const log = {info: vi.fn(), warn: vi.fn()}
 	const readCard = vi.fn(async ({entityId}: {geoSpaceId: string; entityId: string}) => {
@@ -293,6 +293,31 @@ describe("entities shadow", () => {
 		expect(log.warn).toHaveBeenCalledWith(
 			"gateway entities shadow mismatch",
 			expect.objectContaining({items: 2, mismatches: 1}),
+		)
+	})
+
+	it("neutrality: observe-only feeder lag keeps the mismatch and moves only would_uncompare", async () => {
+		const lagging = {[hex(A)]: geoRows(A, "Ada").slice(0, 1), [hex(B)]: geoRows(B, "Bob")}
+		const nodes = body([cardOf(A, "Ada"), cardOf(B, "Bob")])
+		const old = setup(lagging)
+		await run(old.shadows, "entities", ENTITIES, nodes, vars)
+		const before = {
+			total: totals("entities"),
+			reasons: totals("entities", "gaia_api_gateway_shadow_uncompared_total"),
+		}
+		expect(before.total).toEqual({mismatch: 1})
+		expect(renderGatewayMetrics()).toContain(
+			'gaia_api_gateway_shadow_feeder_lag_would_uncompare_total{field="entities"} 0',
+		)
+		__resetGatewayMetricsForTests()
+		const observed = setup(lagging, {feederLagObserve: async () => 600})
+		await run(observed.shadows, "entities", ENTITIES, nodes, vars)
+		expect({
+			total: totals("entities"),
+			reasons: totals("entities", "gaia_api_gateway_shadow_uncompared_total"),
+		}).toEqual(before)
+		expect(renderGatewayMetrics()).toContain(
+			'gaia_api_gateway_shadow_feeder_lag_would_uncompare_total{field="entities"} 1',
 		)
 	})
 
