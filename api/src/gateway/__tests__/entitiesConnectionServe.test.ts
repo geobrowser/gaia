@@ -578,6 +578,32 @@ describe("node spacesIn and relationsList { spaceId }", () => {
 		})
 	})
 
+	it("declines a first-less relationsList longer than PostGraphile's nested default (25)", async () => {
+		const rel = conformingId("entity", REL)
+		const geoSpaces = Array.from(
+			{length: 26},
+			(_, i) => `${i.toString(16).padStart(2, "0")}aaaaaaaaaa4aaa8aaaaaaaaaaaaaaa`,
+		)
+		const info26 = new Map(
+			geoSpaces.map((g, i) => [
+				g,
+				{id: `${i.toString(16).padStart(2, "0")}1111111111411181111111111111`, type: "DAO" as const},
+			]),
+		)
+		const run = async (n: number) => {
+			const used = geoSpaces.slice(0, n)
+			const {deps} = build({
+				related: used.map((space) => ({entity: A, space})),
+				cards: used.map((space) => row(A, space, rel)),
+				spacesOf: async () => info26,
+			})
+			deps.relationSpacesUnordered = true
+			return createEntitiesConnectionResolver(deps)(context(REL_LIST))
+		}
+		expect((await run(25)).ok).toBe(true)
+		expect(await run(26)).toEqual({ok: false, reason: "truncated"})
+	})
+
 	it("declines relationsList it cannot order or count exactly (several Spaces, several statements, a refusal)", async () => {
 		const two = build({
 			related: [

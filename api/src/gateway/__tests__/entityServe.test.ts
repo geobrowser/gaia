@@ -1,6 +1,7 @@
 import {parse} from "graphql"
 import {describe, expect, it, vi} from "vitest"
 import {conformingId, type GeoCardRow} from "../../geodb/card"
+import {defaultLimitForDepth} from "../../kg/paginationCapPlugin"
 import {
 	createEntityResolver,
 	type EntityServeDeps,
@@ -357,6 +358,22 @@ describe("createEntityResolver", () => {
 			gaiaIdsOf: async () => Promise.reject(Object.assign(new Error("x"), {reason: "id_map"})),
 		})
 		await expect(createEntityResolver(d)(context(query))).rejects.toMatchObject({reason: "id_map"})
+	})
+})
+
+describe("first-less relationsList is PostGraphile's default page (paginationCapPlugin)", () => {
+	const q = `{ entity(id: "${ENTITY}") { id ${RELATIONS} } }`
+	const refs = (n: number): GeoCardRow[] =>
+		Array.from({length: n}, (_, i) => ({prop: TYPE, raw: i.toString(16).padStart(32, "0")}))
+
+	it("serves a list of exactly the default 100 (Postgres returns all of it)", async () => {
+		const out = await createEntityResolver(deps(refs(defaultLimitForDepth(0))).deps)(context(q))
+		expect(out.ok).toBe(true)
+	})
+
+	it("declines a list longer than the default 100: Postgres cuts it in an order geo-db cannot say", async () => {
+		const out = await createEntityResolver(deps(refs(defaultLimitForDepth(0) + 1)).deps)(context(q))
+		expect(out).toEqual({ok: false, reason: "truncated"})
 	})
 })
 
