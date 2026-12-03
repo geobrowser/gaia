@@ -36,13 +36,49 @@ describe("mismatchPartsOf", () => {
 		expect(mismatchPartsOf(detail)).toEqual(["backlink_rows"])
 	})
 
-	it("names a totalCount-only entitiesConnection mismatch count_total, not other", () => {
-		const detail = {
+	it("names a totalCount-only entitiesConnection mismatch count_total, not other or statements_missing", () => {
+		const everyDetail = {
 			countOnly: true,
 			roots: 1,
-			differing: [{root: 0, postgres: 5, geoDb: 0, scanned: 9, scope: "every"}],
+			differing: [
+				{
+					root: 0,
+					postgres: 5,
+					geoDb: 0,
+					scanned: 9,
+					scope: "every",
+					typeId: "e550fe517e904b2c8fffdf13408f5634",
+					propertyId: "8f151ba4de204e3c9cb499ddf96f48f1",
+					targets: ["11111111111141118111111111111111"],
+				},
+			],
 		}
-		expect(mismatchPartsOf(detail)).toEqual(["count_total"])
+		const everyParts = mismatchPartsOf(everyDetail)
+		expect(everyParts).toEqual(["count_total"])
+		expect(everyParts).not.toContain("statements_missing")
+		expect(everyParts).not.toContain("other")
+
+		const spacesDetail = {
+			countOnly: true,
+			roots: 2,
+			differing: [
+				{
+					root: 0,
+					postgres: 2,
+					geoDb: 7,
+					scanned: 14,
+					scope: "spaces",
+					typeId: "e550fe517e904b2c8fffdf13408f5634",
+				},
+			],
+		}
+		const spacesParts = mismatchPartsOf(spacesDetail)
+		expect(spacesParts).toEqual(["count_total"])
+		expect(spacesParts).not.toContain("statements_missing")
+		expect(spacesParts).not.toContain("statements_extra")
+
+		// countOnly without differing roots does not report count_total.
+		expect(mismatchPartsOf({countOnly: true, roots: 1, differing: []})).toEqual(["other"])
 	})
 
 	it("names statements only one side holds", () => {
