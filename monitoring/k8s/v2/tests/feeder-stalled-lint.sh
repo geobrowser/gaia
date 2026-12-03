@@ -49,5 +49,11 @@ expect pass "matching lag and events consumers" "${work}/empty-allow.txt" \
 expect pass "plural lag with singular events consumer" "${work}/empty-allow.txt" \
   '[{"alert":"GeoDbFeederVotesStalled","expr":"sum(geodb_feeder_votes_consumer_lag) > 0 unless sum(increase(geodb_feeder_vote_events_total[30m])) > 0"}]'
 
+expect pass "plural -ies lag with singular -y events consumer" "${work}/empty-allow.txt" \
+  '[{"alert":"GeoDbFeederSpaceEntitiesStalled","expr":"sum(geodb_feeder_space_entities_consumer_lag) > 0 unless sum(increase(geodb_feeder_space_entity_events_total[30m])) > 0"}]'
+
+expect fail "-ies lag with an unrelated -y events consumer" "${work}/empty-allow.txt" \
+  '[{"alert":"GeoDbFeederSpaceEntitiesStalled","expr":"sum(geodb_feeder_space_entities_consumer_lag) > 0 unless sum(increase(geodb_feeder_space_policy_events_total[30m])) > 0"}]'
+
 expect pass "GeoDbFeederStalled is exempt" "${work}/empty-allow.txt" \
   '[{"alert":"GeoDbFeederStalled","expr":"sum(geodb_feeder_consumer_lag) > 0"},{"alert":"GeoDbFeederRanksStalled","expr":"sum(geodb_feeder_ranks_consumer_lag) > 0 unless sum(increase(geodb_feeder_ranks_events_total[30m])) > 0"}]'
