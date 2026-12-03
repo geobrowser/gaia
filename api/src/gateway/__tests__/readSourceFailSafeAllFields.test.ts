@@ -2,7 +2,7 @@ import {mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs"
 import {tmpdir} from "node:os"
 import path from "node:path"
 import {afterEach, beforeEach, describe, expect, it} from "vitest"
-import {readGatewayConfig} from "../config"
+import {type FieldMode, readGatewayConfig} from "../config"
 import {routeOperation} from "../gateway"
 import {createReadSourceSwitch, ENTITY_CARDS_FIELD} from "../readSourceSwitch"
 
@@ -113,6 +113,81 @@ describe("read-source fail-safe over all 14 fields", () => {
 				expect(cfg.fieldModes.get(field) ?? "off", `${String(raw)}: ${field}`).toBe("off")
 			}
 		}
+	})
+})
+
+describe("prod shadow env defaults with a ConfigMap missing keys", () => {
+	// The live ConfigMap geodb-read-source is create-once and lacks these two keys. In prod the 14 env defaults
+	// (api.yaml) are all shadow, so an absent key must resolve to shadow (Postgres answers), never on, and the
+	// gateway must delegate.
+	const MISSING = ["relationsConnection", "entitiesOrderedByPropertyConnection"] as const
+	const manifest = readFileSync(new URL("../../../k8s/v2/api.yaml", import.meta.url), "utf8")
+	const envValue = (name: string): string | undefined =>
+		new RegExp(`- name: ${name}\\n\\s+value: "?([^"\\n]*)"?`).exec(manifest)?.[1]
+	const prodDefaults = (): Map<string, FieldMode> => {
+		const cfg = readGatewayConfig({
+			GRAPHQL_GATEWAY: "on",
+			GRAPHQL_GATEWAY_FIELDS: envValue("GRAPHQL_GATEWAY_FIELDS"),
+		})
+		const defaults = new Map<string, FieldMode>(cfg.fieldModes)
+		defaults.set(ENTITY_CARDS_FIELD, envValue("GEODB_ENTITY_CARDS") as FieldMode)
+		return defaults
+	}
+	let dir: string
+	beforeEach(() => {
+		dir = mkdtempSync(path.join(tmpdir(), "read-source-prod-defaults-"))
+	})
+	afterEach(() => rmSync(dir, {recursive: true, force: true}))
+
+	it("the 14 prod env defaults are all shadow", () => {
+		const defaults = prodDefaults()
+		expect([...defaults.keys()].sort()).toEqual([...ALL_FIELDS].sort())
+		for (const [field, mode] of defaults) expect(mode, field).toBe("shadow")
+	})
+
+	it("a file missing relationsConnection and entitiesOrderedByPropertyConnection resolves them to shadow and delegates", async () => {
+		const fields: Record<string, string> = {}
+		for (const f of ALL_FIELDS) if (!(MISSING as readonly string[]).includes(f)) fields[f] = "shadow"
+		const filePath = path.join(dir, "read-source.json")
+		writeFileSync(filePath, JSON.stringify({fields}), "utf8")
+		const sw = createReadSourceSwitch({
+			path: filePath,
+			defaults: prodDefaults(),
+			refreshMs: 1,
+			now: () => Date.now(),
+			log: {info: () => {}, warn: () => {}},
+		})
+		await sw.refreshIfDue()
+		for (const field of MISSING) {
+			expect(sw.effectiveMode(field), field).toBe("shadow")
+			expect(sw.configuredMode(field), field).toBe("shadow")
+			const route = routeOperation(
+				readGatewayConfig({GRAPHQL_GATEWAY: "on"}),
+				new Map<string, unknown>([[field, {}]]),
+				classification(field),
+				sw,
+				new Map<string, unknown>([[field, {}]]),
+			)
+			expect(route.kind, field).toBe("delegate")
+		}
+	})
+
+	it("pins the case difference: env parser lowercases ON to on, ConfigMap parser treats ON as invalid", async () => {
+		// Current behaviour, deliberate or not: GRAPHQL_GATEWAY_FIELDS "entity=ON" turns the field on, while a
+		// ConfigMap value "ON" is invalid and falls back to the safe default (shadow here, off with no default).
+		const envCfg = readGatewayConfig({GRAPHQL_GATEWAY: "on", GRAPHQL_GATEWAY_FIELDS: "entity=ON"})
+		expect(envCfg.fieldModes.get("entity")).toBe("on")
+		const filePath = path.join(dir, "read-source.json")
+		writeFileSync(filePath, JSON.stringify({fields: {entity: "ON"}}), "utf8")
+		const sw = createReadSourceSwitch({
+			path: filePath,
+			defaults: new Map<string, FieldMode>([["entity", "shadow"]]),
+			refreshMs: 1,
+			now: () => Date.now(),
+			log: {info: () => {}, warn: () => {}},
+		})
+		await sw.refreshIfDue()
+		expect(sw.effectiveMode("entity")).toBe("shadow")
 	})
 })
 
