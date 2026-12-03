@@ -570,6 +570,10 @@ carry the same claims). Values geo-db lacks (time, schedule) are written whole t
   `geodb:` pin to the rolled one first, or serve refuses the claim keys and the whole edit.
 - **Order: after the pin roll and after the 69-Space backfill, and before `GEODB_VALUE_CLAIMS` goes on for the live feeder.**
   A replayed live `set` over a cell without its claims would otherwise be written without them.
+- **Image tag (`:latest` + `imagePullPolicy: Always`):** `geodb/k8s/v2/geodb-value-claims-job.yaml` commits
+  `geodb-feeder:latest` with `imagePullPolicy: Always` so the `sed` below always matches. Never apply the file without the
+  `sed -e "s|geodb-feeder:latest|geodb-feeder:$TAG|"` substitution and a recorded `$TAG`: skipping it silently pulls whatever
+  `main` last built rather than the intended image.
 - Final line `value-claims done`: `entities`, `valuesHeld`, `claimsToWrite` (what a real run writes), `claimsAlreadyHeld`,
   `valuesMissing`, `cellsAmbiguous`, `entitiesAbsent`, `spacesUnmapped`, `claimsWritten`, `deadLettered` (must be 0).
 - Runtime (see the PR for the derivation): about 0.7k entities/s measured for the read-only card pass, so the dry run over the
