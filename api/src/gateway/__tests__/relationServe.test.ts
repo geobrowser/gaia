@@ -252,6 +252,6 @@ describe("createRelationResolver decline pins", () => {
 		expect(delegate).toHaveBeenCalledTimes(1)
 		const metrics = renderServeMetrics()
 		expect(metrics).toContain('gaia_api_gateway_serve_fallback_total{field="relation",reason="error"} 1')
-		expect(metrics).not.toContain('serve_fallback_total{field="relation",reason="timeout"')
+		expect(metrics).toContain('gaia_api_gateway_serve_fallback_total{field="relation",reason="timeout"} 0')
 	})
 })
