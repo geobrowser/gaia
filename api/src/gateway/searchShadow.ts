@@ -79,6 +79,7 @@ import {
 	type TieKeysPath,
 	timedSearchCall,
 } from "./searchCallMetrics"
+import {foldName} from "./searchFold"
 import {
 	activateSearchMetrics,
 	compareRanked,
@@ -175,14 +176,6 @@ export type NameReader = (geoIds: string[]) => Promise<ReadonlyMap<string, strin
 /** Postgres's default for an entity with no global score, and its clamp (opensearch.ts DEFAULT_AVERAGE_SCORE, MAX_SCORE_THRESHOLD). */
 const UNSCORED = 0.08
 const MAX_GLOBAL_SCORE = 1
-
-const foldName = (text: string): string =>
-	text
-		.normalize("NFKC")
-		.replace(/[\u2018\u2019\u02bc]/g, "'")
-		.trim()
-		.replace(/\s+/g, " ")
-		.toLowerCase()
 
 /** Postgres's global-score boost on a hit is (clamp(score, 0, 1) + 1) * 75, added to its text score (opensearch.ts SCORE_SHIFT, SCORE_BOOST). */
 const SCORE_SHIFT = 1
