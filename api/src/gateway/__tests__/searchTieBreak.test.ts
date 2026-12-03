@@ -334,3 +334,39 @@ describe("rankAsServed scoped to one Space, non-exact hits", () => {
 		expect(await rankAsServed(search, q, {tieKeys})).toEqual([A, B])
 	})
 })
+
+describe("rankAsServed long-query bm25 cap", () => {
+	const seen = () => {
+		const calls: {mode: string; text: string}[] = []
+		const search: GeoDbSearchClient = {
+			searchLexical: async () => [],
+			searchLexicalScored: async (a) => {
+				calls.push({mode: a.mode, text: a.text})
+				return []
+			},
+		}
+		return {calls, search}
+	}
+	const long = Array.from({length: 25}, (_, i) => `word${i}`).join(" ")
+
+	it("asks bm25 for the first 10 words of a long query (its cost grows ~45 ms a word)", async () => {
+		const {calls, search} = seen()
+		await rankAsServed(search, {...args, text: long})
+		expect(calls.find((c) => c.mode === "bm25")?.text).toBe(
+			Array.from({length: 10}, (_, i) => `word${i}`).join(" "),
+		)
+	})
+
+	it("keeps the exact-name leg on the whole text, so a title still finds its entity by Name", async () => {
+		const {calls, search} = seen()
+		await rankAsServed(search, {...args, text: long})
+		expect(calls.find((c) => c.mode === "typeahead")?.text).toBe(long)
+	})
+
+	it("leaves a query of 10 words or fewer untouched", async () => {
+		const {calls, search} = seen()
+		const ten = "a1 b2 c3 d4 e5 f6 g7 h8 i9 j10"
+		await rankAsServed(search, {...args, text: ten})
+		expect(calls.find((c) => c.mode === "bm25")?.text).toBe(ten)
+	})
+})
