@@ -26,6 +26,7 @@ import {
 	FAIL_REASONS,
 	failReason,
 	notedFailReason,
+	noteReadFailure,
 	withFailureScope,
 } from "../failReason"
 import {__resetGeoDbMetricsForTests, activateGeoDbMetrics, renderGeoDbCardMetrics} from "../metrics"
@@ -258,10 +259,57 @@ describe("gaia_api_gateway_shadow_failed_total", () => {
 		renderGatewayMetrics()
 			.split("\n")
 			.find((l) =>
-				l.startsWith(`gaia_api_gateway_shadow_failed_total{field="metas",reason="${reason}",scope="one"} `),
+				l.startsWith(
+					`gaia_api_gateway_shadow_failed_total{field="metas",reason="${reason}",scope="one",error_code="none"} `,
+				),
 			)
 			?.split(" ")
 			.pop()
+	const codeSeries = (field: string, reason: string, code: string) =>
+		renderGatewayMetrics()
+			.split("\n")
+			.find((l) =>
+				l.startsWith(
+					`gaia_api_gateway_shadow_failed_total{field="${field}",reason="${reason}",scope="one",error_code="${code}"} `,
+				),
+			)
+			?.split(" ")
+			.pop()
+
+	it.each([
+		["derived read refused: refused: DefiniteRefusal X", "refused"],
+		["geodb-client did not start: --binding x: connect: IoError (connection_refused)", "start_failed"],
+		["geodb-client broke its framing", "framing"],
+		["derived reader closed", "closed"],
+		["geodb-client is not starting; backing off", "backing_off"],
+		["geodb-client exited with code 1", "worker_exit"],
+		["something unforeseen with row 123e4567", "other_client"],
+	])("error_code labels a client_failed (%s) as %s, never its text", (message, code) => {
+		activateGatewayMetrics("entitiesConnection")
+		withFailureScope(() => {
+			noteReadFailure(new GeoDbError("client_failed", message))
+			recordGatewayShadow("entitiesConnection", "failed")
+		})
+		const text = renderGatewayMetrics()
+		expect(text).not.toContain(message)
+		if (code === "backing_off") {
+			// cooling_down is not counted failed at all
+			expect(codeSeries("entitiesConnection", "cooling_down", code)).toBeUndefined()
+		} else {
+			expect(codeSeries("entitiesConnection", "client_failed", code)).toBe("1")
+		}
+	})
+
+	it("error_code is the GeoDbError code when it has one, and none when no error was noted", () => {
+		activateGatewayMetrics("entitiesConnection")
+		withFailureScope(() => {
+			noteReadFailure(new GeoDbError("client_failed", "poison-request guard", "poison_request"))
+			recordGatewayShadow("entitiesConnection", "failed")
+		})
+		recordGatewayShadow("entitiesConnection", "failed")
+		expect(codeSeries("entitiesConnection", "client_failed", "poison_request")).toBe("1")
+		expect(codeSeries("entitiesConnection", "other", "none")).toBe("1")
+	})
 
 	/** A shadow as the real ones fail: a pool read rejects somewhere down, and the shadow only counts `failed`. */
 	async function runShadowOver(client: ReturnType<typeof fakePipe>) {
@@ -298,7 +346,13 @@ describe("gaia_api_gateway_shadow_failed_total", () => {
 	it("client_failed", async () => {
 		const client = fakePipe(REFUSES)
 		await runShadowOver(client)
-		expect(series("client_failed")).toBe("1")
+		const total = renderGatewayMetrics()
+			.split("\n")
+			.filter((l) =>
+				l.startsWith('gaia_api_gateway_shadow_failed_total{field="metas",reason="client_failed",scope="one",'),
+			)
+			.reduce((n, l) => n + Number(l.split(" ").pop()), 0)
+		expect(total).toBe(1)
 		client.close()
 	})
 

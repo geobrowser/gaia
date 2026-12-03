@@ -24,11 +24,11 @@ const lines = (name: string) =>
 		.filter((l) => l.startsWith(`${name}{`))
 const value = (line: string | undefined) => Number(line?.split(" ").pop())
 const failed = (field: string, reason: string, scope: string) =>
-	value(
-		lines("gaia_api_gateway_shadow_failed_total").find((l) =>
-			l.startsWith(`gaia_api_gateway_shadow_failed_total{field="${field}",reason="${reason}",scope="${scope}"}`),
-		),
-	)
+	lines("gaia_api_gateway_shadow_failed_total")
+		.filter((l) =>
+			l.startsWith(`gaia_api_gateway_shadow_failed_total{field="${field}",reason="${reason}",scope="${scope}",`),
+		)
+		.reduce((n, l) => n + value(l), 0)
 
 describe("the shadow read scope", () => {
 	beforeEach(() => __resetGatewayMetricsForTests())
