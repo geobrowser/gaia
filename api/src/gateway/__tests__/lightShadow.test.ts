@@ -18,7 +18,7 @@ import {
 	ENTITIES_CONNECTION_FIELD,
 	ENTITIES_ORDERED_CONNECTION_FIELD,
 } from "../entitiesConnectionShadow"
-import {createEntityShadow, createHoldersGate, type HoldersGate, isEmptyFilter} from "../entityShadow"
+import {compareDerived, createEntityShadow, createHoldersGate, type HoldersGate, isEmptyFilter} from "../entityShadow"
 import {createGateway, createShadowTracker} from "../gateway"
 import {
 	analyzeLightEntities,
@@ -1425,6 +1425,98 @@ describe("entity answers with no Space (every-Space reads)", () => {
 			const s = everySetup(threeSpaces())
 			await run(s, typeIdsOnly([]))
 			expect(results()).toEqual({mismatch: 1})
+		})
+
+		it("matches a legacy-id Type that conformingId maps when held in three Spaces", async () => {
+			const LEGACY_TYPE = "11111111111111111111111111111111"
+			expect(conformingId("entity", LEGACY_TYPE)).not.toBe(LEGACY_TYPE)
+			const s = everySetup({
+				[geoSpace(SPACE_A)]: typeRow(HEX, LEGACY_TYPE, "Legacy", 90),
+				[geoSpace(SPACE_B)]: typeRow(HEX, LEGACY_TYPE, "Legacy", 91),
+				[geoSpace(SPACE_C)]: typeRow(HEX, LEGACY_TYPE, "Legacy", 92),
+			})
+			await run(s, typeIdsOnly([LEGACY_TYPE]))
+			expect(results()).toEqual({match: 1})
+		})
+
+		it("flags a legacy-id Type geo-db holds under its mapped id when Postgres lacks it", async () => {
+			const LEGACY_TYPE = "11111111111111111111111111111111"
+			const s = everySetup({
+				[geoSpace(SPACE_A)]: typeRow(HEX, LEGACY_TYPE, "Legacy", 90),
+			})
+			await run(s, typeIdsOnly([]))
+			expect(results()).toEqual({mismatch: 1})
+		})
+
+		it("leaves a PG-only Type inconclusive when spaceIds is not selected (could live in an unloaded Space)", async () => {
+			const OTHER_TYPE = "b1c2d3e4f5a64b7c8d9e0f1a2b3c4d5e"
+			const s = everySetup(threeSpaces())
+			await run(s, typeIdsOnly([NEWS_STORY, OTHER_TYPE]))
+			expect(results()).toEqual({match: 1})
+			expect(uncompared()).toMatchObject({cross_space: 1})
+		})
+
+		it("flags a PG-only Type when spaceIds is selected and every Space of the entity was read", async () => {
+			const OTHER_TYPE = "b1c2d3e4f5a64b7c8d9e0f1a2b3c4d5e"
+			const s = everySetup({[geoSpace(SPACE_A)]: typeRow(HEX, NEWS_STORY, "News story", 90)})
+			const withSpaces: Captured = {
+				request: {
+					query: "query T($id: UUID!) { entity(id: $id) { spaceIds typeIds } }",
+					variables: {id: EVERY.entityTypes.request.variables.id},
+				},
+				response: {data: {entity: {spaceIds: [SPACE_A], typeIds: [NEWS_STORY, OTHER_TYPE]}}},
+			}
+			await run(s, withSpaces)
+			expect(results()).toEqual({mismatch: 1})
+		})
+
+		describe("Space-scoped typeIds set compare (plan.types.plain and plan.types.scoped)", () => {
+			const OTHER_TYPE = "b1c2d3e4f5a64b7c8d9e0f1a2b3c4d5e"
+			const scopedPlainPlan = {
+				spaceId: null,
+				allValues: null,
+				types: {key: "typeIds", idKey: null, nameKey: null, plain: true, scoped: true},
+			}
+			const emptyCard = (types: string[]) => ({values: [], relations: [], truncated: false, types})
+
+			it("matches when geo-db holds the listed Type in several Spaces plus an extra Type", () => {
+				const geo = [
+					{prop: TYPES, raw: conformingId("entity", NEWS_STORY)},
+					{prop: TYPES, raw: conformingId("entity", NEWS_STORY)},
+					{prop: TYPES, raw: conformingId("entity", OTHER_TYPE)},
+				]
+				const out = compareDerived(scopedPlainPlan, emptyCard([NEWS_STORY]), geo, {
+					spaces: ALL,
+					populated: [geoSpace(SPACE_A), geoSpace(SPACE_B)],
+				})
+				expect(out.checks.types).toBe("ok")
+				expect(out.typesDetail).toBeUndefined()
+			})
+
+			it("flags a PG-only Type missing from geo-db when geo-db holds the entity in at least one Space", () => {
+				const geo = [
+					{prop: TYPES, raw: conformingId("entity", OTHER_TYPE)},
+					{prop: TYPES, raw: conformingId("entity", OTHER_TYPE)},
+				]
+				const out = compareDerived(scopedPlainPlan, emptyCard([NEWS_STORY]), geo, {
+					spaces: ALL,
+					populated: [geoSpace(SPACE_A)],
+				})
+				expect(out.checks.types).toBe("mismatch")
+				expect(out.typesDetail).toEqual({
+					postgres: {[conformingId("entity", NEWS_STORY)]: 1},
+					geo: {[conformingId("entity", OTHER_TYPE)]: 1},
+				})
+			})
+
+			it("stays inconclusive when geo-db holds no statements for the entity", () => {
+				const out = compareDerived(scopedPlainPlan, emptyCard([NEWS_STORY]), [], {
+					spaces: ALL,
+					populated: [],
+				})
+				expect(out.checks.types).toBe("inconclusive")
+				expect(out.uncompared).toContain("cross_space")
+			})
 		})
 	})
 
