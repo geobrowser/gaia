@@ -366,6 +366,27 @@ describe("runValueClaims", () => {
 		expect(all(w)).toContain(`.property = "${pk(1)}", .value = .{ .number = 5 }, .unit = "${cid("entity", UNIT)}"`)
 	})
 
+	it("keeps a held claim whose value differs from what Postgres now implies: a value change is the live path's job", async () => {
+		const w = world()
+		const src = source({[SPACE]: [ent(2)]})
+		const base = src.readBatch
+		// entity 2 holds `.unit` = UNIT; Postgres now implies another unit
+		const OTHER_UNIT = "66666666-6666-4666-8666-666666666666"
+		src.readBatch = async (sp, ids) => {
+			const r = await base(sp, ids)
+			return {...r, values: r.values.map((v) => (v.unit ? {...v, unit: OTHER_UNIT} : v))}
+		}
+		const stats = await runValueClaims(mk(store([2]), src, w), OPTS)
+		expect(stats).toMatchObject({
+			entities: 1,
+			claimsAlreadyHeld: 1,
+			claimsToWrite: 0,
+			claimsWritten: 0,
+			valuesMissing: 0,
+		})
+		expect(w.applied).toEqual([])
+	})
+
 	it("never writes a property the exclude set names", async () => {
 		const w = world()
 		await runValueClaims(mk(store(), source(), w), {
