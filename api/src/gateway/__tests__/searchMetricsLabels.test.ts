@@ -110,7 +110,11 @@ describe("search shadow metric labels are bounded", () => {
 				kind: ["top10", "recall_top20"],
 				bucket: OVERLAP_BUCKETS,
 			},
-			gaia_api_gateway_shadow_search_top1_total: {origin: SEARCH_ORIGINS, scope: SEARCH_SCOPES, result: TOP1_RESULTS},
+			gaia_api_gateway_shadow_search_top1_total: {
+				origin: SEARCH_ORIGINS,
+				scope: SEARCH_SCOPES,
+				result: TOP1_RESULTS,
+			},
 			gaia_api_gateway_shadow_search_top1_name_total: {result: TOP1_NAME_RESULTS},
 			gaia_api_gateway_shadow_search_judged_total: {
 				origin: SEARCH_ORIGINS,
