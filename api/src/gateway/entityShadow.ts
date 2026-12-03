@@ -2240,7 +2240,7 @@ export function countLight(
 	context: Record<string, unknown>,
 ): void {
 	if (outcome.result === "skip") {
-		if (outcome.reason) recordGatewayShadowSkipped(field, outcome.reason)
+		recordGatewayShadowSkipped(field, outcome.reason ?? "answer_errors")
 		return
 	}
 	if (outcome.result === "failed") {
@@ -2283,6 +2283,7 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 					try {
 						lightBody = await response.json()
 					} catch {
+						recordGatewayShadowSkipped(ENTITY_FIELD, "response_unreadable")
 						return
 					}
 					let outcome = await runLightEntitiesMulti(deps, light.plan, lightBody, "gateway entity shadow")
@@ -2328,6 +2329,7 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 					try {
 						backlinksBody = await response.json()
 					} catch {
+						recordGatewayShadowSkipped(ENTITY_FIELD, "response_unreadable")
 						return
 					}
 					countLight(
@@ -2350,6 +2352,7 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 			try {
 				body = await response.json()
 			} catch {
+				recordGatewayShadowSkipped(ENTITY_FIELD, "response_unreadable")
 				return
 			}
 			const postgres = extractPostgresCard(body, plan)
@@ -2357,6 +2360,19 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 				deps.log.info("gateway entity shadow skipped: PostGraphile answer not comparable", {
 					entityId: plan.entityId,
 				})
+				const root = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : null
+				const data =
+					root && root.errors === undefined && root.data && typeof root.data === "object"
+						? (root.data as Record<string, unknown>)
+						: null
+				recordGatewayShadowSkipped(
+					ENTITY_FIELD,
+					!data || !(plan.key in data)
+						? "answer_errors"
+						: data[plan.key] === null
+							? "empty_answer"
+							: "unreadable_row",
+				)
 				return
 			}
 			if (postgres.truncated) {
