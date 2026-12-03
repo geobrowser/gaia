@@ -637,6 +637,78 @@ describe("checkCountOnly client_failed lowered-document log", () => {
 		expect(calls[1]?.[1]).toMatchObject({suppressed: 2})
 	})
 
+	it("keeps the widest lowered document under the 512-char log cap, so the cap never truncates a real one", async () => {
+		const failed = vi.fn(async () => {
+			throw new GeoDbError("client_failed", "ResourceExhausted")
+		})
+		const shadowDeps = deps(failed)
+		const widest: CountOnlyPlan = {
+			roots: [{key: "n", spaceIds: null, typeId: TYPE, edge: {typeId: EDGE, targets: [T1, T2, T3, T4]}}],
+		}
+		await checkCountOnly(shadowDeps, widest, body(1), "t")
+		const payload = documentLogs(shadowDeps)[0]?.[1] as {document: string}
+		const full = typeCountDocument({typeId: TYPE, where: {property: EDGE, targets: [T1, T2, T3, T4]}})
+		expect(full.length).toBeLessThan(512)
+		expect(payload.document).toBe(full)
+	})
+
+	it("conforms hostile and multibyte ids to 32 hex digits before lowering, so the logged document is ASCII and no user text", async () => {
+		const failed = vi.fn(async () => {
+			throw new GeoDbError("client_failed", "ResourceExhausted")
+		})
+		const shadowDeps = deps(failed)
+		const hostile = `\u{1F600}${"\u00e9".repeat(300)}"secret`
+		const plan: CountOnlyPlan = {
+			roots: [
+				{
+					key: "n",
+					spaceIds: [SPACE],
+					typeId: hostile,
+					edge: {typeId: hostile, targets: [hostile, `${hostile}2`]},
+				},
+			],
+		}
+		await checkCountOnly(shadowDeps, plan, body(1), "t")
+		const payload = documentLogs(shadowDeps)[0]?.[1] as {document: string}
+		expect(payload.document.length).toBeLessThanOrEqual(512)
+		expect(payload.document).toMatch(/^[\x20-\x7e]+$/)
+		expect(payload.document).not.toContain("secret")
+		expect(payload.document).not.toContain("\u00e9")
+	})
+
+	it("never logs query variables or aliases, only the lowered ids", async () => {
+		const failed = vi.fn(async () => {
+			throw new GeoDbError("client_failed", "ResourceExhausted")
+		})
+		const shadowDeps = deps(failed)
+		const lowered = plan(counter("secretAlias", `spaceId: "${SPACE}", `, "$t"), {
+			t: T1,
+			userText: "SECRET_VARIABLE_TEXT",
+		})
+		expect(lowered.ok).toBe(true)
+		if (!lowered.ok) return
+		await checkCountOnly(shadowDeps, lowered.plan, {data: {secretAlias: {totalCount: 1}}}, "t")
+		const calls = documentLogs(shadowDeps)
+		expect(calls).toHaveLength(1)
+		const logged = JSON.stringify(calls)
+		expect(logged).not.toContain("SECRET_VARIABLE_TEXT")
+		expect(logged).not.toContain("userText")
+		expect(logged).not.toContain("secretAlias")
+		expect(logged).toContain(T1)
+	})
+
+	it("with the where guard declined (the default) a where root logs no document because it never reads", async () => {
+		COUNT_WHERE_GUARD.declined = true
+		const read = vi.fn()
+		const shadowDeps = deps(read)
+		expect(await checkCountOnly(shadowDeps, ONE, body(1), "t")).toEqual({
+			result: "unsupported",
+			reason: "count_where_declined",
+		})
+		expect(read).not.toHaveBeenCalled()
+		expect(documentLogs(shadowDeps)).toHaveLength(0)
+	})
+
 	it("does not emit the lowered-document log on MalformedRequest, timeout, or non-GeoDbError", async () => {
 		for (const err of [
 			new GeoDbError("client_failed", "geodb-client: MalformedRequest"),
