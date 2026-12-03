@@ -931,3 +931,67 @@ tests:
                 overloaded, client_failed, bad_request, error, id_map). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entityCards"}[15m])).
                 RUNBOOK section 13.
+
+  # GatewaySearchTop1RatioLow: fires (severity: info) when the 6h average of gaia:search_top1_ratio:rate1h
+  # stays below 0.60 for 30m; a healthy sibling field stays silent.
+  - name: GatewaySearchTop1RatioLow fires at info severity when 6h average is below 0.60
+    interval: 1m
+    input_series:
+      - series: 'gaia:search_top1_ratio:rate1h{field="search"}'
+        values: '0.55x420'
+      - series: 'gaia:search_top1_ratio:rate1h{field="searchConnection"}'
+        values: '0.65x420'
+    alert_rule_test:
+      - eval_time: 400m
+        alertname: GatewaySearchTop1RatioLow
+        exp_alerts:
+          - exp_labels:
+              severity: info
+              service: api
+              namespace: gaia
+              field: search
+            exp_annotations:
+              summary: Search top1 match ratio for search fell below 60% over 6h
+              description: >-
+                The 6h average of gaia:search_top1_ratio:rate1h for search has been below the
+                60% bar (0.60) for 30m. Info only (no page). Break it down with
+                sum by (origin, scope, result) (increase(gaia_api_gateway_shadow_search_top1_total{field="search"}[6h]))
+                and gaia:search_top1_ratio:rate1h{field="search"}.
+                RUNBOOK section 7.
+
+  # GatewaySearchTop1RatioLow: exact 0.60 bar and above stay silent.
+  - name: GatewaySearchTop1RatioLow stays silent at exact 0.60 bar and above
+    interval: 1m
+    input_series:
+      - series: 'gaia:search_top1_ratio:rate1h{field="search"}'
+        values: '0.6x420'
+      - series: 'gaia:search_top1_ratio:rate1h{field="searchConnection"}'
+        values: '0.72x420'
+    alert_rule_test:
+      - eval_time: 400m
+        alertname: GatewaySearchTop1RatioLow
+        exp_alerts: []
+
+  # GatewaySearchTop1RatioLow: brief drop shorter than the 30m hold does not fire.
+  - name: GatewaySearchTop1RatioLow stays silent before 30m hold completes
+    interval: 1m
+    input_series:
+      - series: 'gaia:search_top1_ratio:rate1h{field="search"}'
+        values: '0.55x20'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: GatewaySearchTop1RatioLow
+        exp_alerts: []
+
+  # GatewaySearchTop1RatioLow: no samples or unrelated field stays silent.
+  - name: GatewaySearchTop1RatioLow stays silent with no search samples or unrelated field
+    interval: 1m
+    input_series:
+      - series: 'gaia:search_top1_ratio:rate1h{field="entity"}'
+        values: '0.4x420'
+      - series: 'up{namespace="gaia", job="api"}'
+        values: '1x420'
+    alert_rule_test:
+      - eval_time: 400m
+        alertname: GatewaySearchTop1RatioLow
+        exp_alerts: []
