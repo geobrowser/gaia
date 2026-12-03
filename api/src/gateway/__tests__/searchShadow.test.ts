@@ -18,6 +18,7 @@ import {
 	overlapBucket,
 	resultCountBucket,
 	sampleGeodbEmpty,
+	sampleTop1Miss,
 } from "../searchMetrics"
 import {
 	analyzeSearchOperation,
@@ -90,6 +91,55 @@ const metric = (name: string) =>
 beforeEach(() => {
 	__resetGatewayMetricsForTests()
 	__resetSearchMetricsForTests()
+})
+
+describe("top1-miss replay log", () => {
+	const missLines = (log: {warn: {mock: {calls: unknown[][]}}}) =>
+		log.warn.mock.calls.filter((c) => String(c[0]).includes("top1 miss"))
+	const pg = ids(10)
+	const body = {data: {search: pg.map((id) => ({id}))}}
+	// geo-db ranks PostGraphile's top1 third and puts its own top1 (pg[5]) at PostGraphile's rank 5.
+	const swapped = [pg[5], pg[1], pg[0], pg[2], pg[3]].map((id) => geo(id as string))
+
+	it("logs ids, ranks, scope and class for a top1 miss, never query text, names or Space ids", async () => {
+		const {shadows, log} = setup(swapped)
+		await run(shadows, "search", SEARCH, body, {q: "ada", spaceId: SPACE})
+		const lines = missLines(log)
+		expect(lines).toHaveLength(1)
+		expect(lines[0]?.[1]).toEqual({
+			class: "none",
+			scope: "one",
+			postgresCount: 10,
+			geodbCount: 5,
+			postgresTop1: geo(pg[0] as string),
+			geodbTop1: geo(pg[5] as string),
+			geodbRankOfPostgresTop1: 2,
+			postgresRankOfGeodbTop1: 5,
+		})
+		const text = JSON.stringify(lines[0])
+		for (const secret of ["ada", SPACE, SPACE.replaceAll("-", ""), GEO_SPACE]) expect(text).not.toContain(secret)
+	})
+
+	it("reports rank -1 when the other side does not rank the entity, and scope every when unscoped", async () => {
+		const {shadows, log} = setup(ids(60).slice(40, 50).map(geo))
+		await run(shadows, "search", SEARCH, body, {q: "ada", spaceId: null})
+		expect(missLines(log)[0]?.[1]).toMatchObject({
+			scope: "every",
+			geodbRankOfPostgresTop1: -1,
+			postgresRankOfGeodbTop1: -1,
+		})
+	})
+
+	it("samples about one line a minute and stays silent when top1 matches", async () => {
+		const same = setup(pg.map(geo))
+		await run(same.shadows, "search", SEARCH, body)
+		expect(missLines(same.log)).toHaveLength(0)
+		const {shadows, log} = setup(swapped)
+		for (let i = 0; i < 5; i++) await run(shadows, "search", SEARCH, body)
+		expect(missLines(log)).toHaveLength(1)
+		expect(sampleTop1Miss(Date.now() + 61_000)).toBe(true)
+		expect(sampleTop1Miss(Date.now() + 62_000)).toBe(false)
+	})
 })
 
 describe("organic geo-db-empty diagnostic log", () => {
@@ -528,7 +578,7 @@ describe("degraded search names and sampling", () => {
 		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
 			"field=search,origin=organic,scope=one,verdict=ok_exact,class=fuzzy_candidate": 1,
 		})
-		expect(log.warn).not.toHaveBeenCalled()
+		expect(log.warn.mock.calls.filter((c) => String(c[0]).includes("degraded"))).toHaveLength(0)
 	})
 
 	it("classes a degraded search and logs the first, then 1 in 50, with the query and both top1 ids", async () => {
@@ -537,7 +587,7 @@ describe("degraded search names and sampling", () => {
 		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
 			"field=search,origin=organic,scope=one,verdict=degraded,class=fuzzy_candidate": 51,
 		})
-		expect(log.warn).toHaveBeenCalledTimes(2)
+		expect(log.warn.mock.calls.filter((c) => String(c[0]).includes("degraded"))).toHaveLength(2)
 		expect(log.warn).toHaveBeenCalledWith(
 			expect.stringContaining("degraded"),
 			expect.objectContaining({
@@ -838,13 +888,21 @@ describe("shadow stage seconds (read vs compare)", () => {
 	const sum = (field: string, stage: string) => {
 		const line = renderGatewayMetrics()
 			.split("\n")
-			.find((l) => l.startsWith(`gaia_api_gateway_shadow_stage_seconds_sum{field="${field}",stage="${stage}"}`))
+			.find((l) =>
+				l.startsWith(
+					`gaia_api_gateway_shadow_stage_seconds_sum{field="${field}",stage="${stage}",scope="one"}`,
+				),
+			)
 		return line === undefined ? undefined : Number(line.split(" ").pop())
 	}
 	const count = (field: string, stage: string) => {
 		const line = renderGatewayMetrics()
 			.split("\n")
-			.find((l) => l.startsWith(`gaia_api_gateway_shadow_stage_seconds_count{field="${field}",stage="${stage}"}`))
+			.find((l) =>
+				l.startsWith(
+					`gaia_api_gateway_shadow_stage_seconds_count{field="${field}",stage="${stage}",scope="one"}`,
+				),
+			)
 		return line === undefined ? undefined : Number(line.split(" ").pop())
 	}
 
@@ -1748,7 +1806,9 @@ describe("every_space typeahead concurrency cap", () => {
 		expect(value("gaia_api_gateway_shadow_geodb_seconds_sum")).toBeGreaterThanOrEqual(0.39)
 		const stage = renderGatewayMetrics()
 			.split("\n")
-			.find((l) => l.startsWith('gaia_api_gateway_shadow_stage_seconds_sum{field="search",stage="read"}'))
+			.find((l) =>
+				l.startsWith('gaia_api_gateway_shadow_stage_seconds_sum{field="search",stage="read",scope="one"}'),
+			)
 		expect(Number(stage?.split(" ").pop())).toBeGreaterThanOrEqual(0.39)
 	})
 

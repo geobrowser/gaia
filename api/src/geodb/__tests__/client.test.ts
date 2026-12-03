@@ -757,7 +757,7 @@ lines(() => {})
 	})
 
 	it("reports the pool's load: workers busy, reads waiting", async () => {
-		const {client} = fakePipe(`process.stdout.write("ready\\n")\nlines(() => {})`, {poolSize: 2, timeoutMs: 5000})
+		const {client} = fakePipe(`process.stdout.write("ready\\n")\nlines(() => {})`, {poolSize: 2, timeoutMs: 200})
 		expect(client.load()).toEqual({slots: 2, busy: 0, queued: 0})
 		const reads = [1, 2, 3, 4, 5].map(() => client.readCard({geoSpaceId: SPACE, entityId: ENTITY}).catch(() => {}))
 		expect(client.load()).toEqual({slots: 2, busy: 2, queued: 3})
