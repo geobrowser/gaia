@@ -312,7 +312,7 @@ spec:
             # search/searchConnection: organic GraphQL search is ~0.2/s fleet-wide, each shadow is 2 every-Space legs, so 0.5 adds
             # ~0.2 reads/s cluster-wide (budget 1/s); the synthetic probe already forces sample 1 and is unaffected.
             - name: GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD
-              value: "metas=0.15,entitiesConnection=0.25,space=0.1,spaces=0.1,relations=0.6,relationsConnection=1,entitiesOrderedByProperty=0.2,entitiesOrderedByPropertyConnection=1,search=1,searchConnection=1"
+              value: "metas=0.15,entitiesConnection=0.25,space=0.1,spaces=0.25,relations=0.6,relationsConnection=1,entitiesOrderedByProperty=0.2,entitiesOrderedByPropertyConnection=1,search=1,searchConnection=1"
             # 12-02 (second raise): the 48 h forecast (W-ZAZJ) put these fields under 10k compared at the old rates, so each now
             # samples enough for >= 10k on the lower of two rate estimates. Added load is ~0.9 shadows/s cluster-wide (~5% of
             # geo-db's ~200 req/s). entitiesOrderedByProperty is the largest contributor (~3.2k eligible/h): 0.2 (4x its
@@ -691,6 +691,10 @@ spec:
             # gaia_api_gateway_shadow_total{field="metas"}, which no client request ever fed. Code default is on; reads stay on Postgres.
             - name: GEODB_META_SHADOW
               value: "1"
+            # 12-03: 2 min, not the 5 min default. metas is fed only by this timer, and at 5 min it projected ~10.1k compared by
+            # Fri 12-04 16:00Z, 1% over the 10k bar (W-AG3). 2 min gives ~600/h. Same cost per pass: one SELECT over a two-row table.
+            - name: GEODB_META_SHADOW_INTERVAL_MS
+              value: "120000"
             # The search / searchConnection / relation shadows on a timer (_INTERVAL_MS, default 5 min; _SAMPLE, default 3): a few
             # real entity names and relation ids from Postgres go through the probe gateway, so the existing shadows count them in
             # gaia_api_gateway_shadow_total (no client traffic ever fed these three). About 9 operations per pod per pass. Code
