@@ -73,11 +73,13 @@ describe("search geo-call metrics", () => {
 		expect(fallback("fired")).toBe(0)
 	})
 
-	it("times the typeahead fallback and its exclude when the window is short, and answers as before", async () => {
+	it("times the typeahead fallback and reads its cards with the bm25 head when the window is short, and answers as before", async () => {
 		const out = await rankAsServed(client(2), args, {exclude: async (h, l) => h.slice(0, l)})
 		expect(out).toEqual([ID(1), ID(2), ID(90)])
 		expect(count("typeahead_fallback")).toBe(1)
-		expect(count("card_exclude_fallback")).toBe(1)
+		// One card read for the bm25 head and the typeahead hits together.
+		expect(count("card_exclude")).toBe(1)
+		expect(count("card_exclude_fallback")).toBe(0)
 		expect(fallback("fired")).toBe(1)
 	})
 

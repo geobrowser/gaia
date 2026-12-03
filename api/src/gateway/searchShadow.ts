@@ -626,6 +626,20 @@ export async function rankAsServed(
 			timedSearchCall("typeahead_fallback", () => search.searchLexical({...base, text: t, mode: "typeahead"})),
 		)
 	}
+	// A short bm25 answer (under the window plus the card read's margin) is the case that so often falls back to the
+	// final-token typeahead that the typeahead runs first and the bm25 head and the fallback hits are read in ONE card
+	// read (the survivors are taken in bm25-then-typeahead order either way, so the output is the same). This trades the
+	// overlap of the typeahead with the first card read (below) for the second card read. Only with a card read to
+	// save, and not in the every-Space scope, where the typeahead leg is capped and shed (it keeps the speculative path).
+	if (hooks.exclude && token !== null && !args.everySpace && bm25.length < first + EXCLUDE_READ_MARGIN) {
+		const typeahead = await runTypeahead(token)
+		if (hooks.aborted?.()) return null
+		const seen = new Set(bm25)
+		const survivors = await keep([...bm25, ...typeahead.filter((id) => !seen.has(id))], first)
+		const fromBm25 = survivors.filter((id) => seen.has(id)).length
+		recordTypeaheadFallback(fromBm25 < first ? "fired" : "not_needed")
+		return survivors.slice(0, first)
+	}
 	const firstKeep = keep(bm25, first)
 	let speculative: Promise<{ok: true; value: string[]} | {ok: false; error: unknown}> | undefined
 	let speculativeShed: ShadowShed | undefined
