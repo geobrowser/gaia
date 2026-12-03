@@ -5,6 +5,7 @@
 #   - geodb-gateway-scorecard-dashboard.yaml (geodb-gateway-scorecard.json)
 #   - geodb-feeder-dashboard.yaml (geodb-feeder.json)
 #   - geodb-search-quality-dashboard.yaml (geodb-search-quality.json)
+#   - geodb-gateway-shadow-dashboard.yaml (geodb-gateway-shadow.json)
 # Checks that each embedded JSON parses, panel ids are unique, every non-row/non-text panel has a PromQL
 # expr that promtool parses (as a throwaway recording rule), any geodb_* series pass lint-series.py, and
 # every required series is charted. Then proves the check bites on negative cases.
@@ -16,6 +17,7 @@ relations_dash="${here}/../geodb-relations-shadow-dashboard.yaml"
 scorecard_dash="${here}/../geodb-gateway-scorecard-dashboard.yaml"
 feeder_dash="${here}/../geodb-feeder-dashboard.yaml"
 search_quality_dash="${here}/../geodb-search-quality-dashboard.yaml"
+gateway_shadow_dash="${here}/../geodb-gateway-shadow-dashboard.yaml"
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
 
@@ -24,6 +26,7 @@ relations_required="gaia_api_gateway_shadow_total gaia_api_gateway_shadow_unsupp
 scorecard_required="gaia_api_gateway_shadow_total gaia_api_gateway_shadow_mismatch_total gaia_api_gateway_shadow_geodb_seconds_bucket gaia_api_gateway_shadow_postgres_seconds_bucket gaia_api_gateway_shadow_search_total"
 feeder_required="geodb:feeder_behind_seconds geodb_feeder_serve_up geodb_feeder_consumer_running geodb_feeder_consumer_lag geodb_feeder_last_applied_timestamp_seconds geodb_feeder_membership_consumer_lag geodb_feeder_votes_consumer_lag geodb_feeder_proposal_votes_consumer_lag geodb_feeder_proposal_actions_consumer_lag geodb_feeder_proposal_versions_consumer_lag geodb_feeder_proposal_status_consumer_lag geodb_feeder_subspaces_consumer_lag geodb_feeder_space_voting_settings_consumer_lag geodb_feeder_space_topics_consumer_lag geodb_feeder_space_addresses_consumer_lag geodb_feeder_ranks_consumer_lag geodb_feeder_vote_events_total geodb_feeder_proposal_vote_events_total geodb_feeder_proposal_action_events_total geodb_feeder_proposal_version_events_total geodb_feeder_proposal_status_events_total geodb_feeder_subspace_events_total geodb_feeder_space_voting_settings_events_total geodb_feeder_space_topics_events_total geodb_feeder_space_addresses_events_total geodb_feeder_ranks_events_total geodb_feeder_dead_letters_total geodb_feeder_chunks_total geodb_feeder_applied_block_puts_total geodb_feeder_translate_total deleteRelation-predates-window kube_pod_container_status_restarts_total container_memory_working_set_bytes kube_pod_container_resource_limits"
 search_quality_required="gaia_api_gateway_shadow_search_top1_total gaia_api_gateway_shadow_search_total gaia_api_gateway_shadow_total gaia_api_gateway_shadow_search_judged_total gaia_api_gateway_shadow_uncompared_total gaia_api_gateway_shadow_unsupported_total gaia_api_gateway_shadow_skipped_total gaia_api_search_tie_keys_timeout_total gaia_api_gateway_shadow_search_failed_total gaia_api_gateway_shadow_failed_total searchConnection"
+gateway_shadow_required="gaia_api_gateway_shadow_total gaia_api_gateway_shadow_failed_total gaia_api_gateway_shadow_mismatch_total gaia_api_geodb_card_shadow_total gaia_api_geodb_row_skipped_total gaia_api_gateway_shadow_unsupported_shape_total gaia_api_gateway_shadow_order_check_skipped_total"
 
 # check_json FILE REQUIRED_TOKENS: prints problems, returns non-zero on any.
 check_json() {
@@ -74,6 +77,9 @@ jq -e '.panels[] | select(.id == 6) | .fieldConfig.defaults.custom.thresholdsSty
 jq -e '.panels[] | select(.id == 7) | .fieldConfig.defaults.custom.thresholdsStyle.mode == "line" and ([.fieldConfig.defaults.thresholds.steps[].value] | index(95) != null)' "${work}/geodb-search-quality.json" > /dev/null \
   || { echo "dashboard-check FAIL: geodb-search-quality.json missing 95% bar line on compared panel"; exit 1; }
 
+yq -r '.data["geodb-gateway-shadow.json"]' "${gateway_shadow_dash}" > "${work}/geodb-gateway-shadow.json"
+check_json "${work}/geodb-gateway-shadow.json" "${gateway_shadow_required}"
+
 expect_fail() {
   local src="$1" required="$2" label="$3" filter="$4"
   jq "${filter}" "${src}" > "${work}/neg.json"
@@ -105,3 +111,6 @@ expect_fail "${work}/geodb-search-quality.json" "${search_quality_required}" "se
 expect_fail "${work}/geodb-search-quality.json" "${search_quality_required}" "search quality tie-key timeouts panel dropped" '.panels |= map(select(.id != 13))'
 expect_fail "${work}/geodb-search-quality.json" "${search_quality_required}" "search quality shadow failed panels dropped" '.panels |= map(select(.id != 14 and .id != 15))'
 expect_fail "${work}/geodb-feeder.json" "${feeder_required}" "feeder deleteRelation-predates-window panel dropped" '.panels |= map(select(.id != 21))'
+expect_fail "${work}/geodb-gateway-shadow.json" "${gateway_shadow_required}" "gateway shadow unparsable PromQL" '.panels[1].targets[0].expr = "sum by (field) (rate(gaia_api_gateway_shadow_total[5m])"'
+expect_fail "${work}/geodb-gateway-shadow.json" "${gateway_shadow_required}" "gateway shadow duplicate panel id" '.panels[2].id = .panels[1].id'
+expect_fail "${work}/geodb-gateway-shadow.json" "${gateway_shadow_required}" "gateway shadow skip-counter panels dropped" '.panels |= map(select(.id != 24 and .id != 25 and .id != 26))'

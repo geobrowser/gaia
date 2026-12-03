@@ -6,7 +6,9 @@
 #   - entityCards (REST entity-card route) via gaia_api_geodb_card_shadow_* and
 #     gaia_api_{geodb,postgres}_card_read_seconds_* (api/src/geodb/metrics.ts)
 # Covers per-field result rates, failed ratio and reasons, mismatch ratio and mismatch by part,
-# and geo-db vs Postgres p99 latency. Read-only: adds no alerts or recording rules.
+# geo-db vs Postgres p99 latency, and skip counters by reason/cause (gaia_api_geodb_row_skipped_total,
+# gaia_api_gateway_shadow_unsupported_shape_total, gaia_api_gateway_shadow_order_check_skipped_total).
+# Read-only: adds no alerts or recording rules.
 # Loaded by the Grafana sidecar via the grafana_dashboard label.
 #   kubectl apply -f monitoring/k8s/v2/geodb-gateway-shadow-dashboard.yaml
 apiVersion: v1
@@ -713,6 +715,95 @@ data:
               "expr": "sum by (reason) (rate(gaia_api_geodb_card_shadow_failed_total{namespace=\"gaia\", job=\"api\"}[$__rate_interval]))",
               "refId": "A",
               "legendFormat": "{{reason}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 10, "showPoints": "never" }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+            "tooltip": { "mode": "multi" }
+          }
+        },
+        {
+          "type": "row",
+          "title": "Skip counters (row skips, unsupported shapes, order-check skips)",
+          "id": 23,
+          "gridPos": { "h": 1, "w": 24, "x": 0, "y": 75 },
+          "collapsed": false,
+          "panels": []
+        },
+        {
+          "type": "timeseries",
+          "title": "geo-db rows skipped by reason",
+          "description": "Rate of gaia_api_geodb_row_skipped_total grouped by reason (all ROW_SKIP_REASONS: statement_referrer, statement_entity, statement_hit). A skipped row is a statement:<hex> cell where a Postgres-shaped caller needs an entity id.",
+          "id": 24,
+          "gridPos": { "h": 8, "w": 8, "x": 0, "y": 76 },
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "sum by (reason) (rate(gaia_api_geodb_row_skipped_total{namespace=\"gaia\", job=\"api\"}[$__rate_interval]))",
+              "refId": "A",
+              "legendFormat": "{{reason}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 10, "showPoints": "never" }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+            "tooltip": { "mode": "multi" }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Gateway shadow unsupported shapes by field and reason",
+          "description": "Rate of gaia_api_gateway_shadow_unsupported_shape_total grouped by field and reason (all UNSUPPORTED_REASONS: not_single_root, args, directives, selection, no_space, truncated, variables, filter, batch_size, many_spaces, derived_property, unmapped_space, throttled, type_scan_window, type_scan_refused, type_scan_legacy_ids, no_geodb_home, not_mirrored, bad_layout, count_only, count_only_multi_type, count_only_targets_over_4, count_only_voted_by, count_only_edge_space, count_refused, count_where_declined, count_incomplete, definite_refusal, nested_filter, filter_operator, cooling_down, created_at_refused, created_at_legacy_id, read_budget).",
+          "id": 25,
+          "gridPos": { "h": 8, "w": 8, "x": 8, "y": 76 },
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "sum by (field, reason) (rate(gaia_api_gateway_shadow_unsupported_shape_total{namespace=\"gaia\", job=\"api\", field=~\"$field\"}[$__rate_interval])) > 0",
+              "refId": "A",
+              "legendFormat": "{{field}}:{{reason}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 10, "showPoints": "never" }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+            "tooltip": { "mode": "multi" }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Gateway shadow order-check skipped by field and cause",
+          "description": "Rate of gaia_api_gateway_shadow_order_check_skipped_total grouped by field and cause (all ORDER_SKIP_CAUSES: no_card_reader, fewer_than_two_ids, unordered_data_type, too_many_spaces, derived_property, budget, space_not_loaded, row_without_space, nothing_placed).",
+          "id": 26,
+          "gridPos": { "h": 8, "w": 8, "x": 16, "y": 76 },
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "sum by (field, cause) (rate(gaia_api_gateway_shadow_order_check_skipped_total{namespace=\"gaia\", job=\"api\", field=~\"$field\"}[$__rate_interval])) > 0",
+              "refId": "A",
+              "legendFormat": "{{field}}:{{cause}}"
             }
           ],
           "fieldConfig": {
