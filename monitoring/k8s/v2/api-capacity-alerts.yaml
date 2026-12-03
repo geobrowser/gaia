@@ -35,7 +35,7 @@ spec:
             description: Fewer than 75% of running API pods are ready for 5 minutes.
 
         # The readiness gate (api/src/geodb/readinessGate.ts) holds a rolled pod out of the Service until a geo-db
-        # worker has handshaken, or gives up after GEODB_READY_WAIT_MS. A pod whose ready condition flips four or more
+        # worker has handshaken, or gives up after the geo-db readiness wait (30 s by default). A pod whose ready condition flips four or more
         # times in 30m is being pulled in and out of the Service, not rolled once.
         - alert: ApiReadinessFlapping
           expr: |
@@ -65,7 +65,7 @@ spec:
               API geodb-client workers ended before handshaking for 10 minutes. Break it down with
               sum by (reason) (rate(gaia_api_geodb_worker_start_failed_total[10m])): exit means the process died,
               broken means it printed something other than ready, timeout means a read's timer killed a worker still
-              starting. Pods stay out of the Service until GEODB_READY_WAIT_MS passes.
+              starting. Pods stay out of the Service until the geo-db readiness wait passes.
 
         # Restores the old cluster's pairing: saturation alone is normal and
         # self-correcting, saturation WITH a latency tail is not. Firing on the

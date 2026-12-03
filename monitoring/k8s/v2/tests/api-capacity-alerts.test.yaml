@@ -225,7 +225,7 @@ tests:
                 API geodb-client workers ended before handshaking for 10 minutes. Break it down with
                 sum by (reason) (rate(gaia_api_geodb_worker_start_failed_total[10m])): exit means the process died,
                 broken means it printed something other than ready, timeout means a read's timer killed a worker still
-                starting. Pods stay out of the Service until GEODB_READY_WAIT_MS passes.
+                starting. Pods stay out of the Service until the geo-db readiness wait passes.
 
   - name: no handshake failures stays silent
     interval: 1m
