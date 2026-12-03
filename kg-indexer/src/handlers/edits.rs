@@ -660,15 +660,20 @@ fn format_decimal_mantissa(mantissa: &grc_20::DecimalMantissa, exponent: i32) ->
 fn format_decimal_i64(mantissa: i64, exponent: i32) -> String {
     if exponent >= 0 {
         // Positive exponent: multiply by 10^exponent
-        let multiplier = 10i64.pow(exponent as u32);
-        match mantissa.checked_mul(multiplier) {
+        // 10^exponent overflows i64 from exponent 19, so use checked_pow too.
+        match 10i64
+            .checked_pow(exponent as u32)
+            .and_then(|multiplier| mantissa.checked_mul(multiplier))
+        {
             Some(result) => result.to_string(),
+            None if mantissa == 0 => "0".to_string(),
             None => format!("{}e{}", mantissa, exponent), // Fallback to scientific notation
         }
     } else {
         // Negative exponent: divide by 10^|exponent|
-        let abs_exp = (-exponent) as usize;
-        let mantissa_str = mantissa.abs().to_string();
+        let abs_exp = exponent.unsigned_abs() as usize;
+        // unsigned_abs: i64::MIN.abs() overflows.
+        let mantissa_str = mantissa.unsigned_abs().to_string();
         let sign = if mantissa < 0 { "-" } else { "" };
 
         if abs_exp >= mantissa_str.len() {
@@ -1829,5 +1834,46 @@ mod tests {
             assert_eq!(values.len(), 1);
             assert_eq!(values[0].text.as_deref(), Some("new"));
         }
+    }
+}
+
+#[cfg(test)]
+mod format_decimal_tests {
+    use super::format_decimal_i64;
+
+    #[test]
+    fn non_negative_exponent_in_range() {
+        assert_eq!(format_decimal_i64(1, 18), "1000000000000000000");
+        assert_eq!(format_decimal_i64(-7, 2), "-700");
+        assert_eq!(format_decimal_i64(0, 5), "0");
+    }
+
+    #[test]
+    fn exponent_19_and_above_falls_back_to_scientific_notation() {
+        assert_eq!(format_decimal_i64(1, 19), "1e19");
+        assert_eq!(format_decimal_i64(5, 40), "5e40");
+        assert_eq!(format_decimal_i64(0, 40), "0");
+    }
+
+    #[test]
+    fn mantissa_overflowing_the_multiplier_falls_back() {
+        assert_eq!(format_decimal_i64(i64::MAX, 1), format!("{}e1", i64::MAX));
+    }
+
+    #[test]
+    fn i64_min_with_negative_exponent() {
+        assert_eq!(format_decimal_i64(i64::MIN, -3), "-9223372036854775.808");
+        assert_eq!(
+            format_decimal_i64(i64::MIN, -25),
+            "-0.0000009223372036854775808"
+        );
+    }
+
+    #[test]
+    fn negative_exponent_cases_unchanged() {
+        assert_eq!(format_decimal_i64(0, -3), "0.000");
+        assert_eq!(format_decimal_i64(12345, -2), "123.45");
+        assert_eq!(format_decimal_i64(-5, -2), "-0.05");
+        assert_eq!(format_decimal_i64(1, -25), "0.0000000000000000000000001");
     }
 }
