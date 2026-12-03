@@ -302,7 +302,12 @@ function scheduleShadow<Ctx>(
 						inFlight.count -= 1
 						if (timing.servedReadSeconds === undefined && timing.scopedReadSeconds !== undefined) {
 							// A scoped read is not what serving does (every Space): kept out of the geodb series the bar compares.
-							observeGatewayShadowStage(field, "scoped_read", timing.scopedReadSeconds)
+							observeGatewayShadowStage(
+								field,
+								"scoped_read",
+								timing.scopedReadSeconds,
+								store.readScope ?? "one",
+							)
 						} else {
 							observeGatewayGeoDb(
 								field,

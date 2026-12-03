@@ -111,7 +111,7 @@ const table: Row[] = [
 	{shape: "pageInfo beside nodes", query: conn(base, "pageInfo { hasNextPage } nodes { id }"), reason: "selection"},
 	{shape: "pageInfo alone", query: conn(base, "pageInfo { endCursor }"), reason: "selection"},
 	{shape: "edges instead of nodes", query: conn(base, "edges { node { id } }"), reason: "selection"},
-	{shape: "nodes with only __typename", query: conn(base, "nodes { __typename }"), reason: null},
+	{shape: "nodes with only __typename", query: conn(base, "nodes { __typename }"), reason: "selection"},
 	{
 		shape: "directive on the root",
 		query: `{ searchConnection(${base}) @skip(if: false) { nodes { id } } }`,
@@ -149,8 +149,7 @@ describe("searchConnection serve planner: served or declined per request shape",
 	})
 
 	it("every served shape has a shadow-compared twin that reads it the same way", () => {
-		// `nodes { __typename }` is the one served shape with no twin: see the next test.
-		const served = table.filter((row) => row.reason === null && row.shape !== "nodes with only __typename")
+		const served = table.filter((row) => row.reason === null)
 		expect(served.length).toBeGreaterThan(10)
 		for (const row of served) {
 			const twin = analyzeSearchOperation("searchConnection", parse(row.query), null, row.variables ?? {})
@@ -162,9 +161,9 @@ describe("searchConnection serve planner: served or declined per request shape",
 		}
 	})
 
-	it("documents the gap: nodes with only __typename is served but the shadow cannot compare it", () => {
+	it("nodes with only __typename is declined, like the shadow declines it (#2123 closed the gap)", () => {
 		const query = conn(base, "nodes { __typename }")
-		expect(plan(query).served).toBe(true)
+		expect(plan(query)).toEqual({served: false, reason: "selection"})
 		expect(analyzeSearchOperation("searchConnection", parse(query), null, {})).toMatchObject({
 			ok: false,
 			reason: "selection",

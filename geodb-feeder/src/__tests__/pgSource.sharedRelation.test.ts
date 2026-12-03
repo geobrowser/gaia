@@ -7,14 +7,65 @@
  * - multiple open `relation_versions` rows for the same (relation_id, space_id) collapse via DISTINCT ON to the
  *   highest `valid_from_key`;
  * - a closed `relation_versions` row (`valid_to_key IS NOT NULL`) is excluded;
- * - a relation already present in `relations` for Space B is not duplicated by its open `relation_versions` row.
+ * - a relation already present in `relations` for Space B is not duplicated by its open `relation_versions` row;
+ * - running `runBackfill` twice against the same Postgres emits zero new writes on the second run (both with the
+ *   persisted cursor + `relist` and after clearing the cursor so Postgres and geo-db are re-read in full).
  */
 import {randomUUID} from "node:crypto"
+import {mkdtempSync, rmSync} from "node:fs"
+import {tmpdir} from "node:os"
+import {join} from "node:path"
 import pg from "pg"
 import {afterAll, beforeAll, describe, expect, it} from "vitest"
+import {type BackfillOptions, runBackfill} from "../backfill.js"
+import type {EntityReader, GeoDbRow} from "../geodbPipe.js"
+import {createMetrics} from "../metrics.js"
 import {pgBackfillSource, ReadOnlyPg} from "../pgSource.js"
+import {Store} from "../state.js"
 
 const url = process.env.GEODB_FEEDER_TEST_PG_URL
+
+/** Minimal in-memory geo-db capturing applied ZON batches and answering entityRows from what was applied. */
+function fakeGeo(spaces: string[]) {
+	const rows = new Map<string, GeoDbRow[]>()
+	const applied: string[] = []
+	const db = {
+		apply: async (zon: string) => {
+			applied.push(zon)
+			const geo = /\.space = "([0-9a-f]{32})"/.exec(zon)?.[1] ?? ""
+			for (const m of zon.matchAll(
+				/\.set = \.{ \.entity = "([0-9a-f]+)", \.property = "([0-9a-f]+)", \.value = (.*?) } }/g,
+			)) {
+				const k = `${geo}|${m[1]}`
+				rows.set(k, [
+					...(rows.get(k) ?? []),
+					{prop: m[2] as string, value: m[3] as string, statement: `v${m[1]}${m[2]}`, entity: m[1] as string},
+				])
+			}
+			for (const m of zon.matchAll(
+				/\.add = \.{ \.id = "([0-9a-f]+)", \.entity = "([0-9a-f]+)", \.property = "([0-9a-f]+)"/g,
+			)) {
+				const k = `${geo}|${m[2]}`
+				rows.set(k, [
+					...(rows.get(k) ?? []),
+					{prop: m[3] as string, value: "ref", statement: m[1] as string, entity: m[2] as string},
+				])
+			}
+			return {rc: 0, out: "", err: ""}
+		},
+		waitReady: async () => spaces,
+		found: async () => spaces[0] ?? "",
+	}
+	const reader: EntityReader & {reads: number} = {
+		reads: 0,
+		entityRows: async (geoSpace, entity) => {
+			reader.reads++
+			return rows.get(`${geoSpace}|${entity}`) ?? []
+		},
+		reset: () => {},
+	}
+	return {db, reader, applied}
+}
 
 describe.skipIf(!url)("pgBackfillSource shared relations on a real Postgres", () => {
 	const dbName = `shared_rel_${randomUUID().replaceAll("-", "").slice(0, 12)}`
@@ -227,5 +278,89 @@ describe.skipIf(!url)("pgBackfillSource shared relations on a real Postgres", ()
 				{id: relOnlyB, from: fromOnlyB, pos: "only-b"},
 			].sort((a, b) => a.id.localeCompare(b.id)),
 		)
+	})
+
+	it("runBackfill writes shared relations into both Spaces and a second run emits zero new writes", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pg-shared-rel-"))
+		try {
+			const compactA = spaceA.replaceAll("-", "")
+			const compactB = spaceB.replaceAll("-", "")
+			const geoA = randomUUID().replaceAll("-", "")
+			const geoB = randomUUID().replaceAll("-", "")
+			const store = new Store(dir)
+			store.spaces[compactA] = {geo: geoA, nonce: "n-a", keyed: true}
+			store.spaces[compactB] = {geo: geoB, nonce: "n-b", keyed: true}
+			store.saveSpaces()
+
+			const geo = fakeGeo([geoA, geoB])
+			const source = pgBackfillSource(ro)
+			const opts: BackfillOptions = {
+				scope: {kind: "mapped"},
+				spaceCap: 10,
+				batch: 10,
+				chunk: 200,
+				pauseMs: 0,
+				exclude: new Set(),
+				maxEntities: 0,
+			}
+			const makeDeps = (s: Store) => ({
+				source,
+				reader: geo.reader,
+				db: geo.db,
+				store: s,
+				metrics: createMetrics(),
+				sealer: async () => "5".repeat(64),
+				publish: () => {},
+				guard: async () => {},
+				sleep: async () => {},
+			})
+
+			const first = await runBackfill(makeDeps(store), opts)
+			expect(first.spaces).toBe(2)
+			expect(first.entities).toBe(4)
+			expect(first.values).toBe(1)
+			expect(first.relations).toBe(5)
+			expect(first.deadLettered).toBe(0)
+
+			const adds = (spaceGeo: string, relId: string) =>
+				geo.applied.filter(
+					(z) =>
+						z.includes(`.space = "${spaceGeo}"`) &&
+						z.includes(`.add = .{ .id = "${relId.replaceAll("-", "")}"`),
+				)
+			expect(adds(geoA, relShared)).toHaveLength(1)
+			expect(adds(geoB, relShared)).toHaveLength(1)
+			expect(adds(geoA, relMultiOpen)).toHaveLength(1)
+			expect(adds(geoB, relMultiOpen)).toHaveLength(1)
+			expect(adds(geoB, relOnlyB)).toHaveLength(1)
+			expect(adds(geoB, relClosedB)).toHaveLength(0)
+
+			const writesAfterFirst = geo.applied.length
+			expect(writesAfterFirst).toBeGreaterThan(0)
+
+			// Second run with persisted cursor and relist=true: re-queries Postgres listEntities and emits zero new writes.
+			const second = await runBackfill(makeDeps(new Store(dir)), {...opts, relist: true})
+			expect(second.entities).toBe(0)
+			expect(second.entitiesRelisted).toBe(0)
+			expect(second.values).toBe(0)
+			expect(second.relations).toBe(0)
+			expect(second.intents).toBe(0)
+			expect(geo.applied).toHaveLength(writesAfterFirst)
+
+			// Second run after clearing the backfill cursor: re-reads Postgres and geo-db in full, still emits zero new writes.
+			rmSync(join(dir, "backfill"), {recursive: true, force: true})
+			const fullRerun = await runBackfill(makeDeps(new Store(dir)), opts)
+			expect(fullRerun.spaces).toBe(2)
+			expect(fullRerun.entities).toBe(4)
+			expect(fullRerun.knownEntities).toBe(4)
+			expect(fullRerun.knownEntitiesFilled).toBe(0)
+			expect(fullRerun.values).toBe(0)
+			expect(fullRerun.relations).toBe(0)
+			expect(fullRerun.intents).toBe(0)
+			expect(geo.reader.reads).toBe(4)
+			expect(geo.applied).toHaveLength(writesAfterFirst)
+		} finally {
+			rmSync(dir, {recursive: true, force: true})
+		}
 	})
 })
