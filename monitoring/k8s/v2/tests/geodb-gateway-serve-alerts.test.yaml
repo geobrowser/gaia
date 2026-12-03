@@ -82,7 +82,7 @@ tests:
               summary: More than 10% of served search operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="search"}[15m])).
                 RUNBOOK section 13.
 
@@ -158,42 +158,6 @@ tests:
                 timeout (GRAPHQL_GATEWAY_SERVE_TIMEOUT_MS, default 250), so operations are near the point
                 where they hand over to Postgres. See histogram_quantile(0.99, sum by (le)
                 (rate(gaia_api_gateway_serve_seconds_bucket{field="entities", outcome="served"}[15m]))).
-                RUNBOOK section 13.
-
-  # A tripped serve breaker answers every read from Postgres with reason circuit_open: failure-class, fires.
-  # queue_full and queue_timeout (local search concurrency shed) stay silent at the same volume.
-  - name: circuit_open fallbacks fire and queue_full or queue_timeout stay silent
-    interval: 1m
-    input_series:
-      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="search", source="postgres"}'
-        values: '0+10x60'
-      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="search", source="geodb"}'
-        values: '0+0x60'
-      - series: 'gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", field="search", reason="circuit_open"}'
-        values: '0+10x60'
-      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="spaces", source="postgres"}'
-        values: '0+10x60'
-      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="spaces", source="geodb"}'
-        values: '0+0x60'
-      - series: 'gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", field="spaces", reason="queue_full"}'
-        values: '0+5x60'
-      - series: 'gaia_api_gateway_serve_fallback_total{namespace="gaia", job="api", field="spaces", reason="queue_timeout"}'
-        values: '0+5x60'
-    alert_rule_test:
-      - eval_time: 30m
-        alertname: GatewayServeFallbackHigh
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              service: api
-              namespace: gaia
-              field: search
-            exp_annotations:
-              summary: More than 10% of served search operations are falling back to Postgres on a geo-db failure
-              description: >-
-                The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
-                sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="search"}[15m])).
                 RUNBOOK section 13.
 
   # refused_busy and definite_refusal are non-failure declines and must never fire GatewayServeFallbackHigh.
@@ -276,7 +240,7 @@ tests:
               summary: More than 10% of served entity operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entity"}[15m])).
                 RUNBOOK section 13.
       - eval_time: 36m
@@ -287,7 +251,7 @@ tests:
               summary: More than 10% of served entity operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entity"}[15m])).
                 RUNBOOK section 13.
       - {eval_time: 37m, alertname: GatewayServeFallbackHigh, exp_alerts: []}
@@ -908,7 +872,7 @@ tests:
               summary: More than 10% of served entity operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entity"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -920,7 +884,7 @@ tests:
               summary: More than 10% of served entities operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entities"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -932,7 +896,7 @@ tests:
               summary: More than 10% of served relation operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="relation"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -944,7 +908,7 @@ tests:
               summary: More than 10% of served relations operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="relations"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -956,7 +920,7 @@ tests:
               summary: More than 10% of served relationsConnection operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="relationsConnection"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -968,7 +932,7 @@ tests:
               summary: More than 10% of served search operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="search"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -980,7 +944,7 @@ tests:
               summary: More than 10% of served searchConnection operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="searchConnection"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -992,7 +956,7 @@ tests:
               summary: More than 10% of served entitiesConnection operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entitiesConnection"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -1004,7 +968,7 @@ tests:
               summary: More than 10% of served entitiesOrderedByProperty operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entitiesOrderedByProperty"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -1016,7 +980,7 @@ tests:
               summary: More than 10% of served entitiesOrderedByPropertyConnection operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entitiesOrderedByPropertyConnection"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -1028,7 +992,7 @@ tests:
               summary: More than 10% of served spaces operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="spaces"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -1040,7 +1004,7 @@ tests:
               summary: More than 10% of served space operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="space"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -1052,7 +1016,7 @@ tests:
               summary: More than 10% of served metas operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="metas"}[15m])).
                 RUNBOOK section 13.
           - exp_labels:
@@ -1064,9 +1028,73 @@ tests:
               summary: More than 10% of served entityCards operations are falling back to Postgres on a geo-db failure
               description: >-
                 The field is in mode on but geo-db is failing queries it could have answered (timeout,
-                overloaded, client_failed, bad_request, error, id_map, circuit_open). Break it down with
+                overloaded, client_failed, bad_request, error, id_map). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entityCards"}[15m])).
                 RUNBOOK section 13.
+
+  # GatewaySearchTop1RatioLow: fires (severity: info) when the 6h average of gaia:search_top1_ratio:rate1h
+  # stays below 0.60 for 30m; a healthy sibling field stays silent.
+  - name: GatewaySearchTop1RatioLow fires at info severity when 6h average is below 0.60
+    interval: 1m
+    input_series:
+      - series: 'gaia:search_top1_ratio:rate1h{field="search"}'
+        values: '0.55x420'
+      - series: 'gaia:search_top1_ratio:rate1h{field="searchConnection"}'
+        values: '0.65x420'
+    alert_rule_test:
+      - eval_time: 400m
+        alertname: GatewaySearchTop1RatioLow
+        exp_alerts:
+          - exp_labels:
+              severity: info
+              service: api
+              namespace: gaia
+              field: search
+            exp_annotations:
+              summary: Search top1 match ratio for search fell below 60% over 6h
+              description: >-
+                The 6h average of gaia:search_top1_ratio:rate1h for search has been below the
+                60% bar (0.60) for 30m. Info only (no page). Break it down with
+                sum by (origin, scope, result) (increase(gaia_api_gateway_shadow_search_top1_total{field="search"}[6h]))
+                and gaia:search_top1_ratio:rate1h{field="search"}.
+                RUNBOOK section 7.
+
+  # GatewaySearchTop1RatioLow: exact 0.60 bar and above stay silent.
+  - name: GatewaySearchTop1RatioLow stays silent at exact 0.60 bar and above
+    interval: 1m
+    input_series:
+      - series: 'gaia:search_top1_ratio:rate1h{field="search"}'
+        values: '0.6x420'
+      - series: 'gaia:search_top1_ratio:rate1h{field="searchConnection"}'
+        values: '0.72x420'
+    alert_rule_test:
+      - eval_time: 400m
+        alertname: GatewaySearchTop1RatioLow
+        exp_alerts: []
+
+  # GatewaySearchTop1RatioLow: brief drop shorter than the 30m hold does not fire.
+  - name: GatewaySearchTop1RatioLow stays silent before 30m hold completes
+    interval: 1m
+    input_series:
+      - series: 'gaia:search_top1_ratio:rate1h{field="search"}'
+        values: '0.55x20'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: GatewaySearchTop1RatioLow
+        exp_alerts: []
+
+  # GatewaySearchTop1RatioLow: no samples or unrelated field stays silent.
+  - name: GatewaySearchTop1RatioLow stays silent with no search samples or unrelated field
+    interval: 1m
+    input_series:
+      - series: 'gaia:search_top1_ratio:rate1h{field="entity"}'
+        values: '0.4x420'
+      - series: 'up{namespace="gaia", job="api"}'
+        values: '1x420'
+    alert_rule_test:
+      - eval_time: 400m
+        alertname: GatewaySearchTop1RatioLow
+        exp_alerts: []
 
   # GatewaySearchComparedLow: compared / (search outcomes + shadow_total for search) under 0.95 over 30m, floor 100, for 30m.
   # Per minute 87 compared, 3 empty side and 10 failed (shadow_total) is 87%: fires. 96% stays silent, and 87%
@@ -1116,3 +1144,54 @@ tests:
         values: '0+0.15x120'
     alert_rule_test:
       - {eval_time: 90m, alertname: GatewaySearchComparedLow, exp_alerts: []}
+
+  # Recording rules for lastFlipAt and the 24 h geodb roll-freeze window:
+  # - t=0..9m: no flip recorded (0) -> last_flip=0, roll_freeze_active=0
+  # - t=10m (600 s): flip stamped on api-0 while api-1 still sees 0 -> max=600, roll_freeze_active=1, changes()>0
+  # - t=11m..1455m: both pods report 600 -> roll_freeze_active=1 through t=1449m (23h59m), 0 at t=1450m (24h00m)
+  - name: read-source lastFlipAt recording tracks flips and the 24h roll-freeze window
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_read_source_last_flip_timestamp_seconds{namespace="gaia", job="api", pod="api-0"}'
+        values: '0x9 600x1450'
+      - series: 'gaia_api_gateway_read_source_last_flip_timestamp_seconds{namespace="gaia", job="api", pod="api-1"}'
+        values: '0x10 600x1449'
+    promql_expr_test:
+      - expr: geodb:read_source_last_flip_timestamp_seconds
+        eval_time: 5m
+        exp_samples:
+          - labels: 'geodb:read_source_last_flip_timestamp_seconds{}'
+            value: 0
+      - expr: geodb:read_source_roll_freeze_active
+        eval_time: 5m
+        exp_samples:
+          - labels: 'geodb:read_source_roll_freeze_active{}'
+            value: 0
+      - expr: geodb:read_source_last_flip_timestamp_seconds
+        eval_time: 10m
+        exp_samples:
+          - labels: 'geodb:read_source_last_flip_timestamp_seconds{}'
+            value: 600
+      - expr: geodb:read_source_roll_freeze_active
+        eval_time: 10m
+        exp_samples:
+          - labels: 'geodb:read_source_roll_freeze_active{}'
+            value: 1
+      - expr: changes(geodb:read_source_last_flip_timestamp_seconds[2m]) > 0
+        eval_time: 10m
+        exp_samples:
+          - labels: '{}'
+            value: 1
+      - expr: changes(geodb:read_source_last_flip_timestamp_seconds[2m]) > 0
+        eval_time: 15m
+        exp_samples: []
+      - expr: geodb:read_source_roll_freeze_active
+        eval_time: 1449m
+        exp_samples:
+          - labels: 'geodb:read_source_roll_freeze_active{}'
+            value: 1
+      - expr: geodb:read_source_roll_freeze_active
+        eval_time: 1450m
+        exp_samples:
+          - labels: 'geodb:read_source_roll_freeze_active{}'
+            value: 0

@@ -49,6 +49,8 @@ import {
 	MAX_EVERY_SPACE_SEARCH,
 	MAX_LISTED_SPACES,
 	type SearchHit,
+	searchQueueFull,
+	searchQueueTimeout,
 } from "../geodb/search"
 import {DEFAULT_EXCLUDED_TYPE_IDS} from "../search"
 import {isValidUuid, normalizeUuid} from "../utils/uuid"
@@ -85,6 +87,7 @@ import {
 	compareRanked,
 	GEODB_LIMIT,
 	GEODB_OVERFETCH,
+	recordSearchBackpressure,
 	recordSearchComparison,
 	recordSearchFailure,
 	recordTop1Name,
@@ -1204,6 +1207,9 @@ function createSearchShadow(
 				noteReadFailure(error)
 				recordGatewayShadow(field, "failed")
 				recordSearchFailure(field, error instanceof GeoDbError ? error.reason : "error", origin)
+				// Still failed, as always; this pod's own queue refusals are also counted under their own observe-only name.
+				if (searchQueueFull(error)) recordSearchBackpressure("queue_full")
+				else if (searchQueueTimeout(error)) recordSearchBackpressure("queue_timeout")
 				deps.log.warn(`${label} read failed`, {
 					spaceId: plan.spaceId,
 					reason: error instanceof GeoDbError ? error.reason : "error",
