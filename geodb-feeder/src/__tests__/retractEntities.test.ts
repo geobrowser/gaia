@@ -3,7 +3,7 @@ import {tmpdir} from "node:os"
 import {join} from "node:path"
 import {describe, expect, it} from "vitest"
 import {UPDATED_AT_PROPERTY} from "../entityTimes.js"
-import type {EntityReader, GeoDbRow} from "../geodbPipe.js"
+import type {GeoDbClaimRow, ValueClaimReader} from "../geodbPipe.js"
 import {cid} from "../ids.js"
 import {createMetrics} from "../metrics.js"
 import {
@@ -23,17 +23,25 @@ const e = (n: number) =>
 		"entity",
 		new Uint8Array(Array.from({length: 16}, (_, i) => (i === 0 ? n : i === 6 ? 0x40 : i === 8 ? 0x80 : i))),
 	)
-const row = (entity: string, prop: string, k = prop): GeoDbRow => ({
+/**
+ * What geo-db's card read answers when asked for claims: a value row, with the claim on its statement as two columns.
+ * The language claim is NOT a row of its own; a plain card read (no `.claims`) returns the Grade row alone.
+ */
+type GeoDbRow = GeoDbClaimRow
+const row = (entity: string, prop: string, k = prop, claim: string | null = null): GeoDbRow => ({
 	prop,
-	value: "v",
 	statement: `s-${entity}-${k}`,
 	entity,
+	claimProp: claim,
+	claimRaw: claim === null ? null : "en",
 })
-const resurrected = (n: number): GeoDbRow[] => [row(e(n), GRADE_PROPERTY), row(e(n), LANGUAGE_PROPERTY)]
+const grade = (entity: string, k = "g", claim: string | null = LANGUAGE_PROPERTY) =>
+	row(entity, GRADE_PROPERTY, k, claim)
+const resurrected = (n: number): GeoDbRow[] => [grade(e(n))]
 
 function world(cards: Record<number, GeoDbRow[]>, opts: {refuse?: boolean; failRead?: number} = {}) {
-	const reader: EntityReader = {
-		entityRows: async (g, ent) => {
+	const reader: ValueClaimReader = {
+		entityValueClaimRows: async (g, ent) => {
 			expect(g).toBe(GEO)
 			if (opts.failRead !== undefined && ent === e(opts.failRead)) throw new Error("boom")
 			const n = Object.keys(cards)
@@ -193,15 +201,16 @@ describe("retract dry run", () => {
 			1: resurrected(1),
 			2: [],
 			3: [...resurrected(3), row(e(3), UPDATED_AT_PROPERTY)],
-			4: [row(e(4), GRADE_PROPERTY)],
+			4: [grade(e(4), "g", null)],
 			5: [...resurrected(5), row(e(5), "ffffffffffffffffffffffffffffffff")],
-			6: [row(e(6), GRADE_PROPERTY, "a"), row(e(6), GRADE_PROPERTY, "b"), row(e(6), LANGUAGE_PROPERTY)],
+			6: [grade(e(6), "a"), grade(e(6), "b")],
+			7: [grade(e(7), "g", "ffffffffffffffffffffffffffffffff")],
 		})
-		const r = await runRetractEntities(w.deps, {space: GAIA, apply: false}, [1, 2, 3, 4, 5, 6].map(e))
-		expect(r).toMatchObject({outcome: "dry-run", entities: 6, resurrected: 1, empty: 1, intents: 1})
-		expect((r as {skipped: number}).skipped).toBe(4)
+		const r = await runRetractEntities(w.deps, {space: GAIA, apply: false}, [1, 2, 3, 4, 5, 6, 7].map(e))
+		expect(r).toMatchObject({outcome: "dry-run", entities: 7, resurrected: 1, empty: 1, intents: 1})
+		expect((r as {skipped: number}).skipped).toBe(5)
 		expect((r as {skippedReasons: Record<string, number>}).skippedReasons).toEqual({
-			"other-properties": 2,
+			"other-properties": 3,
 			"missing-property": 1,
 			"duplicate-rows": 1,
 		})
@@ -223,7 +232,7 @@ describe("retract dry run", () => {
 
 describe("retract apply", () => {
 	it("sends delete_entity for the resurrected entities only and commits no overlay", async () => {
-		const w = world({1: resurrected(1), 2: resurrected(2), 3: [row(e(3), GRADE_PROPERTY)]})
+		const w = world({1: resurrected(1), 2: resurrected(2), 3: [grade(e(3), "g", null)]})
 		const r = await runRetractEntities(w.deps, {space: GAIA, apply: true}, [e(1), e(2), e(3)])
 		expect(r).toMatchObject({outcome: "applied", intents: 2, applied: 2, deadLettered: 0})
 		const sent = w.applied.join("\n")
