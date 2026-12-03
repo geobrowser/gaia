@@ -14,6 +14,7 @@ tests:
       - {eval_time: 30m, alertname: GatewayReadSourceAutoReverted, exp_alerts: []}
       - {eval_time: 30m, alertname: GatewayShadowFailing, exp_alerts: []}
       - {eval_time: 30m, alertname: GatewayShadowSlowerThanPostgres, exp_alerts: []}
+      - {eval_time: 30m, alertname: GatewaySearchComparedLow, exp_alerts: []}
       - {eval_time: 30m, alertname: GatewayOnWithoutResolver, exp_alerts: []}
 
   # Registered at zero when the field is switched on, before any traffic.
@@ -40,6 +41,7 @@ tests:
       - {eval_time: 30m, alertname: GatewayReadSourceAutoReverted, exp_alerts: []}
       - {eval_time: 30m, alertname: GatewayShadowFailing, exp_alerts: []}
       - {eval_time: 30m, alertname: GatewayShadowSlowerThanPostgres, exp_alerts: []}
+      - {eval_time: 30m, alertname: GatewaySearchComparedLow, exp_alerts: []}
       - {eval_time: 30m, alertname: GatewayOnWithoutResolver, exp_alerts: []}
 
   # search: 10 operations a minute, 3 of them fall back on a geo-db timeout, 7 are answered by geo-db.
@@ -931,3 +933,52 @@ tests:
                 overloaded, client_failed, bad_request, error, id_map). Break it down with
                 sum by (reason) (increase(gaia_api_gateway_serve_fallback_total{field="entityCards"}[15m])).
                 RUNBOOK section 13.
+
+  # GatewaySearchComparedLow: compared / (search outcomes + shadow_total for search) under 0.95 over 30m, floor 100, for 30m.
+  # Per minute 87 compared, 3 empty side and 10 failed (shadow_total) is 87%: fires. 96% stays silent, and 87%
+  # under the 100-read floor stays silent.
+  - name: search compared share under 95 percent fires
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search", origin="organic", outcome="compared"}'
+        values: '0+87x120'
+      - series: 'gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search", origin="organic", outcome="geodb_empty"}'
+        values: '0+3x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="search", result="failed"}'
+        values: '0+10x120'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: GatewaySearchComparedLow, exp_alerts: []}
+      - eval_time: 90m
+        alertname: GatewaySearchComparedLow
+        exp_alerts:
+          - exp_labels: {severity: warning, service: api, namespace: gaia, field: search}
+            exp_annotations:
+              summary: Less than 95% of search shadow reads were compared over 30m
+              description: >-
+                Fewer than 95% of the field's shadow reads reached a comparison in the last 30m, for 30m, with at
+                least 100 shadow reads. This is the Friday search compared bar. The rest were failed, refused_busy,
+                unsupported_selection or an empty side. Break it down with
+                sum by (outcome) (increase(gaia_api_gateway_shadow_search_total{field="search"}[30m])) and
+                sum by (result) (increase(gaia_api_gateway_shadow_total{field="search"}[30m])).
+                A roll in the window drags the share down; check the roll-exclude list before acting.
+                RUNBOOK section 7.
+
+  - name: search compared share at 96 percent stays silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search", origin="organic", outcome="compared"}'
+        values: '0+96x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="search", result="failed"}'
+        values: '0+4x120'
+    alert_rule_test:
+      - {eval_time: 90m, alertname: GatewaySearchComparedLow, exp_alerts: []}
+
+  - name: search compared share at 87 percent under the 100-read floor stays silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search", origin="organic", outcome="compared"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="search", result="failed"}'
+        values: '0+0.15x120'
+    alert_rule_test:
+      - {eval_time: 90m, alertname: GatewaySearchComparedLow, exp_alerts: []}
