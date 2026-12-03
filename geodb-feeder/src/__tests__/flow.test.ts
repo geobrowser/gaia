@@ -7,7 +7,7 @@ import {applyIntents, chunkKey} from "../apply.js"
 import {classify, poolRefusal} from "../geodb.js"
 import {type Decode, editsBatchHandler, handleMessage} from "../handle.js"
 import {createMetrics} from "../metrics.js"
-import {ensureSpace} from "../spaces.js"
+import {deadLetterSpaceCap, ensureSpace, SpaceCapError} from "../spaces.js"
 import {backfilledSpaces, Overlay, renderSpaceMap, Store} from "../state.js"
 import type {GrcOp} from "../translate.js"
 
@@ -1114,5 +1114,89 @@ describe("SpaceMapPublisher", () => {
 		const n = sent.length
 		await pub.flush()
 		expect(sent.length).toBe(n)
+	})
+})
+
+describe("ensureSpace at geo-db's space cap", () => {
+	const refusingDb = () => {
+		let founds = 0
+		const db = {
+			waitReady: async () => [] as string[],
+			found: async () => {
+				founds += 1
+				throw new Error("error: ResourceExhausted")
+			},
+		}
+		return {db, founds: () => founds}
+	}
+	const depsFor = (store: Store, db: ReturnType<typeof refusingDb>["db"], metrics = createMetrics()) => ({
+		db,
+		sealer: async () => SEALER,
+		store,
+		metrics,
+		publish: () => {},
+	})
+
+	it("asks geo-db once per Space per process, then throws without a client call", async () => {
+		const store = new Store(tmp())
+		const {db, founds} = refusingDb()
+		const deps = depsFor(store, db)
+		const logged = vi.spyOn(process.stdout, "write").mockImplementation(() => true)
+		try {
+			await expect(ensureSpace(deps, GAIA)).rejects.toBeInstanceOf(SpaceCapError)
+			await expect(ensureSpace(deps, GAIA)).rejects.toBeInstanceOf(SpaceCapError)
+			await expect(ensureSpace(deps, GAIA)).rejects.toBeInstanceOf(SpaceCapError)
+			expect(founds()).toBe(1)
+			const warns = logged.mock.calls.filter((c) => String(c[0]).includes("space not founded"))
+			expect(warns).toHaveLength(1)
+			// Another gaia Space is its own first refusal.
+			await expect(ensureSpace(deps, "b".repeat(32))).rejects.toBeInstanceOf(SpaceCapError)
+			expect(founds()).toBe(2)
+		} finally {
+			logged.mockRestore()
+		}
+	})
+
+	it("a new Store (a restart) asks geo-db again", async () => {
+		const {db, founds} = refusingDb()
+		const logged = vi.spyOn(process.stdout, "write").mockImplementation(() => true)
+		try {
+			await expect(ensureSpace(depsFor(new Store(tmp()), db), GAIA)).rejects.toBeInstanceOf(SpaceCapError)
+			await expect(ensureSpace(depsFor(new Store(tmp()), db), GAIA)).rejects.toBeInstanceOf(SpaceCapError)
+			expect(founds()).toBe(2)
+		} finally {
+			logged.mockRestore()
+		}
+	})
+
+	it("dead-letters each refused message as kind space_cap and counts it", async () => {
+		const dir = tmp()
+		const store = new Store(dir)
+		const {db} = refusingDb()
+		const metrics = createMetrics()
+		const deps = depsFor(store, db, metrics)
+		const logged = vi.spyOn(process.stdout, "write").mockImplementation(() => true)
+		try {
+			for (const offset of [1, 2, 3]) {
+				const err = await ensureSpace(deps, GAIA).then(
+					() => null,
+					(e: unknown) => e,
+				)
+				expect(err).toBeInstanceOf(SpaceCapError)
+				deadLetterSpaceCap(deps, {offset}, err as SpaceCapError)
+			}
+		} finally {
+			logged.mockRestore()
+		}
+		const rows = readFileSync(join(dir, "errors.jsonl"), "utf8")
+			.trim()
+			.split("\n")
+			.map((l) => JSON.parse(l))
+		expect(rows.map((r) => [r.offset, r.kind, r.space])).toEqual([
+			[1, "space_cap", GAIA],
+			[2, "space_cap", GAIA],
+			[3, "space_cap", GAIA],
+		])
+		expect(metrics.deadLetters.values.get('kind="space_cap"')).toBe(3)
 	})
 })
