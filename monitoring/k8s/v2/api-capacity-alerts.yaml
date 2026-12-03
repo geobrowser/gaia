@@ -67,6 +67,35 @@ spec:
               broken means it printed something other than ready, timeout means a read's timer killed a worker still
               starting. Pods stay out of the Service until the geo-db readiness wait passes.
 
+        # ApiGeoDbWorkerHandshakeFailing only counts workers that die before printing `ready`. A worker that
+        # handshakes cleanly and then dies mid-flight (dead_session, exit, broken, refusal, timeout) increments
+        # gaia_api_geodb_worker_ends_total without touching worker_start_failed_total. Planned token-TTL
+        # recycling (reason="recycled", ~240s per worker) is excluded; requires both >50% unplanned share and
+        # >0.5/s fleet-wide unplanned ends for 10m so idle pools and normal low-level noise stay quiet.
+        - alert: ApiGeoDbWorkerChurnHigh
+          expr: |
+            (
+              sum(rate(gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason!="recycled"}[10m]))
+              /
+              clamp_min(sum(rate(gaia_api_geodb_worker_ends_total{namespace="gaia", job="api"}[10m])), 1e-9)
+            ) > 0.5
+            and
+            sum(rate(gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason!="recycled"}[10m])) > 0.5
+          for: 10m
+          labels:
+            severity: warning
+            service: api
+          annotations:
+            summary: geodb-client workers are churning outside planned recycles
+            description: >-
+              More than 50% of API geodb-client worker terminations ({{ $value | humanizePercentage }})
+              over the last 10 minutes were unplanned (not reason="recycled") and exceeded 0.5/s across
+              the fleet. Unlike ApiGeoDbWorkerHandshakeFailing, this catches workers that handshake
+              cleanly and then die mid-flight. Break it down with
+              sum by (reason) (rate(gaia_api_geodb_worker_ends_total{namespace="gaia", job="api"}[10m]))
+              (dead_session, refusal, exit, timeout, broken vs recycled) and compare against
+              gaia_api_geodb_worker_starts_total.
+
         # Restores the old cluster's pairing: saturation alone is normal and
         # self-correcting, saturation WITH a latency tail is not. Firing on the
         # replica count by itself produced false alarms on a healthy API.

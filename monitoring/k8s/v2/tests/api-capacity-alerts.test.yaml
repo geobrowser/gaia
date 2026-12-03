@@ -270,6 +270,83 @@ tests:
     alert_rule_test:
       - {eval_time: 25m, alertname: ApiGeoDbWorkerHandshakeFailing, exp_alerts: []}
 
+  # Unplanned worker churn after successful handshakes (zero start_failed) fires ApiGeoDbWorkerChurnHigh after 10m
+  # while ApiGeoDbWorkerHandshakeFailing stays silent.
+  - name: unplanned geodb worker churn without handshake failures fires after 10m
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason="dead_session", pod="api-a"}'
+        values: '0+60x30'
+      - series: 'gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason="recycled", pod="api-a"}'
+        values: '0+20x30'
+      - series: 'gaia_api_geodb_worker_start_failed_total{namespace="gaia", job="api", reason="exit", pod="api-a"}'
+        values: '0x30'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: ApiGeoDbWorkerChurnHigh, exp_alerts: []}
+      - {eval_time: 20m, alertname: ApiGeoDbWorkerHandshakeFailing, exp_alerts: []}
+      - eval_time: 20m
+        alertname: ApiGeoDbWorkerChurnHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+            exp_annotations:
+              summary: geodb-client workers are churning outside planned recycles
+              description: >-
+                More than 50% of API geodb-client worker terminations (75%)
+                over the last 10 minutes were unplanned (not reason="recycled") and exceeded 0.5/s across
+                the fleet. Unlike ApiGeoDbWorkerHandshakeFailing, this catches workers that handshake
+                cleanly and then die mid-flight. Break it down with
+                sum by (reason) (rate(gaia_api_geodb_worker_ends_total{namespace="gaia", job="api"}[10m]))
+                (dead_session, refusal, exit, timeout, broken vs recycled) and compare against
+                gaia_api_geodb_worker_starts_total.
+
+  # Planned token-TTL recycling alone (reason="recycled") stays silent.
+  - name: planned geodb worker recycling alone stays silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason="recycled", pod="api-a"}'
+        values: '0+60x30'
+      - series: 'gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason="dead_session", pod="api-a"}'
+        values: '0x30'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: ApiGeoDbWorkerChurnHigh, exp_alerts: []}
+
+  # 100% unplanned share but below the 0.5/s rate floor (0.2/s) stays silent.
+  - name: low-rate unplanned worker ends stay silent below rate floor
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason="broken", pod="api-a"}'
+        values: '0+12x30'
+      - series: 'gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason="recycled", pod="api-a"}'
+        values: '0x30'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: ApiGeoDbWorkerChurnHigh, exp_alerts: []}
+
+  # Unplanned rate above 0.5/s (0.6/s) but <=50% of all ends (37.5% vs 1.0/s recycled) stays silent.
+  - name: unplanned worker ends below 50% share stay silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason="timeout", pod="api-a"}'
+        values: '0+36x30'
+      - series: 'gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason="recycled", pod="api-a"}'
+        values: '0+60x30'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: ApiGeoDbWorkerChurnHigh, exp_alerts: []}
+
+  # Brief unplanned churn burst that exceeds 0.5/s and >50% share for ~8m but clears before the 10m `for` stays silent.
+  - name: brief unplanned worker churn burst stays silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason="exit", pod="api-a"}'
+        values: '0+120x4 480x30'
+      - series: 'gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason="recycled", pod="api-a"}'
+        values: '0+20x34'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: ApiGeoDbWorkerChurnHigh, exp_alerts: []}
+      - {eval_time: 15m, alertname: ApiGeoDbWorkerChurnHigh, exp_alerts: []}
+      - {eval_time: 25m, alertname: ApiGeoDbWorkerChurnHigh, exp_alerts: []}
+
   # A pod flipping ready/not-ready every few minutes fires; one clean roll (not ready, then ready) does not.
   - name: a flapping api pod fires, one roll does not
     interval: 1m
