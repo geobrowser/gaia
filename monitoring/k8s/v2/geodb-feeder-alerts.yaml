@@ -12,6 +12,7 @@
 #   GeoDbFeederContainerRestarts  any geodb-feeder container restarted in 15m (silent at replicas 0)
 #   GeoDbFeederAppliedAgeHigh  lag waiting and last applied message over 120s old for 10m (card-shadow only_postgres then is lag)
 #   GeoDbFeederDeadLettersGrowing  more than 10 dead letters in 30m (replayable; only_postgres then is not proof of loss)
+#   GeoDbFeederDeleteRelationPredatesWindow  more than 5 deleteRelation-predates-window drops in 1h (info)
 #   GeoDbFeederMembershipStalled  space.membership messages have waited unapplied for 30m
 #   GeoDbFeederVotesStalled  curation.votes messages waiting and none applied for 30m
 #   GeoDbFeederProposalVotesStalled  space.governance messages waiting and none handled by the proposal-votes consumer for 30m
@@ -494,3 +495,26 @@ spec:
               /data/feeder/errors.jsonl and can be replayed (geodb/RUNBOOK.md 2b-quater-replay). Read it with
               kubectl -n gaia exec deploy/geodb-feeder -- tail /data/feeder/errors.jsonl, fix the cause (usually
               serve refusing or a Space cap), then replay.
+
+        - alert: GeoDbFeederDeleteRelationPredatesWindow
+          # A steady trickle of deleteRelation-predates-window is expected for relations created before the
+          # backfill floor; a rise above 5 in 1h surfaces a missing createRelation in the journal or a replay gap.
+          # Same absent-series arm as GeoDbFeederDeadLetters so a burst on a brand-new counter series still fires.
+          expr: |
+            sum(increase(geodb_feeder_translate_total{namespace="gaia", job="geodb-feeder", counter="deleteRelation-predates-window"}[1h])) > 5
+            or
+            sum(geodb_feeder_translate_total{namespace="gaia", job="geodb-feeder", counter="deleteRelation-predates-window"}) > 5
+            unless
+            sum(geodb_feeder_translate_total{namespace="gaia", job="geodb-feeder", counter="deleteRelation-predates-window"} offset 1h)
+          labels:
+            severity: info
+            service: geodb-feeder
+            namespace: gaia
+          annotations:
+            summary: The geo-db feeder dropped more than 5 deleteRelation ops that predate the window in 1h
+            description: >-
+              geodb_feeder_translate_total{counter="deleteRelation-predates-window"} rose by more than 5 in 1h.
+              Each increment is a deleteRelation op for a statement id the feeder's journal never created, so the
+              translator skipped it rather than sending set_active=false to geo-db. A steady trickle is expected for
+              relations created before the backfill floor; a sustained rise points to a missing createRelation in the
+              journal or a backfill/replay gap. Inspect geodb_feeder_translate_total and the feeder logs.
