@@ -75,6 +75,7 @@ import {analyzeLightEntities, noteUnsupported, runLight} from "./lightShadow"
 import {
 	activateGatewayMetrics,
 	type EmptyShape,
+	recordGatewayFeederLagWouldUncompare,
 	recordGatewayMismatchParts,
 	recordGatewayShadow,
 	recordGatewayShadowSkipped,
@@ -771,6 +772,8 @@ type Judged = {
 	result: "match" | "mismatch" | "failed" | "unsupported"
 	uncompared: UncomparedReason[]
 	detail?: Record<string, unknown>
+	/** Observe-only feeder-lag guard would have cleared this item's mismatch (see `CardCheck.feederLagWouldUncompare`). */
+	feederLagWouldUncompare?: true
 	/** Why geo-db was not asked, for `unsupported`. */
 	reason?: UnsupportedReason
 }
@@ -1080,7 +1083,12 @@ async function judge(
 		const check: CardCheck = await checkCard(deps, item.plan, item.card, item.entityId, label, prefetched)
 		if (check.result === "failed") return {result: "failed", uncompared: []}
 		if (check.result === "unsupported") return {result: "unsupported", uncompared: [], reason: check.reason}
-		return {result: check.result, uncompared: check.uncompared, detail: check.detail}
+		return {
+			result: check.result,
+			uncompared: check.uncompared,
+			detail: check.detail,
+			...(check.feederLagWouldUncompare ? {feederLagWouldUncompare: true as const} : {}),
+		}
 	}
 	if (item.kind === "slice") {
 		try {
@@ -1386,6 +1394,8 @@ export type RootRelationsCheck =
 			result: "match" | "mismatch"
 			uncompared: UncomparedReason[]
 			detail?: Record<string, unknown>
+			/** Every mismatched item is one the observe-only feeder-lag guard would have cleared. */
+			feederLagWouldUncompare?: true
 	  }
 
 /**
@@ -1437,6 +1447,7 @@ export async function checkRelationsRoots(
 		return {
 			checked: true,
 			result: "mismatch",
+			...(mismatched.every((j) => j.feederLagWouldUncompare) ? {feederLagWouldUncompare: true as const} : {}),
 			uncompared: [...uncompared],
 			detail: {
 				items: judged.length,
@@ -1646,6 +1657,8 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 					...judged.flatMap((j) => j.uncompared),
 				]))
 					recordGatewayUncompared(field, reason)
+			if (mismatched.length > 0 && mismatched.every((j) => j.feederLagWouldUncompare))
+				recordGatewayFeederLagWouldUncompare(field)
 			recordGatewayShadow(field, result)
 			if (result === "mismatch")
 				recordGatewayMismatchParts(field, new Set(mismatched.flatMap((j) => mismatchPartsOf(j.detail))))
