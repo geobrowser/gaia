@@ -945,6 +945,32 @@ describe("search shadow", () => {
 		expect(fields).toMatchObject({reason: "refused_busy"})
 	})
 
+	it("skips, not fails, a shadow this pod's own search queue turned away (queue_full, queue_timeout), as the serve declines it", async () => {
+		const errors = [
+			new GeoDbError("overloaded", "search queue full (64 waiting)"),
+			new GeoDbError("overloaded", "search queue timeout after 2000 ms"),
+		]
+		for (const error of errors) {
+			const {shadows, log} = setup(error)
+			await run(shadows, "search", SEARCH, {data: {search: []}})
+			expect(log.warn).not.toHaveBeenCalled()
+			expect(log.info).toHaveBeenCalledTimes(1)
+		}
+		expect(metric("gaia_api_gateway_shadow_total")).toEqual({})
+		expect(metric("gaia_api_gateway_shadow_failed_total")).toEqual({})
+		expect(metric("gaia_api_gateway_shadow_search_failed_total")).toEqual({})
+		expect(metric("gaia_api_gateway_shadow_skipped_total")).toEqual({
+			"field=search,reason=queue_full": 1,
+			"field=search,reason=queue_timeout": 1,
+		})
+	})
+
+	it("still counts another overloaded error as failed", async () => {
+		const {shadows} = setup(new GeoDbError("overloaded", "geo-db pool saturated"))
+		await run(shadows, "search", SEARCH, {data: {search: []}})
+		expect(metric("gaia_api_gateway_shadow_total")).toEqual({"field=search,result=failed": 1})
+	})
+
 	it("keeps every other ResourceExhausted refusal, and any other client_failed, as failed", async () => {
 		const messages = [
 			"refused: ResourceExhausted ResourceExhausted opening",

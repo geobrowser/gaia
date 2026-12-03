@@ -49,6 +49,8 @@ import {
 	MAX_EVERY_SPACE_SEARCH,
 	MAX_LISTED_SPACES,
 	type SearchHit,
+	searchQueueFull,
+	searchQueueTimeout,
 } from "../geodb/search"
 import {DEFAULT_EXCLUDED_TYPE_IDS} from "../search"
 import {isValidUuid, normalizeUuid} from "../utils/uuid"
@@ -1179,6 +1181,17 @@ function createSearchShadow(
 						reason: "definite_refusal",
 						queryLength: [...plan.query].length,
 						error: String(error),
+					})
+					return
+				}
+				// This pod's own bounded wait queue (the serve declines the same two): back-pressure here, so not a read of geo-db.
+				if (searchQueueFull(error) || searchQueueTimeout(error)) {
+					const reason = searchQueueFull(error) ? "queue_full" : "queue_timeout"
+					if (reason === "queue_full") recordGatewayShadowSkipped(field, "queue_full")
+					else recordGatewayShadowSkipped(field, "queue_timeout")
+					deps.log.info(`${label} skipped: this pod's search queue turned the shadow away`, {
+						spaceId: plan.spaceId,
+						reason,
 					})
 					return
 				}
