@@ -208,6 +208,40 @@ describe("checkOp and the observer", () => {
 		expect(r.get).toHaveBeenCalledTimes(2)
 	})
 
+	it("charges one token per geo-db read: one for a scan, one per sampled row", async () => {
+		const pageRows = Array.from({length: 12}, (_, i) => ({id: id(i + 1), rankingScore: 100 - i}))
+		const r = reader(pageRows.map((_, i) => row(i + 1, 100 - i)))
+		const spent: number[] = []
+		const counting = {
+			tryAcquire: (n: number) => {
+				spent.push(n)
+				return true
+			},
+		}
+		const deps = {config, reader: r, budget: counting, log}
+		await checkOp(deps, ops(query("first: 12"))[0]!, data(pageRows))
+		expect(spent).toEqual([1])
+		expect(r.scan).toHaveBeenCalledTimes(1)
+		await checkOp(deps, ops(query(`first: 12, after: "c"`))[0]!, data(pageRows))
+		expect(r.get).toHaveBeenCalledTimes(10)
+		expect(spent).toEqual([1, 10])
+		await checkOp(deps, ops(query(`first: 2, after: "c"`))[0]!, data(pageRows.slice(0, 2)))
+		expect(spent).toEqual([1, 10, 2])
+		expect(r.get).toHaveBeenCalledTimes(12)
+	})
+
+	it("reads nothing when the budget cannot cover every row of a rows page", async () => {
+		const pageRows = Array.from({length: 5}, (_, i) => ({id: id(i + 1), rankingScore: 9 - i}))
+		const r = reader(pageRows.map((_, i) => row(i + 1, 9 - i)))
+		const deps = {config, reader: r, budget: {tryAcquire: (n: number) => n <= 4}, log}
+		createRankTypedObserver(deps) // mounts the series
+		await checkOp(deps, ops(query(`first: 5, after: "c"`))[0]!, data(pageRows))
+		expect(r.get).not.toHaveBeenCalled()
+		expect(metric("gaia_api_rank_typed_shadow_unsupported_total{")).toContain(
+			'gaia_api_rank_typed_shadow_unsupported_total{reason="throttled"} 1',
+		)
+	})
+
 	it("is inert when off, and counts only in count mode", async () => {
 		const r = reader([row(1, 3)])
 		const classified = async (q: string) =>

@@ -224,7 +224,7 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 		name: "GEODB_RANK_TYPED_SHADOW_BURST",
 		reader: "gateway/rankTypedShadow.ts",
 		kind: "shadow",
-		recognised: "finite number in (0, 50] (default 3)",
+		recognised: "finite number in (0, 50] (default 10)",
 		validate: isNumberIn(0, 50, true),
 	},
 
