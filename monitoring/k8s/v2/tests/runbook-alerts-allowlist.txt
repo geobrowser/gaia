@@ -33,7 +33,6 @@ GeoDbHostPoolHeadroomLow # geodb-serve-alerts: baseline undocumented alert pendi
 GeoDbHostPoolRefused # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbMigrateJobFailed # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbRankedReadsServeFallbackHigh # geodb-serve-fallback-alerts: baseline undocumented alert pending RUNBOOK row
-GeoDbSearchIndexerServeFallbackHigh # geodb-serve-fallback-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbSessionsAtOldestRevision # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbSnapshot4hStale # geodb-snapshot-alerts: baseline undocumented alert pending RUNBOOK row
 GeoDbSpacesNearCap # geodb-serve-alerts: baseline undocumented alert pending RUNBOOK row
