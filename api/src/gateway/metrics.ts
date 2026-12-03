@@ -280,6 +280,7 @@ const shapes = new Map<string, number>()
 const mismatchParts = new Map<string, number>()
 const requests = new Map<string, number>()
 const skipped = new Map<string, number>()
+const spacesFeederLagWouldUncompare = new Map<string, number>()
 const onWithoutResolver = new Map<string, number>()
 // gaia_api_gateway_requests_total: every operation the gateway routed to a field in mode shadow or on, whichever way it was answered.
 const fieldRequestFields = new Set<string>()
@@ -424,6 +425,14 @@ export function observeGatewayShadowStage(
 	scope: ReadScope = notedReadScope(),
 ): void {
 	observe(stageLatency, `${field}\t${stage}\t${scope}`, seconds)
+}
+
+/**
+ * The observe-only feeder-lag guard would have turned a space/spaces comparison's mismatch (only members or editors Postgres holds
+ * and geo-db lacks, while the feeder lagged >= 60 s) into `uncompared{feeder_lag}`. The mismatch is still counted as before.
+ */
+export function recordSpacesShadowFeederLagWouldUncompare(field: string): void {
+	bump(spacesFeederLagWouldUncompare, field)
 }
 
 export function recordGatewayUnsupported(field: string, reason: UnsupportedReason): void {
@@ -588,6 +597,15 @@ export function renderGatewayMetrics(): string {
 						)
 				}
 	lines.push(
+		"# HELP gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total Space and spaces comparisons whose mismatch (only members or editors Postgres holds, while the feeder lagged >= 60 s) the observe-only feeder-lag guard would have counted uncompared{feeder_lag}; the mismatch is still counted as before.",
+		"# TYPE gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total counter",
+	)
+	for (const field of fields)
+		if (field === "space" || field === "spaces")
+			lines.push(
+				`gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total{field="${field}"} ${spacesFeederLagWouldUncompare.get(field) ?? 0}`,
+			)
+	lines.push(
 		"# HELP gaia_api_gateway_shadow_unsupported_total Shadowed operations whose selection geo-db cannot answer, by root field and reason.",
 		"# TYPE gaia_api_gateway_shadow_unsupported_total counter",
 	)
@@ -648,6 +666,7 @@ export function __resetGatewayMetricsForTests(): void {
 	mismatchParts.clear()
 	requests.clear()
 	skipped.clear()
+	spacesFeederLagWouldUncompare.clear()
 	onWithoutResolver.clear()
 	fieldRequestFields.clear()
 	fieldRequests.clear()
