@@ -521,6 +521,48 @@ describe("relation shadow", () => {
 			expect(totals("relation")).toEqual({match: 1, mismatch: 1})
 		})
 
+		it("never issues an every-Space read on a scoped hit (match, mismatch, aliased spaceId, or timed)", async () => {
+			const scopeCount = (s: string) =>
+				Number(renderRelationReadScopeMetrics().match(new RegExp(`scope="${s}"\\} (\\d+)`))?.[1] ?? 0)
+			const read = vi.fn(async (args: {relationId: string; geoSpaceId?: string; timeoutMs?: number}) => {
+				if (!args.geoSpaceId) throw new Error("unexpected every-Space read")
+				return [{prop: REL_TYPE, raw: "", entity: hex(B)}]
+			})
+			const shadows = build(read, async (space) => (space === hex(SPACE) ? GEO_SPACE : null))
+
+			// 1. Timed scoped hit: exactly one read, carrying the hinted Space, never an every-Space read.
+			const timing: {servedReadSeconds?: number; scopedReadSeconds?: number} = {}
+			await shadows.get("relation")?.({
+				classification: {operationName: null, operationType: "query", rootFields: ["relation"]},
+				params: {query: q, operationName: null, variables: {id: A}},
+				document: parse(q),
+				response: Response.json({data: {relation: served}}),
+				timing,
+			} as never)
+			expect(read).toHaveBeenCalledTimes(1)
+			expect(read).toHaveBeenCalledWith({relationId: hex(A), geoSpaceId: GEO_SPACE, timeoutMs: 1200})
+			expect([scopeCount("one"), scopeCount("star"), scopeCount("fallback")]).toEqual([1, 0, 0])
+			expect(totals("relation")).toEqual({match: 1})
+
+			// 2. Scoped hit with a mismatched from-entity: still one scoped read only, no every-Space fallback.
+			read.mockClear()
+			read.mockResolvedValueOnce([{prop: REL_TYPE, raw: "", entity: hex(C)}])
+			await run(shadows, "relation", q, {data: {relation: served}}, {id: A})
+			expect(read).toHaveBeenCalledTimes(1)
+			expect(read).toHaveBeenCalledWith({relationId: hex(A), geoSpaceId: GEO_SPACE, timeoutMs: 1200})
+			expect([scopeCount("one"), scopeCount("star"), scopeCount("fallback")]).toEqual([2, 0, 0])
+			expect(totals("relation")).toEqual({match: 1, mismatch: 1})
+
+			// 3. Aliased spaceId + nested fromEntity { id }: still one scoped read with the hinted Space only.
+			read.mockClear()
+			const aliased = `query Q($id: UUID!) { relation(id: $id) { id s: spaceId fromEntity { id } } }`
+			await run(shadows, "relation", aliased, {data: {relation: {id: A, s: SPACE, fromEntity: {id: B}}}}, {id: A})
+			expect(read).toHaveBeenCalledTimes(1)
+			expect(read).toHaveBeenCalledWith({relationId: hex(A), geoSpaceId: GEO_SPACE, timeoutMs: 1200})
+			expect([scopeCount("one"), scopeCount("star"), scopeCount("fallback")]).toEqual([3, 0, 0])
+			expect(totals("relation")).toEqual({match: 2, mismatch: 1})
+		})
+
 		it("times a scoped read apart from the serving-equivalent series, and an every-Space read in it", async () => {
 			const read = vi.fn(async () => [{prop: REL_TYPE, raw: "", entity: hex(B)}])
 			const timed = async (query: string, row: unknown) => {
