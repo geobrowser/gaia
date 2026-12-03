@@ -256,3 +256,74 @@ tests:
               description: >-
                 Pod api-flap changed its ready condition four or more times in 30 minutes. Check its
                 /health/readiness reasons and gaia_api_geodb_worker_start_failed_total.
+
+  # ApiReadinessDegraded: 3 of 6 running api pods ready (0.5 < 0.75) for the whole window fires once the 5m `for` has elapsed.
+  - name: api readiness degraded fires when half the pods are not ready
+    interval: 1m
+    input_series:
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-0"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-1"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-2"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-3"}'
+        values: '0x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-4"}'
+        values: '0x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-5"}'
+        values: '0x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-0"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-1"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-2"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-3"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-4"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-5"}'
+        values: '1x20'
+    alert_rule_test:
+      - {eval_time: 3m, alertname: ApiReadinessDegraded, exp_alerts: []}
+      - eval_time: 10m
+        alertname: ApiReadinessDegraded
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+            exp_annotations:
+              summary: API readiness ratio is degraded
+              description: Fewer than 75% of running API pods are ready for 5 minutes.
+
+  # 5 of 6 ready (0.83) is above the 0.75 line: silent.
+  - name: api readiness with one pod not ready stays silent
+    interval: 1m
+    input_series:
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-0"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-1"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-2"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-3"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-4"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-5"}'
+        values: '0x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-0"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-1"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-2"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-3"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-4"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-5"}'
+        values: '1x20'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: ApiReadinessDegraded, exp_alerts: []}
