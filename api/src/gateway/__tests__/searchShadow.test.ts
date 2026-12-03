@@ -266,6 +266,64 @@ describe("analyzeSearchOperation", () => {
 		})
 	})
 
+	it("treats null first, offset 0, and an empty filter object as page one", () => {
+		expect(analyze("searchConnection", ORGANIC.replace("first: 20", "first: null"), {q: "bitcoin"})).toMatchObject({
+			ok: true,
+			idKey: "id",
+			nodesKey: "nodes",
+		})
+		const withFirstVar = ORGANIC.replace("$q: String!", "$q: String!, $first: Int").replace(
+			"first: 20",
+			"first: $first",
+		)
+		expect(analyze("searchConnection", withFirstVar, {q: "bitcoin", first: null})).toMatchObject({ok: true})
+		expect(analyze("search", SEARCH.replace("first: 10", "first: 10, offset: 0"))).toMatchObject({ok: true})
+		const withOffsetVar = ORGANIC.replace("$q: String!", "$q: String!, $offset: Int").replace(
+			"after: $after",
+			"offset: $offset",
+		)
+		expect(analyze("searchConnection", withOffsetVar, {q: "bitcoin", offset: 0})).toMatchObject({ok: true})
+		expect(analyze("searchConnection", ORGANIC, {q: "bitcoin", filter: {}})).toMatchObject({
+			ok: true,
+			idKey: "id",
+			nodesKey: "nodes",
+		})
+	})
+
+	it("refuses an empty-string cursor, string offset '0', and an empty object bound to non-filter args", () => {
+		expect(analyze("searchConnection", ORGANIC, {q: "bitcoin", after: ""})).toEqual({ok: false, reason: "args"})
+		expect(analyze("searchConnection", ORGANIC.replace("after: $after", 'after: ""'), {q: "bitcoin"})).toEqual({
+			ok: false,
+			reason: "args",
+		})
+		const withOffsetVar = ORGANIC.replace("$q: String!", "$q: String!, $offset: Int").replace(
+			"after: $after",
+			"offset: $offset",
+		)
+		expect(analyze("searchConnection", withOffsetVar, {q: "bitcoin", offset: "0"})).toEqual({
+			ok: false,
+			reason: "args",
+		})
+		expect(analyze("search", SEARCH.replace("first: 10", 'first: 10, offset: "0"'))).toEqual({
+			ok: false,
+			reason: "args",
+		})
+		expect(analyze("searchConnection", ORGANIC, {q: "bitcoin", after: {}})).toEqual({ok: false, reason: "args"})
+		expect(analyze("searchConnection", withOffsetVar, {q: "bitcoin", offset: {}})).toEqual({
+			ok: false,
+			reason: "args",
+		})
+		const withFirstVar = ORGANIC.replace("$q: String!", "$q: String!, $first: Int").replace(
+			"first: 20",
+			"first: $first",
+		)
+		expect(analyze("searchConnection", withFirstVar, {q: "bitcoin", first: {}})).toEqual({
+			ok: false,
+			reason: "args",
+		})
+		expect(analyze("searchConnection", ORGANIC, {q: "bitcoin", space: {}})).toEqual({ok: false, reason: "args"})
+	})
+
 	it("refuses a query geo-db cannot take, and a bad space", () => {
 		expect(analyze("search", SEARCH, {q: "a"})).toEqual({ok: false, reason: "args"})
 		expect(analyze("search", SEARCH, {q: "--limit"})).toEqual({ok: false, reason: "args"})
