@@ -25,6 +25,50 @@ data:
         "from": "now-24h",
         "to": "now"
       },
+      "annotations": {
+        "list": [
+          {
+            "builtIn": 1,
+            "datasource": {
+              "type": "grafana",
+              "uid": "-- Grafana --"
+            },
+            "enable": true,
+            "hide": true,
+            "iconColor": "rgba(0, 211, 255, 1)",
+            "name": "Annotations & Alerts",
+            "type": "dashboard"
+          },
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "$datasource"
+            },
+            "enable": true,
+            "expr": "changes(geodb:read_source_last_flip_timestamp_seconds[2m]) > 0",
+            "iconColor": "rgba(255, 96, 96, 1)",
+            "name": "Read-source flip / revert",
+            "step": "1m",
+            "tagKeys": "",
+            "textFormat": "ConfigMap geodb-read-source lastFlipAt updated (24h geodb roll freeze starts)",
+            "titleFormat": "Read-source flip / revert"
+          },
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "$datasource"
+            },
+            "enable": true,
+            "expr": "sum by (field, reason) (increase(gaia_api_gateway_read_source_auto_revert_total{namespace=\"gaia\", job=\"api\"}[2m])) > 0",
+            "iconColor": "rgba(255, 152, 48, 1)",
+            "name": "Read-source auto-revert",
+            "step": "1m",
+            "tagKeys": "field,reason",
+            "textFormat": "{{field}} auto-reverted ({{reason}})",
+            "titleFormat": "Auto-revert: {{field}}"
+          }
+        ]
+      },
       "templating": {
         "list": [
           {
@@ -844,6 +888,120 @@ data:
             "tooltip": {
               "mode": "multi"
             }
+          }
+        },
+        {
+          "type": "stat",
+          "title": "24h geodb roll freeze (read-source)",
+          "description": "geodb:read_source_roll_freeze_active: 1 while within 24h of the latest flip or revert in ConfigMap geodb-read-source (lastFlipAt / reverted.*), 0 when clear. Matches scripts/check-geodb-freeze.py.",
+          "id": 18,
+          "gridPos": {
+            "h": 5,
+            "w": 6,
+            "x": 0,
+            "y": 48
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "max(geodb:read_source_roll_freeze_active) or vector(0)",
+              "refId": "A",
+              "instant": true
+            }
+          ],
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            },
+            "colorMode": "background",
+            "graphMode": "none",
+            "textMode": "value"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "decimals": 0,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "orange",
+                    "value": 1
+                  }
+                ]
+              },
+              "mappings": [
+                {
+                  "type": "value",
+                  "options": {
+                    "0": {
+                      "text": "clear"
+                    },
+                    "1": {
+                      "text": "FROZEN (24h)"
+                    }
+                  }
+                }
+              ]
+            },
+            "overrides": []
+          }
+        },
+        {
+          "type": "stat",
+          "title": "Last read-source flip / revert (UTC)",
+          "description": "geodb:read_source_last_flip_timestamp_seconds: newest timestamp across read-source.json lastFlipAt and reverted.* in ConfigMap geodb-read-source. Vertical red/orange annotations mark flips and auto-reverts across all graphs.",
+          "id": 19,
+          "gridPos": {
+            "h": 5,
+            "w": 6,
+            "x": 6,
+            "y": 48
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "(max(geodb:read_source_last_flip_timestamp_seconds) > 0) * 1000",
+              "refId": "A",
+              "instant": true
+            }
+          ],
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            },
+            "colorMode": "value",
+            "graphMode": "none",
+            "textMode": "value"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "dateTimeAsIso",
+              "noValue": "None"
+            },
+            "overrides": []
           }
         }
       ]

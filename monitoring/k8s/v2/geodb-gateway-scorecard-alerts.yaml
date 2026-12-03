@@ -65,3 +65,11 @@ spec:
           expr: |
             gaia:gateway_shadow_geodb_p99_seconds:1h
               / (gaia:gateway_shadow_postgres_p99_seconds:1h > 0)
+
+    # The heaviest geo-db read caller, for a latency diagnosis without ad-hoc PromQL: seconds of pipe
+    # read time per second by the gateway field (or serve, or other) that asked. Info only: no alert.
+    - name: geodb.read-callers
+      rules:
+        - record: caller:geodb_reads_seconds:rate5m
+          expr: |
+            sum by (caller) (rate(gaia_api_geodb_reads_by_caller_seconds_total{namespace="gaia", job="api"}[5m]))
