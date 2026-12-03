@@ -1,7 +1,7 @@
 import {parse} from "graphql"
 import {describe, expect, it, vi} from "vitest"
 import {conformingId} from "../../geodb/card"
-import {MAX_TYPE_SCAN} from "../../geodb/client"
+import {MAX_LINE_SPACES, MAX_TYPE_SCAN} from "../../geodb/client"
 import {readGatewayConfig} from "../config"
 import {createEntitiesResolver, type EntitiesServeDeps, planEntitiesServe} from "../entitiesServe"
 import type {ResolveContext} from "../gateway"
@@ -173,6 +173,24 @@ describe("createEntitiesResolver", () => {
 		const off = make([A], {typeScan: false})
 		expect(await createEntitiesResolver(off.deps)(context(Q))).toEqual({ok: false, reason: "not_enabled"})
 		expect(off.readTypeScan).not.toHaveBeenCalled()
+	})
+
+	it("declines more Spaces than one geo-db line can name, and reads nothing", async () => {
+		const spaceId = (n: number) => n.toString(16).padStart(32, "0")
+		const ids = (count: number) => Array.from({length: count}, (_, n) => `"${spaceId(n + 1)}"`).join(", ")
+		const query = (count: number) =>
+			`{ entities(spaceIds: {in: [${ids(count)}]}, typeId: "${TYPE}", first: 10) { id } }`
+		const over = make([A])
+		expect(await createEntitiesResolver(over.deps)(context(query(MAX_LINE_SPACES + 1)))).toEqual({
+			ok: false,
+			reason: "many_spaces",
+		})
+		expect(over.readTypeScan).not.toHaveBeenCalled()
+		// The boundary itself still reads: exactly MAX_LINE_SPACES Spaces is one line.
+		const at = make([A])
+		const served = await createEntitiesResolver(at.deps)(context(query(MAX_LINE_SPACES)))
+		expect(served.ok).toBe(true)
+		expect(at.readTypeScan).toHaveBeenCalledTimes(1)
 	})
 
 	it("declines an unsupported shape before reading geo-db", async () => {
