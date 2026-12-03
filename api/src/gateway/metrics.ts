@@ -23,7 +23,17 @@ import {__resetSearchMetricsForTests, renderSearchMetrics} from "./searchMetrics
  * `refused_busy`: the serve refused the read at once because its share of the worker pool for that kind of read
  * was taken (today only the every-Space typeahead, geo-db e163cb72a9). The serve answered, so it is not `failed`.
  */
-export const SHADOW_RESULTS = ["match", "mismatch", "unsupported_selection", "refused_busy", "failed"] as const
+export const SHADOW_RESULTS = [
+	"match",
+	"mismatch",
+	"unsupported_selection",
+	"refused_busy",
+	"failed",
+	/** `relationsConnection`: Postgres answered no rows and geo-db holds none either. Agreement, match-equivalent, kept apart so a compared match stays a compared one. */
+	"both_empty",
+	/** `relationsConnection`: Postgres answered no rows but geo-db holds some. Disagreement; counted apart from `mismatch`, as search does. */
+	"postgres_empty",
+] as const
 /** Why a selection cannot be answered from geo-db. A closed set, so it is safe as a label. */
 export const UNSUPPORTED_REASONS = [
 	"not_single_root",
@@ -95,6 +105,8 @@ export const SKIPPED_REASONS = [
 	"answer_errors",
 	/** The sampled answer was an empty page (or no entity), which the light shadow does not read geo-db for. */
 	"empty_answer",
+	/** The answer was empty and the follow-up read asking geo-db whether it is empty too failed: not a compared read, so not `failed`. */
+	"empty_probe_failed",
 	/** The sampled answer held a row the light shadow could not read (a missing or malformed id, or a card it cannot lower). */
 	"unreadable_row",
 ] as const
@@ -409,7 +421,7 @@ export function renderGatewayMetrics(): string {
 		return `${renderFieldRequests()}${renderSearchMetrics()}${renderSearchCallMetrics()}${renderSearchCacheMetrics()}${renderOnWithoutResolver()}`
 	const build = geodbBuildLabel()
 	const lines = [
-		"# HELP gaia_api_gateway_shadow_total Gateway shadow comparisons by root field and result: match, mismatch, unsupported_selection (geo-db cannot answer the selection), refused_busy (the serve refused the read at once because its share of the worker pool for it was taken; not a read failure) or failed (geo-db read failed). Carries geodb_build, the geo-db pin the pod runs against.",
+		"# HELP gaia_api_gateway_shadow_total Gateway shadow comparisons by root field and result: match, mismatch, unsupported_selection (geo-db cannot answer the selection), refused_busy (the serve refused the read at once because its share of the worker pool for it was taken; not a read failure), failed (geo-db read failed), both_empty (relationsConnection: Postgres answered no rows and geo-db holds none either) or postgres_empty (Postgres answered no rows but geo-db holds some). Carries geodb_build, the geo-db pin the pod runs against.",
 		"# TYPE gaia_api_gateway_shadow_total counter",
 	]
 	for (const field of fields)
@@ -433,7 +445,7 @@ export function renderGatewayMetrics(): string {
 	for (const field of fields)
 		lines.push(`gaia_api_gateway_shadow_requests_total{field="${field}"} ${requests.get(field) ?? 0}`)
 	lines.push(
-		"# HELP gaia_api_gateway_shadow_skipped_total Sampled operations not compared by root field and reason: in_flight (the gateway already ran GRAPHQL_GATEWAY_SHADOW_MAX_IN_FLIGHT shadows at once), pool_busy (the geo-db pool's queue was at GRAPHQL_GATEWAY_SHADOW_SHED_QUEUE, so the read was not sent), every_space_typeahead_cap (the per-pod cap on concurrent every-Space typeahead shadow searches was reached), or an answer with nothing to compare: response_unreadable, response_too_large, answer_errors, empty_answer, unreadable_row.",
+		"# HELP gaia_api_gateway_shadow_skipped_total Sampled operations not compared by root field and reason: in_flight (the gateway already ran GRAPHQL_GATEWAY_SHADOW_MAX_IN_FLIGHT shadows at once), pool_busy (the geo-db pool's queue was at GRAPHQL_GATEWAY_SHADOW_SHED_QUEUE, so the read was not sent), every_space_typeahead_cap (the per-pod cap on concurrent every-Space typeahead shadow searches was reached), or an answer with nothing to compare: response_unreadable, response_too_large, answer_errors, empty_answer, empty_probe_failed, unreadable_row.",
 		"# TYPE gaia_api_gateway_shadow_skipped_total counter",
 	)
 	for (const field of fields)
