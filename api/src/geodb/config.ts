@@ -146,6 +146,12 @@ export type GeoDbCardConfig = {
 	 */
 	relationGroupedFacets?: boolean
 	/**
+	 * Refuse a grouped-facets operation with more than 8 `relationsConnection` roots as `batch_size` before any read.
+	 * Off by default: planning is unchanged and only `gaia_api_gateway_relation_facets_roots_over_cap_total` counts them.
+	 * GEODB_RELATION_FACETS_ROOT_CAP=on.
+	 */
+	relationFacetsRootCap?: boolean
+	/**
 	 * Compare the `valuesList` a relations list selects on each `toEntity` against geo-db's cards of those targets, read
 	 * together (`.args.ids`; needs a serve of geo-db 8df213cbac or later). Off by default. GEODB_NESTED_TARGET_VALUES_SHADOW=on.
 	 */
@@ -255,6 +261,7 @@ export function readGeoDbCardConfig(env: Record<string, string | undefined>): Ge
 		relationsTypeFilter: env.GEODB_RELATIONS_TYPE_FILTER_SHADOW?.trim().toLowerCase() === "on",
 		relationFacets: env.GEODB_RELATION_FACETS_SHADOW?.trim().toLowerCase() === "on",
 		relationGroupedFacets: env.GEODB_RELATION_GROUPED_FACETS_SHADOW?.trim().toLowerCase() === "on",
+		relationFacetsRootCap: env.GEODB_RELATION_FACETS_ROOT_CAP?.trim().toLowerCase() === "on",
 		nestedTargetValues: env.GEODB_NESTED_TARGET_VALUES_SHADOW?.trim().toLowerCase() === "on",
 		crossSpaceNames: env.GEODB_CROSS_SPACE_NAMES_SHADOW?.trim().toLowerCase() === "on",
 		crossSpaceHolders: env.GEODB_CROSS_SPACE_HOLDERS_SHADOW?.trim().toLowerCase() === "on",

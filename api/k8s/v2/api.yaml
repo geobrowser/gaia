@@ -434,6 +434,10 @@ spec:
             # compare). Shadow only; off by default.
             - name: GEODB_RELATION_GROUPED_FACETS_SHADOW
               value: "off"
+            # Refuse a grouped-facets operation with more than 8 relationsConnection roots as batch_size before any read.
+            # Off: planning is unchanged and gaia_api_gateway_relation_facets_roots_over_cap_total only counts them.
+            - name: GEODB_RELATION_FACETS_ROOT_CAP
+              value: "off"
             # Compare a totalCount-only relationsConnection against geo-db's relations count form (summed scanned per target, or
             # the from entity's card). Shadow only; never changes a response (gaia#1745). Only the literal "on" enables it.
             - name: GEODB_RELATIONS_COUNT_SHADOW
