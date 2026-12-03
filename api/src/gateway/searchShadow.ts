@@ -142,6 +142,8 @@ const SCORE_SHIFT = 1
 const SCORE_BOOST = 75
 /** At most this many exact-name hits (best bm25 first) are re-ranked by global score; the rest follow in bm25 order. */
 const EXACT_RERANK_MAX = 50
+/** Likewise for the non-exact hits that follow them. */
+const NON_EXACT_RERANK_MAX = 50
 
 /** The `apostrophe_folded_keyword` normalizer of Postgres's name_raw: Unicode apostrophes to ASCII, nothing else (no case fold, no trim). */
 const foldApostrophes = (text: string): string => text.replace(/[\u2018\u2019\u02bc]/g, "'")
@@ -155,8 +157,8 @@ const foldApostrophes = (text: string): string => text.replace(/[\u2018\u2019\u0
  * bm25 plus (global score, clamped to 1, unscored 0.08, plus 1) times 75, then the entity id ascending
  * (`buildResultSort`'s last key; its canonical-graph key before it is not known here). A global-score gap of 0.1 is
  * worth 7.5 points, more than the bm25 noise (length norm, stems) that separates same-named entities, which is why
- * the score is not only an equal-score tie-break there. Below the exact-name hits the order is bm25 as geo-db ranked,
- * and among exactly equal scores the global score, then the id. Only hits that start inside `first` need scores, so only
+ * the score is not only an equal-score tie-break there. Below the exact-name hits the same sum orders the best 50
+ * non-exact hits (equal sums: the id); beyond them the order is bm25 as geo-db ranked. Only hits that start inside `first` need scores, so only
  * those are read; a failed read keeps geo-db's order. Serving and the shadow both rank through `rankAsServed`, so they
  * apply this identically.
  */
@@ -185,27 +187,20 @@ export async function orderLikePostgres(
 		const exactEnd = rows.findIndex((r) => r.exact === 0)
 		const exactCount = exactEnd === -1 ? rows.length : exactEnd
 		const exactRun = exactCount > 1 ? rows.slice(0, Math.min(exactCount, EXACT_RERANK_MAX)) : []
-		const runs: (typeof rows)[] = []
-		let at = exactCount
-		while (at < rows.length) {
-			let end = at + 1
-			const head = rows[at]
-			while (
-				head &&
-				!Number.isNaN(head.hit.score) &&
-				end < rows.length &&
-				rows[end]?.hit.score === head.hit.score
-			)
-				end++
-			if (end - at > 1 && at < first) runs.push(rows.slice(at, end))
-			at = end
-		}
+		// Below the exact-name hits Postgres still adds the global score to the text score, so the best non-exact hits
+		// (bm25 order) are re-ranked the same way; only those that start inside `first` need it.
+		const restEnd = Math.min(rows.length, exactCount + NON_EXACT_RERANK_MAX)
+		const restRun = restEnd - exactCount > 1 && exactCount < first ? rows.slice(exactCount, restEnd) : []
+		const restNaN = restRun.some((r) => Number.isNaN(r.hit.score))
+		const restReranked = restRun.length > 0 && !restNaN
 		const exactNaN = exactRun.some((r) => Number.isNaN(r.hit.score))
 		const reranked = exactRun.length > 0 && !exactNaN
-		if (reranked || runs.length > 0) {
+		if (reranked || restReranked) {
 			let keys: ReadonlyMap<string, TieKey> | null = null
 			try {
-				keys = await tieKeys([...(reranked ? exactRun : []), ...runs.flat()].map((r) => r.hit.entity))
+				keys = await tieKeys(
+					[...(reranked ? exactRun : []), ...(restReranked ? restRun : [])].map((r) => r.hit.entity),
+				)
 			} catch {
 				keys = null
 			}
@@ -231,17 +226,19 @@ export async function orderLikePostgres(
 					})
 					rows.splice(0, exactRun.length, ...sorted)
 				}
-				for (const run of runs) {
-					const sorted = [...run].sort((a, b) => {
+				if (restReranked) {
+					const combined = (r: (typeof rows)[number]) =>
+						r.hit.score + (global(r.hit.entity) + SCORE_SHIFT) * SCORE_BOOST
+					const sorted = [...restRun].sort((a, b) => {
 						const ka = keys.get(a.hit.entity)
 						const kb = keys.get(b.hit.entity)
-						if (!ka || !kb) return !ka && !kb ? a.i - b.i : ka ? -1 : 1
 						return (
-							global(b.hit.entity) - global(a.hit.entity) || (ka.id < kb.id ? -1 : ka.id > kb.id ? 1 : 0)
+							combined(b) - combined(a) ||
+							(ka && kb ? (ka.id < kb.id ? -1 : ka.id > kb.id ? 1 : 0) : 0) ||
+							a.i - b.i
 						)
 					})
-					const start = rows.indexOf(run[0] as (typeof rows)[number])
-					rows.splice(start, run.length, ...sorted)
+					rows.splice(exactCount, restRun.length, ...sorted)
 				}
 			}
 		}
