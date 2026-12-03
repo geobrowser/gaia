@@ -4,7 +4,7 @@ import {mkdtempSync, readFileSync, writeFileSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 import {PassThrough, Writable} from "node:stream"
-import {describe, expect, it} from "vitest"
+import {afterEach, describe, expect, it, vi} from "vitest"
 import {READ_CALLERS, READ_CLASSES, readClassOf, withReadCaller} from "../caller"
 import {
 	cardDocument,
@@ -2044,6 +2044,276 @@ lines(() => frame("-", "refused: DefiniteRefusal ResourceExhausted"))
 		await expect(client.readRelationSpaces?.({geoSpaceIds: "every", entityIds: [ENTITY]})).rejects.toMatchObject({
 			reason: "client_failed",
 		})
+		client.close()
+	})
+})
+
+describe("first_byte vs answer stage split (#1934)", () => {
+	afterEach(() => {
+		vi.restoreAllMocks()
+	})
+
+	function stubClockPipe(options: {backoffBaseMs?: number; backoffCapMs?: number} = {}) {
+		let clock = 1000
+		vi.spyOn(performance, "now").mockImplementation(() => clock)
+
+		type Worker = {
+			stdout: PassThrough
+			emitter: EventEmitter
+			lines: string[]
+		}
+		const workers: Worker[] = []
+
+		const spawn: SpawnPipe = () => {
+			const stdout = new PassThrough()
+			const emitter = new EventEmitter()
+			const worker: Worker = {stdout, emitter, lines: []}
+			workers.push(worker)
+			let buf = ""
+			const stdin = new Writable({
+				write(chunk, _encoding, cb) {
+					buf += chunk.toString("utf8")
+					for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
+						worker.lines.push(buf.slice(0, i))
+						buf = buf.slice(i + 1)
+					}
+					cb()
+				},
+			})
+			return {
+				stdin,
+				stdout,
+				stderr: null,
+				kill: () => true,
+				on: (event, listener) => emitter.on(event, listener),
+			}
+		}
+
+		const client = createPipeGeoDbClient(
+			{
+				mode: "on",
+				clientBin: "fake",
+				keyPath: "k",
+				bindingPath: "b",
+				spaceMapPath: "",
+				timeoutMs: 10_000,
+				poolSize: 1,
+			},
+			{
+				spawn,
+				keepWarmMs: 60_000,
+				backoffBaseMs: options.backoffBaseMs ?? 0,
+				backoffCapMs: options.backoffCapMs ?? 0,
+			},
+		)
+
+		const tick = () => new Promise<void>((r) => setImmediate(r))
+		const setClock = (ms: number) => {
+			clock = ms
+		}
+
+		return {client, workers, setClock, tick}
+	}
+
+	const stageMetric = (kind: "count" | "sum", stage: string, shape: string) =>
+		Number(
+			new RegExp(
+				`gaia_api_geodb_read_stage_seconds_${kind}\\{stage="${stage}",shape="${shape}"\\} ([0-9.e-]+)`,
+			).exec(renderGeoDbCardMetrics())?.[1],
+		)
+
+	const stageBucket = (stage: string, shape: string, le: string) =>
+		Number(
+			new RegExp(
+				`gaia_api_geodb_read_stage_seconds_bucket\\{stage="${stage}",shape="${shape}",le="${le.replace("+", "\\+")}"\\} (\\d+)`,
+			).exec(renderGeoDbCardMetrics())?.[1],
+		)
+
+	it("observes exact first_byte (t1) and answer (t2) deltas per shape without cross-shape bleed", async () => {
+		__resetGeoDbMetricsForTests()
+		activateGeoDbMetrics()
+		const {client, workers, setClock, tick} = stubClockPipe()
+
+		// Shape "one": sent at 1000, first byte at 1040 (+40 ms), middle chunk at 1100, last byte at 1200 (+200 ms).
+		setClock(1000)
+		const p1 = client.readCard({geoSpaceId: SPACE, entityId: ENTITY})
+		const w = workers[0]
+		expect(w).toBeDefined()
+		w?.stdout.write("ready\n")
+		await tick()
+
+		setClock(1040)
+		w?.stdout.write("+2\n")
+		await tick()
+
+		setClock(1100)
+		w?.stdout.write("a")
+		await tick()
+
+		setClock(1200)
+		w?.stdout.write("b")
+		await p1
+
+		expect(stageMetric("count", "first_byte", "one")).toBe(1)
+		expect(stageMetric("sum", "first_byte", "one")).toBeCloseTo(0.04, 9)
+		expect(stageBucket("first_byte", "one", "0.025")).toBe(0)
+		expect(stageBucket("first_byte", "one", "0.05")).toBe(1)
+
+		expect(stageMetric("count", "answer", "one")).toBe(1)
+		expect(stageMetric("sum", "answer", "one")).toBeCloseTo(0.2, 9)
+		expect(stageBucket("answer", "one", "0.1")).toBe(0)
+		expect(stageBucket("answer", "one", "0.25")).toBe(1)
+
+		// Transfer share is answer - first_byte = 160 ms.
+		expect(stageMetric("sum", "answer", "one") - stageMetric("sum", "first_byte", "one")).toBeCloseTo(0.16, 9)
+		expect(stageMetric("count", "first_byte", "several")).toBe(0)
+		expect(stageMetric("count", "answer", "several")).toBe(0)
+
+		// Shape "several": sent at 2000, first byte at 2015 (+15 ms), last byte at 2095 (+95 ms).
+		setClock(2000)
+		const p2 = client.readCardSpaces?.({geoSpaceIds: [SPACE, OTHER_SPACE], entityId: ENTITY})
+		await tick()
+
+		setClock(2015)
+		w?.stdout.write("+2\n")
+		await tick()
+
+		setClock(2095)
+		w?.stdout.write("cd")
+		await p2
+
+		expect(stageMetric("count", "first_byte", "several")).toBe(1)
+		expect(stageMetric("sum", "first_byte", "several")).toBeCloseTo(0.015, 9)
+		expect(stageMetric("count", "answer", "several")).toBe(1)
+		expect(stageMetric("sum", "answer", "several")).toBeCloseTo(0.095, 9)
+		expect(stageMetric("sum", "answer", "several") - stageMetric("sum", "first_byte", "several")).toBeCloseTo(
+			0.08,
+			9,
+		)
+		// Shape "one" untouched.
+		expect(stageMetric("count", "first_byte", "one")).toBe(1)
+		expect(stageMetric("count", "answer", "one")).toBe(1)
+		client.close()
+	})
+
+	it("records zero transfer share (answer === first_byte) on a zero-byte reply", async () => {
+		__resetGeoDbMetricsForTests()
+		activateGeoDbMetrics()
+		const {client, workers, setClock, tick} = stubClockPipe()
+
+		setClock(1000)
+		const p = client.readCard({geoSpaceId: SPACE, entityId: ENTITY})
+		const w = workers[0]
+		w?.stdout.write("ready\n")
+		await tick()
+
+		setClock(1035)
+		w?.stdout.write("+0\n")
+		expect(await p).toEqual([])
+
+		expect(stageMetric("count", "first_byte", "one")).toBe(1)
+		expect(stageMetric("sum", "first_byte", "one")).toBeCloseTo(0.035, 9)
+		expect(stageMetric("count", "answer", "one")).toBe(1)
+		expect(stageMetric("sum", "answer", "one")).toBeCloseTo(0.035, 9)
+		expect(stageMetric("sum", "answer", "one") - stageMetric("sum", "first_byte", "one")).toBeCloseTo(0, 9)
+		expect(stageMetric("count", "wire", "one")).toBe(0)
+		client.close()
+	})
+
+	it("records neither first_byte nor answer when the pipe closes mid-stream", async () => {
+		__resetGeoDbMetricsForTests()
+		activateGeoDbMetrics()
+		const {client, workers, setClock, tick} = stubClockPipe()
+
+		setClock(1000)
+		const p = client.readCard({geoSpaceId: SPACE, entityId: ENTITY})
+		// Attempt 1: partial reply then mid-stream exit.
+		workers[0]?.stdout.write("ready\n")
+		await tick()
+		setClock(1040)
+		workers[0]?.stdout.write("+10\npart")
+		await tick()
+		setClock(1060)
+		workers[0]?.emitter.emit("exit", 1, null)
+		await tick()
+
+		// Attempt 2 (automatic retry on fresh worker): also closes mid-stream.
+		workers[1]?.stdout.write("ready\n")
+		await tick()
+		setClock(1120)
+		workers[1]?.stdout.write("+10\npart")
+		await tick()
+		setClock(1140)
+		workers[1]?.emitter.emit("exit", 1, null)
+
+		await expect(p).rejects.toMatchObject({reason: "client_failed", code: "poison_request"})
+		for (const stage of ["wait", "wire", "first_byte", "answer", "parse"]) {
+			expect(stageMetric("count", stage, "one")).toBe(0)
+			expect(stageMetric("sum", stage, "one")).toBe(0)
+		}
+		client.close()
+	})
+
+	it("records neither first_byte nor answer on a refusal frame delivered in chunks", async () => {
+		__resetGeoDbMetricsForTests()
+		activateGeoDbMetrics()
+		const {client, workers, setClock, tick} = stubClockPipe()
+
+		setClock(1000)
+		const p = client.readCard({geoSpaceId: SPACE, entityId: ENTITY})
+		const w = workers[0]
+		w?.stdout.write("ready\n")
+		await tick()
+
+		const msg = "refused: NotFound"
+		setClock(1025)
+		w?.stdout.write(`-${Buffer.byteLength(msg)}\n`)
+		await tick()
+		setClock(1050)
+		w?.stdout.write(msg)
+
+		await expect(p).rejects.toMatchObject({reason: "client_failed"})
+		for (const stage of ["wait", "wire", "first_byte", "answer", "parse"]) {
+			expect(stageMetric("count", stage, "one")).toBe(0)
+			expect(stageMetric("sum", stage, "one")).toBe(0)
+		}
+		client.close()
+	})
+
+	it("resets firstByteAt when a mid-stream exit retries on a fresh worker, avoiding a negative first_byte delta", async () => {
+		__resetGeoDbMetricsForTests()
+		activateGeoDbMetrics()
+		const {client, workers, setClock, tick} = stubClockPipe()
+
+		setClock(1000)
+		const p = client.readCard({geoSpaceId: SPACE, entityId: ENTITY})
+		workers[0]?.stdout.write("ready\n")
+		await tick()
+
+		// Attempt 1 delivers a first byte at 1050, then dies mid-stream at 1060.
+		setClock(1050)
+		workers[0]?.stdout.write("+10\npart")
+		await tick()
+		setClock(1060)
+		workers[0]?.emitter.emit("exit", 1, null)
+		await tick()
+
+		// Attempt 2 starts on a fresh worker at 1200, delivers first byte at 1230 (+30 ms) and last at 1290 (+90 ms).
+		setClock(1200)
+		workers[1]?.stdout.write("ready\n")
+		await tick()
+		setClock(1230)
+		workers[1]?.stdout.write("+2\n")
+		await tick()
+		setClock(1290)
+		workers[1]?.stdout.write("ab")
+		await p
+
+		expect(stageMetric("count", "first_byte", "one")).toBe(1)
+		expect(stageMetric("sum", "first_byte", "one")).toBeCloseTo(0.03, 9)
+		expect(stageMetric("count", "answer", "one")).toBe(1)
+		expect(stageMetric("sum", "answer", "one")).toBeCloseTo(0.09, 9)
+		expect(stageMetric("sum", "answer", "one") - stageMetric("sum", "first_byte", "one")).toBeCloseTo(0.06, 9)
 		client.close()
 	})
 })
