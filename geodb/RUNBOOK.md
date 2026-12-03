@@ -570,6 +570,10 @@ carry the same claims). Values geo-db lacks (time, schedule) are written whole t
   `geodb:` pin to the rolled one first, or serve refuses the claim keys and the whole edit.
 - **Order: after the pin roll and after the 69-Space backfill, and before `GEODB_VALUE_CLAIMS` goes on for the live feeder.**
   A replayed live `set` over a cell without its claims would otherwise be written without them.
+- **Image tag (`:latest` + `imagePullPolicy: Always`):** `geodb/k8s/v2/geodb-value-claims-job.yaml` commits
+  `geodb-feeder:latest` with `imagePullPolicy: Always` so the `sed` below always matches. Never apply the file without the
+  `sed -e "s|geodb-feeder:latest|geodb-feeder:$TAG|"` substitution and a recorded `$TAG`: skipping it silently pulls whatever
+  `main` last built rather than the intended image.
 - Final line `value-claims done`: `entities`, `valuesHeld`, `claimsToWrite` (what a real run writes), `claimsAlreadyHeld`,
   `valuesMissing`, `cellsAmbiguous`, `entitiesAbsent`, `spacesUnmapped`, `claimsWritten`, `valuesWritten`, `deadLettered` (must be 0).
 - Runtime: the 2026-12-03 testnet run over all mapped Spaces (2,112,606 entities) took **5,642 s (1 h 34 m)** for the dry run
@@ -968,6 +972,55 @@ $K scale deployment/geodb-feeder --replicas=1
 
 A refusal in a dry run is read, not worked around: `updated-at` conflicts mean a later edit touched the entity (resolve by
 hand, section 2b-quater); `held-other` means a later message wrote that record cell.
+
+### 2b-sexies. Relation legacy-id map (`GEODB_LEGACY_ID_MAP` for existing relations)
+
+With `GEODB_LEGACY_ID_MAP=1` (`geodb-feeder/src/config.ts`, `geodb-feeder/src/legacyMap.ts`), the live feeder writes the
+`(statement S, sys.legacy.Id, Bytes original16)` map claim beside every non-UUID-v4 relation it creates (or moves). It
+never revisits relations geo-db already holds, and the Space backfill skips held statements, so existing non-v4 relations
+(about 12% of relations) carry no map claim until backfilled. Job `geodb-relation-legacy-map`
+(`geodb/k8s/v2/geodb-relation-legacy-map-job.yaml`, `BACKFILL_MODE=relation-legacy-map`,
+`geodb-feeder/src/relationLegacyMap.ts`) fills them. Default off: nothing runs it but this Job, applied by hand.
+
+- **Preconditions**:
+  - `geodb` (serve) and the Job's `geodb-client` must carry geo-db `df7f3a9a44` or later (statement-subject
+    `sys.legacy.Id` claims and the Bytes edit form `.{ .bytes = "<hex>" }`; check in geo-db with
+    `git merge-base --is-ancestor df7f3a9a44 <tag>`). The manifest derives `GEODB_TAG` from `geodb.yaml`'s `serve`
+    container at apply time.
+  - `GEODB_LEGACY_ID_MAP=1` is set in the Job manifest (`backfill-main.ts` refuses to run `relation-legacy-map` without
+    it).
+  - For `DRY_RUN=0`: scale `Deployment/geodb-feeder` to `0` first (the Job mounts the feeder's RWO `geodb-feeder-state`
+    PVC, checks the Kafka ordering precondition as §2b, and stops between batches if the feeder's consumer group regains
+    members).
+- **What it does**: for each mapped Space it lists entities with an outgoing non-v4 relation from Postgres (read only),
+  reads each entity's claims from geo-db using the read-only reader key, and writes `(statement S, sys.legacy.Id, Bytes
+  original16)` when geo-db holds `S = cid("statement", relation_id)` open and `S` has no `sys.legacy.Id` claim yet.
+  Relations not open in geo-db are counted as `notOpen` and left to the live path or Space backfill. It writes nothing
+  else (no entity, no value, no relation, no Space).
+- **Dry run vs real run**: `DRY_RUN` is required (`__DRY_RUN__` placeholder, no default; the Job refuses to start if
+  unreplaced). `DRY_RUN=1` reads and logs counts only, writes nothing (no geo-db write, no cursor, no entity list), skips
+  the Kafka ordering check, and needs no stopped feeder (it still mounts `geodb-feeder-state`, so it schedules on the
+  feeder's node; see "Where the Job runs" above). `DRY_RUN=0` writes the claims and persists its cursor under
+  `/data/feeder/relation-legacy-map/` (`cursor.json` and `entities-<space>.txt`).
+- **Idempotent and resumable**: a mapped relation is skipped as `alreadyMapped`, and the claim id is derived so a
+  repeated `add` is the same claim. Knobs: `BACKFILL_BATCH` (`100`), `BACKFILL_PAUSE_MS` (`100`),
+  `BACKFILL_MAX_ENTITIES` (`0` = no limit; set for a staged first run).
+- **Final log line** (`relation-legacy-map done`): `dryRun`, `spaces`, `spacesUnmapped`, `entities`, `relations`,
+  `alreadyMapped`, `notOpen`, `toWrite`, `written`, `intents`, `deadLettered` (must be `0`), `stoppedAtLimit`, `seconds`.
+
+```bash
+TAG=<the feeder tag deployed now, built from main with #1847>
+GEODB_TAG=$(awk '/^ *- name: serve$/{s=1} s && /image: registry.digitalocean.com\/geo\/geodb:/{sub(/.*geodb:/,""); print; exit}' geodb/k8s/v2/geodb.yaml)
+[ "$(printf '%s\n' "$GEODB_TAG" | wc -l)" -eq 1 ] || echo "geodb.yaml pins more than one geodb tag"
+sed -e "s|geodb-feeder:latest|geodb-feeder:$TAG|" -e "s|geodb:GEODB_TAG|geodb:$GEODB_TAG|" -e "s|__DRY_RUN__|1|" \
+  geodb/k8s/v2/geodb-relation-legacy-map-job.yaml | $K apply -f -
+$K logs -f job/geodb-relation-legacy-map    # "relation-legacy-map plan", per-Space lines, "relation-legacy-map done"
+$K delete job geodb-relation-legacy-map
+# real run: scale geodb-feeder to 0 (as §2b steps 0-1), apply with __DRY_RUN__ -> 0, delete the Job, scale geodb-feeder back to 1.
+```
+
+If the Job fails, read the logs, delete the Job, and apply it again to resume from `/data/feeder/relation-legacy-map/`.
+Giving up is just deleting the Job and scaling `geodb-feeder` back to `1`.
 
 ### 2b-bis. Proposal system entities
 
