@@ -570,20 +570,38 @@ carry the same claims). Values geo-db lacks (time, schedule) are written whole t
   `geodb:` pin to the rolled one first, or serve refuses the claim keys and the whole edit.
 - **Order: after the pin roll and after the 69-Space backfill, and before `GEODB_VALUE_CLAIMS` goes on for the live feeder.**
   A replayed live `set` over a cell without its claims would otherwise be written without them.
+- **Image tag (`:latest` + `imagePullPolicy: Always`):** `geodb/k8s/v2/geodb-value-claims-job.yaml` commits
+  `geodb-feeder:latest` with `imagePullPolicy: Always` so the `sed` below always matches. Never apply the file without the
+  `sed -e "s|geodb-feeder:latest|geodb-feeder:$TAG|"` substitution and a recorded `$TAG`: skipping it silently pulls whatever
+  `main` last built rather than the intended image.
 - Final line `value-claims done`: `entities`, `valuesHeld`, `claimsToWrite` (what a real run writes), `claimsAlreadyHeld`,
-  `valuesMissing`, `cellsAmbiguous`, `entitiesAbsent`, `spacesUnmapped`, `claimsWritten`, `deadLettered` (must be 0).
-- Runtime (see the PR for the derivation): about 0.7k entities/s measured for the read-only card pass, so the dry run over the
-  mapped Spaces (~1.18M entities in the backfill's lists) is about 30 to 45 minutes; a real run 1 to 1.5 hours, at most about
-  2.5 hours if the public `entitiesConnection` counts (2.35M entity-in-Space pairs) are the real list sizes. The largest Space
-  (647,765 by that count) is about a quarter of it; `BACKFILL_MAX_ENTITIES` stages a first run.
+  `valuesMissing`, `cellsAmbiguous`, `entitiesAbsent`, `spacesUnmapped`, `claimsWritten`, `valuesWritten`, `deadLettered` (must be 0).
+- Runtime: the 2026-12-03 testnet run over all mapped Spaces (2,112,606 entities) took **5,642 s (1 h 34 m)** for the dry run
+  and **12,199 s (3 h 23 m)** for the real run — longer than the pre-run estimate (30–45 min dry, 1–1.5 h real, which assumed
+  ~1.18M entities). `BACKFILL_MAX_ENTITIES` stages a first run.
+- **Hold merges touching `geodb-feeder/` while the Job holds `geodb-feeder-state`.** The real run holds the ReadWriteOnce
+  `geodb-feeder-state` PVC with `deployment/geodb-feeder` scaled to `0`. Any merge to `main` touching `geodb-feeder/`
+  triggers `deploy-v2-on-merge.yml`, which re-applies `geodb/k8s/v2/geodb-feeder.yaml` (`replicas: 1`). Because the Job still
+  holds the RWO claim, the new feeder pod stays stuck in `Init:0/1` until the Job finishes (seen on 2026-12-03 when #2137
+  merged mid-run) and the rollout check stalls. Hold feeder-path merges until the Job finishes and is deleted, or add
+  `geodb-feeder` to `AUTO_DEPLOY_V2_SKIP` for the duration of the run.
 
 ```bash
 sed -e "s|geodb-feeder:latest|geodb-feeder:$TAG|" -e "s|geodb:73e7093303|geodb:$NEWPIN|" \
     -e "s|__DRY_RUN__|1|" -e "s|__SPACES__|mapped|" geodb/k8s/v2/geodb-value-claims-job.yaml | $K apply -f -
 $K logs -f job/geodb-value-claims   # "value-claims plan", per-Space lines, "value-claims done"
 $K delete job geodb-value-claims
-# real run: feeder to 0 (as §2b steps 0-1), same sed with __DRY_RUN__ -> 0, optionally BACKFILL_MAX_ENTITIES for a staged first run.
+# real run: hold geodb-feeder/ merges, feeder to 0 (as §2b steps 0-1), same sed with __DRY_RUN__ -> 0, optionally BACKFILL_MAX_ENTITIES for a staged first run.
 ```
+
+#### Record of the testnet run (12-03)
+
+- Dry run (`DRY_RUN=1`): `5,642 s` (1 h 34 m).
+- Real run (`DRY_RUN=0`): `12,199 s` (3 h 23 m); final counters: `entities=2,112,606`, `claimsWritten=363,620`,
+  `valuesWritten=403`, `deadLettered=0`.
+- Mid-run RWO PVC roll trap: #2137 merged while the Job was running and touched `geodb-feeder/`, causing
+  `deploy-v2-on-merge.yml` to re-apply `replicas: 1`; the replacement `geodb-feeder` pod remained `Init:0/1` waiting on the
+  RWO `geodb-feeder-state` claim until the Job completed.
 
 ### 2b-quater. Relation-seed (records for relations that predate GEODB_RELATION_POSITIONS)
 
@@ -2555,6 +2573,68 @@ All 9 rules are `severity: warning`, `service: api`, `namespace: gaia`. The serv
 | `GatewayShadowMismatchRateHigh` | More than 0.1% of compared shadow reads (`gaia_api_gateway_shadow_total`) mismatched (`result="mismatch"`) over 6h (`>= 1000` compared, `for: 30m`); `top_part` annotation names the leading mismatch part | Read `top_part` in the alert, then `sum by (part) (increase(gaia_api_gateway_shadow_mismatch_total{field="<field>"}[6h]))` and `sum by (result) (increase(gaia_api_gateway_shadow_total{field="<field>"}[6h]))`; check `geodb:feeder_behind_seconds` and dead letters | Block flipping `<field>` to `"on"` until the mismatch cause is fixed. If `<field>` was just reverted from `"on"`, keep `.fields.<field>` at `"shadow"` in ConfigMap `geodb-read-source` while investigating |
 | `GatewayShadowSlowerThanPostgres` | geo-db shadow p99 (`gaia_api_gateway_shadow_geodb_seconds_bucket`) > 2x Postgres shadow p99 (`gaia_api_gateway_shadow_postgres_seconds_bucket`) for `field=~"search\|spaces"` over 1h (`>= 100` compared in `gaia_api_gateway_shadow_total`, `for: 30m`); 5 s is the top bucket (lower bound) | Compare `histogram_quantile(0.99, sum by (le) (rate(gaia_api_gateway_shadow_geodb_seconds_bucket{field="<field>"}[1h])))` vs `..._postgres_seconds_bucket`; check `GeoDbWorkerPoolSaturated`, `GeoDbLexicalTypeaheadShareRefusalsHigh`, and recent rolls | Hold flipping `search` or `spaces` to `"on"`. If a flipped sibling field is contending on `geodb-0`, revert that flipped field to `"shadow"` in ConfigMap `geodb-read-source` with a fresh `lastFlipAt` |
 | `GatewayOnWithoutResolver` | `sum by (field) (increase(gaia_api_gateway_on_without_resolver_total[10m])) > 0` (`for: 1m`): `<field>` is `"on"` without a registered serve resolver, so the gateway answered from Postgres and kept shadowing | `sum by (field) (increase(gaia_api_gateway_on_without_resolver_total{field="<field>"}[10m]))` and inspect ConfigMap `geodb-read-source` (`read-source.json`) and `GRAPHQL_GATEWAY_FIELDS` on `deploy/api` | Immediately patch `.fields.<field>` back to `"shadow"` (or `"off"`) with a fresh `lastFlipAt` in ConfigMap `geodb-read-source` (§13.4) — or fix `GRAPHQL_GATEWAY_FIELDS` if set via env — until a serve resolver is deployed |
+
+### Roll-excluded windows: scorecard, recording rules, and alert muting
+
+An `api` Deployment rollout, a `geodb-0` pin roll or restart, or a `geodb-feeder` restart/scale-to-0 produces a short
+burst of reconnects, cold client pipes, and shadow `failed` or tail-latency (`timeout` / `client_failed`) samples. A roll
+window is recorded as a UTC `[start, end]` interval (`start` = ReplicaSet creation or workload stop, `end` = last new pod
+ready + 120 s grace). How those windows are handled differs intentionally between the offline scorecard, Prometheus
+recording rules/dashboards, and alert rules:
+
+#### 1. Scorecard vs. recording rules and dashboards
+
+- **Offline scorecard (minute-bucket exclusion, always paired with raw).** The read-only scorecard evaluates Prometheus
+  `query_range` at `step=60s` (`increase(...[60s])`) over the evaluation window for `gaia_api_gateway_shadow_total`,
+  `gaia_api_gateway_shadow_{geodb,postgres}_seconds_bucket`, `gaia_api_geodb_card_shadow_total`,
+  `gaia_api_{geodb,postgres}_card_read_seconds_bucket`, and `gaia_api_gateway_shadow_search_*`. Each 60 s step `t` covers
+  `(t-60, t]` and is excluded if it overlaps any listed roll window (`t > start` and `t - 60 < end`). The scorecard
+  always prints **RAW (all minutes)** and **EXCL (roll-excluded minutes)** side by side, together with total/excluded/clean
+  minute counts and raw vs. excluded failure counts, so exclusion never hides a sustained regression.
+- **Prometheus recording rules and Grafana dashboards stay raw.** Recording rules (`monitoring/k8s/v2/gateway-metrics.yaml`,
+  `geodb-freshness-alerts.yaml`, `geodb-serve-alerts.yaml`, `governance-shadow-alerts.yaml`) and the live scorecard
+  dashboard (`monitoring/k8s/v2/geodb-gateway-scorecard-dashboard.yaml`) aggregate unfiltered Prometheus series over
+  their lookback windows. Do **not** add roll-exclusion filters to recording rules:
+  1. Prometheus cannot distinguish a planned rollout from an unplanned crash loop or a bad deploy; filtering out pod churn
+     would silently erase the exact incident the series exists to measure.
+  2. Keeping recorded series raw preserves a single auditable TSDB ground truth; roll exclusion belongs at scorecard read
+     time where raw and excluded figures are inspected together.
+
+#### 2. Should alert rules mute during rolls?
+
+**No — do not add automatic roll-muting clauses to Prometheus alert rules.** A broken deploy or a serve crash loop looks
+the same in `kube-state-metrics` (unavailable replicas, new ReplicaSets, restarts) as a planned rollout, so muting rules
+on rollout state would blind on-call to regressions introduced by the roll itself.
+
+Instead, normal single rolls are absorbed by rule design, and longer planned maintenance uses explicit time-bounded
+Alertmanager silences:
+
+- **Absorbed by window and `for:` holds (no silence needed for a normal single roll):**
+  - Shadow quality and latency alerts (`monitoring/k8s/v2/geodb-gateway-serve-alerts.yaml`): `GatewayShadowFailing`,
+    `GatewayShadowFailedShareHigh`, `GatewayShadowMismatchRateHigh`, and `GatewayShadowSlowerThanPostgres` use 1 h or 6 h
+    windows with `for: 30m` (and minimum compared floors), which absorb a single ~5 min API roll without excluding roll
+    minutes. `GatewayShadowTimeoutShareHigh` (`15m` window, `for: 5m`) intentionally does not hide a prolonged post-roll
+    timeout burst.
+  - Serve health and reconnect alerts (`monitoring/k8s/v2/geodb-serve-alerts.yaml`): `GeoDbServeNotReady` (`for: 20m`,
+    and silent by construction while `sts/geodb` has `replicas == 0` during a migrate), `GeoDbSessionsAllGone` (`for: 30m`),
+    `GeoDbOutboxMirrorBacklog` (`for: 10m`), `GeoDbServeCrashLoop` (>= 2 restarts in 10 m; a single planned restart is 1),
+    `GeoDbServeRestarting` (>= 3 restarts in 30 m), and `GeoDbWireRefusedOther` (excludes `handshake_timeout|magic|header_crc`,
+    which are covered as `info` by `GeoDbWireRefusedProbeSustained`, `for: 30m`).
+  - Feeder and API capacity alerts (`monitoring/k8s/v2/geodb-feeder-alerts.yaml`, `api-capacity-alerts.yaml`):
+    `GeoDbFeederDown` (`for: 10m`), `GeoDbFeederStalled` / `GeoDbFeederStalledBehindReadyServe` (`for: 15m`),
+    `ApiReadinessFlapping` (>= 4 transitions in 30 m), and `ApiRestartingRepeatedly` (>= 3 restarts in 1 h).
+- **Never mute served-field or critical store alerts during rolls:** once a field is `"on"`, `GatewayServeFallbackHigh`,
+  `GatewayServeLatencyHigh`, `GatewayReadSourceAutoReverted`, `ApiGeoDbCardFallbackRateHigh`, `ApiGeoDbCardReadLatencyHigh`,
+  `GeoDbStoreFenced`, and `GeoDbServeCrashLoop` reflect live user impact or store health and must continue to fire (and
+  auto-revert if thresholds are crossed).
+- **Use a time-bounded Alertmanager silence only for planned maintenance longer than the `for:` hold:**
+  - Store persistent-revision migrations (§8a step 2, §8e): silence `GeoDbFeederDown`, `GeoDbFeederStalled`,
+    `GeoDbFeederLagHigh`, `ApiGeoDbCardShadowFailing`, and `GeoDbOutbox.*` for the planned window (`GeoDbServeNotReady`
+    stays silent automatically at 0 replicas).
+  - Backfills or repairs that scale `geodb-feeder` to 0 to free its RWO PVC (§2b, §2b-ter): silence `GeoDbFeederDown`,
+    `GeoDbFeederLagHigh`, and `GeoDbBehindPostgres` / `GeoDbBehindPostgresCritical` for the Job duration.
+  - Planned serve rolls that reopen a large store slower than 20 m: silence `GeoDbServeNotReady` by `alertname` for the
+    reopen window. Expire silences as soon as the maintenance window closes.
 
 ## 7. Operating notes
 
