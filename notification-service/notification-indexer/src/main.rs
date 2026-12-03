@@ -1614,13 +1614,18 @@ async fn async_main() -> Result<(), IndexerError> {
 /// the Kafka message timestamp, which can be recent even for old blocks if the
 /// Kafka topic was recently (re)populated.
 fn is_block_too_old(block_created_at: u64, min_age_secs: u64) -> bool {
-    if min_age_secs == 0 {
-        return false;
-    }
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    is_block_too_old_at(now_secs, block_created_at, min_age_secs)
+}
+
+/// Pure form of [`is_block_too_old`] with the clock passed in.
+fn is_block_too_old_at(now_secs: u64, block_created_at: u64, min_age_secs: u64) -> bool {
+    if min_age_secs == 0 {
+        return false;
+    }
     block_created_at > 0 && now_secs.saturating_sub(block_created_at) > min_age_secs
 }
 
@@ -1842,5 +1847,45 @@ async fn enrich_payload(
                 vt.entity_name = storage.lookup_entity_name(eid, space_id).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod block_age_tests {
+    use super::is_block_too_old_at;
+
+    const NOW: u64 = 1_800_000_000;
+
+    #[test]
+    fn min_age_zero_disables_the_check() {
+        assert!(!is_block_too_old_at(NOW, 1, 0));
+        assert!(!is_block_too_old_at(NOW, 0, 0));
+        assert!(!is_block_too_old_at(NOW, u64::MAX, 0));
+    }
+
+    #[test]
+    fn unknown_created_at_is_never_too_old() {
+        assert!(!is_block_too_old_at(NOW, 0, 60));
+        assert!(!is_block_too_old_at(u64::MAX, 0, 1));
+    }
+
+    #[test]
+    fn boundary_is_strictly_greater_than_min_age() {
+        assert!(!is_block_too_old_at(NOW, NOW - 60, 60));
+        assert!(is_block_too_old_at(NOW, NOW - 61, 60));
+        assert!(!is_block_too_old_at(NOW, NOW - 59, 60));
+    }
+
+    #[test]
+    fn block_in_the_future_saturates_to_not_old() {
+        assert!(!is_block_too_old_at(NOW, NOW + 1, 60));
+        assert!(!is_block_too_old_at(NOW, u64::MAX, 1));
+    }
+
+    #[test]
+    fn extreme_values() {
+        assert!(is_block_too_old_at(u64::MAX, 1, u64::MAX - 2));
+        assert!(!is_block_too_old_at(u64::MAX, 1, u64::MAX - 1));
+        assert!(!is_block_too_old_at(u64::MAX, 1, u64::MAX));
     }
 }
