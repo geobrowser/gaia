@@ -67,6 +67,9 @@ export type SearchSource = "postgres" | "geodb"
 /** Who sent the request a shadow compared: the synthetic probe (`x-gateway-probe`) or a client. The verdict is judged on organic. */
 export const SEARCH_ORIGINS = ["probe", "organic"] as const
 export type SearchOrigin = (typeof SEARCH_ORIGINS)[number]
+/** `one`: the search was scoped to a single Space (spaceId given); `every`: it ran across every Space. Lets the top1 and degraded bars be read per scope. */
+export const SEARCH_SCOPES = ["one", "every"] as const
+export type SearchScope = (typeof SEARCH_SCOPES)[number]
 
 const fields = new Set<string>()
 const counts = new Map<string, number>()
@@ -186,6 +189,7 @@ export function recordSearchComparison(
 	geodb: readonly string[],
 	names?: {query: string; postgresName?: string; geodbName?: string},
 	origin: SearchOrigin = "organic",
+	scope: SearchScope = "every",
 ): ReturnType<typeof compareRanked> & {class?: SearchClass} {
 	const verdict: ReturnType<typeof compareRanked> & {class?: SearchClass} = compareRanked(postgres, geodb)
 	if (verdict.verdict === "degraded") {
@@ -199,8 +203,8 @@ export function recordSearchComparison(
 	if (verdict.outcome === "compared") {
 		bump(`overlap\t${field}\t${origin}\ttop10\t${overlapBucket(verdict.top10Overlap ?? 0)}`)
 		bump(`overlap\t${field}\t${origin}\trecall_top20\t${overlapBucket(verdict.recallInGeoDb ?? 0)}`)
-		bump(`top1\t${field}\t${origin}\t${verdict.top1Same ? "same" : "different"}`)
-		bump(`judged\t${field}\t${origin}\t${verdict.verdict ?? "degraded"}\t${verdict.class ?? "other"}`)
+		bump(`top1\t${field}\t${origin}\t${scope}\t${verdict.top1Same ? "same" : "different"}`)
+		bump(`judged\t${field}\t${origin}\t${scope}\t${verdict.verdict ?? "degraded"}\t${verdict.class ?? "other"}`)
 	}
 	return verdict
 }
@@ -240,15 +244,16 @@ export function renderSearchMetrics(): string {
 						`gaia_api_gateway_shadow_search_overlap_total{field="${f}",origin="${g}",kind="${kind}",bucket="${b}"${build}} ${get(`overlap\t${f}\t${g}\t${kind}\t${b}`)}`,
 					)
 	lines.push(
-		"# HELP gaia_api_gateway_shadow_search_top1_total Compared searches whose first result is the same entity on both sides.",
+		"# HELP gaia_api_gateway_shadow_search_top1_total Compared searches whose first result is the same entity on both sides, by origin and scope (one Space or every Space).",
 		"# TYPE gaia_api_gateway_shadow_search_top1_total counter",
 	)
 	for (const f of fields)
 		for (const g of SEARCH_ORIGINS)
-			for (const r of TOP1_RESULTS)
-				lines.push(
-					`gaia_api_gateway_shadow_search_top1_total{field="${f}",origin="${g}",result="${r}"${build}} ${get(`top1\t${f}\t${g}\t${r}`)}`,
-				)
+			for (const sc of SEARCH_SCOPES)
+				for (const r of TOP1_RESULTS)
+					lines.push(
+						`gaia_api_gateway_shadow_search_top1_total{field="${f}",origin="${g}",scope="${sc}",result="${r}"${build}} ${get(`top1\t${f}\t${g}\t${sc}\t${r}`)}`,
+					)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_top1_name_total Compared searches whose first results carry the same normalized name (case-folded, whitespace collapsed) on both sides, beside top1_total's same-id bar; unresolved when a name could not be read.",
 		"# TYPE gaia_api_gateway_shadow_search_top1_name_total counter",
@@ -264,11 +269,12 @@ export function renderSearchMetrics(): string {
 	)
 	for (const f of fields)
 		for (const g of SEARCH_ORIGINS)
-			for (const v of SEARCH_VERDICTS)
-				for (const c of SEARCH_CLASSES)
-					lines.push(
-						`gaia_api_gateway_shadow_search_judged_total{field="${f}",origin="${g}",verdict="${v}",class="${c}"${build}} ${get(`judged\t${f}\t${g}\t${v}\t${c}`)}`,
-					)
+			for (const sc of SEARCH_SCOPES)
+				for (const v of SEARCH_VERDICTS)
+					for (const c of SEARCH_CLASSES)
+						lines.push(
+							`gaia_api_gateway_shadow_search_judged_total{field="${f}",origin="${g}",scope="${sc}",verdict="${v}",class="${c}"${build}} ${get(`judged\t${f}\t${g}\t${sc}\t${v}\t${c}`)}`,
+						)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_results_total Result counts per completed search comparison, by source (postgres, geodb) and count bucket.",
 		"# TYPE gaia_api_gateway_shadow_search_results_total counter",
