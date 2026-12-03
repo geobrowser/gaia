@@ -407,6 +407,50 @@ describe("cacheSearchClient", () => {
 	})
 })
 
+describe("cacheSearchClient bounds and empties", () => {
+	it("evicts the oldest entry when the 1001st distinct query arrives under the default bound", async () => {
+		__resetSearchCacheMetricsForTests()
+		const {client, searchLexical} = fake()
+		const config = readSearchCacheConfig({GEODB_SEARCH_CACHE_TTL_MS: "10000"})
+		if (!config) throw new Error("config should be on")
+		const c = cacheSearchClient(client, config)
+		for (let i = 0; i < 1001; i++) await c.searchLexical(base({text: `q${i}`}))
+		expect(searchLexical).toHaveBeenCalledTimes(1001)
+		expect(metric('gaia_api_geodb_search_cache_total{result="evict"}')).toBe(1)
+		expect(metric("gaia_api_geodb_search_cache_entries")).toBe(1000)
+		await c.searchLexical(base({text: "q1000"})) // newest is still held
+		expect(searchLexical).toHaveBeenCalledTimes(1001)
+		await c.searchLexical(base({text: "q0"})) // oldest was evicted
+		expect(searchLexical).toHaveBeenCalledTimes(1002)
+	})
+	it("expires an entry exactly at the TTL, not one millisecond later", async () => {
+		let t = 1_000
+		const {client, searchLexical} = fake()
+		const c = cacheSearchClient(client, {ttlMs: 500, maxEntries: 10, now: () => t})
+		await c.searchLexical(base())
+		t = 1_499
+		await c.searchLexical(base())
+		expect(searchLexical).toHaveBeenCalledTimes(1)
+		t = 1_500
+		await c.searchLexical(base())
+		expect(searchLexical).toHaveBeenCalledTimes(2)
+	})
+	it("does not cache an empty optional searchLexical result (shed leg), and caches an empty non-optional one", async () => {
+		let calls = 0
+		const {client, searchLexical} = fake(async () => (++calls === 1 ? [] : ["x"]))
+		const c = cacheSearchClient(client, {ttlMs: 30_000, maxEntries: 10})
+		expect(await c.searchLexical(base({optional: true}))).toEqual([])
+		expect(await c.searchLexical(base({optional: true}))).toEqual(["x"])
+		expect(searchLexical).toHaveBeenCalledTimes(2)
+		let n = 0
+		const second = fake(async () => (++n === 1 ? [] : ["x"]))
+		const d = cacheSearchClient(second.client, {ttlMs: 30_000, maxEntries: 10})
+		expect(await d.searchLexical(base())).toEqual([])
+		expect(await d.searchLexical(base())).toEqual([])
+		expect(second.searchLexical).toHaveBeenCalledTimes(1)
+	})
+})
+
 describe("readSearchCacheConfig", () => {
 	it("is off by default and clamps the TTL to 30 s", () => {
 		expect(readSearchCacheConfig({})).toBeNull()
@@ -419,5 +463,21 @@ describe("readSearchCacheConfig", () => {
 			ttlMs: 10_000,
 			maxEntries: 50,
 		})
+	})
+})
+
+describe("readSearchCacheConfig edge inputs", () => {
+	const on = {GEODB_SEARCH_CACHE_TTL_MS: "10000"}
+	it("falls back to the default bound for a zero, negative, fractional or junk max-entries value", () => {
+		for (const bad of ["0", "-3", "2.5", "junk", "", "  "]) {
+			expect(readSearchCacheConfig({...on, GEODB_SEARCH_CACHE_MAX_ENTRIES: bad})?.maxEntries).toBe(1000)
+		}
+		expect(readSearchCacheConfig({...on, GEODB_SEARCH_CACHE_MAX_ENTRIES: " 7 "})?.maxEntries).toBe(7)
+	})
+	it("treats a TTL that rounds down to 0 ms as off, so a fractional value cannot make a cache that never holds", () => {
+		expect(readSearchCacheConfig({GEODB_SEARCH_CACHE_TTL_MS: "0.5"})).toBeNull()
+		expect(readSearchCacheConfig({GEODB_SEARCH_CACHE_TTL_MS: "-5"})).toBeNull()
+		expect(readSearchCacheConfig({GEODB_SEARCH_CACHE_TTL_MS: "Infinity"})).toBeNull()
+		expect(readSearchCacheConfig({GEODB_SEARCH_CACHE_TTL_MS: "1.9"})?.ttlMs).toBe(1)
 	})
 })

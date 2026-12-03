@@ -172,6 +172,40 @@ describe("analyzeEntityOperation: unsupported selections", () => {
 		expect(analyze(query, {})).toEqual({ok: false, reason})
 	})
 
+	// planList (filtered list) and planAllList each throw Unsupported("args") for a `first` that
+	// is not a positive integer; the analysis runs before any geo-db read, so a refusal means no read.
+	describe("first must be a positive integer", () => {
+		const filtered = (first: string) =>
+			`{ entity(id: "${ENTITY}") { id valuesList(first: ${first}, filter: {spaceId: {is: "${SPACE}"}}) { propertyId text integer float boolean datetime date decimal } relationsList(first: 10, filter: {spaceId: {is: "${SPACE}"}}) { typeId toEntityId } } }`
+		const unfiltered = (first: string) => lists(`allValues: valuesList(first: ${first}) { spaceId }`)
+		const forms = {filtered, unfiltered}
+		const bad: [string, string, Record<string, unknown>][] = [
+			["zero", "0", {}],
+			["negative", "-1", {}],
+			["fractional", "1.5", {}],
+			["a string", '"10"', {}],
+			["null", "null", {}],
+			["a zero variable", "$f", {f: 0}],
+			["a negative variable", "$f", {f: -1}],
+			["a fractional variable", "$f", {f: 1.5}],
+			["a string variable", "$f", {f: "10"}],
+			["a null variable", "$f", {f: null}],
+			["a missing variable", "$f", {}],
+		]
+		for (const [form, build] of Object.entries(forms)) {
+			it.each(bad)(`${form} list: first as %s is refused with args`, (_, literal, vars) => {
+				const result = analyze(`query Q($f: Int) ${build(literal)}`, {...vars})
+				expect(result).toEqual({ok: false, reason: "args"})
+			})
+		}
+
+		it("accepts first at 1 and at a large value for the filtered list", () => {
+			expect(analyze(filtered("1"), {}).ok).toBe(true)
+			expect(analyze(filtered("1000"), {}).ok).toBe(true)
+			expect(analyze(filtered("100000"), {}).ok).toBe(true)
+		})
+	})
+
 	it("refuses a missing space variable", () => {
 		expect(analyze(QUERY, {id: ENTITY})).toEqual({ok: false, reason: "no_space"})
 	})
