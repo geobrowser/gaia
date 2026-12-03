@@ -622,3 +622,64 @@ tests:
         values: '0+1x70'
     alert_rule_test:
       - {eval_time: 50m, alertname: GeoDbFeederRanksStalled, exp_alerts: []}
+  - name: deleteRelation-predates-window increase above 5 in 1h fires GeoDbFeederDeleteRelationPredatesWindow and clears after 1h
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_translate_total{namespace="gaia", job="geodb-feeder", counter="deleteRelation-predates-window"}'
+        values: '10x65 16x70'
+    alert_rule_test:
+      - {eval_time: 63m, alertname: GeoDbFeederDeleteRelationPredatesWindow, exp_alerts: []}
+      - eval_time: 70m
+        alertname: GeoDbFeederDeleteRelationPredatesWindow
+        exp_alerts:
+          - exp_labels: {severity: info, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: The geo-db feeder dropped more than 5 deleteRelation ops that predate the window in 1h
+              description: >-
+                geodb_feeder_translate_total{counter="deleteRelation-predates-window"} rose by more than 5 in 1h.
+                Each increment is a deleteRelation op for a statement id the feeder's journal never created, so the
+                translator skipped it rather than sending set_active=false to geo-db. A steady trickle is expected for
+                relations created before the backfill floor; a sustained rise points to a missing createRelation in the
+                journal or a backfill/replay gap. Inspect geodb_feeder_translate_total and the feeder logs.
+      - {eval_time: 135m, alertname: GeoDbFeederDeleteRelationPredatesWindow, exp_alerts: []}
+
+  - name: deleteRelation-predates-window increase of 4 in 1h and other translate counters stay silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_translate_total{namespace="gaia", job="geodb-feeder", counter="deleteRelation-predates-window"}'
+        values: '10x65 14x70'
+      - series: 'geodb_feeder_translate_total{namespace="gaia", job="geodb-feeder", counter="entity-predates-window"}'
+        values: '0x65 50x70'
+    alert_rule_test:
+      - {eval_time: 70m, alertname: GeoDbFeederDeleteRelationPredatesWindow, exp_alerts: []}
+      - {eval_time: 105m, alertname: GeoDbFeederDeleteRelationPredatesWindow, exp_alerts: []}
+
+  - name: deleteRelation-predates-window burst from an absent series fires above 5 and clears after 1h
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_translate_total{namespace="gaia", job="geodb-feeder", counter="deleteRelation-predates-window"}'
+        values: '_x10 6x70'
+    alert_rule_test:
+      - {eval_time: 8m, alertname: GeoDbFeederDeleteRelationPredatesWindow, exp_alerts: []}
+      - eval_time: 12m
+        alertname: GeoDbFeederDeleteRelationPredatesWindow
+        exp_alerts:
+          - exp_labels: {severity: info, service: geodb-feeder, namespace: gaia}
+            exp_annotations:
+              summary: The geo-db feeder dropped more than 5 deleteRelation ops that predate the window in 1h
+              description: >-
+                geodb_feeder_translate_total{counter="deleteRelation-predates-window"} rose by more than 5 in 1h.
+                Each increment is a deleteRelation op for a statement id the feeder's journal never created, so the
+                translator skipped it rather than sending set_active=false to geo-db. A steady trickle is expected for
+                relations created before the backfill floor; a sustained rise points to a missing createRelation in the
+                journal or a backfill/replay gap. Inspect geodb_feeder_translate_total and the feeder logs.
+      - {eval_time: 80m, alertname: GeoDbFeederDeleteRelationPredatesWindow, exp_alerts: []}
+
+  - name: deleteRelation-predates-window new series appearing at 4 stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_feeder_translate_total{namespace="gaia", job="geodb-feeder", counter="deleteRelation-predates-window"}'
+        values: '_x10 4x70'
+    alert_rule_test:
+      - {eval_time: 12m, alertname: GeoDbFeederDeleteRelationPredatesWindow, exp_alerts: []}
+      - {eval_time: 50m, alertname: GeoDbFeederDeleteRelationPredatesWindow, exp_alerts: []}
