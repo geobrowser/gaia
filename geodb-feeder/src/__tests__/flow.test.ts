@@ -5,9 +5,9 @@ import {describe, expect, it, vi} from "vitest"
 import {createAppliedBlockWriter} from "../appliedBlock.js"
 import {applyIntents, chunkKey} from "../apply.js"
 import {classify, poolRefusal} from "../geodb.js"
-import {type Decode, handleMessage} from "../handle.js"
+import {type Decode, editsBatchHandler, handleMessage} from "../handle.js"
 import {createMetrics} from "../metrics.js"
-import {ensureSpace} from "../spaces.js"
+import {deadLetterSpaceCap, ensureSpace, SpaceCapError} from "../spaces.js"
 import {backfilledSpaces, Overlay, renderSpaceMap, Store} from "../state.js"
 import type {GrcOp} from "../translate.js"
 
@@ -985,6 +985,113 @@ describe("handleMessage", () => {
 			),
 		).toBe("empty")
 	})
+
+	it("counts applied, empty, and dead_letter outcomes once each on edits_total", async () => {
+		const store = new Store(tmp())
+		const fake = fakeDb(() => ok)
+		const d = deps(store, fake)
+		const badPayload = Uint8Array.from([0x1a, 1, 2, 0x32, 16, ...Buffer.from(GAIA, "hex")])
+		const decodeByByte: Decode = async (payload) => {
+			if (payload[0] === 2) throw new Error("bad edit")
+			return {ops}
+		}
+		const run = editsBatchHandler({
+			deps: {...d, decode: decodeByByte},
+			abort: new AbortController(),
+			commits: {done: async () => {}, flush: async () => {}},
+			sleep: async () => {},
+		})
+		await run({
+			batch: {
+				partition: 0,
+				messages: [message("1"), {offset: "2", value: null}, {offset: "3", value: badPayload}],
+			},
+			resolveOffset: () => {},
+			heartbeat: async () => {},
+		})
+		expect(d.metrics.edits.values).toEqual(
+			new Map([
+				['outcome="applied"', 1],
+				['outcome="empty"', 1],
+				['outcome="dead_letter"', 1],
+			]),
+		)
+		const text = d.metrics.render()
+		expect(text).toContain('geodb_feeder_edits_total{outcome="applied"} 1')
+		expect(text).toContain('geodb_feeder_edits_total{outcome="empty"} 1')
+		expect(text).toContain('geodb_feeder_edits_total{outcome="dead_letter"} 1')
+	})
+
+	it("counts an interrupted-then-retried message once as applied on edits_total, not once per attempt", async () => {
+		const store = new Store(tmp())
+		let call = 0
+		const flaky = fakeDb(() => {
+			if (call++ === 1) throw new Error("transient interruption")
+			return ok
+		})
+		const d = {...deps(store, flaky), chunk: 1}
+		let sleeps = 0
+		const run = editsBatchHandler({
+			deps: d,
+			abort: new AbortController(),
+			commits: {done: async () => {}, flush: async () => {}},
+			sleep: async () => {
+				sleeps++
+			},
+		})
+		await run({
+			batch: {partition: 0, messages: [message("5")]},
+			resolveOffset: () => {},
+			heartbeat: async () => {},
+		})
+		expect(sleeps).toBe(1)
+		expect(flaky.applied).toHaveLength(3)
+		expect(store.lastDone(0)).toBe(5)
+		expect(d.metrics.edits.values).toEqual(new Map([['outcome="applied"', 1]]))
+		const text = d.metrics.render()
+		expect(text).toContain('geodb_feeder_edits_total{outcome="applied"} 1')
+		expect(text).not.toContain('geodb_feeder_edits_total{outcome="dead_letter"}')
+		expect(text).not.toContain('geodb_feeder_edits_total{outcome="empty"}')
+	})
+
+	it("counts a skipped_known positioned-add chunk as applied, never as dead_letter", async () => {
+		const store = new Store(tmp())
+		const positionedOps: GrcOp[] = [
+			{type: "createEntity", id: id(1), values: [{property: id(2), value: {type: "integer", value: 1}}]},
+			{type: "createRelation", id: id(3), from: id(1), to: id(4), relationType: id(5), position: "a080c"},
+		]
+		const fake = fakeDb((zon) =>
+			zon.includes(`.id = "${hex(3)}"`) ? {rc: 1, out: "", err: "error: ConflictingStatementBody"} : ok,
+		)
+		const card = `${hex(5)}\t${hex(4)}\t${hex(3)}\t${hex(1)}\t1\n`
+		const d = {
+			...deps(store, fake, async () => ({ops: positionedOps})),
+			db: {...fake.db, readCard: async () => card},
+			chunk: 1,
+			positions: true,
+		}
+		const run = editsBatchHandler({
+			deps: d,
+			abort: new AbortController(),
+			commits: {done: async () => {}, flush: async () => {}},
+			sleep: async () => {},
+		})
+		await run({
+			batch: {partition: 0, messages: [message("7")]},
+			resolveOffset: () => {},
+			heartbeat: async () => {},
+		})
+		expect(d.metrics.chunks.values.get('result="skipped_known"')).toBe(1)
+		expect(d.metrics.chunks.values.get('result="dead_letter"')).toBeUndefined()
+		expect(d.metrics.deadLetters.values.size).toBe(0)
+		expect(d.metrics.edits.values).toEqual(new Map([['outcome="applied"', 1]]))
+		const text = d.metrics.render()
+		expect(text).toContain('geodb_feeder_chunks_total{result="skipped_known"} 1')
+		expect(text).toContain('geodb_feeder_edits_total{outcome="applied"} 1')
+		expect(text).not.toContain('geodb_feeder_edits_total{outcome="dead_letter"}')
+		expect(text).not.toContain('geodb_feeder_chunks_total{result="dead_letter"}')
+		expect(store.hasStatement(hex(3))).toBe(true)
+	})
 })
 
 describe("SpaceMapPublisher", () => {
@@ -1007,5 +1114,89 @@ describe("SpaceMapPublisher", () => {
 		const n = sent.length
 		await pub.flush()
 		expect(sent.length).toBe(n)
+	})
+})
+
+describe("ensureSpace at geo-db's space cap", () => {
+	const refusingDb = () => {
+		let founds = 0
+		const db = {
+			waitReady: async () => [] as string[],
+			found: async () => {
+				founds += 1
+				throw new Error("error: ResourceExhausted")
+			},
+		}
+		return {db, founds: () => founds}
+	}
+	const depsFor = (store: Store, db: ReturnType<typeof refusingDb>["db"], metrics = createMetrics()) => ({
+		db,
+		sealer: async () => SEALER,
+		store,
+		metrics,
+		publish: () => {},
+	})
+
+	it("asks geo-db once per Space per process, then throws without a client call", async () => {
+		const store = new Store(tmp())
+		const {db, founds} = refusingDb()
+		const deps = depsFor(store, db)
+		const logged = vi.spyOn(process.stdout, "write").mockImplementation(() => true)
+		try {
+			await expect(ensureSpace(deps, GAIA)).rejects.toBeInstanceOf(SpaceCapError)
+			await expect(ensureSpace(deps, GAIA)).rejects.toBeInstanceOf(SpaceCapError)
+			await expect(ensureSpace(deps, GAIA)).rejects.toBeInstanceOf(SpaceCapError)
+			expect(founds()).toBe(1)
+			const warns = logged.mock.calls.filter((c) => String(c[0]).includes("space not founded"))
+			expect(warns).toHaveLength(1)
+			// Another gaia Space is its own first refusal.
+			await expect(ensureSpace(deps, "b".repeat(32))).rejects.toBeInstanceOf(SpaceCapError)
+			expect(founds()).toBe(2)
+		} finally {
+			logged.mockRestore()
+		}
+	})
+
+	it("a new Store (a restart) asks geo-db again", async () => {
+		const {db, founds} = refusingDb()
+		const logged = vi.spyOn(process.stdout, "write").mockImplementation(() => true)
+		try {
+			await expect(ensureSpace(depsFor(new Store(tmp()), db), GAIA)).rejects.toBeInstanceOf(SpaceCapError)
+			await expect(ensureSpace(depsFor(new Store(tmp()), db), GAIA)).rejects.toBeInstanceOf(SpaceCapError)
+			expect(founds()).toBe(2)
+		} finally {
+			logged.mockRestore()
+		}
+	})
+
+	it("dead-letters each refused message as kind space_cap and counts it", async () => {
+		const dir = tmp()
+		const store = new Store(dir)
+		const {db} = refusingDb()
+		const metrics = createMetrics()
+		const deps = depsFor(store, db, metrics)
+		const logged = vi.spyOn(process.stdout, "write").mockImplementation(() => true)
+		try {
+			for (const offset of [1, 2, 3]) {
+				const err = await ensureSpace(deps, GAIA).then(
+					() => null,
+					(e: unknown) => e,
+				)
+				expect(err).toBeInstanceOf(SpaceCapError)
+				deadLetterSpaceCap(deps, {offset}, err as SpaceCapError)
+			}
+		} finally {
+			logged.mockRestore()
+		}
+		const rows = readFileSync(join(dir, "errors.jsonl"), "utf8")
+			.trim()
+			.split("\n")
+			.map((l) => JSON.parse(l))
+		expect(rows.map((r) => [r.offset, r.kind, r.space])).toEqual([
+			[1, "space_cap", GAIA],
+			[2, "space_cap", GAIA],
+			[3, "space_cap", GAIA],
+		])
+		expect(metrics.deadLetters.values.get('kind="space_cap"')).toBe(3)
 	})
 })
