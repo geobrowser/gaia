@@ -502,6 +502,33 @@ tests:
                 RUNBOOK section 13.
       - {eval_time: 26m, alertname: GatewayOnWithoutResolver, exp_alerts: []}
 
+  # GatewayReadSourceReloadFailing: increase over 10m above 0, sustained 10m.
+  # malformed: counter climbs once a minute from minute 5 to 25 -> fires from 15m, resolves after the increase leaves the window.
+  # missing: flat at 3 (an old failure, no new ones) -> silent.
+  - name: read-source reload failures fire per reason only while the counter climbs
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_read_source_reload_failed_total{namespace="gaia", job="api", reason="malformed", pod="api-0"}'
+        values: '0x5 1+1x20 21x30'
+      - series: 'gaia_api_gateway_read_source_reload_failed_total{namespace="gaia", job="api", reason="missing", pod="api-0"}'
+        values: '3x60'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: GatewayReadSourceReloadFailing, exp_alerts: []}
+      - eval_time: 20m
+        alertname: GatewayReadSourceReloadFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, service: api, namespace: gaia, reason: malformed}
+            exp_annotations:
+              summary: The api cannot reload the read-source ConfigMap (malformed) and is keeping its last known modes
+              description: >-
+                Reloads of the geodb-read-source ConfigMap file keep failing with reason malformed.
+                The api silently keeps the last known good read-source modes, so a flip or a revert made in the
+                ConfigMap is not taking effect. Check the api logs for the reload warning and fix the ConfigMap
+                content or mount. The series appears only after the first failure; this alert needs a second failure.
+                Check with sum by (reason) (increase(gaia_api_gateway_read_source_reload_failed_total{reason="malformed"}[10m])).
+                RUNBOOK section 13.
+      - {eval_time: 50m, alertname: GatewayReadSourceReloadFailing, exp_alerts: []}
+
   # GatewayShadowMismatchRateHigh: per-field mismatch share > 0.1% of compared (match|mismatch|failed) over 6h,
   # with >= 1000 compared, sustained 30m, annotated with the top mismatch part via a second annotation query.
   # entity: 5 compared/m across two pods, 0.01 mismatch/m (0.2% > 0.1%), 1800 compared in 6h -> fires with top_part statements_missing.

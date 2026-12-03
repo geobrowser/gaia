@@ -14,6 +14,7 @@
 #   GatewayShadowTimeoutShareHigh  more than 50% of a field's failed shadow reads were timeouts over 15m, at least 10 failed, sustained 5m
 #   GatewayShadowMismatchRateHigh  more than 0.1% of a field's compared shadow reads mismatched over 6h, at least 1000 compared, sustained 30m (top part in annotation)
 #   GatewayShadowSlowerThanPostgres  geo-db shadow p99 over 2x the Postgres p99 for search or spaces, at least 100 compared in 1h
+#   GatewayReadSourceReloadFailing any increase in gaia_api_gateway_read_source_reload_failed_total over 10m for 10m, per reason (the api keeps the last known good read-source modes)
 #   GatewayOnWithoutResolver       any increase in gaia_api_gateway_on_without_resolver_total over 10m, per field (mode on with no serve resolver)
 #
 # GatewayShadowFailing reads gaia_api_gateway_shadow_total{field,result}, the shadow path, not the served one.
@@ -225,6 +226,24 @@ spec:
               histogram_quantile(0.99, sum by (le) (rate(gaia_api_gateway_shadow_postgres_seconds_bucket{field="{{ $labels.field }}"}[1h]))).
               A geo-db p99 of 5 s is the top histogram bucket, so the true ratio is at least this.
               RUNBOOK section 7.
+
+        - alert: GatewayReadSourceReloadFailing
+          expr: |
+            sum by (reason) (increase(gaia_api_gateway_read_source_reload_failed_total{namespace="gaia", job="api"}[10m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+            service: api
+            namespace: gaia
+          annotations:
+            summary: The api cannot reload the read-source ConfigMap ({{ $labels.reason }}) and is keeping its last known modes
+            description: >-
+              Reloads of the geodb-read-source ConfigMap file keep failing with reason {{ $labels.reason }}.
+              The api silently keeps the last known good read-source modes, so a flip or a revert made in the
+              ConfigMap is not taking effect. Check the api logs for the reload warning and fix the ConfigMap
+              content or mount. The series appears only after the first failure; this alert needs a second failure.
+              Check with sum by (reason) (increase(gaia_api_gateway_read_source_reload_failed_total{reason="{{ $labels.reason }}"}[10m])).
+              RUNBOOK section 13.
 
         - alert: GatewayOnWithoutResolver
           expr: |
