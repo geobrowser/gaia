@@ -202,6 +202,24 @@ describe("createSpacesShadow", () => {
 		expect(logged).not.toContain("Beta")
 	})
 
+	it("never logs the geo-db title it holds, across many mismatches", async () => {
+		const d = deps({name: "GeoSideTitle"})
+		for (let i = 0; i < 20; i++) await run(d, QUERY, answer([space(SPACE_A, null)]))
+		expect(d.log.warn).toHaveBeenCalled()
+		const logged = JSON.stringify(d.log.warn.mock.calls) + JSON.stringify(d.log.info.mock.calls)
+		for (const title of ["GeoSideTitle", "Alpha"]) expect(logged).not.toContain(title)
+		// Only the Space id (a public chain id) and counts appear.
+		for (const call of d.log.warn.mock.calls) expect(call[1]).toMatchObject({spaceIds: SPACE_A})
+	})
+
+	// No per-minute cap exists on mismatch log lines (spacesShadow.ts logs once per mismatching request; volume is
+	// bounded only by the shadow sample rate). This pins that fact: when a cap lands, change this test with it.
+	it("logs one warn line per mismatching request today (no per-minute log cap)", async () => {
+		const d = deps({name: "Beta"})
+		for (let i = 0; i < 30; i++) await run(d, QUERY, answer([space(SPACE_A, null)]))
+		expect(d.log.warn).toHaveBeenCalledTimes(30)
+	})
+
 	it("counts an unsupported selection with its reason and never reads geo-db", async () => {
 		const d = deps()
 		await run(d, `{ spaces { id wat } }`, answer([]))
@@ -233,6 +251,15 @@ describe("space(id)", () => {
 			response: new Response(JSON.stringify(body), {headers: {"content-type": "application/json"}}),
 		})
 	}
+
+	it("logs a space(id) mismatch with the Space id and counts only, never a title", async () => {
+		const d = deps({name: "GeoSideTitle"})
+		await run(d, SQ, {data: {space: space(SPACE_A, null)}})
+		expect(d.log.warn).toHaveBeenCalledTimes(1)
+		expect(d.log.warn.mock.calls[0]?.[1]).toMatchObject({spaceIds: SPACE_A})
+		const logged = JSON.stringify(d.log.warn.mock.calls)
+		for (const title of ["GeoSideTitle"]) expect(logged).not.toContain(title)
+	})
 
 	it("plans one Space with no page-completeness parts, and refuses other args or roots", () => {
 		const a = analyzeSpaces(parse(SQ), null, {id: SPACE_A}, "space")
