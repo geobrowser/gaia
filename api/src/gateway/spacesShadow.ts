@@ -30,6 +30,7 @@ import {SystemIds} from "@geoprotocol/geo-sdk"
 import type {SelectionSetNode} from "graphql"
 import {conformingId, type GeoCardRow} from "../geodb/card"
 import {GeoDbError} from "../geodb/client"
+import {errorLogFields} from "../geodb/failReason"
 import type {GaiaIdsOf} from "../geodb/idMap"
 import {askGeoDb, type CardDeps, type CardLogger} from "../geodb/service"
 import {defaultLimitForDepth} from "../kg/paginationCapPlugin"
@@ -699,7 +700,9 @@ export async function runSpaces(
 		closeSpace()
 	} catch (error) {
 		if (!(error instanceof GeoDbError))
-			deps.log.warn(`gateway ${plan.single ? SPACE_FIELD : SPACES_FIELD} shadow errored`, {error: String(error)})
+			deps.log.warn(`gateway ${plan.single ? SPACE_FIELD : SPACES_FIELD} shadow errored`, {
+				...errorLogFields(error),
+			})
 		return {result: "failed"}
 	}
 	if (notHeld > 0) uncompared.add("space_not_held")
@@ -802,7 +805,7 @@ function createSpaceRootShadow(field: typeof SPACES_FIELD | typeof SPACE_FIELD, 
 		} catch (error) {
 			try {
 				recordGatewayShadow(field, "failed")
-				deps.log.warn(`gateway ${field} shadow errored`, {error: String(error)})
+				deps.log.warn(`gateway ${field} shadow errored`, {...errorLogFields(error)})
 			} catch {}
 		}
 	}

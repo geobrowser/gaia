@@ -311,9 +311,10 @@ export function createMetasShadow(deps: Deps): FieldShadow {
 					operationName: classification.operationName,
 					...outcome.detail,
 				})
-		} catch {
+		} catch (error) {
 			try {
 				recordGatewayShadow(METAS_FIELD, "failed")
+				deps.log.warn("gateway metas shadow errored", errorLogFields(error, ERROR_MESSAGE_MAX))
 			} catch {}
 		}
 	}
