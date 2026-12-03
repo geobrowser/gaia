@@ -197,7 +197,7 @@ describe("rankAsServed exact-name leg", () => {
 		expect(out).not.toContain(B)
 	})
 
-	it("asks the typeahead leg for the Name property only", async () => {
+	it("asks the exact leg for the Name property only", async () => {
 		const asked: {mode: string; prop?: string}[] = []
 		const search: GeoDbSearchClient = {
 			searchLexical: async () => [],
@@ -207,7 +207,7 @@ describe("rankAsServed exact-name leg", () => {
 			},
 		}
 		await rankAsServed(search, args)
-		expect(asked.find((a) => a.mode === "typeahead")?.prop).toBe(NAME_PROPERTY)
+		expect(asked.find((a) => a.mode === "exact")?.prop).toBe(NAME_PROPERTY)
 		expect(asked.find((a) => a.mode === "bm25")?.prop).toBeUndefined()
 	})
 
@@ -227,7 +227,7 @@ describe("rankAsServed exact-name leg", () => {
 			},
 		}
 		await rankAsServed(search, args)
-		expect(asked.map((a) => a.mode)).toEqual(["bm25", "typeahead"])
+		expect(asked.map((a) => a.mode)).toEqual(["bm25", "exact"])
 		expect(asked[0]?.optional).toBeUndefined()
 		expect(asked[1]?.optional).toBe(true)
 	})
@@ -360,7 +360,7 @@ describe("rankAsServed long-query bm25 cap", () => {
 	it("keeps the exact-name leg on the whole text, so a title still finds its entity by Name", async () => {
 		const {calls, search} = seen()
 		await rankAsServed(search, {...args, text: long})
-		expect(calls.find((c) => c.mode === "typeahead")?.text).toBe(long)
+		expect(calls.find((c) => c.mode === "exact")?.text).toBe(long)
 	})
 
 	it("leaves a query of 10 words or fewer untouched", async () => {
@@ -375,7 +375,7 @@ describe("rankAsServed long-query bm25 cap", () => {
 		const twelve = Array.from({length: 12}, (_, i) => `w${i + 1}`).join(",")
 		await rankAsServed(search, {...args, text: twelve})
 		expect(calls.find((c) => c.mode === "bm25")?.text).toBe("w1 w2 w3 w4 w5 w6 w7 w8 w9 w10")
-		expect(calls.find((c) => c.mode === "typeahead")?.text).toBe(twelve)
+		expect(calls.find((c) => c.mode === "exact")?.text).toBe(twelve)
 	})
 })
 

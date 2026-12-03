@@ -127,6 +127,43 @@ export const capBm25Text = (text: string): string => {
 	return words.length <= MAX_BM25_WORDS ? text : words.slice(0, MAX_BM25_WORDS).join(" ")
 }
 
+/**
+ * How long the exact-name leg stays on typeahead after geo-db refused `--mode exact` (a serve or client built before
+ * ISS-862-514). A refusal is not repeated on every request; the mode is tried again after this.
+ */
+export const EXACT_MODE_RETRY_MS = 5 * 60_000
+let exactModeRefusedAt: number | undefined
+/** Test seam: forget a refusal. */
+export const resetExactModeLatch = (): void => {
+	exactModeRefusedAt = undefined
+}
+
+/**
+ * The exact-name leg's search. It asks geo-db's `exact` mode (an index lookup of the folded Name, whose cost does not
+ * grow with the words of the text) and falls back to today's typeahead of the whole text when the live build cannot
+ * answer it. geo-db has no capability read, so the refusal is the probe: any failed call that is not a busy shed or a
+ * timeout is retried once as typeahead, and a refusal other than a refusal of the text itself (`DefiniteRefusal`, which
+ * typeahead would answer the same way) keeps later calls on typeahead for EXACT_MODE_RETRY_MS. A busy shed or a timeout
+ * says nothing about support: it propagates as it does for typeahead.
+ */
+async function searchExactName(
+	scored: NonNullable<GeoDbSearchClient["searchLexicalScored"]>,
+	args: {geoSpaceIds: string[]; limit: number; everySpace?: boolean; text: string},
+	now: () => number = Date.now,
+): Promise<SearchHit[]> {
+	const call = (mode: "exact" | "typeahead") => scored({...args, mode, prop: NAME_PROPERTY, optional: true})
+	if (exactModeRefusedAt !== undefined && now() - exactModeRefusedAt < EXACT_MODE_RETRY_MS) return call("typeahead")
+	try {
+		return await call("exact")
+	} catch (error) {
+		const unsupported =
+			error instanceof GeoDbError && error.reason === "client_failed" && !lexicalBusyRefusal(error)
+		if (!unsupported) throw error
+		if (!lexicalDefiniteRefusal(error)) exactModeRefusedAt = now()
+		return call("typeahead")
+	}
+}
+
 /** The query's last word, when it can be searched alone. */
 export const finalToken = (text: string): string | null => {
 	const words = text.split(/[\s,;|]+/u).filter((w) => w.length > 0)
@@ -330,16 +367,10 @@ export async function rankAsServed(
 			() => search.searchLexicalScored?.({...base, text: capBm25Text(text), mode: "bm25"}) ?? Promise.resolve([]),
 		)
 		const exactLeg = leg(() =>
-			timedSearchCall(
-				"exact_leg",
-				() =>
-					search.searchLexicalScored?.({
-						...base,
-						text,
-						mode: "typeahead",
-						prop: NAME_PROPERTY,
-						optional: true,
-					}) ?? Promise.resolve([]),
+			timedSearchCall("exact_leg", () =>
+				search.searchLexicalScored
+					? searchExactName(search.searchLexicalScored, {...base, text})
+					: Promise.resolve([]),
 			),
 		)
 			.then((found) => exactNameHits(found, text))
