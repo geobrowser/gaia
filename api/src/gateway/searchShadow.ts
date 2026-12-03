@@ -1096,8 +1096,8 @@ function createSearchShadow(
 							),
 						)
 						geodb = ranked ?? []
-						if (exclude) recordTypeFilter(field, "applied")
-						else if (deps.excludeTypes === true) recordTypeFilter(field, "unavailable")
+						if (exclude) recordTypeFilter(field, "applied", origin)
+						else if (deps.excludeTypes === true) recordTypeFilter(field, "unavailable", origin)
 						served = true
 					} else
 						geodb = await timedRead(() =>
@@ -1121,7 +1121,7 @@ function createSearchShadow(
 				if (error instanceof TypeFilterFailed) {
 					const cause = error.cause
 					const unavailable = cause instanceof GeoDbError && cause.reason === "bad_request"
-					recordTypeFilter(field, unavailable ? "unavailable" : "error")
+					recordTypeFilter(field, unavailable ? "unavailable" : "error", origin)
 					deps.log.warn(`${label} type filter read failed`, {
 						reason: cause instanceof GeoDbError ? cause.reason : "error",
 						error: String(cause),
@@ -1175,17 +1175,17 @@ function createSearchShadow(
 							plan.typeFilter,
 						),
 					)
-					recordTypeFilter(field, "applied")
+					recordTypeFilter(field, "applied", origin)
 				} catch (error) {
 					const unavailable = error instanceof GeoDbError && error.reason === "bad_request"
-					recordTypeFilter(field, unavailable ? "unavailable" : "error")
+					recordTypeFilter(field, unavailable ? "unavailable" : "error", origin)
 					deps.log.warn(`${label} type filter read failed`, {
 						reason: error instanceof GeoDbError ? error.reason : "error",
 						error: String(error),
 					})
 					return
 				}
-			} else if (deps.excludeTypes === true) recordTypeFilter(field, "unavailable")
+			} else if (deps.excludeTypes === true) recordTypeFilter(field, "unavailable", origin)
 			const compareStart = performance.now()
 			// A degraded verdict is refined by the first results' names (class, and ok_exact); an unreadable name leaves it degraded, class other.
 			let names: {query: string; postgresName?: string; geodbName?: string} | undefined
@@ -1259,7 +1259,12 @@ function createSearchShadow(
 					} catch (error) {
 						deps.log.warn(`${label} top1 name read failed`, {error: String(error)})
 					}
-				const byName = recordTop1Name(field, names.get(postgres[0] as string), names.get(geodb[0] as string))
+				const byName = recordTop1Name(
+					field,
+					names.get(postgres[0] as string),
+					names.get(geodb[0] as string),
+					origin,
+				)
 				if (byName !== "unresolved") top1NameSame = byName === "same"
 			}
 			deps.log.info(`${label} compared`, {
