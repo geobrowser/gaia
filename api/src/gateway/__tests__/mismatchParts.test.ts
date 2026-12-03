@@ -1,3 +1,4 @@
+import {readFileSync} from "node:fs"
 import {parse} from "graphql"
 import {beforeEach, describe, expect, it, vi} from "vitest"
 import {rowsFromGeoDbOutput} from "../../geodb/card"
@@ -398,5 +399,105 @@ describe("gaia_api_gateway_shadow_postgres_seconds and gaia_api_gateway_shadow_g
 		await sleep(20)
 		expect(count("gaia_api_gateway_shadow_postgres_seconds", "entity")).toBe(1)
 		expect(count("gaia_api_gateway_shadow_geodb_seconds", "entity")).toBe(1)
+	})
+})
+
+describe("RUNBOOK section 7 mismatch parts table", () => {
+	const runbook = readFileSync(new URL("../../../../geodb/RUNBOOK.md", import.meta.url), "utf8")
+	// A table row opens with the part in backticks; collect every such first cell.
+	const documented = new Set([...runbook.matchAll(/^\s*\| `([a-z_]+)` \|/gm)].map((m) => m[1]))
+
+	it("names every MISMATCH_PARTS entry, so a new part cannot ship undocumented", () => {
+		const missing = MISMATCH_PARTS.filter((part) => !documented.has(part))
+		expect(missing).toEqual([])
+	})
+
+	it("lists no part that MISMATCH_PARTS no longer has", () => {
+		const known = new Set<string>(MISMATCH_PARTS)
+		const section = runbook.slice(
+			runbook.indexOf("Gateway shadow mismatch parts"),
+			runbook.indexOf("- Upgrading geo-db"),
+		)
+		const stale = [...section.matchAll(/^\s*\| `([a-z_]+)` \|/gm)]
+			.map((m) => m[1] as string)
+			.filter((part) => !known.has(part))
+		expect(stale).toEqual([])
+	})
+})
+
+describe("every light-shadow mismatch detail shape names a part, never other", () => {
+	const shapes: [string, Record<string, unknown>, string[]][] = [
+		["checkLight: statements missing", {missingInGeoDb: 2}, ["statements_missing"]],
+		["checkLight: reverse rows geo-db alone holds", {geoOnlyRows: 1}, ["statements_extra"]],
+		[
+			"checkLight: every derived check",
+			{
+				derivedMismatches: [
+					"name",
+					"description",
+					"types",
+					"typesNames",
+					"spaceIds",
+					"updatedAt",
+					"createdAt",
+					"allValuesList",
+					"propertyNames",
+					"typeNames",
+					"toEntityNames",
+					"fromEntityNames",
+				],
+			},
+			[
+				"name",
+				"description",
+				"types",
+				"types_names",
+				"space_ids",
+				"updated_at",
+				"created_at",
+				"all_values_list",
+				"property_names",
+				"type_names",
+				"to_entity_names",
+				"from_entity_names",
+			],
+		],
+		["checkLight: unmet filter claim", {unmetFilter: [{}]}, ["unmet_filter"]],
+		["checkLight: entity outside the space", {notInSpace: true}, ["not_in_space"]],
+		["checkLight: property info", {propertyInfoMismatches: {a: 1}}, ["property_info"]],
+		[
+			"checkLight: relations membership",
+			{relationsMembership: {geoRelations: 0, spaces: 0, excessSpaces: ["s"]}},
+			["relations_membership"],
+		],
+		[
+			"checkLight: relation count",
+			{relationCountMismatches: [{key: "k", postgres: 1, geoDb: 2}]},
+			["relation_count"],
+		],
+		["checkAbsent", {absentInPostgres: true}, ["absent_in_postgres"]],
+		["count-only shadow", {countOnly: true, differing: [{root: 0}]}, ["count_total"]],
+		["grouped relation count", {relationsCount: true, differing: [{root: 0}]}, ["relation_count"]],
+		["grouped distinct relation count", {relationsDistinctCount: true, differing: [{root: 0}]}, ["relation_count"]],
+		["grouped relation facets", {relationFacets: true, differing: [{root: 0}]}, ["relation_facets"]],
+		[
+			"operation: ordered page, type scan, property order, filter breach",
+			{orderedPage: {}, typeScan: {}, propertyOrder: {}, filterBreach: {}},
+			["filter_breach", "ordered_page", "type_scan", "property_order"],
+		],
+		[
+			"operation: its own parts list wins over first",
+			{parts: ["backlink_rows"], first: {missingInGeoDb: 1}},
+			["backlink_rows"],
+		],
+	]
+	it.each(shapes)("%s", (_name, detail, parts) => {
+		expect(mismatchPartsOf(detail).sort()).toEqual([...parts].sort())
+	})
+	// The two shapes that still read as "other" are the ones no check builds: an empty record where a non-empty one
+	// marks the mismatch. checkLight sets propertyInfoMismatches only when it has keys, so neither is reachable.
+	it("an empty propertyInfoMismatches or nestedMismatches record is not a part", () => {
+		expect(mismatchPartsOf({propertyInfoMismatches: {}})).toEqual(["other"])
+		expect(mismatchPartsOf({nestedMismatches: {}})).toEqual(["other"])
 	})
 })

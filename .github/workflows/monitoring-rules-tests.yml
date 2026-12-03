@@ -12,12 +12,15 @@ on:
     branches: [main]
     paths:
       - 'monitoring/k8s/**'
+      - 'geodb/RUNBOOK.md'
       - '.github/workflows/monitoring-rules-tests.yml'
   pull_request:
     paths:
       - 'monitoring/k8s/**'
       # lint-api-series.sh reads the series names api/src registers, so a rename there must re-run it.
       - 'api/src/**'
+      # runbook-alerts-lint.sh checks alert names against geodb/RUNBOOK.md, so edits there must re-run it.
+      - 'geodb/RUNBOOK.md'
       - '.github/workflows/monitoring-rules-tests.yml'
 
 env:

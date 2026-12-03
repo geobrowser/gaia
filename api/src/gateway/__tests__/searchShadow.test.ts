@@ -1580,6 +1580,86 @@ describe("search shadow ranks like the serve by default", () => {
 			expect.objectContaining({sampleGeoDb: [b, c, d]}),
 		)
 	})
+
+	it("swallows a non-shed speculative typeahead rejection when bm25 survivors fill the window", async () => {
+		const hits = ids(5).map(geo)
+		const firstExclude = makeDeferred<string[]>()
+		const typeaheadRejected = makeDeferred<void>()
+		const unhandled: unknown[] = []
+		const onUnhandled = (reason: unknown) => unhandled.push(reason)
+		process.on("unhandledRejection", onUnhandled)
+		try {
+			const exclude = vi.fn(() => firstExclude.promise)
+			const searchLexical = vi.fn(async ({mode}: {text: string; mode: string}) => {
+				if (mode === "bm25") return hits
+				typeaheadRejected.resolve()
+				throw new GeoDbError("timeout", "speculative typeahead failed")
+			})
+			const pending = rankAsServed(
+				{searchLexical},
+				{geoSpaceIds: [GEO_SPACE], text: "ada lov", first: 3},
+				{exclude},
+			)
+			await typeaheadRejected.promise
+			// The speculative call has already rejected while card_exclude is still in flight.
+			await new Promise((r) => setTimeout(r, 10))
+			firstExclude.resolve(hits.slice(0, 3))
+			expect(await pending).toEqual(hits.slice(0, 3))
+			expect(exclude).toHaveBeenCalledTimes(1)
+			await new Promise((r) => setTimeout(r, 10))
+			expect(unhandled).toEqual([])
+		} finally {
+			process.off("unhandledRejection", onUnhandled)
+		}
+	})
+
+	it("ends the shadow skipped, not compared, when the speculative every-Space typeahead is shed and bm25 survivors fill the window", async () => {
+		const MANY = Array.from({length: 1579}, (_, i) => i.toString(16).padStart(32, "0"))
+		const noSpace = `query S($q: String!) { search(query: $q, first: 20) { id } }`
+		const pg = ids(20)
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const blockerTypeahead = makeDeferred<string[]>()
+		const blockerEntered = makeDeferred<void>()
+		let typeaheads = 0
+		const searchLexical = vi.fn(async ({text, mode}: {text: string; mode: string}) => {
+			if (mode === "typeahead") {
+				// Only the first request's typeahead reaches here: the second is shed before it searches.
+				typeaheads += 1
+				if (typeaheads === 1) {
+					blockerEntered.resolve()
+					return blockerTypeahead.promise
+				}
+				return ids(3).map(geo)
+			}
+			// "ada lov": 25 raw hits is below window + margin (30), so the speculative typeahead starts, but they fill it.
+			return text === "bob lov" ? ids(2).map(geo) : ids(25).map(geo)
+		})
+		const shadows = createSearchShadows({
+			search: {searchLexical},
+			allGeoSpaces: async () => MANY,
+			geoSpaceOf: async () => GEO_SPACE,
+			log,
+			excludeTypes: true,
+			readCards: async () => [],
+		})
+		const send = (q: string) => run(shadows, "search", noSpace, {data: {search: pg.map((id) => ({id}))}}, {q})
+		// The first request's final-token typeahead holds the pod's one every-Space typeahead slot.
+		const holder = send("bob lov")
+		await blockerEntered.promise
+
+		await send("ada lov")
+		expect(metric("gaia_api_gateway_shadow_skipped_total")).toEqual({
+			"field=search,reason=every_space_typeahead_cap": 1,
+		})
+		expect(metric("gaia_api_gateway_shadow_total")).toEqual({})
+		expect(metric("gaia_api_gateway_shadow_failed_total")).toEqual({})
+		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({})
+		expect(log.warn).not.toHaveBeenCalled()
+
+		expect(typeaheads).toBe(1)
+		blockerTypeahead.resolve([])
+		await holder
+	})
 })
 
 describe("word fallback", () => {

@@ -69,6 +69,31 @@ export function readGeoDbSearchConfig(env: Record<string, string | undefined>): 
 
 export type GeoDbSearchMode = "typeahead" | "bm25"
 
+const SEARCH_MODES: readonly GeoDbSearchMode[] = ["typeahead", "bm25"]
+const optionalSkipped = new Map<GeoDbSearchMode, number>()
+let optionalSkippedActive = false
+
+/**
+ * Optional searches (the exact-name leg) answered `[]` without reading because every slot was busy. Serve and shadow
+ * both lose the exact-name tier then, and nothing else shows it. Pre-registered at 0 once a search client exists.
+ */
+export function renderSearchOptionalSkippedMetrics(): string {
+	if (!optionalSkippedActive) return ""
+	const lines = [
+		"# HELP gaia_api_geodb_search_optional_skipped_total Optional geo-db searches (the exact-name leg) that returned no hits without reading because every search slot on the pod was busy, by mode.",
+		"# TYPE gaia_api_geodb_search_optional_skipped_total counter",
+	]
+	for (const m of SEARCH_MODES)
+		lines.push(`gaia_api_geodb_search_optional_skipped_total{mode="${m}"} ${optionalSkipped.get(m) ?? 0}`)
+	return `${lines.join("\n")}\n`
+}
+
+/** Tests only. */
+export function __resetSearchOptionalSkippedForTests(): void {
+	optionalSkipped.clear()
+	optionalSkippedActive = false
+}
+
 export type GeoDbSearchClient = {
 	/**
 	 * Entity ids (geo-db's id space, 32 hex digits) best first, each once, across `geoSpaceIds`: one request, one
@@ -256,6 +281,7 @@ export function createCliGeoDbSearchClient(
 		options.queueTimeoutMs !== undefined && Number.isFinite(options.queueTimeoutMs) && options.queueTimeoutMs >= 1
 			? Math.floor(options.queueTimeoutMs)
 			: DEFAULT_SEARCH_QUEUE_TIMEOUT_MS
+	optionalSkippedActive = true
 	let inFlight = 0
 	const queue: QueueWaiter[] = []
 
@@ -316,8 +342,10 @@ export function createCliGeoDbSearchClient(
 		// The tool reads any later argument that looks like a flag as a flag, so text cannot start with `-`.
 		if (text.length === 0 || text.startsWith("-")) throw new GeoDbError("bad_request", "unusable query text")
 		if (inFlight < maxConcurrent) inFlight++
-		else if (optional === true) return []
-		else await waitForSlot()
+		else if (optional === true) {
+			optionalSkipped.set(mode, (optionalSkipped.get(mode) ?? 0) + 1)
+			return []
+		} else await waitForSlot()
 		try {
 			const n = String(Math.max(1, Math.min(Math.floor(limit), 100)))
 			const output = await run(
