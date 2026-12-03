@@ -34,6 +34,39 @@ spec:
             summary: API readiness ratio is degraded
             description: Fewer than 75% of running API pods are ready for 5 minutes.
 
+        # The readiness gate (api/src/geodb/readinessGate.ts) holds a rolled pod out of the Service until a geo-db
+        # worker has handshaken, or gives up after GEODB_READY_WAIT_MS. A pod whose ready condition flips four or more
+        # times in 30m is being pulled in and out of the Service, not rolled once.
+        - alert: ApiReadinessFlapping
+          expr: |
+            max by (pod) (changes(kube_pod_status_ready{namespace="gaia", condition="true", pod=~"api-.*"}[30m])) >= 4
+          for: 5m
+          labels:
+            severity: warning
+            service: api
+          annotations:
+            summary: An API pod's readiness is flapping
+            description: >-
+              Pod {{ $labels.pod }} changed its ready condition four or more times in 30 minutes. Check its
+              /health/readiness reasons and gaia_api_geodb_worker_start_failed_total.
+
+        # A geodb-client worker that dies before its `ready` line is a failed handshake (geo-db down, refusing, or
+        # the key/binding wrong). Reads fall back or shadow-fail on their own, so nothing else pages it.
+        - alert: ApiGeoDbWorkerHandshakeFailing
+          expr: |
+            sum(rate(gaia_api_geodb_worker_start_failed_total{namespace="gaia", job="api"}[10m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+            service: api
+          annotations:
+            summary: geodb-client workers are failing their handshake
+            description: >-
+              API geodb-client workers ended before handshaking for 10 minutes. Break it down with
+              sum by (reason) (rate(gaia_api_geodb_worker_start_failed_total[10m])): exit means the process died,
+              broken means it printed something other than ready, timeout means a read's timer killed a worker still
+              starting. Pods stay out of the Service until GEODB_READY_WAIT_MS passes.
+
         # Restores the old cluster's pairing: saturation alone is normal and
         # self-correcting, saturation WITH a latency tail is not. Firing on the
         # replica count by itself produced false alarms on a healthy API.

@@ -65,6 +65,7 @@ import {
 	type ReadShape,
 	recordReadByCaller,
 	recordWorkerEnd,
+	recordWorkerStartFailed,
 	recordWorkerStart,
 	type WorkerEndReason,
 } from "./metrics"
@@ -989,6 +990,7 @@ export function createPipeGeoDbClient(
 		if (child) {
 			child.kill("SIGKILL")
 			if (why) recordWorkerEnd(why)
+			if (why && neverReady) recordWorkerStartFailed(why)
 		}
 		// Back off exponentially with full jitter on failed starts or dropped connections (never on a
 		// healthy recycle, normal request refusal, or per-read timeout while still starting).

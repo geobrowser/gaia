@@ -277,6 +277,29 @@ lines((line) => {
 		client.close()
 	})
 
+	it("counts a worker that never handshakes as a failed start, and a worker that did as none", async () => {
+		activateGeoDbMetrics()
+		const failed = () =>
+			Number(
+				/gaia_api_geodb_worker_start_failed_total\{reason="broken"\} (\d+)/.exec(renderGeoDbCardMetrics())?.[1],
+			)
+		const before = failed()
+		const bad = fakePipe(`process.stdout.write("boom\\n")\nlines(() => {})`, {poolSize: 1})
+		await expect(bad.client.readCard({geoSpaceId: SPACE, entityId: ENTITY})).rejects.toMatchObject({
+			reason: "client_failed",
+		})
+		bad.client.close()
+		expect(failed() - before).toBe(1)
+		const good = fakePipe(`process.stdout.write("ready\\n")\nlines(() => frame("-", "error: NotFound"))`, {
+			poolSize: 1,
+		})
+		await expect(good.client.readCard({geoSpaceId: SPACE, entityId: ENTITY})).rejects.toMatchObject({
+			reason: "client_failed",
+		})
+		good.client.close()
+		expect(failed() - before).toBe(1)
+	})
+
 	it("gives a slot whose worker died a fresh one before the next read needs it", async () => {
 		const {client, starts} = fakePipe(
 			`
