@@ -35,7 +35,7 @@ import {askGeoDb, type CardDeps, type CardLogger} from "../geodb/service"
 import {defaultLimitForDepth} from "../kg/paginationCapPlugin"
 import {entityRef, idPart, recordEntityId} from "../proposals/governance/recordKey"
 import type {AnySystemSpaceLookup} from "../proposals/governance/systemSpaces"
-import {argsOf, fieldsOf, parseOperation, responseKeyOf, Unsupported} from "./entityShadow"
+import {argsOf, FEEDER_LAG_MIN_SECONDS, fieldsOf, parseOperation, responseKeyOf, Unsupported} from "./entityShadow"
 import type {FieldShadow} from "./gateway"
 import {noteUnsupported} from "./lightShadow"
 import {
@@ -278,6 +278,12 @@ export type SpacesShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	gaiaIdsOf?: GaiaIdsOf
 	/** Timeout in ms for space shadow point reads (`GEODB_SHADOW_POINT_READ_TIMEOUT_MS`). */
 	shadowPointReadTimeoutMs?: number
+	/**
+	 * Seconds the feeder is behind Postgres, or null when that cannot be told (same contract as `createEntityShadow`'s dep). While
+	 * it is at least FEEDER_LAG_MIN_SECONDS, a members or editors difference that is only people Postgres holds and geo-db does not
+	 * is reported `uncompared{feeder_lag}` instead of a mismatch: the membership edit has not reached geo-db yet. Absent: no guard.
+	 */
+	feederLagSeconds?: () => Promise<number | null>
 }
 
 /**
@@ -399,6 +405,16 @@ export async function runSpaces(
 	let editorsMismatch = 0
 	let votingMismatch = 0
 	const listDiff = {member: {missing: 0, extra: 0}, editor: {missing: 0, extra: 0}}
+	// One read of the feeder's lag per comparison, and only once a members/editors difference needs it.
+	let lagRead: Promise<boolean> | null = null
+	const feederLagging = (): Promise<boolean> => {
+		if (!deps.feederLagSeconds) return Promise.resolve(false)
+		lagRead ??= deps.feederLagSeconds().then(
+			(lag) => lag !== null && lag >= FEEDER_LAG_MIN_SECONDS,
+			() => false,
+		)
+		return lagRead
+	}
 	const total = () =>
 		nameMismatch +
 		typeMismatch +
@@ -536,6 +552,8 @@ export async function runSpaces(
 							const held = geo[sel.role]
 							const served = record?.[sel.key] as Record<string, unknown> | unknown[] | null | undefined
 							let differs: boolean
+							// Every difference seen here is people Postgres holds and geo-db lacks (none extra in geo-db).
+							let onlyPostgres = false
 							if (sel.kind === "count") {
 								const n = (served as Record<string, unknown> | null | undefined)?.[sel.subKey]
 								if (typeof n !== "number") {
@@ -543,6 +561,7 @@ export async function runSpaces(
 									continue
 								}
 								differs = n !== held.length
+								onlyPostgres = n > held.length
 							} else {
 								if (!Array.isArray(served)) {
 									uncompared.add("space_members")
@@ -569,8 +588,11 @@ export async function runSpaces(
 								listDiff[sel.role].missing += missing
 								listDiff[sel.role].extra += extra
 								differs = missing + extra > 0
+								onlyPostgres = missing > 0 && extra === 0
 							}
-							if (differs) {
+							if (differs && onlyPostgres && (await feederLagging())) {
+								uncompared.add("feeder_lag")
+							} else if (differs) {
 								if (sel.role === "member") membersMismatch++
 								else editorsMismatch++
 								mismatchParts.add(sel.role === "member" ? "space_members" : "space_editors")
