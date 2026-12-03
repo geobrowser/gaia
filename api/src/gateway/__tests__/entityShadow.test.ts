@@ -297,6 +297,36 @@ describe("entity shadow", () => {
 		)
 	})
 
+	it("bounds the logged only-in-one-side lists to five rows, counts the rest, and names each part once", async () => {
+		// 12 Postgres values geo-db lacks and 9 geo-db rows Postgres lacks: the totals are counted, the lists are cut.
+		const prop = (i: number) => (0x1000 + i).toString(16).padStart(32, "0")
+		const pgValues = Array.from({length: 12}, (_, i) => ({
+			spaceId: SPACE,
+			propertyId: prop(i),
+			text: `pg-only-${i}`,
+			...nullValues,
+		}))
+		const geoRows = Array.from({length: 9}, (_, i) => `${prop(100 + i)}\tgeo-only-${i}\tg${i}\t${ENTITY_HEX}\t1`)
+		const body = {data: {entity: {id: ENTITY, valuesList: pgValues, relationsList: []}}}
+		const {shadow, log} = setup([...geoRows, ""].join("\n"))
+		await run(shadow, QUERY, body)
+		expect(counts()).toEqual({mismatch: 1})
+		expect(log.warn).toHaveBeenCalledTimes(1)
+		const detail = log.warn.mock.calls[0]![1] as Record<string, unknown>
+		expect(detail.onlyPostgres).toBe(12)
+		expect(detail.onlyGeoDb).toBe(9)
+		expect(detail.samplePostgres).toHaveLength(5)
+		expect(detail.sampleGeoDb).toHaveLength(5)
+		// Nothing past the fifth row reaches the log.
+		const logged = JSON.stringify(detail)
+		expect(logged).toContain("pg-only-4")
+		expect(logged).not.toContain("pg-only-5")
+		expect(logged).toContain("geo-only-4")
+		expect(logged).not.toContain("geo-only-5")
+		// Each mismatching part is named once, however many rows differ.
+		expect(detail.parts).toEqual(["statements_missing", "statements_extra"])
+	})
+
 	it("counts an entity geo-db has no statements for as a mismatch, not a failure", async () => {
 		await run(setup("").shadow)
 		expect(counts()).toEqual({mismatch: 1})
