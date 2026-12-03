@@ -61,7 +61,9 @@ const mockNames = vi.mocked(batchGetEntityNames)
 
 beforeEach(() => {
 	mockNames.mockReset()
-	mockNames.mockImplementation(() => Effect.succeed(new Map(NAMES)) as any)
+	// Answers only the ids it is asked for, so an id the diff failed to collect comes back unnamed.
+	mockNames.mockImplementation(((_db: unknown, ids: NormalizedUuid[]) =>
+		Effect.succeed(new Map([...NAMES].filter(([k]) => ids.includes(k as NormalizedUuid))))) as any)
 })
 
 describe("enrichNames", () => {
@@ -167,6 +169,11 @@ describe("enrichNames", () => {
 		await run(makeDiff({values: [value(PROP_A)]}), capture)
 
 		expect(capture).toHaveBeenCalledTimes(1)
-		expect(capture.mock.calls[0]?.[0]).toEqual(NAMES)
+		expect(capture.mock.calls[0]?.[0]).toEqual(
+			new Map([
+				[ENTITY, "Entity"],
+				[PROP_A, "Prop A"],
+			]),
+		)
 	})
 })
