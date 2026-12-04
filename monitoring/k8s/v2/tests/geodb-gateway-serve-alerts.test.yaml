@@ -570,6 +570,11 @@ tests:
         values: '0+1x180'
       - series: 'gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api", field="metas", pod="api-0"}'
         values: '500x180'
+      # relation: 10 requests/min all deterministically sampled out (per-field rate 0) -> 0 sampled-in -> must stay silent.
+      - series: 'gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api", field="relation", pod="api-0"}'
+        values: '0+10x180'
+      - series: 'gaia_api_gateway_shadow_sampled_out_total{namespace="gaia", job="api", field="relation", pod="api-0"}'
+        values: '0+10x180'
     alert_rule_test:
       - {eval_time: 10m, alertname: GatewayShadowComparedStalled, exp_alerts: []}
       - eval_time: 90m
