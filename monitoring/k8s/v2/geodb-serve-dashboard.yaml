@@ -2,7 +2,8 @@
 # geodb_aura_sync_wait_ns_total and geodb_store_aura_warm_jobs_total, plus a post-roll watch row (geodb_store_fenced,
 # sts/geodb ready replicas and serve restarts from kube-state-metrics, geodb_wire_refused_total by reason; geodb/RUNBOOK.md 8e),
 # and a serve-open br_* span breakdown plus ResourceExhausted refusals by reason row,
-# and a per-stage search duration row (geodb_search_stage_duration_us{stage,quantile}, _sum, _count; ISS-863-418).
+# a per-stage search duration row (geodb_search_stage_duration_us{stage,quantile}, _sum, _count; ISS-863-418),
+# and a request parking by cause & worker queue wait by op row (geodb_requests_parked_by_cause_total, geodb_worker_queue_wait_seconds_total).
 # Alerts: ./geodb-serve-alerts.yaml (GeoDbStoreFoldRefused, GeoDbStoreFenced, GeoDbWireRevisionRefused, GeoDbResourceExhaustedByReason).
 # Loaded by the Grafana sidecar via the grafana_dashboard label. Checked by tests/dashboard-check.sh (run.sh).
 #   kubectl apply -f monitoring/k8s/v2/geodb-serve-dashboard.yaml
@@ -1203,6 +1204,123 @@ data:
           "fieldConfig": {
             "defaults": {
               "unit": "ops",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "mean",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "row",
+          "title": "Request parking & worker queue wait",
+          "id": 25,
+          "gridPos": {
+            "h": 1,
+            "w": 24,
+            "x": 0,
+            "y": 70
+          },
+          "collapsed": false,
+          "panels": []
+        },
+        {
+          "type": "timeseries",
+          "title": "Requests parked by cause",
+          "description": "Rate of geodb_requests_parked_by_cause_total by cause (session_cap, claim_queue_cap, claim_short, no_free_context), selecting node-fold rows (session=\"\"). Shows data after a serve image containing geo-db 64875f66dd is rolled.",
+          "id": 26,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 71
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum by (cause) (rate(geodb_requests_parked_by_cause_total{namespace=\"gaia\", job=\"geodb\", session=\"\"}[$__rate_interval]))",
+              "refId": "A",
+              "legendFormat": "{{cause}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "mean",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Worker queue wait by op",
+          "description": "rate(geodb_worker_queue_wait_seconds_total[$__rate_interval]) by bounded op: seconds waited per second (average worker-queue depth contributed by each op).",
+          "id": 27,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 71
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum by (op) (rate(geodb_worker_queue_wait_seconds_total{namespace=\"gaia\", job=\"geodb\"}[$__rate_interval]))",
+              "refId": "A",
+              "legendFormat": "{{op}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
               "custom": {
                 "drawStyle": "line",
                 "lineWidth": 1,
