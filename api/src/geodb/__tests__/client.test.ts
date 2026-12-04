@@ -541,6 +541,64 @@ lines(() => frame("+", ""))
 		client.close()
 	})
 
+	it("records pipe read stages by field in gaia_api_geodb_read_stage_by_field_seconds without altering the legacy stage histogram", async () => {
+		const row = [PROP, "Timed", "stmt", ENTITY, "1"].join("\t") + "\n"
+		const {client} = fakePipe(
+			`
+process.stdout.write("ready\\n")
+lines(() => {
+	const body = ${JSON.stringify(row)}
+	process.stdout.write("+" + Buffer.byteLength(body) + " rt_us=4200\\n" + body)
+})
+`,
+			{poolSize: 1, keepWarmMs: 60_000, pipeTimed: true},
+		)
+		activateGeoDbMetrics()
+		const byFieldCount = (field: string, stage: string) =>
+			Number(
+				new RegExp(
+					`gaia_api_geodb_read_stage_by_field_seconds_count\\{field="${field}",stage="${stage}"\\} (\\d+)`,
+				).exec(renderGeoDbCardMetrics())?.[1],
+			)
+		const byFieldSum = (field: string, stage: string) =>
+			Number(
+				new RegExp(
+					`gaia_api_geodb_read_stage_by_field_seconds_sum\\{field="${field}",stage="${stage}"\\} ([0-9.e-]+)`,
+				).exec(renderGeoDbCardMetrics())?.[1],
+			)
+		const legacyCount = (stage: string, shape: string) =>
+			Number(
+				new RegExp(
+					`gaia_api_geodb_read_stage_seconds_count\\{stage="${stage}",shape="${shape}"\\} (\\d+)`,
+				).exec(renderGeoDbCardMetrics())?.[1],
+			)
+
+		const relBefore = {
+			wait: byFieldCount("relation", "wait"),
+			wire: byFieldCount("relation", "wire"),
+			wireSum: byFieldSum("relation", "wire"),
+			firstByte: byFieldCount("relation", "first_byte"),
+			answer: byFieldCount("relation", "answer"),
+			parse: byFieldCount("relation", "parse"),
+		}
+		const otherBefore = byFieldCount("other", "answer")
+		const legacyBefore = legacyCount("answer", "one")
+
+		await withReadCaller("relation", () => client.readCard({geoSpaceId: SPACE, entityId: ENTITY}))
+		await withReadCaller("not-a-known-field" as never, () => client.readCard({geoSpaceId: SPACE, entityId: ENTITY}))
+
+		expect(byFieldCount("relation", "wait") - relBefore.wait).toBe(1)
+		expect(byFieldCount("relation", "wire") - relBefore.wire).toBe(1)
+		expect(byFieldSum("relation", "wire") - relBefore.wireSum).toBeCloseTo(0.0042, 6)
+		expect(byFieldCount("relation", "first_byte") - relBefore.firstByte).toBe(1)
+		expect(byFieldCount("relation", "answer") - relBefore.answer).toBe(1)
+		expect(byFieldCount("relation", "parse") - relBefore.parse).toBe(1)
+		expect(byFieldCount("other", "answer") - otherBefore).toBe(1)
+		expect(legacyCount("answer", "one") - legacyBefore).toBe(2)
+		expect(renderGeoDbCardMetrics()).not.toContain("not-a-known-field")
+		client.close()
+	})
+
 	it("answers many concurrent requests over the pool, each with its own rows", async () => {
 		const {client, starts} = fakePipe(
 			`
