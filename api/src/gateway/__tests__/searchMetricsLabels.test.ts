@@ -225,9 +225,9 @@ describe("search shadow metric labels are bounded", () => {
 			)
 		expect(["same_id", "same_name", "near", "different"].map(fair)).toEqual(["1", "2", "2", "1"])
 		const tie = "gaia_api_gateway_shadow_search_top1_by_tie_keys_total"
-		expect(value(tie, 'tie_keys="timeout"', 'result="different"')).toBe("2")
-		expect(value(tie, 'tie_keys="ok"', 'result="same"')).toBe("1")
-		expect(value(tie, 'tie_keys="ok"', 'result="different"')).toBe("2")
+		expect(value(tie, 'origin="organic"', 'tie_keys="timeout"', 'result="different"')).toBe("2")
+		expect(value(tie, 'origin="organic"', 'tie_keys="ok"', 'result="same"')).toBe("1")
+		expect(value(tie, 'origin="organic"', 'tie_keys="ok"', 'result="different"')).toBe("2")
 	})
 
 	it("a field that was never activated renders nothing, so a field name from a request cannot become a label", () => {
