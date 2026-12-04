@@ -1,6 +1,7 @@
 name: Hermes IPFS Cache Check
 
 on:
+  merge_group:
   push:
     branches: [main]
     paths:

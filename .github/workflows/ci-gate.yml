@@ -1,0 +1,46 @@
+name: ci-gate
+
+# The one check to mark required on `main`. Every other check here is path-filtered, and a
+# path-filtered check never reports on a PR that skips its paths, so none of them can be required
+# on its own. ci-gate has no path filter: it works out which workflows apply to this change
+# (scripts/ci-gate.py reads their pull_request paths), waits for them, and fails if any applicable
+# one failed or never finished. A docs-only change applies to none, so ci-gate is green at once.
+#
+# merge_group: path filters do not apply to a merge-queue run, so every workflow that lists
+# `merge_group:` runs on each queue entry and ci-gate waits for all of them.
+# deploy-v2-on-merge is untouched: it still runs on push to main only.
+
+on:
+  pull_request:
+    branches: [main]
+  merge_group:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ci-gate-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install PyYAML
+        run: python3 -c 'import yaml' 2>/dev/null || pip install --quiet pyyaml
+      - name: Wait for the applicable checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+          BASE_REF: ${{ github.base_ref || 'main' }}
+        run: python3 .github/scripts/ci-gate.py

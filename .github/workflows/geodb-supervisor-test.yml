@@ -1,6 +1,7 @@
 name: geodb supervisor tests
 
 on:
+  merge_group:
   push:
     branches: [main]
     paths:

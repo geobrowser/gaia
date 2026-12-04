@@ -1,6 +1,7 @@
 name: API Unit Tests
 
 on:
+  merge_group:
   push:
     branches: [main]
     paths:

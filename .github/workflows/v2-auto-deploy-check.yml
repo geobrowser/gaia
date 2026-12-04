@@ -5,6 +5,7 @@ name: v2 auto-deploy check
 # shrinks; this fails the PR instead.
 
 on:
+  merge_group:
   push:
     branches: [main]
     paths:

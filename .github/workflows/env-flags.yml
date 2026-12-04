@@ -7,6 +7,7 @@ name: env flags are in a manifest
 # vote-updates serve/1/true) unless the entry carries `# allow-serve: <reason>`.
 
 on:
+  merge_group:
   push:
     branches: [main]
     paths:
