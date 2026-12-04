@@ -81,6 +81,7 @@ import {
 	recordTieKeysTimeout,
 	recordTypeaheadFallback,
 	type SearchCall,
+	TIE_KEYS_FAIL_REASONS,
 	type TieKeysFailReason,
 	type TieKeysPath,
 	timedSearchCall,
@@ -263,6 +264,55 @@ const COVERAGE_STOPWORDS = new Set([
 	"or",
 ])
 
+/**
+ * Bounded query shape classes for the sampled `top1 miss` log line (no raw query text).
+ * Precedence: uuid > numeric_id > stopword_prefix > short_prefix > multiword > other.
+ */
+export const TOP1_MISS_QUERY_CLASSES = [
+	"numeric_id",
+	"uuid",
+	"short_prefix",
+	"stopword_prefix",
+	"multiword",
+	"other",
+] as const
+export type Top1MissQueryClass = (typeof TOP1_MISS_QUERY_CLASSES)[number]
+
+const UUID_IN_QUERY = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i
+const HEX32_UUID = /^[0-9a-f]{32}$/i
+const NUMERIC_ID_GROUPED = /^[\d\s._:/-]+$/
+const ID_LIKE_TOKEN = /^[A-Za-z0-9._:/-]+$/
+const COLON_OR_SLASH_ID = /^[A-Za-z0-9]+[:/][A-Za-z0-9._:/-]+$/
+
+/** Classifies a query into a bounded `Top1MissQueryClass` and counts its whitespace/delimiter-separated tokens. */
+export function classifyTop1MissQuery(query: string): {queryClass: Top1MissQueryClass; tokenCount: number} {
+	const trimmed = query.trim()
+	if (trimmed === "") return {queryClass: "other", tokenCount: 0}
+	const tokens = trimmed.split(/[\s,;|]+/u).filter((w) => w.length > 0)
+	const tokenCount = tokens.length
+	if (tokenCount === 0) return {queryClass: "other", tokenCount: 0}
+	if (UUID_IN_QUERY.test(trimmed) || tokens.some((t) => HEX32_UUID.test(t))) {
+		return {queryClass: "uuid", tokenCount}
+	}
+	const first = tokens[0] as string
+	if (
+		(NUMERIC_ID_GROUPED.test(trimmed) && /\d/.test(trimmed)) ||
+		(tokenCount === 1 && ID_LIKE_TOKEN.test(first) && (/\d/.test(first) || COLON_OR_SLASH_ID.test(first)))
+	) {
+		return {queryClass: "numeric_id", tokenCount}
+	}
+	if (tokens.every((t) => COVERAGE_STOPWORDS.has(t.toLowerCase()))) {
+		return {queryClass: "stopword_prefix", tokenCount}
+	}
+	if (tokenCount === 1 && [...first].length <= PREFIX_LIKE_MAX_TOKEN) {
+		return {queryClass: "short_prefix", tokenCount}
+	}
+	if (tokenCount >= 2) {
+		return {queryClass: "multiword", tokenCount}
+	}
+	return {queryClass: "other", tokenCount}
+}
+
 const coverageTokens = (text: string): string[] =>
 	(text.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? []).map((t) =>
 		t.length > 3 && t.endsWith("s") ? t.slice(0, -1) : t,
@@ -337,14 +387,20 @@ export function readNamesDeadlineMs(env: Record<string, string | undefined>): nu
 	return Number.isInteger(n) && n > 0 && n <= 60_000 ? n : 0
 }
 
+/** Bounded rejection codes for `RankTrace.tieKeysReason`: PR #2399's `TIE_KEYS_FAIL_REASONS` plus deadline `"timeout"`. */
+export const TIE_KEYS_REJECTION_REASONS = [...TIE_KEYS_FAIL_REASONS, "timeout"] as const
+export type TieKeysRejectionReason = (typeof TIE_KEYS_REJECTION_REASONS)[number]
+
 /**
  * What one `rankAsServed` did, for a log line that must say whether the ranking ran. Enums and counts only.
  *   tieKeys: ok (read), timeout (deadline missed, geo-db order kept), failed (rejected, geo-db order kept), none (no rerank needed or no reader).
+ *   tieKeysReason: present when tieKeys is `failed` or `timeout`, carrying the bounded rejection code (refused, worker_lost, backing_off, read_timeout, other, timeout).
  *   names: ok / timeout (deadline missed, matched-text coverage kept) / failed (the non-exact rerank's Name read), none (not attempted).
  *   exactLeg: ran (answered), skipped (every search slot was busy), failed (rejected), off (text too long, or the client reports no scores).
  */
 export type RankTrace = {
 	tieKeys: "ok" | "timeout" | "failed" | "none"
+	tieKeysReason?: TieKeysRejectionReason
 	names: "ok" | "timeout" | "failed" | "none"
 	exactLeg: "ran" | "skipped" | "failed" | "off"
 	/** Hits whose matched text is the query itself, after the exact leg was merged in. */
@@ -504,7 +560,15 @@ export async function orderLikePostgres(
 				if (trace) trace.tieKeys = "ok"
 			} catch (error) {
 				keys = null
-				if (trace) trace.tieKeys = error instanceof TieKeysTimeout ? "timeout" : "failed"
+				if (trace) {
+					if (error instanceof TieKeysTimeout) {
+						trace.tieKeys = "timeout"
+						trace.tieKeysReason = "timeout"
+					} else {
+						trace.tieKeys = "failed"
+						trace.tieKeysReason = classifyTieKeysFailure(error)
+					}
+				}
 			}
 			// The Names of the hits being reranked, for their coverage; a failed read leaves them on their matched texts.
 			let nameOf: ReadonlyMap<string, string> = new Map()
@@ -1521,11 +1585,15 @@ function createSearchShadow(
 					postgresTop1: postgres[0],
 					geodbTop1: geodb[0],
 				})
-			// A top1 miss, sampled about once a minute, for offline replay: shape class, scope, sizes, the two top1 ids and
-			// each one's rank on the other side. Ids and numbers only: no query text, no names, no Space ids.
-			if (verdict.outcome === "compared" && verdict.top1Same === false && sampleTop1Miss())
+			// A top1 miss, sampled about once a minute, for offline replay: shape class, bounded query class, token count,
+			// scope, sizes, the two top1 ids and each one's rank on the other side. Ids, enums and numbers only: no query
+			// text, no names, no Space ids.
+			if (verdict.outcome === "compared" && verdict.top1Same === false && sampleTop1Miss()) {
+				const {queryClass, tokenCount} = classifyTop1MissQuery(plan.query)
 				deps.log.warn(`${label} top1 miss (sampled about 1 a minute)`, {
 					class: verdict.class ?? "none",
+					queryClass,
+					tokenCount,
 					scope: plan.spaceId ? "one" : "every",
 					postgresCount: postgres.length,
 					geodbCount: geodb.length,
@@ -1536,6 +1604,7 @@ function createSearchShadow(
 					// What the ranking did for this request, so a miss from a skipped rerank reads differently from a healthy one.
 					...rankTrace,
 				})
+			}
 			// Organic only: why does geo-db return nothing where PostGraphile has hits? Lengths and flags only, no query text.
 			// warn, not info: info is only a Sentry breadcrumb, and only warn and error reach stdout (services/telemetry.ts).
 			if (origin === "organic" && verdict.outcome === "geodb_empty" && sampleGeodbEmpty()) {
