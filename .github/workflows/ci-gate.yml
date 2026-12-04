@@ -11,8 +11,9 @@ name: ci-gate
 # deploy-v2-on-merge is untouched: it still runs on push to main only.
 
 on:
+  # No `branches:` filter on purpose: the required check must report for any PR base. The script
+  # still applies each other workflow's own branch filter.
   pull_request:
-    branches: [main]
   merge_group:
   push:
     branches: [main]
