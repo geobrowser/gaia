@@ -10,6 +10,9 @@
 #   gaia:gateway_shadow_geodb_p99_seconds:1h       geo-db shadow p99 latency in seconds, per field (pooled across scope)
 #   gaia:gateway_shadow_postgres_p99_seconds:1h    Postgres shadow p99 latency in seconds, per field
 #   gaia:gateway_shadow_p99_ratio:1h               geo-db p99 / Postgres p99, per field
+#   gaia:gateway_shadow_sampled_out:rate1h         deterministically sampled-out shadow rate per second, per field
+#   gaia:gateway_shadow_sampled_in:rate1h          sampled-in shadow request rate (requests - sampled_out), per field
+#   gaia:gateway_shadow_compared_coverage:rate1h   compared / sampled_in coverage ratio, per field (0..1)
 #
 # Definitions match geodb-gateway-scorecard-dashboard.yaml and the per-field Friday scorecard read:
 #   - unsupported_selection, refused_busy, both_empty and postgres_empty are excluded from compared and failed ratios.
@@ -65,6 +68,26 @@ spec:
           expr: |
             gaia:gateway_shadow_geodb_p99_seconds:1h
               / (gaia:gateway_shadow_postgres_p99_seconds:1h > 0)
+
+        - record: gaia:gateway_shadow_sampled_out:rate1h
+          expr: |
+            sum by (field) (rate(gaia_api_gateway_shadow_sampled_out_total{namespace="gaia", job="api"}[1h]))
+
+        - record: gaia:gateway_shadow_sampled_in:rate1h
+          expr: |
+            clamp_min(
+              sum by (field) (rate(gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api"}[1h]))
+                - (
+                  sum by (field) (rate(gaia_api_gateway_shadow_sampled_out_total{namespace="gaia", job="api"}[1h]))
+                  or 0 * sum by (field) (rate(gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api"}[1h]))
+                ),
+              0
+            )
+
+        - record: gaia:gateway_shadow_compared_coverage:rate1h
+          expr: |
+            gaia:gateway_shadow_compared:rate1h
+              / (gaia:gateway_shadow_sampled_in:rate1h > 0)
 
     # The heaviest geo-db read caller, for a latency diagnosis without ad-hoc PromQL: seconds of pipe
     # read time per second by the gateway field (or serve, or other) that asked. Info only: no alert.

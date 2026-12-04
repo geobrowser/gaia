@@ -293,3 +293,53 @@ tests:
             value: 3
           - labels: 'caller:geodb_reads_seconds:rate5m{caller="entity"}'
             value: 0.5
+
+  # Sampled-in totals and compared coverage:
+  #   - entity: 120 requests/min, 60 sampled_out/min -> sampled_in = 60/min (1/s); compared = 48 match + 12 mismatch = 60/min (1/s) -> coverage = 1.
+  #   - spaces: 60 requests/min, no sampled_out series (default 1.0) -> sampled_in = 60/min (1/s); compared = 30/min (0.5/s) -> coverage = 0.5.
+  #   - relation: 60 requests/min, 60 sampled_out/min (rate 0) -> sampled_in = 0 -> coverage stays empty (no NaN).
+  - name: sampled-in totals and compared coverage account for sampled_out and default to full requests when absent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api", pod="api-0", field="entity"}'
+        values: '0+120x120'
+      - series: 'gaia_api_gateway_shadow_sampled_out_total{namespace="gaia", job="api", pod="api-0", field="entity"}'
+        values: '0+60x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-0", field="entity", result="match"}'
+        values: '0+48x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-0", field="entity", result="mismatch"}'
+        values: '0+12x120'
+      - series: 'gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api", pod="api-0", field="spaces"}'
+        values: '0+60x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-0", field="spaces", result="match"}'
+        values: '0+30x120'
+      - series: 'gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api", pod="api-0", field="relation"}'
+        values: '0+60x120'
+      - series: 'gaia_api_gateway_shadow_sampled_out_total{namespace="gaia", job="api", pod="api-0", field="relation"}'
+        values: '0+60x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-0", field="relation", result="match"}'
+        values: '0x120'
+    promql_expr_test:
+      - expr: round(gaia:gateway_shadow_sampled_out:rate1h, 0.0001)
+        eval_time: 90m
+        exp_samples:
+          - labels: '{field="entity"}'
+            value: 1
+          - labels: '{field="relation"}'
+            value: 1
+      - expr: round(gaia:gateway_shadow_sampled_in:rate1h, 0.0001)
+        eval_time: 90m
+        exp_samples:
+          - labels: '{field="entity"}'
+            value: 1
+          - labels: '{field="spaces"}'
+            value: 1
+          - labels: '{field="relation"}'
+            value: 0
+      - expr: round(gaia:gateway_shadow_compared_coverage:rate1h, 0.0001)
+        eval_time: 90m
+        exp_samples:
+          - labels: '{field="entity"}'
+            value: 1
+          - labels: '{field="spaces"}'
+            value: 0.5

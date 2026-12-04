@@ -1380,7 +1380,7 @@ if ((gatewayProbeConfig.enabled || searchRelationShadowConfig.enabled) && gatewa
 	const probeGateway = createGateway({
 		...gatewayDeps,
 		trackShadow: shadowTracker.track,
-		config: {...gatewayConfig, shadowSampleRate: 1},
+		config: {...gatewayConfig, shadowSampleRate: 1, shadowFieldSampleRate: undefined},
 		resolvers: undefined,
 		observers: undefined,
 		random: () => 0,

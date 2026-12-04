@@ -164,7 +164,13 @@ spec:
 
         - alert: GatewayShadowComparedStalled
           expr: |
-            sum by (field) (increase(gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api"}[1h])) >= 200
+            (
+              sum by (field) (increase(gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api"}[1h]))
+              - (
+                sum by (field) (increase(gaia_api_gateway_shadow_sampled_out_total{namespace="gaia", job="api"}[1h]))
+                or 0 * sum by (field) (increase(gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api"}[1h]))
+              )
+            ) >= 200
             unless on (field)
             sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|both_empty|postgres_empty"}[1h])) > 0
           for: 15m

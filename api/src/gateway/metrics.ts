@@ -285,6 +285,7 @@ const shapes = new Map<string, number>()
 const mismatchParts = new Map<string, number>()
 const requests = new Map<string, number>()
 const skipped = new Map<string, number>()
+const shadowSampledOut = new Map<string, number>()
 const spacesFeederLagWouldUncompare = new Map<string, number>()
 const onWithoutResolver = new Map<string, number>()
 // gaia_api_gateway_requests_total: every operation the gateway routed to a field in mode shadow or on, whichever way it was answered.
@@ -383,6 +384,11 @@ export function recordGatewayOnWithoutResolver(field: string): void {
 	bump(onWithoutResolver, field)
 }
 
+/** Counts a shadow-eligible operation that was deterministically sampled out by GEODB_SHADOW_SAMPLE_<FIELD>. */
+export function recordGatewayShadowSampledOut(field: string): void {
+	bump(shadowSampledOut, field)
+}
+
 /** Counts a shadowable operation for `field` as it arrives, before the sample decides whether to compare it. */
 export function recordGatewayRequest(field: string): void {
 	bump(requests, field)
@@ -472,6 +478,17 @@ export function recordGatewayUnsupportedShape(field: string, reason: Unsupported
 	bump(shapes, key)
 }
 
+function renderShadowSampledOut(): string {
+	if (shadowSampledOut.size === 0) return ""
+	const lines = [
+		"# HELP gaia_api_gateway_shadow_sampled_out_total Operations whose root field shadow was deterministically sampled out by GEODB_SHADOW_SAMPLE_<FIELD>, by root field.",
+		"# TYPE gaia_api_gateway_shadow_sampled_out_total counter",
+	]
+	for (const [field, count] of shadowSampledOut)
+		lines.push(`gaia_api_gateway_shadow_sampled_out_total{field="${field}"} ${count}`)
+	return `${lines.join("\n")}\n`
+}
+
 function renderOnWithoutResolver(): string {
 	if (onWithoutResolver.size === 0) return ""
 	const lines = [
@@ -485,7 +502,7 @@ function renderOnWithoutResolver(): string {
 
 export function renderGatewayMetrics(): string {
 	if (fields.size === 0)
-		return `${renderFieldRequests()}${renderSearchMetrics()}${renderSearchCallMetrics()}${renderSearchCacheMetrics()}${renderSearchOptionalSkippedMetrics()}${renderOnWithoutResolver()}${renderShadowWouldBeReadBudget()}${renderRelationFacetsRootsOverCapMetrics()}`
+		return `${renderFieldRequests()}${renderSearchMetrics()}${renderSearchCallMetrics()}${renderSearchCacheMetrics()}${renderSearchOptionalSkippedMetrics()}${renderOnWithoutResolver()}${renderShadowSampledOut()}${renderShadowWouldBeReadBudget()}${renderRelationFacetsRootsOverCapMetrics()}`
 	const build = geodbBuildLabel()
 	const lines = [
 		"# HELP gaia_api_gateway_shadow_total Gateway shadow comparisons by root field and result: match, mismatch, unsupported_selection (geo-db cannot answer the selection), refused_busy (the serve refused the read at once because its share of the worker pool for it was taken; not a read failure), failed (geo-db read failed), both_empty (relationsConnection: Postgres answered no rows and geo-db holds none either) or postgres_empty (Postgres answered no rows but geo-db holds some). Carries geodb_build, the geo-db pin the pod runs against.",
@@ -659,7 +676,7 @@ export function renderGatewayMetrics(): string {
 			`gaia_api_gateway_shadow_unsupported_shape_total{field="${field}",reason="${reason}",shape="${shape}"} ${count}`,
 		)
 	}
-	return `${lines.join("\n")}\n${renderFieldRequests()}${renderSearchMetrics()}${renderSearchCallMetrics()}${renderSearchCacheMetrics()}${renderSearchOptionalSkippedMetrics()}${renderOnWithoutResolver()}${renderShadowWouldBeReadBudget()}${renderRelationFacetsRootsOverCapMetrics()}`
+	return `${lines.join("\n")}\n${renderFieldRequests()}${renderSearchMetrics()}${renderSearchCallMetrics()}${renderSearchCacheMetrics()}${renderSearchOptionalSkippedMetrics()}${renderOnWithoutResolver()}${renderShadowSampledOut()}${renderShadowWouldBeReadBudget()}${renderRelationFacetsRootsOverCapMetrics()}`
 }
 
 /** Reset accumulated state. Tests only. */
@@ -675,6 +692,7 @@ export function __resetGatewayMetricsForTests(): void {
 	mismatchParts.clear()
 	requests.clear()
 	skipped.clear()
+	shadowSampledOut.clear()
 	spacesFeederLagWouldUncompare.clear()
 	onWithoutResolver.clear()
 	fieldRequestFields.clear()
