@@ -367,6 +367,13 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 		validate: isOnOff,
 	},
 	{
+		name: "GEODB_EMPTY_PROBE_EXTENDED",
+		reader: "geodb/config.ts",
+		kind: "shadow",
+		recognised: '"on" | "off" (default off)',
+		validate: isOnOff,
+	},
+	{
 		name: "GEODB_EVERY_SPACE_CHUNKS",
 		reader: "geodb/config.ts",
 		kind: "shadow",

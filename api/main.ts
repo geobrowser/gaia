@@ -1195,6 +1195,7 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							feederLagObserve: entityShadowFeederLag,
 							multiSpace: geoDbCardConfig.multiSpaceReads === true,
 							backlinks: geoDbCardConfig.backlinkReads === true,
+							emptyProbeExtended: geoDbCardConfig.emptyProbeExtended === true,
 							...(geoDbCardConfig.backlinkReads === true
 								? {backlinkTypesOf: createBacklinkTypesReader(db)}
 								: {}),

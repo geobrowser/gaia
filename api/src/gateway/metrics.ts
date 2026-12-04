@@ -17,6 +17,7 @@ import {
 } from "../geodb/failReason"
 import {__resetSearchOptionalSkippedForTests, renderSearchOptionalSkippedMetrics} from "../geodb/search"
 import {__resetSearchCacheMetricsForTests, renderSearchCacheMetrics} from "../geodb/searchCache"
+import {__resetEmptyProbeForTests, renderEmptyProbe} from "./emptyProbeMetrics"
 import {__resetShadowWouldBeReadBudgetForTests, renderShadowWouldBeReadBudget} from "./readBudgetWouldBe"
 import {
 	__resetRelationFacetsRootsOverCapForTests,
@@ -644,6 +645,10 @@ export function renderGatewayMetrics(): string {
 			lines.push(
 				`gaia_api_gateway_shadow_order_check_skipped_total{field="${field}",cause="${cause}"} ${orderCheckSkipped.get(`${field}\t${cause}`) ?? 0}`,
 			)
+	{
+		const probe = renderEmptyProbe()
+		if (probe) lines.push(probe.trimEnd())
+	}
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_unsupported_shape_total Unsupported shadowed operations by root field, reason and argument shape (argument names and filter keys with their operators, no values).",
 		"# TYPE gaia_api_gateway_shadow_unsupported_shape_total counter",
@@ -678,6 +683,7 @@ export function __resetGatewayMetricsForTests(): void {
 	geodbLatency.clear()
 	stageLatency.clear()
 	stageFields.clear()
+	__resetEmptyProbeForTests()
 	__resetShadowWouldBeReadBudgetForTests()
 	__resetSearchMetricsForTests()
 	__resetSearchCallMetricsForTests()

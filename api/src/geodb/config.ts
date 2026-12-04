@@ -48,6 +48,13 @@ export type GeoDbCardConfig = {
 	 */
 	backlinkReads?: boolean
 	/**
+	 * After the gateway's `relationsConnection` shadow counts an empty answer skipped `empty_answer`, also probe the
+	 * wider first-page shapes (no Space, several Spaces, a backlink) and count what geo-db holds on
+	 * gaia_api_gateway_shadow_empty_probe_total. Observe-only: the shadow's outcome does not change. Its reads draw on
+	 * the shared budgets, so it is off by default. GEODB_EMPTY_PROBE_EXTENDED=on.
+	 */
+	emptyProbeExtended?: boolean
+	/**
 	 * Let the `entities` shadow compare the EntitiesBatch selection (`entities(filter: {id: {in}}, spaceId) { .. allValuesList
 	 * allRelationsList relationsList .. }`): its unfiltered `allRelationsList { spaceId }` projection is accepted (counted
 	 * `membership_only`) instead of refusing the whole operation. Off by default. GEODB_ENTITIES_BATCH_SHADOW=on.
@@ -238,6 +245,7 @@ export function readGeoDbCardConfig(env: Record<string, string | undefined>): Ge
 		everySpaceReads: env.GEODB_EVERY_SPACE_READS?.trim().toLowerCase() === "on",
 		everySpaceEntities: env.GEODB_EVERY_SPACE_ENTITIES?.trim().toLowerCase() === "on",
 		backlinkReads: env.GEODB_BACKLINK_READS?.trim().toLowerCase() === "on",
+		emptyProbeExtended: env.GEODB_EMPTY_PROBE_EXTENDED?.trim().toLowerCase() === "on",
 		everySpaceChunks: env.GEODB_EVERY_SPACE_CHUNKS?.trim().toLowerCase() === "on",
 		...(Number(env.GEODB_EVERY_SPACE_TIMEOUT_MS) > 0
 			? {everySpaceTimeoutMs: Number(env.GEODB_EVERY_SPACE_TIMEOUT_MS)}
