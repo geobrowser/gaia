@@ -1,6 +1,7 @@
+import {parse} from "graphql"
 import {describe, expect, it} from "vitest"
 import type {DerivedRow} from "../../geodb/derived"
-import {type MetasPlan, runMetas, runMetasScan} from "../metasShadow"
+import {analyzeMetas, type MetasPlan, runMetas, runMetasScan} from "../metasShadow"
 
 const hex = (s: string) => Buffer.from(s, "utf8").toString("hex")
 const PLAN: MetasPlan = {
@@ -93,6 +94,175 @@ describe("runMetasScan (the serve path's read)", () => {
 		expect(await runMetasScan(scanner(live), PLAN, one("hermes_pipeline", "4"))).toMatchObject({
 			result: "match",
 			uncompared: ["mirror_newer"],
+		})
+	})
+})
+
+describe("metas shadow compare v2: mismatch parts & serve-parity checks", () => {
+	const live = {hermes_ipfs_cache: "90:A", hermes_pipeline: "100:C"}
+	const bothPg = (
+		ipfs = {id: "hermes_ipfs_cache", cursor: "A", blockNumber: "90"},
+		pipeline = {id: "hermes_pipeline", cursor: "C", blockNumber: "100"},
+	) => body([ipfs, pipeline])
+
+	it("returns mismatch part meta_block_behind when geo-db block lags Postgres (get and scan)", async () => {
+		const pgBody = body([{id: "hermes_pipeline", cursor: "C", blockNumber: "100"}])
+		const getOut = await runMetas(reader({hermes_pipeline: "99:C"}), PLAN, pgBody)
+		expect(getOut).toMatchObject({result: "mismatch", parts: ["meta_block_behind"]})
+
+		const scanOut = await runMetasScan(
+			scanner({hermes_ipfs_cache: "90:A", hermes_pipeline: "99:C"}),
+			PLAN,
+			bothPg(),
+			undefined,
+			{compareV2: true},
+		)
+		expect(scanOut).toMatchObject({result: "mismatch", parts: ["meta_block_behind"]})
+	})
+
+	it("returns mismatch part meta_cursor_diff when block is equal but cursor differs (get and scan)", async () => {
+		const pgBody = body([{id: "hermes_pipeline", cursor: "C1", blockNumber: "100"}])
+		const getOut = await runMetas(reader({hermes_pipeline: "100:C2"}), PLAN, pgBody)
+		expect(getOut).toMatchObject({result: "mismatch", parts: ["meta_cursor_diff"]})
+
+		const scanOut = await runMetasScan(
+			scanner({hermes_ipfs_cache: "90:A", hermes_pipeline: "100:C2"}),
+			PLAN,
+			bothPg(undefined, {id: "hermes_pipeline", cursor: "C1", blockNumber: "100"}),
+			undefined,
+			{compareV2: true},
+		)
+		expect(scanOut).toMatchObject({result: "mismatch", parts: ["meta_cursor_diff"]})
+	})
+
+	it("returns both meta_block_behind and meta_cursor_diff deduplicated when two rows fail differently", async () => {
+		const pgBody = bothPg(
+			{id: "hermes_ipfs_cache", cursor: "A", blockNumber: "90"},
+			{id: "hermes_pipeline", cursor: "X", blockNumber: "100"},
+		)
+		const getOut = await runMetas(reader({hermes_ipfs_cache: "89:A", hermes_pipeline: "100:Y"}), PLAN, pgBody)
+		expect(getOut).toMatchObject({result: "mismatch"})
+		if (getOut.result === "mismatch") {
+			expect(new Set(getOut.parts)).toEqual(new Set(["meta_block_behind", "meta_cursor_diff"]))
+			expect(getOut.parts).toHaveLength(2)
+		}
+
+		const scanOut = await runMetasScan(
+			scanner({hermes_ipfs_cache: "89:A", hermes_pipeline: "100:Y"}),
+			PLAN,
+			pgBody,
+			undefined,
+			{compareV2: true},
+		)
+		expect(scanOut).toMatchObject({result: "mismatch"})
+		if (scanOut.result === "mismatch") {
+			expect(new Set(scanOut.parts)).toEqual(new Set(["meta_block_behind", "meta_cursor_diff"]))
+			expect(scanOut.parts).toHaveLength(2)
+		}
+	})
+
+	it("detects meta_rows_extra and meta_total_count when scan returns a non-Postgres key in group 0", async () => {
+		const scanOut = await runMetasScan(
+			scanner({...live, "geodb-feeder-applied": "200:{}"}),
+			PLAN,
+			bothPg(),
+			undefined,
+			{compareV2: true},
+		)
+		expect(scanOut).toMatchObject({
+			result: "mismatch",
+			parts: expect.arrayContaining(["meta_rows_extra", "meta_total_count"]),
+		})
+	})
+
+	it("does NOT flag meta_rows_extra or meta_total_count when query carries meta_filter", async () => {
+		const filteredPlan: MetasPlan = {...PLAN, uncompared: ["meta_filter"]}
+		const pgBody = body([{id: "hermes_pipeline", cursor: "C", blockNumber: "100"}])
+		const scanOut = await runMetasScan(scanner(live), filteredPlan, pgBody, undefined, {compareV2: true})
+		expect(scanOut).toMatchObject({
+			result: "match",
+			uncompared: ["meta_filter"],
+			parts: [],
+		})
+	})
+
+	it("detects meta_total_count when GraphQL body selects totalCount and it disagrees with scan row count", async () => {
+		const analysis = analyzeMetas(parse(`{ metas { nodes { id cursor blockNumber } totalCount } }`), null, {})
+		expect(analysis.ok).toBe(true)
+		if (!analysis.ok) return
+		const pgBody = {
+			data: {
+				metas: {
+					nodes: [
+						{id: "hermes_ipfs_cache", cursor: "A", blockNumber: "90"},
+						{id: "hermes_pipeline", cursor: "C", blockNumber: "100"},
+					],
+					totalCount: 3,
+				},
+			},
+		}
+		const scanOut = await runMetasScan(scanner(live), analysis.plan, pgBody, undefined, {compareV2: true})
+		expect(scanOut).toMatchObject({
+			result: "mismatch",
+			parts: expect.arrayContaining(["meta_total_count"]),
+		})
+		if (scanOut.result === "mismatch") {
+			expect(scanOut.uncompared).not.toContain("total_count")
+		}
+	})
+
+	it("detects meta_order when unfiltered PG nodes order differs from metasServe id-ascending order", async () => {
+		const reversedPg = body([
+			{id: "hermes_pipeline", cursor: "C", blockNumber: "100"},
+			{id: "hermes_ipfs_cache", cursor: "A", blockNumber: "90"},
+		])
+		const scanOut = await runMetasScan(scanner(live), PLAN, reversedPg, undefined, {compareV2: true})
+		expect(scanOut).toMatchObject({
+			result: "mismatch",
+			parts: ["meta_order"],
+		})
+	})
+
+	it("preserves colons inside cursor strings without false meta_cursor_diff", async () => {
+		const pgBody = bothPg(
+			{id: "hermes_ipfs_cache", cursor: "a:b:c", blockNumber: "90"},
+			{id: "hermes_pipeline", cursor: "x:y:z", blockNumber: "100"},
+		)
+		const matchOut = await runMetasScan(
+			scanner({hermes_ipfs_cache: "90:a:b:c", hermes_pipeline: "100:x:y:z"}),
+			PLAN,
+			pgBody,
+			undefined,
+			{compareV2: true},
+		)
+		expect(matchOut).toMatchObject({result: "match", parts: []})
+
+		const diffOut = await runMetasScan(
+			scanner({hermes_ipfs_cache: "90:a:b:d", hermes_pipeline: "100:x:y:z"}),
+			PLAN,
+			pgBody,
+			undefined,
+			{compareV2: true},
+		)
+		expect(diffOut).toMatchObject({result: "mismatch", parts: ["meta_cursor_diff"]})
+	})
+
+	it("mirror_newer (ahead block) with differing cursor is match + uncompared[mirror_newer] and emits zero mismatch parts", async () => {
+		const pgBody = bothPg(
+			{id: "hermes_ipfs_cache", cursor: "old", blockNumber: "90"},
+			{id: "hermes_pipeline", cursor: "C", blockNumber: "100"},
+		)
+		const scanOut = await runMetasScan(
+			scanner({hermes_ipfs_cache: "91:new", hermes_pipeline: "100:C"}),
+			PLAN,
+			pgBody,
+			undefined,
+			{compareV2: true},
+		)
+		expect(scanOut).toMatchObject({
+			result: "match",
+			uncompared: ["mirror_newer"],
+			parts: [],
 		})
 	})
 })

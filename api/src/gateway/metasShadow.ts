@@ -27,7 +27,11 @@ import {argsOf, fieldsOf, parseOperation, responseKeyOf, Unsupported} from "./en
 import type {FieldShadow} from "./gateway"
 import {noteUnsupported} from "./lightShadow"
 import {
+	activateGatewayFieldMismatchParts,
 	activateGatewayMetrics,
+	METAS_MISMATCH_PARTS,
+	type MetasMismatchPart,
+	recordGatewayMismatchParts,
 	recordGatewayShadow,
 	recordGatewayShadowSkipped,
 	recordGatewayUncompared,
@@ -42,9 +46,21 @@ export const CURSORS_COLLECTION = 10
 /** Most returned rows one operation compares. */
 export const MAX_SAMPLED_ROWS = 8
 
+/**
+ * Default OFF (`0`, `off`, `false`, or unset). When ON (`1`, `on`, `true`), enables metas shadow compare v2:
+ * closed field-scoped mismatch parts (`METAS_MISMATCH_PARTS`), serve-parity scan checks (`meta_rows_extra`,
+ * `meta_total_count`, `meta_order`), and scan-only reads where `scan` is available.
+ */
+export function readMetasShadowCompareV2Enabled(env: Record<string, string | undefined> = process.env): boolean {
+	const flag = env.GEODB_METAS_SHADOW_COMPARE_V2?.trim().toLowerCase()
+	return flag === "1" || flag === "on" || flag === "true"
+}
+
 type Deps = Parameters<typeof noteUnsupported>[0] & {
 	/** Reads derived collection 10. Absent: every operation is counted unsupported (`no_geodb_home`). */
-	reader?: DerivedReader
+	reader?: DerivedReader & Partial<Pick<DerivedScanReader, "scan">>
+	/** Enables metas shadow compare v2 (scan-first + field-scoped mismatch parts). Defaults to false. */
+	compareV2?: boolean
 }
 
 export type MetasPlan = {
@@ -54,6 +70,7 @@ export type MetasPlan = {
 	idKey: string
 	cursorKey: string | null
 	blockKey: string | null
+	totalCountKey?: string | null
 	uncompared: UncomparedReason[]
 }
 export type MetasAnalysis = {ok: true; plan: MetasPlan} | {ok: false; reason: UnsupportedReason}
@@ -78,12 +95,15 @@ export function analyzeMetas(
 		if (!set) return {ok: false, reason: "selection"}
 		let nodes: SelectionSetNode | null = null
 		let nodesKey = ""
+		let totalCountKey: string | null = null
 		for (const field of fieldsOf(set, fragments)) {
 			const name = field.name.value
 			if (field.directives?.length) return {ok: false, reason: "directives"}
 			if (name === "__typename" || name === "pageInfo") continue
-			if (name === "totalCount") uncompared.add("total_count")
-			else if (name === "nodes" && field.selectionSet && !field.arguments?.length) {
+			if (name === "totalCount") {
+				totalCountKey = responseKeyOf(field)
+				uncompared.add("total_count")
+			} else if (name === "nodes" && field.selectionSet && !field.arguments?.length) {
 				nodes = field.selectionSet
 				nodesKey = responseKeyOf(field)
 			} else return {ok: false, reason: "selection"}
@@ -105,7 +125,15 @@ export function analyzeMetas(
 		if (idKey === null) return {ok: false, reason: "selection"}
 		return {
 			ok: true,
-			plan: {key: responseKeyOf(root), nodesKey, idKey, cursorKey, blockKey, uncompared: [...uncompared]},
+			plan: {
+				key: responseKeyOf(root),
+				nodesKey,
+				idKey,
+				cursorKey,
+				blockKey,
+				totalCountKey,
+				uncompared: [...uncompared],
+			},
 		}
 	} catch (error) {
 		if (error instanceof Unsupported) return {ok: false, reason: error.reason}
@@ -114,7 +142,12 @@ export function analyzeMetas(
 }
 
 export type MetasOutcome =
-	| {result: "match" | "mismatch"; uncompared: UncomparedReason[]; detail: Record<string, unknown>}
+	| {
+			result: "match" | "mismatch"
+			uncompared: UncomparedReason[]
+			parts: MetasMismatchPart[]
+			detail: Record<string, unknown>
+	  }
 	| {result: "unsupported"; reason: UnsupportedReason}
 	| {result: "failed"; errorClass: FailReason; errorMessage: string}
 	| {result: "skip"}
@@ -150,6 +183,7 @@ export async function runMetas(reader: DerivedReader, plan: MetasPlan, body: unk
 			.filter((r): r is Record<string, unknown> => r !== null && typeof r[plan.idKey] === "string")
 		if (rows.length === 0) return {result: "unsupported", reason: "selection"}
 		const uncompared = [...plan.uncompared]
+		const parts = new Set<MetasMismatchPart>()
 		let mismatches = 0
 		let compared = 0
 		for (const row of rows.slice(0, MAX_SAMPLED_ROWS)) {
@@ -168,16 +202,26 @@ export async function runMetas(reader: DerivedReader, plan: MetasPlan, body: unk
 					? (row[plan.cursorKey] as string)
 					: null
 			compared++
-			if (pgBlock !== null && mirrored.block < pgBlock) mismatches++
-			else if (pgBlock !== null && mirrored.block > pgBlock) uncompared.push("mirror_newer")
+			if (pgBlock !== null && mirrored.block < pgBlock) {
+				mismatches++
+				parts.add("meta_block_behind")
+			} else if (pgBlock !== null && mirrored.block > pgBlock) uncompared.push("mirror_newer")
 			else if (pgCursor !== null && mirrored.cursor !== pgCursor) {
 				// Without PostgreSQL's block the cursor cannot be judged: geo-db may simply be later.
 				if (pgBlock === null) uncompared.push("mirror_newer")
-				else mismatches++
+				else {
+					mismatches++
+					parts.add("meta_cursor_diff")
+				}
 			}
 		}
 		if (rows.length > MAX_SAMPLED_ROWS) uncompared.push("sampled_rows")
-		return {result: mismatches > 0 ? "mismatch" : "match", uncompared, detail: {rows: compared, mismatches}}
+		return {
+			result: mismatches > 0 ? "mismatch" : "match",
+			uncompared,
+			parts: [...parts],
+			detail: {rows: compared, mismatches},
+		}
 	} catch (error) {
 		// The derived reader is not the pool, so nothing else notes why its read failed; without this every failure is `other`.
 		noteReadFailure(error)
@@ -197,15 +241,22 @@ const SCAN_ROWS = 64
  * score order does not matter (the serve resolver sorts by id). A cut scan is `truncated`, a missing writer `not_mirrored`.
  * Never throws.
  */
+export type MetasScanOptions = {
+	/** Enables serve-parity checks: `meta_rows_extra`, `meta_total_count`, and `meta_order` on unfiltered scans. */
+	compareV2?: boolean
+}
+
 export async function runMetasScan(
 	reader: Pick<DerivedScanReader, "scan">,
 	plan: MetasPlan,
 	body: unknown,
 	expectedIds: readonly string[] = SCAN_EXPECTED_IDS,
+	options?: MetasScanOptions,
 ): Promise<MetasOutcome> {
 	try {
 		const data = record(record(body)?.data)
-		const nodes = record(data?.[plan.key])?.[plan.nodesKey]
+		const rootRecord = record(data?.[plan.key])
+		const nodes = rootRecord?.[plan.nodesKey]
 		if (!Array.isArray(nodes)) return {result: "skip"}
 		const rows = nodes
 			.map(record)
@@ -220,7 +271,8 @@ export async function runMetasScan(
 			held.set(Buffer.from(row.keyHex, "hex").toString("utf8"), value)
 		}
 		if (expectedIds.some((id) => !held.has(id))) return {result: "unsupported", reason: "not_mirrored"}
-		const uncompared = [...plan.uncompared]
+		let uncompared = [...plan.uncompared]
+		const parts = new Set<MetasMismatchPart>()
 		let mismatches = 0
 		let compared = 0
 		for (const row of rows.slice(0, MAX_SAMPLED_ROWS)) {
@@ -237,17 +289,49 @@ export async function runMetasScan(
 					? (row[plan.cursorKey] as string)
 					: null
 			compared++
-			if (pgBlock !== null && mirrored.block < pgBlock) mismatches++
-			else if (pgBlock !== null && mirrored.block > pgBlock) uncompared.push("mirror_newer")
+			if (pgBlock !== null && mirrored.block < pgBlock) {
+				mismatches++
+				parts.add("meta_block_behind")
+			} else if (pgBlock !== null && mirrored.block > pgBlock) uncompared.push("mirror_newer")
 			else if (pgCursor !== null && mirrored.cursor !== pgCursor) {
 				if (pgBlock === null) uncompared.push("mirror_newer")
-				else mismatches++
+				else {
+					mismatches++
+					parts.add("meta_cursor_diff")
+				}
 			}
 		}
 		if (rows.length > MAX_SAMPLED_ROWS) uncompared.push("sampled_rows")
+		else if (options?.compareV2 && !plan.uncompared.includes("meta_filter")) {
+			const pgIds = new Set(rows.map((r) => r[plan.idKey] as string))
+			for (const id of held.keys()) {
+				if (!pgIds.has(id)) {
+					mismatches++
+					parts.add("meta_rows_extra")
+					break
+				}
+			}
+			const hasSelectedTotalCount =
+				plan.totalCountKey != null && typeof rootRecord?.[plan.totalCountKey] === "number"
+			const pgTotal = hasSelectedTotalCount ? (rootRecord?.[plan.totalCountKey as string] as number) : rows.length
+			if (hasSelectedTotalCount) uncompared = uncompared.filter((r) => r !== "total_count")
+			if (held.size !== pgTotal) {
+				mismatches++
+				parts.add("meta_total_count")
+			}
+			if (held.size === pgIds.size && rows.length === pgIds.size && !parts.has("meta_rows_extra")) {
+				const servedOrder = [...held.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+				const pgOrder = rows.map((r) => r[plan.idKey] as string)
+				if (servedOrder.some((id, idx) => id !== pgOrder[idx])) {
+					mismatches++
+					parts.add("meta_order")
+				}
+			}
+		}
 		return {
 			result: mismatches > 0 ? "mismatch" : "match",
 			uncompared,
+			parts: [...parts],
 			detail: {rows: compared, mismatches, path: "scan"},
 		}
 	} catch (error) {
@@ -258,7 +342,9 @@ export async function runMetasScan(
 
 /** The `metas` shadow. Registers its metric series; never throws. */
 export function createMetasShadow(deps: Deps): FieldShadow {
+	const compareV2 = deps.compareV2 === true
 	activateGatewayMetrics(METAS_FIELD)
+	if (compareV2) activateGatewayFieldMismatchParts(METAS_FIELD, METAS_MISMATCH_PARTS)
 	const unsupported = (
 		reason: UnsupportedReason,
 		document: Parameters<typeof noteUnsupported>[3],
@@ -285,7 +371,12 @@ export function createMetasShadow(deps: Deps): FieldShadow {
 				recordGatewayShadowSkipped(METAS_FIELD, "response_unreadable")
 				return
 			}
-			const outcome = await runMetas(reader, analysis.plan, body)
+			const useScan = compareV2 && typeof reader.scan === "function"
+			const outcome = useScan
+				? await runMetasScan({scan: reader.scan!.bind(reader)}, analysis.plan, body, undefined, {
+						compareV2: true,
+					})
+				: await runMetas(reader, analysis.plan, body)
 			if (outcome.result === "skip") {
 				const root = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : null
 				const noData = !root || root.errors !== undefined || !root.data || typeof root.data !== "object"
@@ -296,7 +387,7 @@ export function createMetasShadow(deps: Deps): FieldShadow {
 				recordGatewayShadow(METAS_FIELD, "failed")
 				deps.log.warn("gateway metas shadow: the geo-db read failed", {
 					operationName: classification.operationName,
-					path: "get",
+					path: useScan ? "scan" : "get",
 					errorClass: outcome.errorClass,
 					errorMessage: outcome.errorMessage,
 				})
@@ -306,11 +397,14 @@ export function createMetasShadow(deps: Deps): FieldShadow {
 				return unsupported(outcome.reason, document, classification.operationName, params.variables)
 			for (const reason of new Set(outcome.uncompared)) recordGatewayUncompared(METAS_FIELD, reason)
 			recordGatewayShadow(METAS_FIELD, outcome.result)
-			if (outcome.result === "mismatch")
+			if (outcome.result === "mismatch") {
+				if (compareV2) recordGatewayMismatchParts(METAS_FIELD, outcome.parts)
 				deps.log.warn("gateway metas shadow mismatch", {
 					operationName: classification.operationName,
 					...outcome.detail,
+					...(compareV2 ? {parts: outcome.parts} : {}),
 				})
+			}
 		} catch (error) {
 			try {
 				recordGatewayShadow(METAS_FIELD, "failed")

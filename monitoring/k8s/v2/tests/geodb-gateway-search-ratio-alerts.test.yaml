@@ -47,6 +47,29 @@ tests:
           - labels: 'gaia:search_compared_ratio:rate1h{field="search"}'
             value: 0.5
 
+  # probe_no_hit (the probe's deliberate no-hit query, empty on both sides) is out of the denominator: 10 compared + 10
+  # probe_no_hit + 10 shadow_total match a minute is 10/20 = 0.5 without the probe_no_hit rows, 10/30 = 0.333 with them.
+  - name: compared ratio leaves probe_no_hit out of the denominator, the with-probe series keeps it
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search", origin="organic", outcome="compared"}'
+        values: '0+10x120'
+      - series: 'gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search", origin="probe", outcome="probe_no_hit"}'
+        values: '0+10x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="search", result="match"}'
+        values: '0+10x120'
+    promql_expr_test:
+      - expr: gaia:search_compared_ratio:rate1h
+        eval_time: 90m
+        exp_samples:
+          - labels: 'gaia:search_compared_ratio:rate1h{field="search"}'
+            value: 0.5
+      - expr: gaia:search_compared_ratio_with_probe_no_hit:rate1h
+        eval_time: 90m
+        exp_samples:
+          - labels: 'gaia:search_compared_ratio_with_probe_no_hit:rate1h{field="search"}'
+            value: 0.33333333333333337
+
   # No samples: empty, never 0.
   - name: both ratios are empty with no series
     interval: 1m

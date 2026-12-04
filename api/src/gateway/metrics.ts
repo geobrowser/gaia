@@ -252,8 +252,22 @@ export const MISMATCH_PARTS = [
 	"other",
 ] as const
 
+/**
+ * Closed mismatch-part label set for `metas` shadow compare v2 (`GEODB_METAS_SHADOW_COMPARE_V2`).
+ * Kept separate from `MISMATCH_PARTS` so flag-off deploys emit byte-identical `/health/metrics` series
+ * and flag-on deploys scope these parts to `field="metas"` only.
+ */
+export const METAS_MISMATCH_PARTS = [
+	"meta_block_behind",
+	"meta_cursor_diff",
+	"meta_rows_extra",
+	"meta_total_count",
+	"meta_order",
+] as const
+
 export type ShadowResult = (typeof SHADOW_RESULTS)[number]
 export type MismatchPart = (typeof MISMATCH_PARTS)[number]
+export type MetasMismatchPart = (typeof METAS_MISMATCH_PARTS)[number]
 export type UnsupportedReason = (typeof UNSUPPORTED_REASONS)[number]
 export type UncomparedReason = (typeof UNCOMPARED_REASONS)[number]
 
@@ -283,6 +297,7 @@ const feederLagWouldUncompare = new Map<string, number>()
 const orderCheckSkipped = new Map<string, number>()
 const shapes = new Map<string, number>()
 const mismatchParts = new Map<string, number>()
+const fieldMismatchParts = new Map<string, readonly string[]>()
 const requests = new Map<string, number>()
 const skipped = new Map<string, number>()
 const spacesFeederLagWouldUncompare = new Map<string, number>()
@@ -362,9 +377,14 @@ export function recordGatewayShadow(field: string, result: ShadowResult): void {
 	bump(results, `${field}\t${result}`)
 }
 
+/** Registers field-scoped mismatch parts (rendered at zero only for `field`, leaving other fields untouched). */
+export function activateGatewayFieldMismatchParts(field: string, parts: readonly string[]): void {
+	fieldMismatchParts.set(field, parts)
+}
+
 /** Counts each distinct part of one mismatching operation once. An empty list counts `other`. */
-export function recordGatewayMismatchParts(field: string, parts: Iterable<MismatchPart>): void {
-	const distinct = new Set(parts)
+export function recordGatewayMismatchParts(field: string, parts: Iterable<MismatchPart | MetasMismatchPart>): void {
+	const distinct = new Set<string>(parts)
 	if (distinct.size === 0) distinct.add("other")
 	for (const part of distinct) bump(mismatchParts, `${field}\t${part}`)
 }
@@ -500,11 +520,18 @@ export function renderGatewayMetrics(): string {
 		"# HELP gaia_api_gateway_shadow_mismatch_total Gateway shadow comparisons counted mismatch, by root field and the part that differed. An operation counts each differing part once, so the parts can sum to more than the mismatch result.",
 		"# TYPE gaia_api_gateway_shadow_mismatch_total counter",
 	)
-	for (const field of fields)
+	for (const field of fields) {
 		for (const part of MISMATCH_PARTS)
 			lines.push(
 				`gaia_api_gateway_shadow_mismatch_total{field="${field}",part="${part}"${build}} ${mismatchParts.get(`${field}\t${part}`) ?? 0}`,
 			)
+		const extraParts = fieldMismatchParts.get(field)
+		if (extraParts)
+			for (const part of extraParts)
+				lines.push(
+					`gaia_api_gateway_shadow_mismatch_total{field="${field}",part="${part}"${build}} ${mismatchParts.get(`${field}\t${part}`) ?? 0}`,
+				)
+	}
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_requests_total Operations whose root field has a shadow mounted, counted before the sample rate decides whether one is compared, by root field.",
 		"# TYPE gaia_api_gateway_shadow_requests_total counter",
@@ -673,6 +700,7 @@ export function __resetGatewayMetricsForTests(): void {
 	failed.clear()
 	shapes.clear()
 	mismatchParts.clear()
+	fieldMismatchParts.clear()
 	requests.clear()
 	skipped.clear()
 	spacesFeederLagWouldUncompare.clear()
