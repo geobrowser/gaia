@@ -63,7 +63,7 @@ describe("the same entity read through the pipe, with and without claims", () =>
 })
 
 // Real `geodb-client pipe` reply payloads captured against a synthetic local store served by
-// geodb build 7c4157154a (same pipe row format as pinned 73e7093303), using fixed fake entity,
+// geodb build 7c4157154a (same pipe row format as pinned 31494e0070), using fixed fake entity,
 // property, and unit ids. Note that `.claims = true` emits seven tab-separated cells per line
 // (property, value, statement, entity, claimProp, claimRaw, weight), repeating a statement once
 // per claim and emitting `-` / `-` when a statement has no claims.
