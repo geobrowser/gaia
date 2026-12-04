@@ -68,7 +68,7 @@ tests:
         eval_time: 90m
         exp_samples:
           - labels: 'gaia:search_compared_ratio_with_probe_no_hit:rate1h{field="search"}'
-            value: 0.3333333333333333
+            value: 0.33333333333333337
 
   # No samples: empty, never 0.
   - name: both ratios are empty with no series
