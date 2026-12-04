@@ -202,6 +202,8 @@ describe("top1-miss replay log", () => {
 		expect(lines).toHaveLength(1)
 		expect(lines[0]?.[1]).toEqual({
 			class: "none",
+			queryClass: "short_prefix",
+			tokenCount: 1,
 			scope: "one",
 			postgresCount: 10,
 			geodbCount: 5,
