@@ -163,6 +163,20 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 		validate: isIntIn(1, 10_000),
 	},
 	{
+		name: "SHADOW_TIE_KEYS_GLOBAL_SCORE_CACHE_TTL_MS",
+		reader: "gateway/searchTieKeys.ts",
+		kind: "config",
+		recognised: "integer >= 0; 0 turns the shadow's global-score cache off (default 300000)",
+		validate: isIntIn(0, 3_600_000),
+	},
+	{
+		name: "SHADOW_TIE_KEYS_GLOBAL_SCORE_CACHE_MAX_ENTRIES",
+		reader: "gateway/searchTieKeys.ts",
+		kind: "config",
+		recognised: "integer >= 0; 0 turns the shadow's global-score cache off (default 10000)",
+		validate: isIntIn(0, 1_000_000),
+	},
+	{
 		name: "GEODB_SERVE_BREAKER_THRESHOLD",
 		reader: "gateway/serveBreaker.ts",
 		kind: "config",
