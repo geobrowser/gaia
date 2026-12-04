@@ -19,8 +19,9 @@ import {GeoDbError, MAX_PAGE} from "../geodb/client"
 import {observeGeoDbRead} from "../geodb/metrics"
 import {cursorOffset} from "./entitiesOrderedByPropertyConnectionServe"
 import {type OrderedPlan, readOrderedSet} from "./entitiesOrderedByPropertyServe"
-import type {EntityShadowDeps} from "./entityShadow"
+import {type EntityShadowDeps, isReadExhausted} from "./entityShadow"
 import {type LightEntitiesPlan, type LightOutcome, MAX_MISMATCH_SAMPLE_IDS} from "./lightShadow"
+import {recordShadowWouldBeReadBudget} from "./readBudgetWouldBe"
 
 const EXACT_DATA_TYPES = new Set(["integer", "float", "decimal", "boolean", "date", "datetime"])
 /** PostGraphile's pagination cap on the connection, which serving declines past. */
@@ -105,6 +106,8 @@ export async function checkEmptyOrderedPage(
 				error: String(error),
 			})
 		} catch {}
+		// Counted failed as before; a size refusal is also counted under its own observe-only name.
+		if (isReadExhausted(error)) recordShadowWouldBeReadBudget(label, "empty_ordered_page")
 		return {result: "failed"}
 	}
 }

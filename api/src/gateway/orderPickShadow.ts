@@ -29,9 +29,10 @@ import {CREATED_AT_PROPERTY, conformingId, instantNanos, UPDATED_AT_PROPERTY} fr
 import {GeoDbError} from "../geodb/client"
 import {noteEverySpaceRead} from "../geodb/failReason"
 import {observeGeoDbRead} from "../geodb/metrics"
-import {type EntityShadowDeps, MAX_EVERY_SPACES, scopeOfSpaces} from "./entityShadow"
+import {type EntityShadowDeps, isReadExhausted, MAX_EVERY_SPACES, scopeOfSpaces} from "./entityShadow"
 import type {EntitiesOrder, LightEntitiesPlan} from "./lightShadow"
 import type {UncomparedReason, UnsupportedReason} from "./metrics"
+import {recordShadowWouldBeReadBudget} from "./readBudgetWouldBe"
 
 export type OrderPageCheck =
 	| {result: "skip"}
@@ -115,6 +116,8 @@ export async function checkOrderedPage(
 			reason: error instanceof GeoDbError ? error.reason : "error",
 			error: String(error),
 		})
+		// Counted failed as before; a size refusal is also counted under its own observe-only name.
+		if (isReadExhausted(error)) recordShadowWouldBeReadBudget(label, "ordered_page")
 		return {result: "failed"}
 	}
 	const geoPage = entries.slice(0, first)
