@@ -542,4 +542,80 @@ describe("entity shadow, backlinks", () => {
 			expect(results()).toEqual({mismatch: 1})
 		})
 	})
+
+	describe("backlinksList selecting edge space metadata (BacklinksRequest)", () => {
+		const WITH_SPACE = `query($id: UUID!) {
+			entity(id: $id) {
+				backlinksList {
+					spaceId
+					space { page { id name } }
+					fromEntity { id name types { id name } }
+				}
+			}
+		}`
+		const WITH_SPACE_BARE_FROM = `query($id: UUID!) {
+			entity(id: $id) {
+				backlinksList {
+					spaceId
+					space { page { id } }
+					fromEntity { id }
+				}
+			}
+		}`
+
+		it("plans backlinksList with space { ... } and marks nested_entity uncompared", () => {
+			const full = analyzeBacklinks(parse(WITH_SPACE), null, {id: ENTITY})
+			expect(full.ok && full.plan).toMatchObject({
+				entityId: ENTITY,
+				spaceId: null,
+				spaceKey: "spaceId",
+				uncompared: ["nested_entity"],
+			})
+			const bare = analyzeBacklinks(parse(WITH_SPACE_BARE_FROM), null, {id: ENTITY})
+			expect(bare.ok && bare.plan).toMatchObject({
+				entityId: ENTITY,
+				spaceId: null,
+				spaceKey: "spaceId",
+				uncompared: ["nested_entity"],
+			})
+		})
+
+		it("refuses malformed space selections on backlinksList", () => {
+			const scalar = analyzeBacklinks(
+				parse(`query($id: UUID!) { entity(id: $id) { backlinksList { space fromEntity { id } } } }`),
+				null,
+				{id: ENTITY},
+			)
+			expect(scalar).toEqual({ok: false, reason: "selection"})
+			const withArgs = analyzeBacklinks(
+				parse(
+					`query($id: UUID!) { entity(id: $id) { backlinksList { space(id: $id) { id } fromEntity { id } } } }`,
+				),
+				null,
+				{id: ENTITY},
+			)
+			expect(withArgs).toEqual({ok: false, reason: "selection"})
+		})
+
+		it("matches when geo-db holds the same backlinks and mismatches when a referrer is missing", async () => {
+			const rowsWithSpace = ROWS.map((r) => ({
+				...r,
+				space: {page: {id: "11111111-1111-4111-8111-111111111111", name: "Root"}},
+			}))
+			const ok = setup({[geoSpace(SPACE)]: fixtureRefs()})
+			await call(ok.shadow as never, {id: ENTITY}, {data: {entity: {backlinksList: rowsWithSpace}}}, WITH_SPACE)
+			expect(results()).toEqual({match: 1})
+			expect(uncompared()).toMatchObject({nested_entity: 1})
+
+			__resetGatewayMetricsForTests()
+			const missing = setup({})
+			await call(
+				missing.shadow as never,
+				{id: ENTITY},
+				{data: {entity: {backlinksList: rowsWithSpace}}},
+				WITH_SPACE,
+			)
+			expect(results()).toEqual({mismatch: 1})
+		})
+	})
 })
