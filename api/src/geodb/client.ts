@@ -62,6 +62,7 @@ import {BACKING_OFF_MESSAGE, noteReadFailure} from "./failReason"
 import {
 	observeQueueWait,
 	observeReadStage,
+	observeReadStageByField,
 	type ReadShape,
 	recordReadByCaller,
 	recordWorkerEnd,
@@ -1184,13 +1185,26 @@ export function createPipeGeoDbClient(
 			}
 			if (!request.keepWarm && !request.versions && request.sentAt !== null) {
 				const shape = shapeOf(request)
-				observeReadStage("wait", shape, (request.sentAt - request.submittedAt) / 1000)
-				if (wireUs !== null) observeReadStage("wire", shape, wireUs / 1e6)
-				observeReadStage("first_byte", shape, ((request.firstByteAt ?? answered) - request.sentAt) / 1000)
-				observeReadStage("answer", shape, (answered - request.sentAt) / 1000)
+				const field = request.caller ?? "other"
+				const waitSeconds = (request.sentAt - request.submittedAt) / 1000
+				const firstByteSeconds = ((request.firstByteAt ?? answered) - request.sentAt) / 1000
+				const answerSeconds = (answered - request.sentAt) / 1000
+				observeReadStage("wait", shape, waitSeconds)
+				observeReadStageByField(field, "wait", waitSeconds)
+				if (wireUs !== null) {
+					const wireSeconds = wireUs / 1e6
+					observeReadStage("wire", shape, wireSeconds)
+					observeReadStageByField(field, "wire", wireSeconds)
+				}
+				observeReadStage("first_byte", shape, firstByteSeconds)
+				observeReadStageByField(field, "first_byte", firstByteSeconds)
+				observeReadStage("answer", shape, answerSeconds)
+				observeReadStageByField(field, "answer", answerSeconds)
 				const parsed = performance.now()
-				observeReadStage("parse", shape, (parsed - answered) / 1000)
-				recordReadByCaller(request.caller ?? "other", shape, (parsed - request.submittedAt) / 1000)
+				const parseSeconds = (parsed - answered) / 1000
+				observeReadStage("parse", shape, parseSeconds)
+				observeReadStageByField(field, "parse", parseSeconds)
+				recordReadByCaller(field, shape, (parsed - request.submittedAt) / 1000)
 			}
 			settle(request, outcome)
 			pump()
