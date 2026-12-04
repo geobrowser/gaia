@@ -217,7 +217,12 @@ describe("search shadow metric labels are bounded", () => {
 				?.split(" ")
 				.pop()
 		const fair = (result: string) =>
-			value("gaia_api_gateway_shadow_search_top1_fair_total", 'origin="organic"', `result="${result}"`)
+			value(
+				"gaia_api_gateway_shadow_search_top1_fair_total",
+				'origin="organic"',
+				'scope="every"',
+				`result="${result}"`,
+			)
 		expect(["same_id", "same_name", "near", "different"].map(fair)).toEqual(["1", "2", "2", "1"])
 		const tie = "gaia_api_gateway_shadow_search_top1_by_tie_keys_total"
 		expect(value(tie, 'tie_keys="timeout"', 'result="different"')).toBe("2")
