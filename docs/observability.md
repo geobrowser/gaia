@@ -98,7 +98,7 @@ The observability stack consists of:
 | `ApiHpaMaxedWithHighP99` | critical | HPA at max replicas AND p99 > 2s for 10m | Check HPA status and latency dashboard |
 | `Api5xxRateHigh` | warning | 5xx ratio > 2% for 10m | Check API Ingress dashboard failure-class panel |
 
-**Config:** [`monitoring/k8s/api-capacity-alerts.yaml`](monitoring/k8s/api-capacity-alerts.yaml)
+**Config:** [`monitoring/k8s/v2/api-capacity-alerts.yaml`](monitoring/k8s/v2/api-capacity-alerts.yaml)
 
 ### API Security Alerts
 
