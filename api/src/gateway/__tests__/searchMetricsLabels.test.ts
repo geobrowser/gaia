@@ -8,6 +8,7 @@ import {
 	recordSearchBackpressure,
 	recordSearchComparison,
 	recordSearchFailure,
+	recordTop1Fair,
 	recordTop1Name,
 	recordTypeFilter,
 	renderSearchMetrics,
@@ -17,9 +18,11 @@ import {
 	SEARCH_OUTCOMES,
 	SEARCH_SCOPES,
 	SEARCH_VERDICTS,
+	TOP1_FAIR_RESULTS,
 	TOP1_NAME_RESULTS,
 	TOP1_RANK_BUCKETS,
 	TOP1_RESULTS,
+	TOP1_TIE_KEY_STATES,
 	TYPE_FILTER_RESULTS,
 	top1RankBucket,
 } from "../searchMetrics"
@@ -107,6 +110,7 @@ describe("search shadow metric labels are bounded", () => {
 			recordSearchBackpressure("queue_timeout")
 			recordTop1Name(field, QUERY, "other")
 			recordTop1Name(field, undefined, QUERY)
+			for (const tieKeys of TOP1_TIE_KEY_STATES) recordTop1Fair(field, {rank: 1, tieKeys})
 		}
 
 		const text = renderSearchMetrics()
@@ -129,6 +133,16 @@ describe("search shadow metric labels are bounded", () => {
 				bucket: TOP1_RANK_BUCKETS,
 			},
 			gaia_api_gateway_shadow_search_top1_name_total: {origin: SEARCH_ORIGINS, result: TOP1_NAME_RESULTS},
+			gaia_api_gateway_shadow_search_top1_fair_total: {
+				origin: SEARCH_ORIGINS,
+				scope: SEARCH_SCOPES,
+				result: TOP1_FAIR_RESULTS,
+			},
+			gaia_api_gateway_shadow_search_top1_by_tie_keys_total: {
+				origin: SEARCH_ORIGINS,
+				tie_keys: TOP1_TIE_KEY_STATES,
+				result: TOP1_RESULTS,
+			},
 			gaia_api_gateway_shadow_search_judged_total: {
 				origin: SEARCH_ORIGINS,
 				scope: SEARCH_SCOPES,
@@ -185,6 +199,27 @@ describe("search shadow metric labels are bounded", () => {
 				([l]) => l.includes('origin="organic"') && l.includes('scope="every"') && l.includes(`bucket="${b}"`),
 			)?.[1]
 		expect(["1", "2", "3", "4-5", "6-20", "absent"].map(get)).toEqual([1, 1, 1, 2, 2, 1])
+	})
+
+	it("the fair top1 verdict counts a duplicate name and a near miss as agreement, and splits the strict verdict by tie-key state", () => {
+		activateSearchMetrics("search")
+		expect(recordTop1Fair("search", {rank: 1, tieKeys: "ok"})).toBe("same_id")
+		expect(recordTop1Fair("search", {rank: 4, nameSame: true, tieKeys: "ok"})).toBe("same_name")
+		expect(recordTop1Fair("search", {rank: undefined, nameSame: true, tieKeys: "timeout"})).toBe("same_name")
+		expect(recordTop1Fair("search", {rank: 2, nameSame: false, tieKeys: "timeout"})).toBe("near")
+		expect(recordTop1Fair("search", {rank: 3, tieKeys: "failed"})).toBe("near")
+		expect(recordTop1Fair("search", {rank: 6, nameSame: false, tieKeys: "ok"})).toBe("different")
+		const text = renderSearchMetrics()
+		const line = (name: string, ...labels: string[]) =>
+			text.split("\n").find((l) => l.startsWith(name) && labels.every((x) => l.includes(x)))?.split(" ").pop()
+		const fair = "gaia_api_gateway_shadow_search_top1_fair_total"
+		expect(["same_id", "same_name", "near", "different"].map((r) => line(fair, 'origin="organic"', `result="${r}"`))).toEqual(
+			["1", "2", "2", "1"],
+		)
+		const tie = "gaia_api_gateway_shadow_search_top1_by_tie_keys_total"
+		expect(line(tie, 'tie_keys="timeout"', 'result="different"')).toBe("2")
+		expect(line(tie, 'tie_keys="ok"', 'result="same"')).toBe("1")
+		expect(line(tie, 'tie_keys="ok"', 'result="different"')).toBe("2")
 	})
 
 	it("a field that was never activated renders nothing, so a field name from a request cannot become a label", () => {

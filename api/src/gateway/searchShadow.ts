@@ -92,6 +92,7 @@ import {
 	recordSearchBackpressure,
 	recordSearchComparison,
 	recordSearchFailure,
+	recordTop1Fair,
 	recordTop1Name,
 	recordTypeFilter,
 	type SearchOrigin,
@@ -1520,6 +1521,17 @@ function createSearchShadow(
 					origin,
 				)
 				if (byName !== "unresolved") top1NameSame = byName === "same"
+				const at = geodb.slice(0, GEODB_LIMIT).indexOf(postgres[0] as string)
+				recordTop1Fair(
+					field,
+					{
+						rank: at < 0 ? undefined : at + 1,
+						...(top1NameSame !== undefined ? {nameSame: top1NameSame} : {}),
+						tieKeys: rankTrace.tieKeys,
+					},
+					origin,
+					plan.spaceId ? "one" : "every",
+				)
 			}
 			deps.log.info(`${label} compared`, {
 				operationName: classification.operationName,
