@@ -237,7 +237,7 @@ describe("applyIntents", () => {
 		expect(r).toEqual({applied: 2, deadLettered: 1})
 		const line = JSON.parse(readFileSync(`${dir}/errors.jsonl`, "utf8").trim())
 		expect(line).toMatchObject({offset: "9", intent: '.{ .create_entity = "e1" }'})
-		expect(m.metrics.deadLetters.render()).toContain('kind="host_pool"')
+		expect(m.metrics.deadLetters.render()).toContain('class="ResourceExhausted",kind="host_pool"')
 	})
 
 	it("keeps retrying a figure-less or restart-freed exhaustion without splitting", async () => {
@@ -267,8 +267,9 @@ describe("applyIntents", () => {
 		const dir = tmp()
 		const store = new Store(dir)
 		const fake = fakeDb((zon) => (zon.includes('"e3"') ? {rc: 1, out: "", err: "InvalidIntent"} : ok))
+		const m = base(store, fake)
 		const r = await applyIntents(
-			base(store, fake),
+			m,
 			{...space, keyed: true},
 			{space: GAIA, partition: 0, offset: "7"},
 			intents(6),
@@ -279,6 +280,7 @@ describe("applyIntents", () => {
 		expect(r).toEqual({applied: 5, deadLettered: 1})
 		const line = JSON.parse(readFileSync(`${dir}/errors.jsonl`, "utf8").trim())
 		expect(line).toMatchObject({offset: "7", intent: '.{ .create_entity = "e3" }'})
+		expect(m.metrics.deadLetters.render()).toContain('class="other",kind="intent"')
 	})
 
 	const S1 = "e12e9a65e8204bf9bd190c85eef896c5"
@@ -464,7 +466,7 @@ describe("applyIntents", () => {
 		})
 		expect(m.metrics.chunks.render()).toContain('result="dead_letter"')
 		expect(m.metrics.chunks.render()).not.toContain('result="skipped_known"')
-		expect(m.metrics.deadLetters.render()).toContain('kind="intent"')
+		expect(m.metrics.deadLetters.render()).toContain('class="ConflictingStatementBody",kind="intent"')
 		const entries = logs.flatMap((chunk) =>
 			chunk
 				.trim()

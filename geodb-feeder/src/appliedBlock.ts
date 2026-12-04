@@ -81,11 +81,31 @@ export class AppliedBlockTracker {
 		return low
 	}
 
-	/** The row's value, or null before there is a watermark. */
+	/**
+	 * The lowest partition's last applied block, ignoring dead-letter holds; null before any edit with a block has been
+	 * observed. Distinct from `watermark()` when a dead-letter hold caps a partition below its live progress.
+	 */
+	uncappedWatermark(): number | null {
+		let low: number | null = null
+		for (const [, b] of this.blocks) if (low === null || b < low) low = b
+		return low
+	}
+
+	/**
+	 * The row's value, or null before there is a watermark.
+	 *
+	 * Keeps `<held watermark>:<per-partition json>` so readers using `appliedBlockOf` / `geodb-cursor`'s `block_of`
+	 * continue to see the strict held watermark. When a dead-letter hold caps the watermark below live progress, the
+	 * JSON carries `"uncapped":<block>` so lag guards can distinguish a healthy feeder with an old hold from a genuinely
+	 * stale feeder (and so the writer continues updating the row as live blocks advance).
+	 */
 	value(): string | null {
 		const w = this.watermark()
 		if (w === null) return null
-		return `${w}:${JSON.stringify(Object.fromEntries(this.claims().map(([p, b]) => [String(p), b])))}`
+		const body: Record<string, number> = Object.fromEntries(this.claims().map(([p, b]) => [String(p), b]))
+		const uncapped = this.uncappedWatermark()
+		if (uncapped !== null && uncapped > w) body.uncapped = uncapped
+		return `${w}:${JSON.stringify(body)}`
 	}
 }
 

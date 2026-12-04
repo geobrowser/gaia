@@ -4,6 +4,7 @@
  */
 import {spawn} from "node:child_process"
 import {mkdirSync, unlinkSync, writeFileSync} from "node:fs"
+import {CLIENT_ERRORS, CONN_ERRORS, HOST_ERRORS, REFUSAL_CATEGORIES, REFUSAL_CODES} from "./geodbClientErrors.js"
 
 export type RunResult = {rc: number | null; out: string; err: string}
 export type Runner = (args: string[], opts?: {timeoutMs?: number}) => Promise<RunResult>
@@ -95,6 +96,44 @@ export function poolRefusal(message: string): {requested: number; limit: number}
 	const requested = Number(m[1])
 	const limit = Number(m[2])
 	return requested > limit ? {requested, limit} : null
+}
+
+const REFUSAL_CODE_SET: ReadonlySet<string> = new Set<string>(REFUSAL_CODES)
+const KNOWN_ERROR_CLASSES: ReadonlySet<string> = new Set<string>([
+	...REFUSAL_CODES,
+	...REFUSAL_CATEGORIES,
+	...CONN_ERRORS,
+	...HOST_ERRORS,
+	...CLIENT_ERRORS,
+])
+
+/** Bounded label set for the `class` label on `geodb_feeder_dead_letters_total`: the vendored error table plus `other`. */
+export const DEAD_LETTER_CLASSES: ReadonlySet<string> = new Set<string>([...KNOWN_ERROR_CLASSES, "other"])
+
+/**
+ * Extracts a bounded error class from a `geodb-client` failure message for the `geodb_feeder_dead_letters_total`
+ * `class` label. Always returns a member of `DEAD_LETTER_CLASSES` (an entry from `geodbClientErrors.ts` or `"other"`),
+ * preferring the specific refusal code in `refused: <category> <code>` over the category or generic `error: Refused`.
+ */
+export function deadLetterClass(message: string): string {
+	const refused = /\brefused:\s+([A-Za-z0-9_]+)\s+([A-Za-z0-9_-]+)/.exec(message)
+	if (refused) {
+		const [, category, code] = refused
+		if (code && KNOWN_ERROR_CLASSES.has(code)) return code
+		if (category && KNOWN_ERROR_CLASSES.has(category)) return category
+	}
+	for (const m of message.matchAll(/\b(?:error|connect):\s+([A-Za-z0-9_]+)/g)) {
+		const name = m[1]
+		if (name && KNOWN_ERROR_CLASSES.has(name)) return name
+	}
+	let fallback: string | null = null
+	for (const m of message.matchAll(/\b([A-Z][A-Za-z0-9_]*)\b/g)) {
+		const token = m[1]
+		if (!token) continue
+		if (REFUSAL_CODE_SET.has(token)) return token
+		if (fallback === null && KNOWN_ERROR_CLASSES.has(token)) fallback = token
+	}
+	return fallback ?? "other"
 }
 
 export const spaceIds = (listing: string): string[] =>

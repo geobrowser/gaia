@@ -128,7 +128,7 @@ export const SERVE_MIN_ASK = 30
 export const SERVE_MAX_ASK = 100
 
 /**
- * Most words of a query the bm25 call is asked for. geo-db's bm25 costs about 45 ms a query word (live 73e7093303: 1 word
+ * Most words of a query the bm25 call is asked for. geo-db's bm25 costs about 45 ms a query word (live 31494e0070: 1 word
  * 150 ms, 10 words 530 ms, 25 words 1.5 s), so a title-length query is the 2 s tail of `search`. Ten words pick out the
  * entity; the exact-name leg still gets the whole text.
  */
@@ -153,6 +153,43 @@ export const exactLegApplies = (text: string): boolean => {
 	let n = 0
 	for (const w of text.split(/[\s,;|]+/u)) if (w.length > 0 && ++n > MAX_EXACT_LEG_WORDS) return false
 	return true
+}
+
+/**
+ * How long the exact-name leg stays on typeahead after geo-db refused `--mode exact` (a serve or client built before
+ * ISS-862-514). A refusal is not repeated on every request; the mode is tried again after this.
+ */
+export const EXACT_MODE_RETRY_MS = 5 * 60_000
+let exactModeRefusedAt: number | undefined
+/** Test seam: forget a refusal. */
+export const resetExactModeLatch = (): void => {
+	exactModeRefusedAt = undefined
+}
+
+/**
+ * The exact-name leg's search. It asks geo-db's `exact` mode (an index lookup of the folded Name, whose cost does not
+ * grow with the words of the text) and falls back to today's typeahead of the whole text when the live build cannot
+ * answer it. geo-db has no capability read, so the refusal is the probe: any failed call that is not a busy shed or a
+ * timeout is retried once as typeahead, and a refusal other than a refusal of the text itself (`DefiniteRefusal`, which
+ * typeahead would answer the same way) keeps later calls on typeahead for EXACT_MODE_RETRY_MS. A busy shed or a timeout
+ * says nothing about support: it propagates as it does for typeahead.
+ */
+async function searchExactName(
+	scored: NonNullable<GeoDbSearchClient["searchLexicalScored"]>,
+	args: {geoSpaceIds: string[]; limit: number; everySpace?: boolean; text: string; onOptionalSkipped?: () => void},
+	now: () => number = Date.now,
+): Promise<SearchHit[]> {
+	const call = (mode: "exact" | "typeahead") => scored({...args, mode, prop: NAME_PROPERTY, optional: true})
+	if (exactModeRefusedAt !== undefined && now() - exactModeRefusedAt < EXACT_MODE_RETRY_MS) return call("typeahead")
+	try {
+		return await call("exact")
+	} catch (error) {
+		const unsupported =
+			error instanceof GeoDbError && error.reason === "client_failed" && !lexicalBusyRefusal(error)
+		if (!unsupported) throw error
+		if (!lexicalDefiniteRefusal(error)) exactModeRefusedAt = now()
+		return call("typeahead")
+	}
 }
 
 /** The query's last word, when it can be searched alone. */
@@ -326,6 +363,42 @@ function withNamesDeadline<T>(read: Promise<T>, ms: number, path: TieKeysPath): 
 	// The read keeps running after the deadline; its late rejection must not go unhandled.
 	read.catch(() => {})
 	return Promise.race([read, late]).finally(() => clearTimeout(timer))
+}
+
+/**
+ * Orders typeahead fallback hits, which carry no text score, by global score (highest first, clamped like the rerank;
+ * an unscored hit counts UNSCORED), then the key id ascending, as Postgres's sort does among hits with no text score
+ * to tell them apart. Only the first NON_EXACT_RERANK_MAX are read and moved; the rest keep geo-db's order after them.
+ * A missing reader or a failed or late key read keeps geo-db's order.
+ */
+async function orderByGlobalScore(ids: string[], tieKeys?: TieKeys): Promise<string[]> {
+	if (!tieKeys || ids.length < 2) return ids
+	const run = ids.slice(0, NON_EXACT_RERANK_MAX)
+	let keys: ReadonlyMap<string, TieKey>
+	try {
+		keys = await tieKeys(run)
+	} catch {
+		return ids
+	}
+	const global = (id: string) => {
+		const score = keys.get(id)?.score
+		return score === undefined || !Number.isFinite(score)
+			? UNSCORED
+			: Math.min(MAX_GLOBAL_SCORE, Math.max(0, score))
+	}
+	const sorted = run
+		.map((id, i) => ({id, i}))
+		.sort((a, b) => {
+			const ka = keys.get(a.id)
+			const kb = keys.get(b.id)
+			return (
+				global(b.id) - global(a.id) ||
+				(ka && kb ? (ka.id < kb.id ? -1 : ka.id > kb.id ? 1 : 0) : 0) ||
+				a.i - b.i
+			)
+		})
+		.map((r) => r.id)
+	return [...sorted, ...ids.slice(NON_EXACT_RERANK_MAX)]
 }
 
 /**
@@ -559,19 +632,16 @@ export async function rankAsServed(
 		const exactLeg = (
 			exactLegApplies(text)
 				? leg(() =>
-						timedSearchCall(
-							"exact_leg",
-							() =>
-								search.searchLexicalScored?.({
-									...base,
-									text,
-									mode: "typeahead",
-									prop: NAME_PROPERTY,
-									optional: true,
-									onOptionalSkipped: () => {
-										legSkipped = true
-									},
-								}) ?? Promise.resolve([]),
+						timedSearchCall("exact_leg", () =>
+							search.searchLexicalScored
+								? searchExactName(search.searchLexicalScored, {
+										...base,
+										text,
+										onOptionalSkipped: () => {
+											legSkipped = true
+										},
+									})
+								: Promise.resolve([]),
 						),
 					)
 				: Promise.resolve([] as SearchHit[])
@@ -599,6 +669,28 @@ export async function rankAsServed(
 		return leg(() =>
 			timedSearchCall("typeahead_fallback", () => search.searchLexical({...base, text: t, mode: "typeahead"})),
 		)
+	}
+	// A short bm25 answer (under the window plus the card read's margin) is the case that so often falls back to the
+	// final-token typeahead that the typeahead runs first and the bm25 head and the fallback hits are read in ONE card
+	// read (the survivors are taken in bm25-then-typeahead order either way, so the output is the same). This trades the
+	// overlap of the typeahead with the first card read (below) for the second card read. Only with a card read to
+	// save, and not in the every-Space scope, where the typeahead leg is capped and shed (it keeps the speculative path).
+	if (hooks.exclude && token !== null && !args.everySpace && bm25.length < first + EXCLUDE_READ_MARGIN) {
+		// A non-shed typeahead failure only matters if the fallback was needed: when bm25's survivors fill the window it is
+		// swallowed, as the speculative path below does.
+		let typeaheadError: unknown
+		const typeahead = await runTypeahead(token).catch((error): string[] => {
+			if (error instanceof ShadowShed) throw error
+			typeaheadError = error
+			return []
+		})
+		if (hooks.aborted?.()) return null
+		const seen = new Set(bm25)
+		const survivors = await keep([...bm25, ...typeahead.filter((id) => !seen.has(id))], first)
+		const fromBm25 = survivors.filter((id) => seen.has(id)).length
+		if (typeaheadError !== undefined && fromBm25 < first) throw typeaheadError
+		recordTypeaheadFallback(fromBm25 < first ? "fired" : "not_needed")
+		return survivors.slice(0, first)
 	}
 	const firstKeep = keep(bm25, first)
 	let speculative: Promise<{ok: true; value: string[]} | {ok: false; error: unknown}> | undefined
@@ -629,7 +721,10 @@ export async function rankAsServed(
 		if (hooks.aborted?.()) return null
 		const seen = new Set(bm25)
 		const kept = await keep(
-			typeahead.filter((id) => !seen.has(id)),
+			await orderByGlobalScore(
+				typeahead.filter((id) => !seen.has(id)),
+				tieKeys,
+			),
 			first,
 			"card_exclude_fallback",
 		)

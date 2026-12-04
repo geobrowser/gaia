@@ -190,6 +190,33 @@ export function appliedBlockOf(value: string): number | null {
 }
 
 /**
+ * The uncapped last-applied block of an applied-block row's value (`<held>:<json>`), or null when malformed.
+ *
+ * When a dead-letter hold caps the prefix watermark below the feeder's live progress, the feeder writes `"uncapped":<block>`
+ * in the JSON body (geodb-feeder/src/appliedBlock.ts). Readers that need liveness rather than completeness (such as the
+ * entity-shadow feeder-lag guard) use this instead of `appliedBlockOf` so an old dead-letter hold does not read stuck high.
+ * Falls back to `appliedBlockOf` when `"uncapped"` is absent (no hold, or a row written by an older feeder). Pure.
+ */
+export function uncappedAppliedBlockOf(value: string): number | null {
+	const held = appliedBlockOf(value)
+	if (held === null) return null
+	const colon = value.indexOf(":")
+	if (colon < 0) return held
+	try {
+		const parsed = JSON.parse(value.slice(colon + 1)) as unknown
+		if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+			const uncapped = (parsed as Record<string, unknown>).uncapped
+			if (typeof uncapped === "number" && Number.isSafeInteger(uncapped) && uncapped >= 0) {
+				return Math.max(held, uncapped)
+			}
+		}
+	} catch {
+		// Non-JSON cursor payload (e.g. older format): fall back to the prefix block.
+	}
+	return held
+}
+
+/**
  * Lag from the feeder's applied-block row against Postgres's head, cached for `cacheMs`. A read that fails, a missing row or a
  * missing head is `null` (and cached too, so a broken source is not hammered). A geo-db ahead of the head reads as lag 0.
  */
@@ -274,7 +301,7 @@ export function createAppliedBlockLagSeconds(deps: {
 		try {
 			const row = await deps.reader.get(CURSORS_COLLECTION, APPLIED_KEY_HEX)
 			if (row === null) return null
-			const applied = appliedBlockOf(row.value.toString("utf8"))
+			const applied = uncappedAppliedBlockOf(row.value.toString("utf8"))
 			if (applied === null) return null
 			const oldest = await deps.oldestUnappliedSeconds(applied)
 			if (oldest === null) return 0

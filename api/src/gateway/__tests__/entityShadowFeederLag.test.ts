@@ -165,6 +165,32 @@ describe("entity shadow: feeder lag guard", () => {
 		expect(results()).toEqual({mismatch: 1})
 		expect(uncompared().feeder_lag).toBeUndefined()
 	})
+
+	it("applied-block row held 20,000 blocks below head with a healthy feeder yields lag 0 and does not suppress mismatches", async () => {
+		const heldRow = {value: Buffer.from('120864:{"0":120864,"1":140864,"uncapped":140864}'), version: 1} as never
+		const feederLagSeconds = createAppliedBlockLagSeconds({
+			reader: {get: async () => heldRow} as never,
+			oldestUnappliedSeconds: async (applied) => (applied >= 140864 ? null : nowSeconds() - 86_400),
+			cacheMs: 0,
+		})
+		expect(await feederLagSeconds()).toBe(0)
+		await run({feederLagSeconds})
+		expect(results()).toEqual({mismatch: 1})
+		expect(uncompared().feeder_lag).toBeUndefined()
+	})
+
+	it("applied-block row with a genuinely stale feeder skips the only-Postgres diff as uncompared{feeder_lag}", async () => {
+		const staleRow = {value: Buffer.from('120864:{"0":120864,"1":140800,"uncapped":140800}'), version: 1} as never
+		const feederLagSeconds = createAppliedBlockLagSeconds({
+			reader: {get: async () => staleRow} as never,
+			oldestUnappliedSeconds: async (applied) => (applied >= 140864 ? null : nowSeconds() - 180),
+			cacheMs: 0,
+		})
+		expect(await feederLagSeconds()).toBeCloseTo(180, -1)
+		await run({feederLagSeconds})
+		expect(results()).toEqual({match: 1})
+		expect(uncompared().feeder_lag).toBe(1)
+	})
 })
 
 describe("entity shadow: observe-only feeder lag guard (neutrality)", () => {

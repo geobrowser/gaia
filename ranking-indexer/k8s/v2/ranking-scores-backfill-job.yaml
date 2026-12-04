@@ -62,7 +62,7 @@ spec:
       initContainers:
         - name: geodb-setup
           # Pinned, never :latest.
-          image: registry.digitalocean.com/geo/geodb:73e7093303
+          image: registry.digitalocean.com/geo/geodb:31494e0070
           imagePullPolicy: IfNotPresent
           command:
             - sh
