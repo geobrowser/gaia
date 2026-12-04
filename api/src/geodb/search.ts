@@ -67,7 +67,11 @@ export function readGeoDbSearchConfig(env: Record<string, string | undefined>): 
 	}
 }
 
-export type GeoDbSearchMode = "typeahead" | "bm25"
+/**
+ * `exact` (geo-db wire_search revision 5, ISS-862-514) returns the entities whose value equals the text after folding
+ * case, whitespace and apostrophes, from the lexical index. A serve or client built before it refuses it.
+ */
+export type GeoDbSearchMode = "typeahead" | "bm25" | "exact"
 
 const SEARCH_MODES: readonly GeoDbSearchMode[] = ["typeahead", "bm25"]
 const optionalSkipped = new Map<GeoDbSearchMode, number>()

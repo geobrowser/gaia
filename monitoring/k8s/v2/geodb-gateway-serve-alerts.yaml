@@ -18,6 +18,7 @@
 #   GatewaySearchComparedLow       search compared share under 95% over 30m, at least 100 shadow reads, sustained 30m (the Friday compared bar)
 #   GatewayServeTruncatedHigh      more than 5% of a field's served operations declined as truncated over 15m, at least 20 served, sustained 15m (shape in description query)
 #   SearchTieKeysTimeoutShareHigh  more than 10% of ranked searches' tie_keys reads passed their deadline over 1h, at least 100 reads, sustained 30m
+#   GatewayReadSourceReloadFailing any increase in gaia_api_gateway_read_source_reload_failed_total over 10m for 10m, per reason (the api keeps the last known good read-source modes)
 #   GatewayOnWithoutResolver       any increase in gaia_api_gateway_on_without_resolver_total over 10m, per field (mode on with no serve resolver)
 #   GatewaySearchTop1RatioLow      6h average of gaia:search_top1_ratio:rate1h below 0.60 for 30m, per search field (info only, no page)
 #
@@ -164,7 +165,13 @@ spec:
 
         - alert: GatewayShadowComparedStalled
           expr: |
-            sum by (field) (increase(gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api"}[1h])) >= 200
+            (
+              sum by (field) (increase(gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api"}[1h]))
+              - (
+                sum by (field) (increase(gaia_api_gateway_shadow_sampled_out_total{namespace="gaia", job="api"}[1h]))
+                or 0 * sum by (field) (increase(gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api"}[1h]))
+              )
+            ) >= 200
             unless on (field)
             sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|both_empty|postgres_empty"}[1h])) > 0
           for: 15m
@@ -279,18 +286,18 @@ spec:
           expr: |
             (
               sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search", outcome="compared"}[30m]))
-                or sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search"}[30m])) * 0
+                or sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search", outcome!="probe_no_hit"}[30m])) * 0
             )
               / (
-                sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search"}[30m]))
+                sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search", outcome!="probe_no_hit"}[30m]))
                   + (
                     sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="search"}[30m]))
-                      or sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search"}[30m])) * 0
+                      or sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search", outcome!="probe_no_hit"}[30m])) * 0
                   )
               )
               < 0.95
             and
-            sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search"}[30m])) >= 100
+            sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search", outcome!="probe_no_hit"}[30m])) >= 100
           for: 30m
           labels:
             severity: warning
@@ -354,6 +361,24 @@ spec:
               search top1. Split serve from shadow with
               sum by (path) (increase(gaia_api_search_tie_keys_timeout_total[1h])). This is a share of the
               tie_keys calls in gaia_api_search_geo_call_seconds_count{call="tie_keys"}. RUNBOOK section 7.
+
+        - alert: GatewayReadSourceReloadFailing
+          expr: |
+            sum by (reason) (increase(gaia_api_gateway_read_source_reload_failed_total{namespace="gaia", job="api"}[10m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+            service: api
+            namespace: gaia
+          annotations:
+            summary: The api cannot reload the read-source ConfigMap ({{ $labels.reason }}) and is keeping its last known modes
+            description: >-
+              Reloads of the geodb-read-source ConfigMap file keep failing with reason {{ $labels.reason }}.
+              The api silently keeps the last known good read-source modes, so a flip or a revert made in the
+              ConfigMap is not taking effect. Check the api logs for the reload warning and fix the ConfigMap
+              content or mount. The series appears only after the first failure; this alert needs a second failure.
+              Check with sum by (reason) (increase(gaia_api_gateway_read_source_reload_failed_total{reason="{{ $labels.reason }}"}[10m])).
+              RUNBOOK section 13.
 
         - alert: GatewayOnWithoutResolver
           expr: |

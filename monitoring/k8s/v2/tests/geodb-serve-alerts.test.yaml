@@ -504,6 +504,56 @@ tests:
               description: >-
                 For 15m every scrape showed all workers busy at some point in its minute and a queue peak above 0, and it held 10m more. Requests wait and park (GeoDbParkWaitSustained). Look for a slow or stuck job (geodb_request_duration_us by class, slow=1 request-log lines), then raise the reactor worker count if the load is real. Plot geodb:workers_busy_max:max5m and geodb:worker_queue_depth_max:max5m.
 
+  # GeoDbWorkerPoolSaturatedQueueDeep: pool pinned 10m and queue p95 above 30, for 10m. Thresholds from the
+  # 12-02..12-04 backtest (quiet queue peaks stay near 4 to 12; spike windows sit at 35 and up).
+  - name: pool saturated queue deep fires when pinned with a deep queue, silent when quiet, shallow, or not pinned
+    interval: 1m
+    input_series:
+      # deep: pinned at 8 with queue peaks of 40 the whole hour
+      - series: 'geodb_workers_pool_size{namespace="gaia", job="geodb", pod="deep"}'
+        values: '8x80'
+      - series: 'geodb_workers_busy_max{namespace="gaia", job="geodb", pod="deep"}'
+        values: '3x20 8x60'
+      - series: 'geodb_worker_queue_depth_max{namespace="gaia", job="geodb", pod="deep"}'
+        values: '5x20 40x60'
+      # shallow: pinned but the queue stays at the baseline median 23
+      - series: 'geodb_workers_pool_size{namespace="gaia", job="geodb", pod="shallow"}'
+        values: '8x80'
+      - series: 'geodb_workers_busy_max{namespace="gaia", job="geodb", pod="shallow"}'
+        values: '8x80'
+      - series: 'geodb_worker_queue_depth_max{namespace="gaia", job="geodb", pod="shallow"}'
+        values: '23x80'
+      # busy-short: deep queue but the pool peaks at 7 of 8
+      - series: 'geodb_workers_pool_size{namespace="gaia", job="geodb", pod="busy-short"}'
+        values: '8x80'
+      - series: 'geodb_workers_busy_max{namespace="gaia", job="geodb", pod="busy-short"}'
+        values: '7x80'
+      - series: 'geodb_worker_queue_depth_max{namespace="gaia", job="geodb", pod="busy-short"}'
+        values: '50x80'
+      # blip: pinned, one 100-deep minute among 4s (p95 of 10 samples stays 4 to 14)
+      - series: 'geodb_workers_pool_size{namespace="gaia", job="geodb", pod="blip"}'
+        values: '8x80'
+      - series: 'geodb_workers_busy_max{namespace="gaia", job="geodb", pod="blip"}'
+        values: '8x80'
+      - series: 'geodb_worker_queue_depth_max{namespace="gaia", job="geodb", pod="blip"}'
+        values: '4x30 100 4x49'
+      # no-gauge: older serve without geodb_workers_pool_size stays silent
+      - series: 'geodb_workers_busy_max{namespace="gaia", job="geodb", pod="no-gauge"}'
+        values: '8x80'
+      - series: 'geodb_worker_queue_depth_max{namespace="gaia", job="geodb", pod="no-gauge"}'
+        values: '50x80'
+    alert_rule_test:
+      # window and for not yet satisfied: deep went pinned+deep at minute 20, needs 10m window + 10m for
+      - {eval_time: 35m, alertname: GeoDbWorkerPoolSaturatedQueueDeep, exp_alerts: []}
+      - eval_time: 45m
+        alertname: GeoDbWorkerPoolSaturatedQueueDeep
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb, namespace: gaia, job: geodb, pod: deep}
+            exp_annotations:
+              summary: geo-db's worker pool has been pinned with a deep queue for 20m
+              description: >-
+                For 10m every scrape showed all workers busy at some point in its minute and the 95th percentile of the queue peak was above 30 (baseline median about 23), and it held 10m more. Shadow and gated-field reads wait and park; relation and entity p99 rise together at this load. Compare rate(geodb_worker_queue_wait_seconds_total[5m]) and rate(geodb_worker_busy_seconds_total[5m]) by op (lexical_search every_space, execute_query first=4096 dominate), and geodb_requests_parked_by_cause_total. RUNBOOK "Reading the geo-db latency tail", step 4.
+
   - name: pool-peaks recording rules keep the 5m peak after a 1m spike drops
     interval: 1m
     input_series:

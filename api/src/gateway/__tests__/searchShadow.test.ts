@@ -16,6 +16,7 @@ import {
 	judgeCompared,
 	normalizeName,
 	overlapBucket,
+	PROBE_NO_HIT_QUERY,
 	resultCountBucket,
 	sampleGeodbEmpty,
 	sampleTop1Miss,
@@ -337,6 +338,38 @@ describe("organic geo-db-empty diagnostic log", () => {
 		// the next minute opens a new window
 		const later = Array.from({length: 4}, () => sampleGeodbEmpty(t + 60_000))
 		expect(later.filter(Boolean)).toHaveLength(1)
+	})
+})
+
+describe("probe_no_hit outcome (excluded from the compared-share denominator)", () => {
+	const empty = {data: {search: []}}
+	const total = () => metric("gaia_api_gateway_shadow_search_total")
+
+	it("a probe's no-hit query that comes back empty on both sides is probe_no_hit, not both_empty", async () => {
+		await run(setup([]).shadows, "search", SEARCH, empty, {q: PROBE_NO_HIT_QUERY, spaceId: SPACE}, true)
+		expect(total()).toEqual({"field=search,origin=probe,outcome=probe_no_hit": 1})
+	})
+
+	it("organic both_empty stays both_empty, even for the same text", async () => {
+		await run(setup([]).shadows, "search", SEARCH, empty, {q: PROBE_NO_HIT_QUERY, spaceId: SPACE})
+		await run(setup([]).shadows, "search", SEARCH, empty, {q: "ada", spaceId: SPACE})
+		expect(total()).toEqual({"field=search,origin=organic,outcome=both_empty": 2})
+	})
+
+	it("a probe's other query that is empty on both sides stays both_empty, and a no-hit that finds hits stays honest", async () => {
+		await run(setup([]).shadows, "search", SEARCH, empty, {q: "ada", spaceId: SPACE}, true)
+		await run(
+			setup([]).shadows,
+			"search",
+			SEARCH,
+			{data: {search: ids(2).map((id) => ({id}))}},
+			{q: PROBE_NO_HIT_QUERY, spaceId: SPACE},
+			true,
+		)
+		expect(total()).toEqual({
+			"field=search,origin=probe,outcome=both_empty": 1,
+			"field=search,origin=probe,outcome=geodb_empty": 1,
+		})
 	})
 })
 
@@ -1592,6 +1625,29 @@ describe("search shadow ranks like the serve by default", () => {
 		expect(log.warn).toHaveBeenCalledWith(expect.stringContaining("type filter read failed"), expect.anything())
 	})
 
+	const typeReads = (readCards: {mock: {calls: unknown[][]}}) =>
+		readCards.mock.calls.filter(([a]) => (a as {property?: string}).property === TYPES_PROPERTY)
+
+	it("reads the bm25 head and the typeahead fallback hits in ONE card read, with the same ranked output", async () => {
+		const [a, b, c, d] = ids(4).map(geo) as [string, string, string, string]
+		// bm25 finds a and b (a is a Claim, excluded); the final-token typeahead finds b, c, d.
+		const answers: Record<string, string[]> = {"ada lov": [a, b], lov: [b, c, d]}
+		const readCards = vi.fn(async ({entityIds}: {entityIds: string[]}) =>
+			entityIds.includes(a) ? [typeRow(a, CLAIM)] : [],
+		)
+		const {shadows, searchLexical, log} = setupServe(answers, {readCards})
+		await compare(shadows, "ada lov")
+		expect(typeReads(readCards)).toHaveLength(1)
+		expect(searchLexical.mock.calls.map(([x]) => [x.text, x.mode]).sort()).toEqual([
+			["ada lov", "bm25"],
+			["lov", "typeahead"],
+		])
+		expect(log.info).toHaveBeenCalledWith(
+			expect.stringContaining("compared"),
+			expect.objectContaining({sampleGeoDb: [b, c, d]}),
+		)
+	})
+
 	const makeDeferred = <T>() => {
 		let resolve!: (value: T) => void
 		let reject!: (reason?: unknown) => void
@@ -1602,7 +1658,9 @@ describe("search shadow ranks like the serve by default", () => {
 		return {promise, resolve, reject}
 	}
 
-	it("starts final-token typeahead in parallel with the first card_exclude when bm25 is below first + margin", async () => {
+	// Outside the every-Space scope a short bm25 answer runs the typeahead first and reads the cards once (above); the
+	// speculative overlap below is what the every-Space scope keeps.
+	it("every-Space: starts final-token typeahead in parallel with the first card_exclude when bm25 is below first + margin", async () => {
 		const [a, b, c, d] = ids(4).map(geo) as [string, string, string, string]
 		const events: string[] = []
 		const excludeEntered = makeDeferred<void>()
@@ -1631,7 +1689,11 @@ describe("search shadow ranks like the serve by default", () => {
 			return typeaheadDone.promise
 		})
 
-		const pending = rankAsServed({searchLexical}, {geoSpaceIds: [GEO_SPACE], text: "ada lov", first: 3}, {exclude})
+		const pending = rankAsServed(
+			{searchLexical},
+			{geoSpaceIds: [GEO_SPACE], text: "ada lov", first: 3, everySpace: true},
+			{exclude},
+		)
 
 		await excludeEntered.promise
 		// Typeahead must already have started BEFORE the first card_exclude resolves.
@@ -1649,7 +1711,7 @@ describe("search shadow ranks like the serve by default", () => {
 		expect(excludeCalls).toBe(2)
 	})
 
-	it("discards the speculative typeahead without waiting when card_exclude survivors fill the window", async () => {
+	it("every-Space: discards the speculative typeahead without waiting when card_exclude survivors fill the window", async () => {
 		const hits = ids(5).map(geo)
 		const firstExclude = makeDeferred<string[]>()
 		const typeaheadStarted = makeDeferred<void>()
@@ -1662,7 +1724,11 @@ describe("search shadow ranks like the serve by default", () => {
 			return typeaheadDone.promise
 		})
 
-		const pending = rankAsServed({searchLexical}, {geoSpaceIds: [GEO_SPACE], text: "ada lov", first: 3}, {exclude})
+		const pending = rankAsServed(
+			{searchLexical},
+			{geoSpaceIds: [GEO_SPACE], text: "ada lov", first: 3, everySpace: true},
+			{exclude},
+		)
 		await typeaheadStarted.promise
 		firstExclude.resolve(hits.slice(0, 3))
 
@@ -1794,6 +1860,18 @@ describe("search shadow ranks like the serve by default", () => {
 		expect(typeaheads).toBe(1)
 		blockerTypeahead.resolve([])
 		await holder
+	})
+
+	it("does not read typeahead cards when bm25's survivors already fill the window", async () => {
+		const hits = ids(25).map(geo)
+		const readCards = vi.fn(async () => [])
+		const {shadows, log} = setupServe({"ada lov": hits, lov: ids(3).map(geo)}, {readCards})
+		await compare(shadows, "ada lov")
+		expect(typeReads(readCards)).toHaveLength(1)
+		expect(log.info).toHaveBeenCalledWith(
+			expect.stringContaining("compared"),
+			expect.objectContaining({sampleGeoDb: hits.slice(0, 5)}),
+		)
 	})
 })
 

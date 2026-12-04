@@ -237,7 +237,7 @@ describe("applyIntents", () => {
 		expect(r).toEqual({applied: 2, deadLettered: 1})
 		const line = JSON.parse(readFileSync(`${dir}/errors.jsonl`, "utf8").trim())
 		expect(line).toMatchObject({offset: "9", intent: '.{ .create_entity = "e1" }'})
-		expect(m.metrics.deadLetters.render()).toContain('kind="host_pool"')
+		expect(m.metrics.deadLetters.render()).toContain('class="ResourceExhausted",kind="host_pool"')
 	})
 
 	it("keeps retrying a figure-less or restart-freed exhaustion without splitting", async () => {
@@ -267,8 +267,9 @@ describe("applyIntents", () => {
 		const dir = tmp()
 		const store = new Store(dir)
 		const fake = fakeDb((zon) => (zon.includes('"e3"') ? {rc: 1, out: "", err: "InvalidIntent"} : ok))
+		const m = base(store, fake)
 		const r = await applyIntents(
-			base(store, fake),
+			m,
 			{...space, keyed: true},
 			{space: GAIA, partition: 0, offset: "7"},
 			intents(6),
@@ -279,6 +280,7 @@ describe("applyIntents", () => {
 		expect(r).toEqual({applied: 5, deadLettered: 1})
 		const line = JSON.parse(readFileSync(`${dir}/errors.jsonl`, "utf8").trim())
 		expect(line).toMatchObject({offset: "7", intent: '.{ .create_entity = "e3" }'})
+		expect(m.metrics.deadLetters.render()).toContain('class="other",kind="intent"')
 	})
 
 	const S1 = "e12e9a65e8204bf9bd190c85eef896c5"
@@ -332,6 +334,62 @@ describe("applyIntents", () => {
 				intent: posAdd(),
 			})
 			expect(m.metrics.chunks.render()).not.toContain('result="skipped_known"')
+		}
+	})
+
+	it("logs the refused intent and held card row (or null when absent/closed) on a dead-lettered ConflictingStatementBody", async () => {
+		const otherRow = `${P1}\t${"b".repeat(32)}\t${S1}\t${E1}\t1`
+		const cases: Array<{label: string; card: string | null; expectedHeld: string | null | undefined}> = [
+			{label: "active with different target", card: `${otherRow}\n`, expectedHeld: otherRow},
+			{label: "absent or closed on entity", card: "", expectedHeld: null},
+			{label: "card read failed", card: null, expectedHeld: undefined},
+		]
+		for (const {card, expectedHeld} of cases) {
+			const dir = tmp()
+			const fake = fakeDb(conflicting)
+			const m = {...withCard(fake, card), store: new Store(dir)}
+			const logs: string[] = []
+			const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+				logs.push(String(chunk))
+				return true
+			})
+			try {
+				const r = await applyIntents(
+					m,
+					{...space, keyed: true},
+					{space: GAIA, partition: 0, offset: "103064", edit: "6821967d"},
+					[posAdd()],
+					1,
+					0,
+					() => {},
+				)
+				expect(r).toEqual({applied: 0, deadLettered: 1})
+			} finally {
+				writeSpy.mockRestore()
+			}
+			const deadLetter = JSON.parse(readFileSync(`${dir}/errors.jsonl`, "utf8").trim()) as Record<string, unknown>
+			expect(deadLetter).toMatchObject({offset: "103064", edit: "6821967d", intent: posAdd()})
+			if (expectedHeld === undefined) {
+				expect("held" in deadLetter).toBe(false)
+			} else {
+				expect(deadLetter.held).toBe(expectedHeld)
+			}
+			const warnEntry = logs
+				.flatMap((chunk) =>
+					chunk
+						.trim()
+						.split("\n")
+						.filter(Boolean)
+						.map((line) => JSON.parse(line) as Record<string, unknown>),
+				)
+				.find((e) => e.level === "warn" && e.msg === "intent refused by geo-db, skipped")
+			expect(warnEntry).toBeDefined()
+			expect(warnEntry?.intent).toBe(posAdd())
+			if (expectedHeld === undefined) {
+				expect("held" in (warnEntry ?? {})).toBe(false)
+			} else {
+				expect(warnEntry?.held).toBe(expectedHeld)
+			}
 		}
 	})
 
@@ -464,7 +522,7 @@ describe("applyIntents", () => {
 		})
 		expect(m.metrics.chunks.render()).toContain('result="dead_letter"')
 		expect(m.metrics.chunks.render()).not.toContain('result="skipped_known"')
-		expect(m.metrics.deadLetters.render()).toContain('kind="intent"')
+		expect(m.metrics.deadLetters.render()).toContain('class="ConflictingStatementBody",kind="intent"')
 		const entries = logs.flatMap((chunk) =>
 			chunk
 				.trim()

@@ -697,6 +697,59 @@ describe("translateOps", () => {
 			expect(off.intents).toEqual([])
 			expect(off.stats["relation-position-update-dropped"]).toBe(1)
 		})
+
+		// gaia's indexer folds a relation id's ops in order (kg-indexer merge_relation_ops): Delete then Create keeps the
+		// relation, Create then Delete removes it. geo-db answers a create of an id it holds closed with the same body as a
+		// no-op, so only `set_active true` can re-open it.
+		describe("delete then create of the same relation id in one edit", () => {
+			const closeOf = (stmt: string) => `.{ .set_active = .{ .statement = "${stmt}", .active = false } }`
+			const openOf = (stmt: string) => `.{ .set_active = .{ .statement = "${stmt}", .active = true } }`
+			const plain: GrcOp = {type: "createRelation", id: id(50), from: id(1), to: id(7), relationType: id(8)}
+			const del: GrcOp = {type: "deleteRelation", id: id(50)}
+
+			it("re-opens the relation's statement instead of a create geo-db ignores, with no flags", () => {
+				const c = context()
+				translateOps([plain], c.ctx)
+				const r = translateOps([del, plain], c.ctx)
+				expect(r.intents).toEqual([closeOf(sid), openOf(sid)])
+				expect(r.stats).toMatchObject({deleteRelation: 1, "relation-recreated-in-edit": 1})
+				expect(r.stats["create-of-known-relation"]).toBeUndefined()
+			})
+
+			it("create then delete still ends closed, as gaia removes it", () => {
+				const c = context()
+				translateOps([plain], c.ctx)
+				const r = translateOps([plain, del], c.ctx)
+				expect(r.intents).toEqual([closeOf(sid)])
+				expect(r.stats["relation-recreated-in-edit"]).toBeUndefined()
+			})
+
+			it("re-opens the statement a move left open, and a new position moves it", () => {
+				const c = withRecords()
+				translateOps([create], c.ctx, both)
+				const first = moveOf(sid, "b1")
+				translateOps([upd({position: "b1"})], c.ctx, both)
+				const m = moveOf(first.replacement, "c2")
+				const r = translateOps([del, {...create, position: "c2"}], c.ctx, both)
+				expect(r.intents.slice(0, 3)).toEqual([closeOf(first.replacement), openOf(first.replacement), m.text])
+				// the facet claims the old statement held go to the copy, as on any move
+				expect(r.intents).toContain(claimOn(m.replacement, "toSpace", hex(40)))
+				expect(r.stats).toMatchObject({"relation-recreated-in-edit": 1, "relation-recreate-moved": 1})
+				expect(c.records.get(sid)?.current).toBe(m.replacement)
+				// a later delete names the copy
+				expect(translateOps([del], c.ctx, both).intents).toEqual([closeOf(m.replacement)])
+			})
+
+			it("create, delete and create of a new relation in one edit re-opens it with the last position", () => {
+				const c = withRecords()
+				const r = translateOps([create, del, {...create, position: "c2"}], c.ctx, both)
+				const add = r.intents.find((i) => i.includes(`.add = .{ .id = "${sid}"`))
+				expect(add).toContain('.position = "c2"')
+				expect(r.intents).toContain(closeOf(sid))
+				expect(r.intents.at(-1)).toBe(openOf(sid))
+				expect(r.intents.some((i) => i.includes("set_position"))).toBe(false)
+			})
+		})
 	})
 
 	it("pins the reserved relation-facet property ids", () => {

@@ -1,6 +1,6 @@
 import {readFileSync} from "node:fs"
 import {describe, expect, it} from "vitest"
-import {type Failure, classify} from "../geodb.js"
+import {classify, type Failure} from "../geodb.js"
 import {
 	CLIENT_ERRORS,
 	CONN_ERRORS,
@@ -8,7 +8,7 @@ import {
 	HOST_ERRORS,
 	REFUSAL_CATEGORIES,
 	REFUSAL_CODES,
-} from "./geodbClientErrors.js"
+} from "../geodbClientErrors.js"
 
 /**
  * The class `classify` must give every failure geodb-client can print. The enumeration is vendored in

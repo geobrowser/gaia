@@ -1,6 +1,7 @@
 name: Atlas Unit Tests
 
 on:
+  merge_group:
   push:
     branches: [main]
     paths:

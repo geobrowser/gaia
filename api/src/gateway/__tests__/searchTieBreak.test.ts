@@ -5,13 +5,16 @@ import {NAME_PROPERTY} from "../entityShadow"
 import {__resetSearchCallMetricsForTests, renderSearchCallMetrics} from "../searchCallMetrics"
 import {
 	capBm25Text,
+	classifyTieKeysFailure,
 	exactLegApplies,
 	MAX_BM25_WORDS,
 	MAX_EXACT_LEG_WORDS,
 	newRankTrace,
 	rankAsServed,
 	readNamesDeadlineMs,
+	readShadowTieKeysDeadlineMs,
 	TIE_KEYS_DEADLINE_MS,
+	TIE_KEYS_SHADOW_DEADLINE_MS,
 } from "../searchShadow"
 
 const id = (n: number) => `${String(n).padStart(8, "0")}00004000800000000000${String(n).padStart(4, "0")}`
@@ -288,7 +291,7 @@ describe("rankAsServed exact-name leg", () => {
 		expect(out).not.toContain(B)
 	})
 
-	it("asks the typeahead leg for the Name property only", async () => {
+	it("asks the exact leg for the Name property only", async () => {
 		const asked: {mode: string; prop?: string}[] = []
 		const search: GeoDbSearchClient = {
 			searchLexical: async () => [],
@@ -298,7 +301,7 @@ describe("rankAsServed exact-name leg", () => {
 			},
 		}
 		await rankAsServed(search, args)
-		expect(asked.find((a) => a.mode === "typeahead")?.prop).toBe(NAME_PROPERTY)
+		expect(asked.find((a) => a.mode === "exact")?.prop).toBe(NAME_PROPERTY)
 		expect(asked.find((a) => a.mode === "bm25")?.prop).toBeUndefined()
 	})
 
@@ -318,7 +321,7 @@ describe("rankAsServed exact-name leg", () => {
 			},
 		}
 		await rankAsServed(search, args)
-		expect(asked.map((a) => a.mode)).toEqual(["bm25", "typeahead"])
+		expect(asked.map((a) => a.mode)).toEqual(["bm25", "exact"])
 		expect(asked[0]?.optional).toBeUndefined()
 		expect(asked[1]?.optional).toBe(true)
 	})
@@ -661,7 +664,7 @@ describe("rankAsServed long-query bm25 cap", () => {
 		const {calls, search} = seen()
 		const twelve = Array.from({length: 12}, (_, i) => `word${i}`).join(" ")
 		await rankAsServed(search, {...args, text: twelve})
-		expect(calls.find((c) => c.mode === "typeahead")?.text).toBe(twelve)
+		expect(calls.find((c) => c.mode === "exact")?.text).toBe(twelve)
 	})
 
 	it("leaves a query of 10 words or fewer untouched", async () => {
@@ -676,7 +679,7 @@ describe("rankAsServed long-query bm25 cap", () => {
 		const twelve = Array.from({length: 12}, (_, i) => `w${i + 1}`).join(",")
 		await rankAsServed(search, {...args, text: twelve})
 		expect(calls.find((c) => c.mode === "bm25")?.text).toBe("w1 w2 w3 w4 w5 w6 w7 w8 w9 w10")
-		expect(calls.find((c) => c.mode === "typeahead")?.text).toBe(twelve)
+		expect(calls.find((c) => c.mode === "exact")?.text).toBe(twelve)
 	})
 })
 
@@ -824,14 +827,48 @@ describe("rankAsServed tie-keys deadline", () => {
 		expect(out).toContain('gaia_api_search_tie_keys_timeout_total{path="shadow"} 0')
 	})
 
-	it("defaults to the 400 ms deadline on both paths", async () => {
+	it("serve defaults to the 400 ms deadline; the shadow waits longer (SHADOW_TIE_KEYS_DEADLINE_MS, default 2000)", async () => {
 		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
 		const tieKeys = async () => {
 			await new Promise((r) => setTimeout(r, TIE_KEYS_DEADLINE_MS + 150))
-			return new Map<string, {score: number; id: string}>()
+			return new Map([
+				[A, {score: 0.1, id: "a"}],
+				[B, {score: 0.9, id: "b"}],
+				[C, {score: 0.5, id: "c"}],
+			])
 		}
 		expect(await rankAsServed(search, args, {tieKeys})).toEqual([A, B, C])
-		expect(await rankAsServed(search, args, {tieKeys, tieKeysPath: "shadow"})).toEqual([A, B, C])
+		expect(await rankAsServed(search, args, {tieKeys, tieKeysPath: "shadow"})).toEqual([B, C, A])
+	})
+
+	it("reads SHADOW_TIE_KEYS_DEADLINE_MS, falling back to 2000 when unset, invalid or past 10 s", () => {
+		expect(TIE_KEYS_SHADOW_DEADLINE_MS).toBe(2000)
+		expect(readShadowTieKeysDeadlineMs({})).toBe(2000)
+		expect(readShadowTieKeysDeadlineMs({SHADOW_TIE_KEYS_DEADLINE_MS: "800"})).toBe(800)
+		for (const bad of ["0", "-5", "abc", "1.5", "10001", ""])
+			expect(readShadowTieKeysDeadlineMs({SHADOW_TIE_KEYS_DEADLINE_MS: bad})).toBe(2000)
+	})
+
+	it("counts a tie_keys rejection by reason, and not a read the deadline already gave up on", async () => {
+		__resetSearchCallMetricsForTests()
+		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
+		const failing = (message: string) => async () => {
+			throw new Error(message)
+		}
+		await rankAsServed(search, args, {tieKeys: failing("derived read refused: code=x"), tieKeysPath: "shadow"})
+		await rankAsServed(search, args, {
+			tieKeys: failing("geodb-client derived pipe exited (1): "),
+			tieKeysPath: "shadow",
+		})
+		await rankAsServed(search, args, {tieKeys: failing("boom")})
+		const out = renderSearchCallMetrics()
+		expect(out).toContain('gaia_api_search_tie_keys_failed_total{path="shadow",reason="refused"} 1')
+		expect(out).toContain('gaia_api_search_tie_keys_failed_total{path="shadow",reason="worker_lost"} 1')
+		expect(out).toMatch(/tie_keys_failed_total\{path="serve",reason="other"\} [1-9]/)
+		expect(classifyTieKeysFailure(new Error("geodb-client derived pipe is backing off after a failed start"))).toBe(
+			"backing_off",
+		)
+		expect(classifyTieKeysFailure(new Error("derived read took longer than 500 ms"))).toBe("read_timeout")
 	})
 
 	it("the default bound is exactly TIE_KEYS_DEADLINE_MS: keys at the bound minus 1 ms rerank, at the bound plus 1 ms they are dropped", async () => {
@@ -855,7 +892,7 @@ describe("rankAsServed tie-keys deadline", () => {
 				await vi.advanceTimersByTimeAsync(TIE_KEYS_DEADLINE_MS + 5)
 				return run
 			}
-			for (const path of [undefined, "shadow"] as const) {
+			for (const path of [undefined] as const) {
 				expect(await lateBy(TIE_KEYS_DEADLINE_MS - 1, path)).toEqual([B, C, A])
 				expect(renderSearchCallMetrics()).not.toMatch(/tie_keys_timeout_total\{path="\w+"\} [1-9]/)
 				expect(await lateBy(TIE_KEYS_DEADLINE_MS + 1, path)).toEqual([A, B, C])
@@ -1022,7 +1059,7 @@ describe("exact-name leg word bound", () => {
 			searchLexical: async () => [],
 			searchLexicalScored: async (a) => {
 				calls.push({mode: a.mode, text: a.text})
-				return a.mode === "typeahead" ? exact : [hit(B, 42, "other")]
+				return a.mode === "exact" ? exact : [hit(B, 42, "other")]
 			},
 		}
 		return {search, calls}
@@ -1057,14 +1094,14 @@ describe("exact-name leg word bound", () => {
 		const text = words(MAX_EXACT_LEG_WORDS)
 		const {search, calls} = spy([hit(A, 5, text)])
 		expect(await rankAsServed(search, {...args, text})).toEqual([A, B])
-		expect(calls.map((c) => c.mode)).toEqual(["bm25", "typeahead"])
+		expect(calls.map((c) => c.mode)).toEqual(["bm25", "exact"])
 	})
 
 	it("a text over the bound makes no typeahead call and answers bm25's order, never an exact hit", async () => {
 		const text = words(MAX_EXACT_LEG_WORDS + 1)
 		const {search, calls} = spy([hit(A, 5, text)])
 		expect(await rankAsServed(search, {...args, text})).toEqual([B])
-		expect(calls.filter((c) => c.mode === "typeahead" && c.text === text)).toEqual([])
+		expect(calls.filter((c) => c.mode === "exact" && c.text === text)).toEqual([])
 		expect(calls[0]?.text).toBe(capBm25Text(text))
 	})
 
@@ -1144,7 +1181,7 @@ describe("rankAsServed slot accounting against the real search queue", () => {
 		await Promise.resolve()
 
 		// Requests a and b took two slots each (bm25, then the exact leg on a free slot); c, d, e queued bm25 only.
-		expect(calls.map((c) => c.mode)).toEqual(["bm25", "typeahead", "bm25", "typeahead"])
+		expect(calls.map((c) => c.mode)).toEqual(["bm25", "exact", "bm25", "exact"])
 
 		// Drain: each freed slot starts one queued bm25, never a typeahead.
 		for (let round = 0; round < 6; round++) {
@@ -1155,7 +1192,7 @@ describe("rankAsServed slot accounting against the real search queue", () => {
 
 		expect(settled.every((s) => "r" in s)).toBe(true)
 		expect(calls.filter((c) => c.mode === "bm25")).toHaveLength(5)
-		expect(calls.filter((c) => c.mode === "typeahead")).toHaveLength(2)
+		expect(calls.filter((c) => c.mode === "exact")).toHaveLength(2)
 	})
 
 	it("releases the slot when a search throws, so the next queued request still runs", async () => {
@@ -1228,5 +1265,47 @@ describe("rankAsServed non-exact rerank: coverage rules", () => {
 
 	it("at equal coverage and length neither hit is preferred: the key id order decides", async () => {
 		expect(await run("red apple", hit(A, 40, "apple red x"), hit(B, 40, "red apple y"))).toEqual([A, B])
+	})
+})
+
+describe("rankAsServed typeahead fallback order", () => {
+	// bm25 finds nothing (an unfinished final word), so the final-token typeahead supplies every hit.
+	const fallback = (ids: string[]): GeoDbSearchClient => ({
+		searchLexical: async () => ids,
+		searchLexicalScored: async () => [],
+	})
+
+	it("orders the appended typeahead hits by global score, highest first, not by geo-db's order", async () => {
+		const tieKeys = keys({
+			[A]: {score: 0.1, id: "a"},
+			[B]: {score: 0.9, id: "b"},
+			[C]: {score: 0.5, id: "c"},
+		})
+		expect(await rankAsServed(fallback([A, B, C]), args, {tieKeys})).toEqual([B, C, A])
+	})
+
+	it("breaks a global-score tie by the key id and puts an unscored hit after scored ones", async () => {
+		const tieKeys = keys({
+			[A]: {score: 0.5, id: "0002"},
+			[B]: {score: 0.5, id: "0001"},
+		})
+		expect(await rankAsServed(fallback([C, A, B]), args, {tieKeys})).toEqual([B, A, C])
+	})
+
+	it("keeps geo-db's order when the key read fails, and with no reader", async () => {
+		const failing = async (): Promise<never> => {
+			throw new Error("down")
+		}
+		expect(await rankAsServed(fallback([A, B, C]), args, {tieKeys: failing})).toEqual([A, B, C])
+		expect(await rankAsServed(fallback([A, B, C]), args)).toEqual([A, B, C])
+	})
+
+	it("never moves a bm25 hit below a fallback hit", async () => {
+		const search: GeoDbSearchClient = {
+			searchLexical: async () => [B, C],
+			searchLexicalScored: async () => [hit(A, 42)],
+		}
+		const tieKeys = keys({[A]: {score: 0, id: "a"}, [B]: {score: 1, id: "b"}, [C]: {score: 0.5, id: "c"}})
+		expect(await rankAsServed(search, args, {tieKeys})).toEqual([A, B, C])
 	})
 })

@@ -40,6 +40,14 @@ export type TranslateContext = {
 	knownStmtHere?(statement: string): boolean
 	markStmt(statement: string): void
 	/**
+	 * Whether an earlier Edit closed `statement` in this context's Space and nothing has opened it since (the feeder's
+	 * closed-statements journal). geo-db answers a create of a closed statement with a no-op, so a create of one must
+	 * re-open it. Optional: a context without it knows no closed statement.
+	 */
+	closedStmt?(statement: string): boolean
+	/** Record that this Edit closed (`closed` true) or re-opened `statement`; journaled when the message has applied. */
+	markClosed?(statement: string, closed: boolean): void
+	/**
 	 * What the feeder recorded of a relation when it created it (`RelationRecord`), or undefined for one it never saw
 	 * (made before the record existed). Optional: a context without it cannot move a relation's position.
 	 */
@@ -361,6 +369,75 @@ export function translateOps(ops: GrcOp[], ctx: TranslateContext, opts: Translat
 			bump("legacy-relation-map-written")
 		} else if (r.skip === "malformed") bump("legacy-relation-map-skipped-malformed")
 	}
+	// A relation this Edit deleted and now creates again (`sid` in `closedRelations`): `set_active true` on the statement
+	// it is open under, then its new position. A position move copies the statement under a new id (a body is
+	// immutable), so the create's position, when it has one, is written as a move; one with none keeps the position the
+	// statement held. A relation the same call created is still pending, so its `add` takes the position instead.
+	const reopenRelation = (sid: string, from: string, prop: string, op: GrcOp) => {
+		closedRelations.delete(sid)
+		ctx.markClosed?.(sid, false)
+		const rec = ctx.relation?.(sid)
+		const current = rec?.current ?? sid
+		intents.push(`.{ .set_active = .{ .statement = "${current}", .active = true } }`)
+		bump("relation-recreated-in-edit")
+		if (opts.facets) {
+			const held = facetIntents(current, op).held
+			const before = rec?.facets ?? {}
+			const same =
+				Object.keys(held).length === Object.keys(before).length &&
+				Object.entries(held).every(([k, v]) => before[k] === v)
+			if (!same) bump("relation-recreate-facets-differ")
+		}
+		if (op.position == null) return
+		if (!opts.positions) {
+			bump("relation-position-dropped")
+			return
+		}
+		if (typeof op.position !== "string" || !POSITION.test(op.position)) {
+			bump("relation-position-dropped")
+			return
+		}
+		const at = `, .position = ${zigString(op.position)}`
+		const rewrite = (i: number) => {
+			intents[i] = (intents[i] as string)
+				.replace(/, \.position = "(?:[^"\\]|\\.)*"/, "")
+				.replace(/ \} \}$/, `${at} } }`)
+		}
+		const made = addedAt.get(sid)
+		const first = movedAt.get(sid)
+		if (made !== undefined && first === undefined) {
+			rewrite(made)
+			bump("relation-recreate-position-in-edit")
+			return
+		}
+		if (first !== undefined) {
+			// Moved earlier in this Edit: that move's copy is the statement re-opened; give it the final position.
+			rewrite(first)
+			bump("relation-recreate-position-in-edit")
+			return
+		}
+		const replacement = conformingId("relation-position", `${current}${op.position}`)
+		movedAt.set(sid, intents.length)
+		intents.push(
+			`.{ .set_position = .{ .entity = "${from}", .property = "${prop}", .id = "${current}", .replacement = "${replacement}"${at} } }`,
+		)
+		for (const [facet, value] of Object.entries(rec?.facets ?? {})) {
+			intents.push(
+				facetClaim(replacement, facet as keyof typeof RELATION_FACET_PROPERTY, heldFacetValue(facet, value)),
+			)
+			bump("relation-move-claims-carried")
+		}
+		mapRelation(replacement, op.id as string | Uint8Array)
+		if (ctx.markRelation) {
+			ctx.markRelation(sid, {
+				from: rec?.from ?? from,
+				prop: rec?.prop ?? prop,
+				current: replacement,
+				...(rec?.facets && Object.keys(rec.facets).length > 0 ? {facets: rec.facets} : {}),
+			})
+		}
+		bump("relation-recreate-moved")
+	}
 	const ensure = (e: string, original?: string | Uint8Array) => {
 		if (ctx.knownEntity(e)) return false
 		ctx.markEntity(e)
@@ -447,7 +524,25 @@ export function translateOps(ops: GrcOp[], ctx: TranslateContext, opts: Translat
 				const to = cid("entity", op.to as string | Uint8Array)
 				const sid = cid("statement", op.id as string | Uint8Array)
 				ensure(from, op.from)
+				if (closedRelations.has(sid)) {
+					// Deleted earlier in this Edit and created again: gaia keeps the relation (its indexer folds a
+					// relation id's ops in order, Delete then Create a Create), while geo-db answers a create of an id it
+					// holds with the same body as a no-op and another body as ConflictingStatementBody. Re-open it.
+					reopenRelation(sid, from, cid("entity", op.relationType as string | Uint8Array), op)
+					changed.add(from)
+					touched.push(from)
+					break
+				}
 				if ((ctx.knownStmtHere ?? ctx.knownStmt)(sid)) {
+					if (ctx.closedStmt?.(sid)) {
+						// Closed by an earlier Edit (the journal) and created again: gaia's upsert keeps the relation,
+						// geo-db ignores a plain add of a closed statement, so re-open it as in the same-Edit case.
+						reopenRelation(sid, from, cid("entity", op.relationType as string | Uint8Array), op)
+						bump("relation-recreated-after-edit")
+						changed.add(from)
+						touched.push(from)
+						break
+					}
 					bump("create-of-known-relation")
 					break
 				}
@@ -621,6 +716,7 @@ export function translateOps(ops: GrcOp[], ctx: TranslateContext, opts: Translat
 					break
 				}
 				closedRelations.add(sid)
+				ctx.markClosed?.(sid, true)
 				// A moved relation is open under its replacement's id.
 				intents.push(
 					`.{ .set_active = .{ .statement = "${ctx.relation?.(sid)?.current ?? sid}", .active = false } }`,

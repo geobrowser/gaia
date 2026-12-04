@@ -20,7 +20,7 @@ const A = hex(1)
 const B = hex(2)
 const C = hex(3)
 const D = hex(4)
-/** Enough bm25 hits (first 3 + card-exclude margin 10) that speculative typeahead is not started beside card_exclude. */
+/** Enough bm25 hits (first 3 + the card read's margin of 10) that the typeahead fallback is not started. */
 const FULL = [A, B, C, ...Array.from({length: 10}, (_, i) => hex(10 + i))]
 
 const context = (field: string, query: string, variables: Record<string, unknown> = {}): ResolveContext => ({

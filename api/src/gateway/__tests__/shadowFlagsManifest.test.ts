@@ -2,7 +2,7 @@ import {readdirSync, readFileSync} from "node:fs"
 import {describe, expect, it} from "vitest"
 import {type GeoDbCardConfig, readGeoDbCardConfig} from "../../geodb/config"
 import {readGeoDbSearchConfig} from "../../geodb/search"
-import {readGatewayConfig} from "../config"
+import {readGatewayConfig, SHADOW_SAMPLE_ENV_BY_FIELD} from "../config"
 import {readGatewayProbeConfig} from "../probe"
 import {readRankTypedConfig} from "../rankTypedShadow"
 import {readAutoRevertConfig} from "../readSourceSwitch"
@@ -123,6 +123,15 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 		recognised: "comma-separated field=fraction, fraction in [0, 1] (default empty)",
 		validate: isSampleByFieldList,
 	},
+	...Object.values(SHADOW_SAMPLE_ENV_BY_FIELD).map(
+		(name): FlagSpec => ({
+			name,
+			reader: "gateway/config.ts",
+			kind: "shadow",
+			recognised: "finite number in [0, 1] (default 1)",
+			validate: isNumberIn(0, 1),
+		}),
+	),
 	{
 		name: "GRAPHQL_GATEWAY_SERVE_TIMEOUT_MS",
 		reader: "gateway/config.ts",
@@ -146,6 +155,13 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 	},
 
 	// api/src/gateway/serveBreaker.ts (readServeBreakerConfig)
+	{
+		name: "SHADOW_TIE_KEYS_DEADLINE_MS",
+		reader: "gateway/searchShadow.ts",
+		kind: "config",
+		recognised: "integer in [1, 10000] (default 2000)",
+		validate: isIntIn(1, 10_000),
+	},
 	{
 		name: "GEODB_SERVE_BREAKER_THRESHOLD",
 		reader: "gateway/serveBreaker.ts",
@@ -332,6 +348,13 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 		kind: "config",
 		recognised: "integer in [1, 64] (default 4)",
 		validate: isIntIn(1, 64),
+	},
+	{
+		name: "GEODB_CARD_DEDICATED_SLOTS",
+		reader: "geodb/config.ts",
+		kind: "config",
+		recognised: "integer in [0, 63]; clamped to poolSize - 1 (default 0 = off)",
+		validate: isIntIn(0, 63),
 	},
 	{
 		name: "GEODB_GRANT_TTL_S",

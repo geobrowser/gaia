@@ -8,6 +8,7 @@
  *
  *   search(query: "..", spaceId: <uuid>, first: N) { id .. }
  *   searchConnection(query: "..", spaceId: <uuid>, first: N) { nodes { id .. } }
+ *   searchConnection(query: "..", spaceId: <uuid>, first: N) { edges { node { id .. } } }
  *
  * Without `spaceId` gaia ranks every Space; geo-db's search takes several Spaces in one request and ranks across
  * them (docs/api/09 §1, a union scope scored against the summed statistics), so the shadow asks it ONE search
@@ -22,7 +23,7 @@
  *   - filter: a connection `filter` changes PostGraphile's set; geo-db's search takes only a type filter.
  *   - args: anything beside query, spaceId and first (offset, cursors, similarityThreshold), or a query the
  *     lexical search cannot take (under two characters, over 250, starting with `-`).
- *   - selection: `id` (or `nodes { id }`) is not selected, or a directive is used.
+ *   - selection: `id` (or `nodes { id }` / `edges { node { id } }`) is not selected, or a directive is used.
  *   - definite_refusal: the serve's lexical search refused the text (`refused: DefiniteRefusal`; the pin takes no typeahead of 65
  *     to 250 code points, nor one that folds under 2). The warn line carries `queryLength` in code points, never the text.
  *   - not_single_root: the field appears twice (aliases) or beside another root field.
@@ -76,9 +77,11 @@ import {
 import {
 	recordCardExcludeHitIds,
 	recordNamesTimeout,
+	recordTieKeysFailure,
 	recordTieKeysTimeout,
 	recordTypeaheadFallback,
 	type SearchCall,
+	type TieKeysFailReason,
 	type TieKeysPath,
 	timedSearchCall,
 } from "./searchCallMetrics"
@@ -91,6 +94,7 @@ import {
 	recordSearchBackpressure,
 	recordSearchComparison,
 	recordSearchFailure,
+	recordTop1Fair,
 	recordTop1Name,
 	recordTypeFilter,
 	type SearchOrigin,
@@ -153,6 +157,43 @@ export const exactLegApplies = (text: string): boolean => {
 	let n = 0
 	for (const w of text.split(/[\s,;|]+/u)) if (w.length > 0 && ++n > MAX_EXACT_LEG_WORDS) return false
 	return true
+}
+
+/**
+ * How long the exact-name leg stays on typeahead after geo-db refused `--mode exact` (a serve or client built before
+ * ISS-862-514). A refusal is not repeated on every request; the mode is tried again after this.
+ */
+export const EXACT_MODE_RETRY_MS = 5 * 60_000
+let exactModeRefusedAt: number | undefined
+/** Test seam: forget a refusal. */
+export const resetExactModeLatch = (): void => {
+	exactModeRefusedAt = undefined
+}
+
+/**
+ * The exact-name leg's search. It asks geo-db's `exact` mode (an index lookup of the folded Name, whose cost does not
+ * grow with the words of the text) and falls back to today's typeahead of the whole text when the live build cannot
+ * answer it. geo-db has no capability read, so the refusal is the probe: any failed call that is not a busy shed or a
+ * timeout is retried once as typeahead, and a refusal other than a refusal of the text itself (`DefiniteRefusal`, which
+ * typeahead would answer the same way) keeps later calls on typeahead for EXACT_MODE_RETRY_MS. A busy shed or a timeout
+ * says nothing about support: it propagates as it does for typeahead.
+ */
+async function searchExactName(
+	scored: NonNullable<GeoDbSearchClient["searchLexicalScored"]>,
+	args: {geoSpaceIds: string[]; limit: number; everySpace?: boolean; text: string; onOptionalSkipped?: () => void},
+	now: () => number = Date.now,
+): Promise<SearchHit[]> {
+	const call = (mode: "exact" | "typeahead") => scored({...args, mode, prop: NAME_PROPERTY, optional: true})
+	if (exactModeRefusedAt !== undefined && now() - exactModeRefusedAt < EXACT_MODE_RETRY_MS) return call("typeahead")
+	try {
+		return await call("exact")
+	} catch (error) {
+		const unsupported =
+			error instanceof GeoDbError && error.reason === "client_failed" && !lexicalBusyRefusal(error)
+		if (!unsupported) throw error
+		if (!lexicalDefiniteRefusal(error)) exactModeRefusedAt = now()
+		return call("typeahead")
+	}
 }
 
 /** The query's last word, when it can be searched alone. */
@@ -250,12 +291,35 @@ function textCoverage(queryTokens: string[], texts: string[]): {coverage: number
 const foldApostrophes = (text: string): string => text.replace(/[\u2018\u2019\u02bc]/g, "'")
 
 /**
- * How long ranking waits for the tie keys, on serve and shadow alike (so the shadow's latency and output predict serve's).
+ * How long serve's ranking waits for the tie keys (the shadow has its own, longer bound: `TIE_KEYS_SHADOW_DEADLINE_MS`).
  * A late read (a cold derived worker, an id-map miss) was 5 to 10 s on p99. Past it the ranking keeps geo-db's order, as
  * for a failed read (`orderLikePostgres` catches the rejection), and the shadow compares that ranking like any other:
  * it is what serving returns. `gaia_api_search_tie_keys_timeout_total{path}` shows how many runs took it.
  */
 export const TIE_KEYS_DEADLINE_MS = 400
+
+/**
+ * `SHADOW_TIE_KEYS_DEADLINE_MS`: the shadow's own bound for the tie keys (default 2000). One tie_keys call is up to
+ * EXACT_RERANK_MAX + NON_EXACT_RERANK_MAX (100) derived gets down a pipe that answers one at a time, and shadow
+ * rankings share that pipe, so at 400 ms about a third of organic shadow compares dropped to geo-db's raw order (and
+ * so ranked worse than serving would). The shadow already takes 1 to 3 s per compare, so waiting longer costs it nothing;
+ * serve keeps `TIE_KEYS_DEADLINE_MS`. Invalid or unset gives the default; the value is capped at 10 s.
+ */
+export const TIE_KEYS_SHADOW_DEADLINE_MS = 2000
+export function readShadowTieKeysDeadlineMs(env: Record<string, string | undefined>): number {
+	const n = Number(env.SHADOW_TIE_KEYS_DEADLINE_MS?.trim())
+	return Number.isInteger(n) && n > 0 && n <= 10_000 ? n : TIE_KEYS_SHADOW_DEADLINE_MS
+}
+
+/** Buckets a tie_keys rejection for `gaia_api_search_tie_keys_failed_total`. */
+export function classifyTieKeysFailure(error: unknown): TieKeysFailReason {
+	const message = error instanceof Error ? error.message : String(error)
+	if (message.includes("derived read refused")) return "refused"
+	if (message.includes("backing off")) return "backing_off"
+	if (message.includes("derived read took longer")) return "read_timeout"
+	if (message.includes("derived pipe")) return "worker_lost"
+	return "other"
+}
 
 /** The tie-keys read outlived its deadline (as opposed to rejecting by itself). */
 class TieKeysTimeout extends Error {}
@@ -311,7 +375,9 @@ function withTieKeysDeadline<T>(
 		}, ms)
 	})
 	// The read keeps running after the deadline; its late rejection must not go unhandled.
-	read.catch(() => {})
+	read.catch((error) => {
+		if (!signal.aborted) recordTieKeysFailure(path, classifyTieKeysFailure(error))
+	})
 	return Promise.race([read, late]).finally(() => clearTimeout(timer))
 }
 
@@ -326,6 +392,50 @@ function withNamesDeadline<T>(read: Promise<T>, ms: number, path: TieKeysPath): 
 	// The read keeps running after the deadline; its late rejection must not go unhandled.
 	read.catch(() => {})
 	return Promise.race([read, late]).finally(() => clearTimeout(timer))
+}
+
+/**
+ * Postgres's final tie-break (`buildResultSort`: `entity_id asc`): compare gaia ids when both hits were placed,
+ * keep a placed hit ahead of an unplaced one (its reverse-map miss means Postgres cannot have it), and fall back
+ * to the geo-db entity id ascending (identical to gaia's lowercase dashless id for every UUIDv4 entity).
+ */
+function compareTieId(aEntity: string, ka: TieKey | undefined, bEntity: string, kb: TieKey | undefined): number {
+	if (ka && kb) return ka.id < kb.id ? -1 : ka.id > kb.id ? 1 : 0
+	if (ka) return -1
+	if (kb) return 1
+	return aEntity < bEntity ? -1 : aEntity > bEntity ? 1 : 0
+}
+
+/**
+ * Orders typeahead fallback hits, which carry no text score, by global score (highest first, clamped like the rerank;
+ * an unscored hit counts UNSCORED), then the key id ascending, as Postgres's sort does among hits with no text score
+ * to tell them apart. Only the first NON_EXACT_RERANK_MAX are read and moved; the rest keep geo-db's order after them.
+ * A missing reader or a failed or late key read keeps geo-db's order.
+ */
+async function orderByGlobalScore(ids: string[], tieKeys?: TieKeys): Promise<string[]> {
+	if (!tieKeys || ids.length < 2) return ids
+	const run = ids.slice(0, NON_EXACT_RERANK_MAX)
+	let keys: ReadonlyMap<string, TieKey>
+	try {
+		keys = await tieKeys(run)
+	} catch {
+		return ids
+	}
+	const global = (id: string) => {
+		const score = keys.get(id)?.score
+		return score === undefined || !Number.isFinite(score)
+			? UNSCORED
+			: Math.min(MAX_GLOBAL_SCORE, Math.max(0, score))
+	}
+	const sorted = run
+		.map((id, i) => ({id, i}))
+		.sort((a, b) => {
+			const ka = keys.get(a.id)
+			const kb = keys.get(b.id)
+			return global(b.id) - global(a.id) || compareTieId(a.id, ka, b.id, kb) || a.i - b.i
+		})
+		.map((r) => r.id)
+	return [...sorted, ...ids.slice(NON_EXACT_RERANK_MAX)]
 }
 
 /**
@@ -358,12 +468,18 @@ export async function orderLikePostgres(
 		const cased = exact === 1 && hit.texts.some((t) => foldApostrophes(t) === wantRaw) ? 1 : 0
 		return {hit, i, exact, cased}
 	})
-	// Array.sort is stable: equal exactness and score keep geo-db's order.
+	// Equal exactness, case and finite score break by entity id ascending (geo-db breaks BM25 ties by internal
+	// entity_ord, whereas Postgres's buildResultSort breaks ties by entity_id asc, which equals geo-db's entity id
+	// for every UUIDv4). That keeps tie order aligned with Postgres even when tieKeys is absent, times out, fails,
+	// or when more than EXACT_RERANK_MAX exact hits tie before the window slice.
 	rows.sort(
 		(a, b) =>
 			b.exact - a.exact ||
 			b.cased - a.cased ||
-			(Number.isNaN(a.hit.score) || Number.isNaN(b.hit.score) ? a.i - b.i : b.hit.score - a.hit.score),
+			(Number.isNaN(a.hit.score) || Number.isNaN(b.hit.score)
+				? a.i - b.i
+				: b.hit.score - a.hit.score ||
+					(a.hit.entity < b.hit.entity ? -1 : a.hit.entity > b.hit.entity ? 1 : a.i - b.i)),
 	)
 	const exactEnd = rows.findIndex((r) => r.exact === 0)
 	const exactCount = exactEnd === -1 ? rows.length : exactEnd
@@ -417,7 +533,7 @@ export async function orderLikePostgres(
 						return (
 							b.cased - a.cased ||
 							combined(b) - combined(a) ||
-							(ka && kb ? (ka.id < kb.id ? -1 : ka.id > kb.id ? 1 : 0) : 0) ||
+							compareTieId(a.hit.entity, ka, b.hit.entity, kb) ||
 							a.i - b.i
 						)
 					})
@@ -445,9 +561,7 @@ export async function orderLikePostgres(
 						const ka = keys.get(a.hit.entity)
 						const kb = keys.get(b.hit.entity)
 						return (
-							combined(b) - combined(a) ||
-							(ka && kb ? (ka.id < kb.id ? -1 : ka.id > kb.id ? 1 : 0) : 0) ||
-							a.i - b.i
+							combined(b) - combined(a) || compareTieId(a.hit.entity, ka, b.hit.entity, kb) || a.i - b.i
 						)
 					})
 					rows.splice(exactCount, restRun.length, ...sorted)
@@ -465,15 +579,24 @@ export function exactNameHits(found: SearchHit[], text: string): SearchHit[] {
 }
 
 /**
- * Puts exact-name hits bm25 did not return ahead of the window. They take the best bm25 score so they tie among
- * themselves and with bm25's exact hits (typeahead scores are not on bm25's scale), and `orderLikePostgres` then orders
- * them by global score and id. A hit bm25 returned keeps its own score.
+ * Puts exact-name hits bm25 did not return ahead of the window. They take the best bm25 score among bm25's own
+ * exact-name hits (when `text` is given and bm25 has one, else the best bm25 score overall) so they tie among
+ * themselves and with bm25's exact hits (typeahead/exact scores are not on bm25's scale), and `orderLikePostgres`
+ * then orders them by global score and id. A hit bm25 returned keeps its own score.
  */
-export function mergeExact(bm25: SearchHit[], exact: SearchHit[]): SearchHit[] {
+export function mergeExact(bm25: SearchHit[], exact: SearchHit[], text?: string): SearchHit[] {
 	const seen = new Set(bm25.map((h) => h.entity))
 	const extra = exact.filter((h) => !seen.has(h.entity))
 	if (extra.length === 0) return bm25
-	const top = bm25.find((h) => !Number.isNaN(h.score))?.score ?? Number.NaN
+	const want = text === undefined ? "" : foldName(text)
+	let top = Number.NaN
+	if (want !== "") {
+		for (const h of bm25) {
+			if (Number.isNaN(h.score)) continue
+			if (h.texts.some((t) => foldName(t) === want) && (Number.isNaN(top) || h.score > top)) top = h.score
+		}
+	}
+	if (Number.isNaN(top)) top = bm25.find((h) => !Number.isNaN(h.score))?.score ?? Number.NaN
 	return [...extra.map((h) => ({...h, score: Number.isNaN(top) ? h.score : top})), ...bm25]
 }
 
@@ -530,7 +653,8 @@ export async function rankAsServed(
 				)
 			return withTieKeysDeadline(
 				read,
-				hooks.tieKeysDeadlineMs ?? TIE_KEYS_DEADLINE_MS,
+				hooks.tieKeysDeadlineMs ??
+					(hooks.tieKeysPath === "shadow" ? readShadowTieKeysDeadlineMs(process.env) : TIE_KEYS_DEADLINE_MS),
 				hooks.tieKeysPath ?? "serve",
 			)
 		})
@@ -559,19 +683,16 @@ export async function rankAsServed(
 		const exactLeg = (
 			exactLegApplies(text)
 				? leg(() =>
-						timedSearchCall(
-							"exact_leg",
-							() =>
-								search.searchLexicalScored?.({
-									...base,
-									text,
-									mode: "typeahead",
-									prop: NAME_PROPERTY,
-									optional: true,
-									onOptionalSkipped: () => {
-										legSkipped = true
-									},
-								}) ?? Promise.resolve([]),
+						timedSearchCall("exact_leg", () =>
+							search.searchLexicalScored
+								? searchExactName(search.searchLexicalScored, {
+										...base,
+										text,
+										onOptionalSkipped: () => {
+											legSkipped = true
+										},
+									})
+								: Promise.resolve([]),
 						),
 					)
 				: Promise.resolve([] as SearchHit[])
@@ -587,7 +708,7 @@ export async function rankAsServed(
 		if (hooks.aborted?.()) return null
 		if (hooks.trace && exactLegApplies(text))
 			hooks.trace.exactLeg = legSkipped ? "skipped" : legFailed ? "failed" : "ran"
-		bm25 = await orderLikePostgres(mergeExact(scored, exact), text, first, tieKeys, names, hooks.trace)
+		bm25 = await orderLikePostgres(mergeExact(scored, exact, text), text, first, tieKeys, names, hooks.trace)
 	} else
 		bm25 = await timedSearchCall("bm25", () =>
 			search.searchLexical({...base, text: capBm25Text(text), mode: "bm25"}),
@@ -599,6 +720,33 @@ export async function rankAsServed(
 		return leg(() =>
 			timedSearchCall("typeahead_fallback", () => search.searchLexical({...base, text: t, mode: "typeahead"})),
 		)
+	}
+	// A short bm25 answer (under the window plus the card read's margin) is the case that so often falls back to the
+	// final-token typeahead that the typeahead runs first and the bm25 head and the fallback hits are read in ONE card
+	// read (the survivors are taken in bm25-then-typeahead order either way, so the output is the same). This trades the
+	// overlap of the typeahead with the first card read (below) for the second card read. Only with a card read to
+	// save, and not in the every-Space scope, where the typeahead leg is capped and shed (it keeps the speculative path).
+	if (hooks.exclude && token !== null && !args.everySpace && bm25.length < first + EXCLUDE_READ_MARGIN) {
+		// A non-shed typeahead failure only matters if the fallback was needed: when bm25's survivors fill the window it is
+		// swallowed, as the speculative path below does.
+		let typeaheadError: unknown
+		const typeahead = await runTypeahead(token).catch((error): string[] => {
+			if (error instanceof ShadowShed) throw error
+			typeaheadError = error
+			return []
+		})
+		if (hooks.aborted?.()) return null
+		const seen = new Set(bm25)
+		const fallback = await orderByGlobalScore(
+			typeahead.filter((id) => !seen.has(id)),
+			tieKeys,
+		)
+		if (hooks.aborted?.()) return null
+		const survivors = await keep([...bm25, ...fallback], first)
+		const fromBm25 = survivors.filter((id) => seen.has(id)).length
+		if (typeaheadError !== undefined && fromBm25 < first) throw typeaheadError
+		recordTypeaheadFallback(fromBm25 < first ? "fired" : "not_needed")
+		return survivors.slice(0, first)
 	}
 	const firstKeep = keep(bm25, first)
 	let speculative: Promise<{ok: true; value: string[]} | {ok: false; error: unknown}> | undefined
@@ -629,7 +777,10 @@ export async function rankAsServed(
 		if (hooks.aborted?.()) return null
 		const seen = new Set(bm25)
 		const kept = await keep(
-			typeahead.filter((id) => !seen.has(id)),
+			await orderByGlobalScore(
+				typeahead.filter((id) => !seen.has(id)),
+				tieKeys,
+			),
 			first,
 			"card_exclude_fallback",
 		)
@@ -840,13 +991,21 @@ function inlineFields(set: SelectionSetNode, fragments: Map<string, SelectionSet
 	return out
 }
 
-/** The response key of `id` in a selection, or throws when it is not selected as a plain field. */
-function idKeyOf(set: SelectionSetNode | undefined, fragments: Map<string, SelectionSetNode>): string {
-	if (!set) return refuse("selection")
+/** `searchConnection { edges { node { id .. } } }`: response keys of the `edges` list and each edge's `node`. */
+export type SearchEdgesKey = {edgesKey: string; nodeKey: string}
+
+/** The response key of `id` in a selection, or null when not selected as a plain field (directives still throw). */
+function findIdKey(set: SelectionSetNode | undefined, fragments: Map<string, SelectionSetNode>): string | null {
+	if (!set) return null
 	const id = inlineFields(set, fragments).find(
 		(f) => f.name.value === "id" && !f.arguments?.length && !f.selectionSet,
 	)
-	return id ? (id.alias?.value ?? "id") : refuse("selection")
+	return id ? (id.alias?.value ?? "id") : null
+}
+
+/** The response key of `id` in a selection, or throws when it is not selected as a plain field. */
+function idKeyOf(set: SelectionSetNode | undefined, fragments: Map<string, SelectionSetNode>): string {
+	return findIdKey(set, fragments) ?? refuse("selection")
 }
 
 export function analyzeSearchOperation(
@@ -854,7 +1013,7 @@ export function analyzeSearchOperation(
 	document: Parameters<typeof parseOperation>[0],
 	operationName: string | null,
 	variables: Record<string, unknown>,
-): SearchAnalysis & {idKey?: string; nodesKey?: string} {
+): SearchAnalysis & {idKey?: string; nodesKey?: string; edges?: SearchEdgesKey} {
 	try {
 		const parsed = parseOperation(document, operationName, variables)
 		if (parsed.roots.length !== 1 || parsed.roots[0]?.name.value !== field) return refuse("not_single_root")
@@ -881,21 +1040,42 @@ export function analyzeSearchOperation(
 		const key = root.alias?.value ?? field
 		let idKey: string
 		let nodesKey: string | undefined
+		let edges: SearchEdgesKey | undefined
 		if (field === SEARCH_FIELD) idKey = idKeyOf(root.selectionSet, parsed.fragments)
 		else {
 			if (!root.selectionSet) return refuse("selection")
-			const nodes = inlineFields(root.selectionSet, parsed.fragments).find(
-				(f) => f.name.value === "nodes" && !f.arguments?.length,
-			)
-			if (!nodes) return refuse("selection")
-			nodesKey = nodes.alias?.value ?? "nodes"
-			idKey = idKeyOf(nodes.selectionSet, parsed.fragments)
+			const children = inlineFields(root.selectionSet, parsed.fragments)
+			let foundIdKey: string | null = null
+			for (const child of children) {
+				if (child.name.value !== "nodes" || child.arguments?.length) continue
+				const candidate = findIdKey(child.selectionSet, parsed.fragments)
+				if (candidate !== null && foundIdKey === null) {
+					nodesKey = child.alias?.value ?? "nodes"
+					foundIdKey = candidate
+				}
+			}
+			if (foundIdKey === null) {
+				for (const child of children) {
+					if (child.name.value !== "edges" || child.arguments?.length || !child.selectionSet) continue
+					for (const edgeChild of inlineFields(child.selectionSet, parsed.fragments)) {
+						if (edgeChild.name.value !== "node" || edgeChild.arguments?.length) continue
+						const candidate = findIdKey(edgeChild.selectionSet, parsed.fragments)
+						if (candidate !== null && foundIdKey === null) {
+							edges = {edgesKey: child.alias?.value ?? "edges", nodeKey: edgeChild.alias?.value ?? "node"}
+							foundIdKey = candidate
+						}
+					}
+				}
+			}
+			if (foundIdKey === null) return refuse("selection")
+			idKey = foundIdKey
 		}
 		return {
 			ok: true,
 			plan: {field, key, query: text, spaceId, ...(typeFilter ? {typeFilter} : {})},
 			idKey,
-			nodesKey,
+			...(nodesKey !== undefined ? {nodesKey} : {}),
+			...(edges !== undefined ? {edges} : {}),
 		}
 	} catch (error) {
 		if (error instanceof Unsupported) return {ok: false, reason: error.reason}
@@ -904,11 +1084,22 @@ export function analyzeSearchOperation(
 }
 
 /** PostGraphile's ids in rank order, normalized, or null when the answer is not the expected shape. */
-export function extractRankedIds(body: unknown, plan: SearchPlan, idKey: string, nodesKey?: string): string[] | null {
+export function extractRankedIds(
+	body: unknown,
+	plan: SearchPlan,
+	idKey: string,
+	nodesKey?: string,
+	edges?: SearchEdgesKey,
+): string[] | null {
 	const data = asRecord(asRecord(body)?.data)
 	if (!data) return null
 	let list = data[plan.key]
 	if (nodesKey !== undefined) list = asRecord(list)?.[nodesKey]
+	else if (edges !== undefined) {
+		const rawEdges = asRecord(list)?.[edges.edgesKey]
+		if (!Array.isArray(rawEdges)) return null
+		list = rawEdges.map((edge) => asRecord(edge)?.[edges.nodeKey])
+	}
 	if (!Array.isArray(list)) return null
 	const ids: string[] = []
 	for (const item of list) {
@@ -920,9 +1111,18 @@ export function extractRankedIds(body: unknown, plan: SearchPlan, idKey: string,
 }
 
 /** The `name` PostGraphile returned for its first result, when the operation selected it. */
-export function extractTop1Name(body: unknown, plan: SearchPlan, nodesKey?: string): string | undefined {
+export function extractTop1Name(
+	body: unknown,
+	plan: SearchPlan,
+	nodesKey?: string,
+	edges?: SearchEdgesKey,
+): string | undefined {
 	let list = asRecord(asRecord(body)?.data)?.[plan.key]
 	if (nodesKey !== undefined) list = asRecord(list)?.[nodesKey]
+	else if (edges !== undefined) {
+		const rawEdges = asRecord(list)?.[edges.edgesKey]
+		list = Array.isArray(rawEdges) ? [asRecord(rawEdges[0])?.[edges.nodeKey]] : undefined
+	}
 	const name = Array.isArray(list) ? asRecord(list[0])?.name : undefined
 	return typeof name === "string" ? name : undefined
 }
@@ -1052,7 +1252,7 @@ function createSearchShadow(
 				recordGatewayShadowSkipped(field, "response_unreadable")
 				return
 			}
-			const postgres = extractRankedIds(body, plan, analysis.idKey ?? "id", analysis.nodesKey)
+			const postgres = extractRankedIds(body, plan, analysis.idKey ?? "id", analysis.nodesKey, analysis.edges)
 			compareMs += performance.now() - parseStart
 			if (!postgres) {
 				deps.log.info(`${label} skipped: PostGraphile answer not comparable`, {})
@@ -1283,7 +1483,7 @@ function createSearchShadow(
 			// A degraded verdict is refined by the first results' names (class, and ok_exact); an unreadable name leaves it degraded, class other.
 			let names: {query: string; postgresName?: string; geodbName?: string} | undefined
 			if (compareRanked(postgres, geodb).verdict === "degraded") {
-				const pgName = extractTop1Name(body, plan, analysis.nodesKey)
+				const pgName = extractTop1Name(body, plan, analysis.nodesKey, analysis.edges)
 				const pgTop = postgres[0] as string
 				const geoTop = geodb[0] as string
 				names = {query: plan.query, ...(pgName !== undefined ? {postgresName: pgName} : {})}
@@ -1312,6 +1512,7 @@ function createSearchShadow(
 				names,
 				origin,
 				plan.spaceId ? "one" : "every",
+				plan.query,
 			)
 			if (verdict.verdict === "degraded" && sampleDegraded())
 				deps.log.warn(`${label} degraded (sampled 1 in 50)`, {
@@ -1374,6 +1575,17 @@ function createSearchShadow(
 					origin,
 				)
 				if (byName !== "unresolved") top1NameSame = byName === "same"
+				const at = geodb.slice(0, GEODB_LIMIT).indexOf(postgres[0] as string)
+				recordTop1Fair(
+					field,
+					{
+						rank: at < 0 ? undefined : at + 1,
+						...(top1NameSame !== undefined ? {nameSame: top1NameSame} : {}),
+						tieKeys: rankTrace.tieKeys,
+					},
+					origin,
+					plan.spaceId ? "one" : "every",
+				)
 			}
 			deps.log.info(`${label} compared`, {
 				operationName: classification.operationName,

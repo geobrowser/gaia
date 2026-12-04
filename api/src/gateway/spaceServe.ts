@@ -542,6 +542,8 @@ export async function rolesOf(
 			if (!gaia) return "legacy_id"
 			out[role].push(gaia)
 		}
+		// Two references (a legacy and a conformed id) can map to one gaia id; Postgres' (member, space) key holds it once.
+		out[role] = [...new Set(out[role])]
 		out[role].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
 	}
 	return out

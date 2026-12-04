@@ -8,7 +8,7 @@
  */
 
 import {geodbBuildLabel} from "./build"
-import {READ_CALLERS, type ReadCaller} from "./caller"
+import {READ_CALLERS, type ReadCaller, readCallerOf} from "./caller"
 import {FAIL_REASONS, type FailReason} from "./failReason"
 
 export const FALLBACK_REASONS = [
@@ -101,11 +101,25 @@ export const READ_SHAPES = [
 ] as const
 export type ReadStage = (typeof READ_STAGES)[number]
 export type ReadShape = (typeof READ_SHAPES)[number]
+export const READ_STAGE_FIELDS = READ_CALLERS
+export type ReadStageField = ReadCaller
 const stageBuckets = new Map<string, number[]>()
 const stageSums = new Map<string, number>()
+const stageByFieldBuckets = new Map<string, number[]>()
+const stageByFieldSums = new Map<string, number>()
 
 export function observeReadStage(stage: ReadStage, shape: ReadShape, seconds: number): void {
 	observe(stageBuckets, stageSums, seconds, `stage="${stage}",shape="${shape}"`)
+}
+
+/**
+ * Records one pipe read stage latency under the closed `(field, stage)` label set. Unknown field names fold into
+ * `other` and unknown stage names are ignored so series cardinality stays strictly bounded.
+ */
+export function observeReadStageByField(field: ReadStageField, stage: ReadStage, seconds: number): void {
+	if (!(READ_STAGES as readonly string[]).includes(stage)) return
+	const boundedField = readCallerOf(field)
+	observe(stageByFieldBuckets, stageByFieldSums, seconds, `field="${boundedField}",stage="${stage}"`)
 }
 
 const queueWaitBuckets = new Map<string, number[]>()
@@ -324,6 +338,13 @@ export function renderGeoDbCardMetrics(): string {
 			stageSums,
 		),
 		...keyedHistogram(
+			"gaia_api_geodb_read_stage_by_field_seconds",
+			"One geo-db pipe read by caller field (closed READ_CALLERS set; unknown callers fold into other) and stage (wait, wire, first_byte, answer, parse).",
+			READ_STAGE_FIELDS.flatMap((field) => READ_STAGES.map((stage) => `field="${field}",stage="${stage}"`)),
+			stageByFieldBuckets,
+			stageByFieldSums,
+		),
+		...keyedHistogram(
 			"gaia_api_geodb_queue_wait_seconds",
 			"Seconds a geo-db pipe read waited in the client pool queue before a worker took it, by class (served reads jump shadow reads).",
 			["served", "shadow"].map((c) => `class="${c}"`),
@@ -385,6 +406,8 @@ export function __resetGeoDbMetricsForTests(): void {
 		rowSkips,
 		stageBuckets,
 		stageSums,
+		stageByFieldBuckets,
+		stageByFieldSums,
 		queueWaitBuckets,
 		queueWaitSums,
 		callerReads,

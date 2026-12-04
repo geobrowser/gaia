@@ -1,6 +1,7 @@
 name: Hermes Pipeline Check
 
 on:
+  merge_group:
   push:
     branches: [main]
     paths:

@@ -62,6 +62,7 @@ import {BACKING_OFF_MESSAGE, noteReadFailure} from "./failReason"
 import {
 	observeQueueWait,
 	observeReadStage,
+	observeReadStageByField,
 	type ReadShape,
 	recordReadByCaller,
 	recordWorkerEnd,
@@ -331,6 +332,11 @@ export type TypeCountRequest = {
 	typeId: string
 	/** Keep the members holding a statement of `property` (a `Reference` property) naming any of `targets` (1 to `MAX_COUNT_TARGETS`). */
 	where?: {property: string; targets: string[]}
+	/**
+	 * Keep the members holding a statement of any branch (`.any_of`, geo-db ISS-864-297): each branch names a distinct
+	 * `Reference` property and 1 to `MAX_COUNT_TARGETS` targets, at most `MAX_ANY_OF_SCANS` targets across all branches.
+	 */
+	anyOf?: {property: string; targets: string[]}[]
 	timeoutMs?: number
 }
 
@@ -365,8 +371,11 @@ export const RELATION_GROUPS_FIRST = 4096
 /** The sums of a count form's pages: `members` the distinct members meeting the terms, `scanned` the member statements read. */
 export type TypeCount = {members: number; scanned: number; complete: boolean}
 
-/** Most targets one count `where` term names: geo-db's bound on an `in` set. */
+/** Most targets one count `where` or `any_of` branch names: geo-db's bound on an `in` set. */
 export const MAX_COUNT_TARGETS = 4
+
+/** Most targets across all branches of a count `any_of` union: geo-db's `MAX_ANY_OF_SCANS` (`MAX_UNION_CHILDREN`). */
+export const MAX_ANY_OF_SCANS = 32
 
 /** Most entities one type scan asks for: geo-db's `MAX_TOPK_LIMIT`. */
 export const MAX_TYPE_SCAN = 4096
@@ -613,16 +622,18 @@ export function typeScanDocument(request: Omit<TypeScanRequest, "geoSpaceIds">):
 	return `.{ .version = 1, .select = .{ .t = .{ .field = "entities", .args = .{ .types = .{ ${types} }, .first = ${request.first} } } } }`
 }
 
-/** The geoql document for a type's member count (`.args.count = true`), with one reference `where` term. Ids are 32 hex digits. */
-export function typeCountDocument(request: Pick<TypeCountRequest, "typeId" | "where">): string {
-	const {where} = request
-	const operand = where
-		? where.targets.length === 1
-			? `.eq = "${where.targets[0]}"`
-			: `.in = .{ ${where.targets.map((id) => `"${id}"`).join(", ")} }`
-		: ""
-	const term = where ? `, .where = .{ .@"${where.property}" = .{ ${operand} } }` : ""
-	return `.{ .version = 1, .select = .{ .n = .{ .field = "entities", .args = .{ .type = "${request.typeId}", .count = true${term} } } } }`
+const refCountTerm = ({property, targets}: {property: string; targets: string[]}) => {
+	const operand =
+		targets.length === 1 ? `.eq = "${targets[0]}"` : `.in = .{ ${targets.map((id) => `"${id}"`).join(", ")} }`
+	return `.@"${property}" = .{ ${operand} }`
+}
+
+/** The geoql document for a type's member count (`.args.count = true`), with optional reference `where` and/or `any_of` union terms. Ids are 32 hex digits. */
+export function typeCountDocument(request: Pick<TypeCountRequest, "typeId" | "where" | "anyOf">): string {
+	const {where, anyOf} = request
+	const term = where ? `, .where = .{ ${refCountTerm(where)} }` : ""
+	const union = anyOf?.length ? `, .any_of = .{ ${anyOf.map(refCountTerm).join(", ")} }` : ""
+	return `.{ .version = 1, .select = .{ .n = .{ .field = "entities", .args = .{ .type = "${request.typeId}", .count = true${term}${union} } } } }`
 }
 
 /** The geoql document for the relations count form: one relation property's statements naming one target. Ids are 32 hex digits. */
@@ -864,6 +875,8 @@ type Slot = {
 	readyAt: number
 	/** The Space of the slot's last read, which the keep-warm read names. */
 	lastSpace: string | null
+	/** Reserved exclusively for served/card callers (`readClassOf(caller) === "served"`). */
+	dedicated: boolean
 }
 
 /** How busy a pool is: its workers, those holding a read, and the reads waiting for one. */
@@ -919,7 +932,11 @@ export function createPipeGeoDbClient(
 		capMs: options.backoffCapMs,
 		random: options.random,
 	})
-	const slots: Slot[] = Array.from({length: Math.max(1, config.poolSize)}, () => ({
+	const totalSlots = Math.max(1, config.poolSize)
+	const rawDedicated = Math.floor(Number(config.cardDedicatedSlots ?? 0))
+	const dedicatedCount =
+		Number.isFinite(rawDedicated) && rawDedicated > 0 ? Math.min(rawDedicated, totalSlots - 1) : 0
+	const slots: Slot[] = Array.from({length: totalSlots}, (_, index) => ({
 		child: null,
 		ready: false,
 		buffer: Buffer.alloc(0),
@@ -928,6 +945,7 @@ export function createPipeGeoDbClient(
 		activeAt: 0,
 		readyAt: 0,
 		lastSpace: null,
+		dedicated: index < dedicatedCount,
 	}))
 	// Served reads (a response waits on them) are always handed to a worker before shadow reads, except that one
 	// in every `SHADOW_EVERY` hand-outs goes to a waiting shadow read, so shadows still progress under steady served load.
@@ -1174,13 +1192,26 @@ export function createPipeGeoDbClient(
 			}
 			if (!request.keepWarm && !request.versions && request.sentAt !== null) {
 				const shape = shapeOf(request)
-				observeReadStage("wait", shape, (request.sentAt - request.submittedAt) / 1000)
-				if (wireUs !== null) observeReadStage("wire", shape, wireUs / 1e6)
-				observeReadStage("first_byte", shape, ((request.firstByteAt ?? answered) - request.sentAt) / 1000)
-				observeReadStage("answer", shape, (answered - request.sentAt) / 1000)
+				const field = request.caller ?? "other"
+				const waitSeconds = (request.sentAt - request.submittedAt) / 1000
+				const firstByteSeconds = ((request.firstByteAt ?? answered) - request.sentAt) / 1000
+				const answerSeconds = (answered - request.sentAt) / 1000
+				observeReadStage("wait", shape, waitSeconds)
+				observeReadStageByField(field, "wait", waitSeconds)
+				if (wireUs !== null) {
+					const wireSeconds = wireUs / 1e6
+					observeReadStage("wire", shape, wireSeconds)
+					observeReadStageByField(field, "wire", wireSeconds)
+				}
+				observeReadStage("first_byte", shape, firstByteSeconds)
+				observeReadStageByField(field, "first_byte", firstByteSeconds)
+				observeReadStage("answer", shape, answerSeconds)
+				observeReadStageByField(field, "answer", answerSeconds)
 				const parsed = performance.now()
-				observeReadStage("parse", shape, (parsed - answered) / 1000)
-				recordReadByCaller(request.caller ?? "other", shape, (parsed - request.submittedAt) / 1000)
+				const parseSeconds = (parsed - answered) / 1000
+				observeReadStage("parse", shape, parseSeconds)
+				observeReadStageByField(field, "parse", parseSeconds)
+				recordReadByCaller(field, shape, (parsed - request.submittedAt) / 1000)
 			}
 			settle(request, outcome)
 			pump()
@@ -1195,11 +1226,12 @@ export function createPipeGeoDbClient(
 	}
 
 	/** The idle slot a request should take: a ready worker, else one still starting, else an empty slot. */
-	function idleSlot(): Slot | undefined {
+	function idleSlot(shadow: boolean): Slot | undefined {
 		let starting: Slot | undefined
 		let empty: Slot | undefined
 		for (const s of slots) {
 			if (s.request !== null) continue
+			if (shadow && s.dedicated) continue
 			if (s.child && s.ready) return s
 			if (s.child) starting ??= s
 			else empty ??= s
@@ -1210,13 +1242,14 @@ export function createPipeGeoDbClient(
 	/** Hand queued requests to idle slots, deferring new worker starts while backoff is active. */
 	function pump() {
 		while (queued() > 0) {
-			const slot = idleSlot()
+			const slot = idleSlot(queue.length === 0)
 			if (!slot) return
 			if (!slot.child && backoff.remainingMs(now()) > 0) {
 				schedulePump()
 				return
 			}
-			const request = nextQueued() as Request
+			const request = slot.dedicated ? queue.shift() : nextQueued()
+			if (!request) return
 			assign(slot, request)
 		}
 	}
@@ -1318,7 +1351,7 @@ export function createPipeGeoDbClient(
 				shadow: readClassOf(caller) === "shadow",
 			}
 			const waiting = request.shadow ? shadowQueue : queue
-			const idle = idleSlot()
+			const idle = idleSlot(Boolean(request.shadow))
 			if (idle) assign(idle, request)
 			else if (waiting.length >= maxQueue) {
 				clearTimeout(request.timer)
@@ -1771,7 +1804,7 @@ export function createPipeGeoDbClient(
 				true,
 			) as unknown as Promise<string[]>
 		},
-		async readTypeCount({geoSpaceIds, typeId, where, timeoutMs}) {
+		async readTypeCount({geoSpaceIds, typeId, where, anyOf, timeoutMs}) {
 			if (geoSpaceIds !== "every") {
 				if (geoSpaceIds.length === 0 || geoSpaceIds.length > MAX_LINE_SPACES)
 					throw new GeoDbError("bad_request", "1 to 1024 space ids")
@@ -1779,20 +1812,35 @@ export function createPipeGeoDbClient(
 					throw new GeoDbError("bad_request", "space ids must be distinct 32 hex digits")
 			}
 			if (!HEX32.test(typeId)) throw new GeoDbError("bad_request", "the type id must be 32 hex digits")
-			if (
-				where &&
-				(!HEX32.test(where.property) ||
-					where.targets.length === 0 ||
-					where.targets.length > MAX_COUNT_TARGETS ||
-					!where.targets.every((id) => HEX32.test(id)))
-			)
+			const validBranch = (b: {property: string; targets: string[]}) =>
+				HEX32.test(b.property) &&
+				b.targets.length > 0 &&
+				b.targets.length <= MAX_COUNT_TARGETS &&
+				b.targets.every((id) => HEX32.test(id))
+			if (where && !validBranch(where))
 				throw new GeoDbError(
 					"bad_request",
 					`a count term names a property and 1 to ${MAX_COUNT_TARGETS} targets of 32 hex digits`,
 				)
+			if (anyOf !== undefined) {
+				if (anyOf.length === 0 || !anyOf.every(validBranch))
+					throw new GeoDbError(
+						"bad_request",
+						`anyOf names 1+ branches, each with a property and 1 to ${MAX_COUNT_TARGETS} targets of 32 hex digits`,
+					)
+				const properties = new Set(anyOf.map((b) => b.property))
+				if (properties.size !== anyOf.length)
+					throw new GeoDbError("bad_request", "anyOf branches must name distinct properties")
+				const scans = anyOf.reduce((sum, b) => sum + b.targets.length, 0)
+				if (scans > MAX_ANY_OF_SCANS)
+					throw new GeoDbError(
+						"bad_request",
+						`anyOf names at most ${MAX_ANY_OF_SCANS} targets across all branches`,
+					)
+			}
 			const scope = geoSpaceIds === "every" ? "*" : geoSpaceIds.join(",")
 			const rows = await submit(
-				`${scope}\t${typeCountDocument({typeId, where})}\n`,
+				`${scope}\t${typeCountDocument({typeId, where, anyOf})}\n`,
 				NO_ENTITY,
 				false,
 				false,

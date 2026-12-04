@@ -1,6 +1,7 @@
 name: Scoring Topology Indexer Unit Tests
 
 on:
+  merge_group:
   push:
     branches: [main]
     paths:

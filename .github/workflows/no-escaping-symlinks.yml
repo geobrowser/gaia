@@ -4,6 +4,7 @@ name: No escaping symlinks
 # (geodb-feeder/gaia-w-go-st -> ../../gaia-w-go-st reached main in #1232).
 
 on:
+  merge_group:
   push:
     branches: [main]
   pull_request:

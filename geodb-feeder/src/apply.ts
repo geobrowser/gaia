@@ -1,5 +1,5 @@
 import {createHash} from "node:crypto"
-import {type GeoDb, classify, poolRefusal} from "./geodb.js"
+import {classify, deadLetterClass, type GeoDb, poolRefusal} from "./geodb.js"
 import {log} from "./log.js"
 import type {Metrics} from "./metrics.js"
 import type {SpaceRecord, Store} from "./state.js"
@@ -131,7 +131,8 @@ export async function applyIntents(
 		// same statement id, entity, property and target, active (a card lists only active statements). Anything else,
 		// or a read that fails, stays a dead letter.
 		const conflict = !outcome.pool && isPositionedAddConflict(slice[0] as string, outcome.error)
-		if (conflict && (await holdsSameStatement(deps, space.geo, slice[0] as string))) {
+		const read = conflict ? await inspectConflict(deps, space.geo, slice[0] as string) : null
+		if (read?.same) {
 			deps.metrics.chunks.inc({result: "skipped_known"})
 			log(
 				"info",
@@ -141,11 +142,16 @@ export async function applyIntents(
 			progress(hi)
 			return
 		}
-		deps.store.deadLetter({...meta, intent: slice[0], err: outcome.error})
-		deps.metrics.deadLetters.inc({kind: outcome.pool ? "host_pool" : "intent"})
+		const heldField = read?.held !== undefined ? {held: read.held} : {}
+		deps.store.deadLetter({...meta, intent: slice[0], err: outcome.error, ...heldField})
+		deps.metrics.deadLetters.inc({
+			kind: outcome.pool ? "host_pool" : "intent",
+			class: deadLetterClass(outcome.error),
+		})
 		deps.metrics.chunks.inc({result: "dead_letter"})
 		log(conflict ? "warn" : "error", "intent refused by geo-db, skipped", {
 			...meta,
+			...(conflict ? {intent: slice[0], ...heldField} : {}),
 			error: outcome.error.slice(0, 300),
 		})
 		deadLettered += 1
@@ -166,26 +172,41 @@ function isPositionedAddConflict(intent: string, error: string): boolean {
 	)
 }
 
-/** True when geo-db's card for the add's entity has the add's statement id, property and target (so only position can differ). */
-async function holdsSameStatement(deps: ApplyDeps, space: string, intent: string): Promise<boolean> {
-	if (!deps.db.readCard) return false
+type ConflictRead = {
+	same: boolean
+	/** Active card row holding the refused statement id, `null` when absent/closed on the entity, omitted when unread. */
+	held?: string | null
+}
+
+/**
+ * Checks whether geo-db's card for the add's entity has the add's statement id, property and target (so only position
+ * can differ). Also returns the active card row for that statement id (or `null` when absent/closed) so a refused
+ * conflict is diagnosable from the warn log and dead-letter record without inspecting the PVC.
+ */
+async function inspectConflict(deps: ApplyDeps, space: string, intent: string): Promise<ConflictRead> {
+	if (!deps.db.readCard) return {same: false}
 	const m =
 		/\.id = "([0-9a-f]{32})", \.entity = "([0-9a-f]{32})", \.property = "([0-9a-f]{32})", \.value = \.\{ \.reference = "([0-9a-f]{32})" \}/.exec(
 			intent,
 		)
-	if (!m) return false
+	if (!m) return {same: false}
 	const [, sid, entity, prop, target] = m as unknown as [string, string, string, string, string]
 	let out: string | null
 	try {
 		out = await deps.db.readCard(space, entity)
 	} catch {
-		return false
+		return {same: false}
 	}
-	if (out === null) return false
-	return out.split("\n").some((line) => {
-		const c = line.split("\t")
-		return c[3] === entity && c[0] === prop && (c[2] ?? "").endsWith(sid) && (c[1] ?? "").includes(target)
-	})
+	if (out === null) return {same: false}
+	const held =
+		out.split("\n").find((line) => {
+			const c = line.split("\t")
+			return c[3] === entity && (c[2] ?? "").endsWith(sid)
+		}) ?? null
+	if (held === null) return {same: false, held: null}
+	const c = held.split("\t")
+	const same = c[0] === prop && (c[1] ?? "").includes(target)
+	return {same, held: held.slice(0, 300)}
 }
 
 async function tryApply(

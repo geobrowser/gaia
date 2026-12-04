@@ -466,6 +466,39 @@ describe("runValueClaims", () => {
 		expect(w.applied).toEqual([])
 	})
 
+	it("checks the cap at the batch boundary, so it rounds up to a whole batch, and a rerun finishes the Space", async () => {
+		const ids = [1, 2, 3, 4, 5, 6, 7].map(ent)
+		const src = source({[SPACE]: ids})
+		const s = store([])
+		const w = world()
+		const capped = await runValueClaims(mk(s, src, w), {...OPTS, batch: 3, maxEntities: 4})
+		// batches of 3: after the first 3 the cap (4) is not reached, after 6 it is
+		expect(capped).toMatchObject({stoppedAtLimit: true, entities: 6, spaces: 1})
+		const cursor = JSON.parse(readFileSync(`${s.dir}/value-claims/cursor.json`, "utf8"))
+		expect(cursor.done[SPACE]).toBe(6)
+		const rest = await runValueClaims(mk(new Store(s.dir), src, w), {...OPTS, batch: 3, maxEntities: 4})
+		expect(rest).toMatchObject({stoppedAtLimit: false, entities: 1, spaces: 1})
+		expect(src.lists).toBe(1)
+		const done = JSON.parse(readFileSync(`${s.dir}/value-claims/cursor.json`, "utf8"))
+		expect(done.done[SPACE]).toBe(7)
+	})
+
+	it("journals an entity geo-db holds but the journal lacks after a clean batch, and a dry run leaves it unknown", async () => {
+		const key = (n: number) => cid("entity", hex(n))
+		const dry = store([2])
+		await runValueClaims(mk(dry, source(), world()), {...OPTS, dryRun: true})
+		expect(dry.hasEntity(SPACE, key(1))).toBe(false)
+		expect(dry.hasEntity(SPACE, key(3))).toBe(false)
+		const s = store([2])
+		const stats = await runValueClaims(mk(s, source(), world()), OPTS)
+		expect(stats.deadLettered).toBe(0)
+		// entities 1 and 3 were unjournaled; the clean batch marked them so a later live `set` finds them
+		expect(s.hasEntity(SPACE, key(1))).toBe(true)
+		expect(s.hasEntity(SPACE, key(3))).toBe(true)
+		// and the mark is durable: a store reopened on the same directory sees it
+		expect(new Store(s.dir).hasEntity(SPACE, key(1))).toBe(true)
+	})
+
 	it("never writes a property the exclude set names", async () => {
 		const w = world()
 		await runValueClaims(mk(store(), source(), w), {

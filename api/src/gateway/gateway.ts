@@ -3,7 +3,14 @@ import {readCallerOf, withReadCaller} from "../geodb/caller"
 import {type ShadowStore, withFailureScope} from "../geodb/failReason"
 import {extractClientIp} from "../utils/clientIp"
 import {type Classification, classifyRequestWithDocument, type GraphqlRequestParams} from "./classify"
-import {DEFAULT_FIELD_MODE, DEFAULT_SHADOW_MAX_IN_FLIGHT, type FieldMode, type GatewayConfig} from "./config"
+import {
+	DEFAULT_FIELD_MODE,
+	DEFAULT_FIELD_SHADOW_SAMPLE_RATE,
+	DEFAULT_SHADOW_MAX_IN_FLIGHT,
+	type FieldMode,
+	type GatewayConfig,
+	shouldSampleFieldShadow,
+} from "./config"
 import {
 	activateGatewayRequests,
 	observeGatewayGeoDb,
@@ -12,6 +19,7 @@ import {
 	recordGatewayFieldRequest,
 	recordGatewayOnWithoutResolver,
 	recordGatewayRequest,
+	recordGatewayShadowSampledOut,
 	recordGatewayShadowSkipped,
 } from "./metrics"
 import {isGeoDbErrorReason, type ReadSourceSwitch} from "./readSourceSwitch"
@@ -209,6 +217,30 @@ async function runResolver(resolver: FieldResolver, context: Omit<ResolveContext
 	}
 }
 
+/**
+ * A streamed (chunked) answer carries no content-length, so the header check cannot bound it. Reads the clone
+ * chunk by chunk, stops and cancels once it passes MAX_SHADOW_RESPONSE_BYTES (returns null), and otherwise hands
+ * back an equivalent Response the shadow can parse.
+ */
+async function boundedClone(clone: Response): Promise<Response | null> {
+	const reader = clone.body?.getReader()
+	if (!reader) return clone
+	const chunks: Uint8Array[] = []
+	let bytes = 0
+	for (;;) {
+		const {done, value} = await reader.read()
+		if (done) break
+		bytes += value.byteLength
+		if (bytes > MAX_SHADOW_RESPONSE_BYTES) {
+			// Not awaited: a cloned body's cancel settles only once both tee branches are cancelled.
+			void reader.cancel().catch(() => {})
+			return null
+		}
+		chunks.push(value)
+	}
+	return new Response(Buffer.concat(chunks), {status: clone.status, headers: clone.headers})
+}
+
 /** The served answer, shaped like PostGraphile's: `{"data": ...}`, JSON, status 200. */
 function servedResponse(data: Record<string, unknown>): Response {
 	return new Response(JSON.stringify({data}), {
@@ -254,6 +286,18 @@ function callerFromHeaders(headers: Headers): ShadowCaller {
 	}
 }
 
+function extractRequestKey(requestHeaders: Headers, context: unknown): string | null {
+	const ctxId = (context as {requestId?: unknown} | null | undefined)?.requestId
+	if (typeof ctxId === "string" && ctxId.length > 0 && ctxId !== "unknown") return ctxId
+	const headerId = requestHeaders.get("x-request-id")?.trim()
+	if (headerId) return headerId
+	const correlationId = requestHeaders.get("x-correlation-id")?.trim()
+	if (correlationId) return correlationId
+	const traceId = requestHeaders.get("traceparent")?.split("-")[1]?.trim()
+	if (traceId) return traceId
+	return null
+}
+
 function scheduleShadow<Ctx>(
 	deps: GatewayDeps<Ctx>,
 	classified: {classification: Classification; params: GraphqlRequestParams | null; document: DocumentNode | null},
@@ -261,6 +305,7 @@ function scheduleShadow<Ctx>(
 	postgresSeconds: number,
 	inFlight: {count: number},
 	requestHeaders: Headers,
+	requestKey: string | null,
 ): void {
 	try {
 		const probe = requestHeaders.get("x-gateway-probe") !== null
@@ -293,6 +338,11 @@ function scheduleShadow<Ctx>(
 			)
 		)
 			return
+		const fieldSampleRate = deps.config.shadowFieldSampleRate?.get(field) ?? DEFAULT_FIELD_SHADOW_SAMPLE_RATE
+		if (!shouldSampleFieldShadow(field, fieldSampleRate, requestKey, deps.random)) {
+			recordGatewayShadowSampledOut(field)
+			return
+		}
 		// A sampled answer with nothing to compare is counted, never dropped silently (a probe's is not a client's).
 		if (!response.ok || !(response.headers.get("content-type") ?? "").includes("json")) {
 			if (!probe) recordGatewayShadowSkipped(field, "response_unreadable")
@@ -313,22 +363,33 @@ function scheduleShadow<Ctx>(
 		}
 		const caller = callerFromHeaders(requestHeaders)
 		const clone = response.clone()
+		const unsized = response.headers.get("content-length") === null
 		inFlight.count += 1
 		const done = new Promise<void>((resolve) => {
 			setTimeout(() => {
 				const started = performance.now()
 				const timing: {servedReadSeconds?: number; scopedReadSeconds?: number} = {}
 				const store: ShadowStore = {}
-				withFailureScope(
-					() =>
-						withReadCaller(readCallerOf(field), () =>
-							shadow({classification, params, document, response: clone, probe, timing, caller}),
-						),
-					store,
-				)
+				let oversized = false
+				withFailureScope(async () => {
+					// No content-length (a streamed answer): bound by the bytes actually read, before any parse.
+					const bounded = unsized ? await boundedClone(clone) : clone
+					if (bounded === null) {
+						oversized = true
+						return
+					}
+					return withReadCaller(readCallerOf(field), () =>
+						shadow({classification, params, document, response: bounded, probe, timing, caller}),
+					)
+				}, store)
 					.catch(() => {})
 					.finally(() => {
 						inFlight.count -= 1
+						if (oversized) {
+							if (!probe) recordGatewayShadowSkipped(field, "response_too_large")
+							resolve()
+							return
+						}
 						if (timing.servedReadSeconds === undefined && timing.scopedReadSeconds !== undefined) {
 							// A scoped read is not what serving does (every Space): kept out of the geodb series the bar compares.
 							observeGatewayShadowStage(
@@ -390,10 +451,21 @@ function scheduleObservers<Ctx>(
 				continue
 			}
 			const clone = response.clone()
+			const unsized = response.headers.get("content-length") === null
 			inFlight.count += 1
 			setTimeout(() => {
-				observer
-					.observe({classification: classified.classification, params, document, response: clone})
+				// No content-length (a streamed answer): bound by the bytes actually read, as the shadow path does.
+				;(unsized ? boundedClone(clone) : Promise.resolve(clone))
+					.then((bounded) =>
+						bounded === null
+							? undefined
+							: observer.observe({
+									classification: classified.classification,
+									params,
+									document,
+									response: bounded,
+								}),
+					)
 					.catch(() => {})
 					.finally(() => {
 						inFlight.count -= 1
@@ -481,6 +553,7 @@ export function createGateway<Ctx>(deps: GatewayDeps<Ctx>): Delegate<Ctx> {
 			(performance.now() - delegated) / 1000,
 			shadowsInFlight,
 			request.headers,
+			extractRequestKey(request.headers, context),
 		)
 		scheduleObservers(deps, classified, response, shadowsInFlight)
 		return response

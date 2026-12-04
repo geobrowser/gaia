@@ -9,6 +9,7 @@ import {
 	APPLIED_BLOCK_KEY,
 	appliedBlockOf,
 	createAppliedBlockFreshness,
+	createAppliedBlockLagSeconds,
 	createRankedReadsServe,
 	parseServeReads,
 	type RankedReadsServe,
@@ -23,6 +24,7 @@ import {
 	serveFeeds,
 	serveTrending,
 	serveTypeCounts,
+	uncappedAppliedBlockOf,
 } from "../rankedReadsServe"
 
 const TOPIC = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -238,6 +240,24 @@ describe("applied-block freshness", () => {
 		expect(appliedBlockOf('105:{"0":105,"1":110}')).toBe(105)
 		expect(appliedBlockOf("x:{}")).toBeNull()
 		expect(appliedBlockOf("")).toBeNull()
+	})
+
+	it("uncappedAppliedBlockOf reads the uncapped field when held, leaving appliedBlockOf unchanged", () => {
+		const held = '120864:{"0":120864,"1":140864,"uncapped":140864}'
+		expect(appliedBlockOf(held)).toBe(120864)
+		expect(uncappedAppliedBlockOf(held)).toBe(140864)
+		expect(uncappedAppliedBlockOf('105:{"0":105,"1":110}')).toBe(105)
+		expect(uncappedAppliedBlockOf("105:v1:legacy")).toBe(105)
+		expect(uncappedAppliedBlockOf("x:{}")).toBeNull()
+		expect(uncappedAppliedBlockOf("")).toBeNull()
+	})
+
+	it("lag seconds guard asks for the oldest edit above the uncapped block, so a held row on a healthy feeder reads 0", async () => {
+		const get = vi.fn(async () => row('120864:{"0":120864,"1":140864,"uncapped":140864}'))
+		const oldestUnappliedSeconds = vi.fn(async (applied: number) => (applied >= 140864 ? null : 1_000))
+		const lagSeconds = createAppliedBlockLagSeconds({reader: {get} as never, oldestUnappliedSeconds, cacheMs: 0})
+		expect(await lagSeconds()).toBe(0)
+		expect(oldestUnappliedSeconds).toHaveBeenCalledWith(140864)
 	})
 
 	it("is the head minus the applied block, never negative", async () => {
