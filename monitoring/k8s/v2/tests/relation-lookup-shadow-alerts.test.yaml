@@ -1,0 +1,132 @@
+rule_files:
+  - __RULES__
+evaluation_interval: 1m
+tests:
+  - name: relation-lookup shadow failed ratio over 5% with >= 20 compared fires after 30m
+    interval: 1m
+    input_series:
+      # 10% failed (0.1/m failed, 0.9/m match => 6 failed, 54 match per 1h = 60 compared).
+      # Reaches >= 20 compared at 20m, so for: 30m fires at 50m (quiet at 45m, firing at 55m).
+      - series: 'gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", pod="api-a", result="failed"}'
+        values: '0+0.1x70'
+      - series: 'gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", pod="api-a", result="match"}'
+        values: '0+0.9x70'
+      - series: 'gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", pod="api-a", result="mismatch"}'
+        values: '0x70'
+      - series: 'gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", pod="api-a", result="unsupported"}'
+        values: '0+2x70'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: RelationLookupShadowFailedRateHigh, exp_alerts: []}
+      - {eval_time: 45m, alertname: RelationLookupShadowFailedRateHigh, exp_alerts: []}
+      - eval_time: 55m
+        alertname: RelationLookupShadowFailedRateHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+            exp_annotations:
+              summary: More than 5% of compared relation-lookup shadow reads failed (1h, at least 20 compared)
+              description: >-
+                geo-db relation-lookup shadow reads failed in more than 5% of compared lookups over the last hour,
+                sustained for 30m, with at least 20 compared (unsupported lookups are excluded). The shadow is
+                fire-and-forget and never changes a response, but failing comparisons blind GEODB_VERSIONS_SERVE's
+                match ledger. Break it down with
+                sum by (reason) (increase(gaia_api_relation_lookup_shadow_failed_total{namespace="gaia", job="api"}[1h]))
+                and sum by (result) (increase(gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api"}[1h])).
+                RUNBOOK section 6.
+      - {eval_time: 55m, alertname: RelationLookupShadowMismatchRateHigh, exp_alerts: []}
+
+  - name: relation-lookup shadow failed ratio stays quiet below 5% or below the 20-compared floor
+    interval: 1m
+    input_series:
+      # 3% failed (0.03/m failed, 0.97/m match => 1.8 failed, 58.2 match per 1h = 60 compared): under 5%.
+      - series: 'gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", pod="api-a", result="failed"}'
+        values: '0+0.03x100'
+      - series: 'gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", pod="api-a", result="match"}'
+        values: '0+0.97x100'
+      - series: 'gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", pod="api-a", result="mismatch"}'
+        values: '0x100'
+    alert_rule_test:
+      - {eval_time: 60m, alertname: RelationLookupShadowFailedRateHigh, exp_alerts: []}
+      - {eval_time: 95m, alertname: RelationLookupShadowFailedRateHigh, exp_alerts: []}
+
+  - name: relation-lookup shadow failed ratio stays quiet with low traffic even at 100% failed and high unsupported
+    interval: 1m
+    input_series:
+      # 10 failed in 1h (< 20 floor), 0 match/mismatch, plus 120 unsupported in 1h (excluded from denominator).
+      - series: 'gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", pod="api-a", result="failed"}'
+        values: '0+0.15x100'
+      - series: 'gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", pod="api-a", result="match"}'
+        values: '0x100'
+      - series: 'gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", pod="api-a", result="mismatch"}'
+        values: '0x100'
+      - series: 'gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", pod="api-a", result="unsupported"}'
+        values: '0+2x100'
+    alert_rule_test:
+      - {eval_time: 60m, alertname: RelationLookupShadowFailedRateHigh, exp_alerts: []}
+      - {eval_time: 95m, alertname: RelationLookupShadowFailedRateHigh, exp_alerts: []}
+
+  - name: relation-lookup shadow mismatch ratio over 5% with >= 20 compared fires after 30m
+    interval: 1m
+    input_series:
+      # 10% mismatch (0.1/m mismatch, 0.9/m match => reaches >= 20 compared at 20m, fires at 50m).
+      - series: 'gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", pod="api-a", result="mismatch"}'
+        values: '0+0.1x70'
+      - series: 'gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", pod="api-a", result="match"}'
+        values: '0+0.9x70'
+      - series: 'gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", pod="api-a", result="failed"}'
+        values: '0x70'
+      - series: 'gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", pod="api-a", result="unsupported"}'
+        values: '0+2x70'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: RelationLookupShadowMismatchRateHigh, exp_alerts: []}
+      - {eval_time: 45m, alertname: RelationLookupShadowMismatchRateHigh, exp_alerts: []}
+      - eval_time: 55m
+        alertname: RelationLookupShadowMismatchRateHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+            exp_annotations:
+              summary: More than 5% of compared relation-lookup shadow reads mismatched Postgres (6h, at least 20 compared)
+              description: >-
+                geo-db relation-lookup shadow reads differed from Postgres in more than 5% of compared lookups over
+                the last 6h, sustained for 30m, with at least 20 compared (unsupported lookups are excluded). Break
+                it down by mismatch field with
+                sum by (field) (increase(gaia_api_relation_lookup_shadow_mismatch_total{namespace="gaia", job="api"}[6h]))
+                and per-relation outcome with
+                sum by (outcome) (increase(gaia_api_relation_lookup_shadow_relations_total{namespace="gaia", job="api"}[6h])).
+                RUNBOOK section 6.
+      - {eval_time: 55m, alertname: RelationLookupShadowFailedRateHigh, exp_alerts: []}
+
+  - name: relation-lookup shadow mismatch ratio stays quiet below 5% or below the 20-compared floor
+    interval: 1m
+    input_series:
+      # 3% mismatch (0.03/m mismatch, 0.97/m match => 10.8 mismatch, 349.2 match in 6h): under 5%.
+      - series: 'gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", pod="api-a", result="mismatch"}'
+        values: '0+0.03x100'
+      - series: 'gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", pod="api-a", result="match"}'
+        values: '0+0.97x100'
+      - series: 'gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", pod="api-a", result="failed"}'
+        values: '0x100'
+    alert_rule_test:
+      - {eval_time: 60m, alertname: RelationLookupShadowMismatchRateHigh, exp_alerts: []}
+      - {eval_time: 95m, alertname: RelationLookupShadowMismatchRateHigh, exp_alerts: []}
+
+  - name: relation-lookup shadow mismatch ratio stays quiet with low traffic even at 100% mismatch
+    interval: 1m
+    input_series:
+      # 10 mismatches over 100m (< 20 floor in 6h), 0 match/failed, plus unsupported traffic.
+      - series: 'gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", pod="api-a", result="mismatch"}'
+        values: '0+0.1x100'
+      - series: 'gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", pod="api-a", result="match"}'
+        values: '0x100'
+      - series: 'gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", pod="api-a", result="failed"}'
+        values: '0x100'
+      - series: 'gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", pod="api-a", result="unsupported"}'
+        values: '0+2x100'
+    alert_rule_test:
+      - {eval_time: 60m, alertname: RelationLookupShadowMismatchRateHigh, exp_alerts: []}
+      - {eval_time: 95m, alertname: RelationLookupShadowMismatchRateHigh, exp_alerts: []}

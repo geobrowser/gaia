@@ -208,6 +208,65 @@ describe("checkOp and the observer", () => {
 		expect(r.get).toHaveBeenCalledTimes(2)
 	})
 
+	it("charges one token per geo-db read: one for a scan, one per sampled row", async () => {
+		const pageRows = Array.from({length: 12}, (_, i) => ({id: id(i + 1), rankingScore: 100 - i}))
+		const r = reader(pageRows.map((_, i) => row(i + 1, 100 - i)))
+		const spent: number[] = []
+		const counting = {
+			tryAcquire: (n: number) => {
+				spent.push(n)
+				return true
+			},
+		}
+		const deps = {config, reader: r, budget: counting, log}
+		await checkOp(deps, ops(query("first: 12"))[0]!, data(pageRows))
+		expect(spent).toEqual([1])
+		expect(r.scan).toHaveBeenCalledTimes(1)
+		await checkOp(deps, ops(query(`first: 12, after: "c"`))[0]!, data(pageRows))
+		expect(r.get).toHaveBeenCalledTimes(10)
+		expect(spent).toEqual([1, 10])
+		await checkOp(deps, ops(query(`first: 2, after: "c"`))[0]!, data(pageRows.slice(0, 2)))
+		expect(spent).toEqual([1, 10, 2])
+		expect(r.get).toHaveBeenCalledTimes(12)
+	})
+
+	it("reads nothing when the budget cannot cover every row of a rows page", async () => {
+		const pageRows = Array.from({length: 5}, (_, i) => ({id: id(i + 1), rankingScore: 9 - i}))
+		const r = reader(pageRows.map((_, i) => row(i + 1, 9 - i)))
+		const deps = {config, reader: r, budget: {tryAcquire: (n: number) => n <= 4}, log}
+		createRankTypedObserver(deps) // mounts the series
+		await checkOp(deps, ops(query(`first: 5, after: "c"`))[0]!, data(pageRows))
+		expect(r.get).not.toHaveBeenCalled()
+		expect(metric("gaia_api_rank_typed_shadow_unsupported_total{")).toContain(
+			'gaia_api_rank_typed_shadow_unsupported_total{reason="throttled"} 1',
+		)
+	})
+
+	it("neutral in count mode (the live setting): no budget token is spent and no geo-db read happens", async () => {
+		const r = reader([row(1, 3)])
+		const spent: number[] = []
+		const counting = {
+			tryAcquire: (n: number) => {
+				spent.push(n)
+				return true
+			},
+		}
+		const observer = createRankTypedObserver({config: {...config, mode: "count"}, reader: r, budget: counting, log})
+		const classified = await classifyRequestWithDocument(
+			new Request("http://api/graphql", {
+				method: "POST",
+				headers: {"content-type": "application/json"},
+				body: JSON.stringify({query: query('first: 1, after: "c"')}),
+			}),
+		)
+		expect(observer.inspect(classified)).toBe(false)
+		expect(spent).toEqual([])
+		expect(r.scan).not.toHaveBeenCalled()
+		expect(r.get).not.toHaveBeenCalled()
+		expect(metric("gaia_api_ranking_score_orders_total{").filter((l) => !l.endsWith(" 0"))).toHaveLength(1)
+		expect(renderRankTypedMetrics()).not.toContain("rank_typed_shadow")
+	})
+
 	it("is inert when off, and counts only in count mode", async () => {
 		const r = reader([row(1, 3)])
 		const classified = async (q: string) =>
@@ -255,6 +314,73 @@ describe("checkOp and the observer", () => {
 		expect(
 			metric("gaia_api_rank_typed_shadow_uncompared_total").every((l) => l.startsWith("#") || / 0$/.test(l)),
 		).toBe(true)
+	})
+
+	it("through the gateway: an observer honours the in-flight cap and the pool shed, and is counted", async () => {
+		const r = reader([row(1, 3)])
+		const observer = createRankTypedObserver({config, reader: r, budget, log})
+		const body = JSON.stringify({data: data([{id: id(1), rankingScore: 3}])})
+		const send = (gateway: ReturnType<typeof createGateway<object>>) =>
+			gateway(
+				new Request("http://api/graphql", {
+					method: "POST",
+					headers: {"content-type": "application/json"},
+					body: JSON.stringify({query: query("first: 1"), operationName: "Q"}),
+				}),
+				{},
+			)
+		const make = (extra: {shadowShed?: () => boolean; maxInFlight?: number}) =>
+			createGateway({
+				config: {...readGatewayConfig({GRAPHQL_GATEWAY: "on"}), shadowMaxInFlight: extra.maxInFlight},
+				delegate: async () => new Response(body, {headers: {"content-type": "application/json"}}),
+				observers: [observer],
+				shadowShed: extra.shadowShed,
+			})
+		// Shed: nothing is read, one skip is counted.
+		await send(make({shadowShed: () => true}))
+		await new Promise((resolve) => setTimeout(resolve, 20))
+		expect(r.scan).not.toHaveBeenCalled()
+		expect(metric("gaia_api_rank_typed_shadow_unsupported_total{")).toContain(
+			'gaia_api_rank_typed_shadow_unsupported_total{reason="pool_busy"} 1',
+		)
+		// Cap of zero: nothing is read, counted as in_flight.
+		await send(make({maxInFlight: 0}))
+		await new Promise((resolve) => setTimeout(resolve, 20))
+		expect(r.scan).not.toHaveBeenCalled()
+		expect(metric("gaia_api_rank_typed_shadow_unsupported_total{")).toContain(
+			'gaia_api_rank_typed_shadow_unsupported_total{reason="in_flight"} 1',
+		)
+		// Not shed and under the cap: it runs.
+		await send(make({}))
+		await vi.waitFor(() => expect(r.scan).toHaveBeenCalledTimes(1))
+	})
+
+	it("neutral in count mode (the live setting): cap and pool shed never touch the observer, the order counter still moves", async () => {
+		const r = reader([row(1, 3)])
+		const observer = createRankTypedObserver({config: {...config, mode: "count"}, reader: r, budget, log})
+		const skipped = vi.spyOn(observer, "skipped")
+		const body = JSON.stringify({data: data([{id: id(1), rankingScore: 3}])})
+		const gateway = createGateway({
+			config: {...readGatewayConfig({GRAPHQL_GATEWAY: "on"}), shadowMaxInFlight: 0},
+			delegate: async () => new Response(body, {headers: {"content-type": "application/json"}}),
+			observers: [observer],
+			shadowShed: () => true,
+		})
+		const res = await gateway(
+			new Request("http://api/graphql", {
+				method: "POST",
+				headers: {"content-type": "application/json"},
+				body: JSON.stringify({query: query("first: 1"), operationName: "Q"}),
+			}),
+			{},
+		)
+		expect(await res.text()).toBe(body)
+		await new Promise((resolve) => setTimeout(resolve, 20))
+		expect(skipped).not.toHaveBeenCalled()
+		expect(r.scan).not.toHaveBeenCalled()
+		expect(metric("gaia_api_ranking_score_orders_total{").filter((l) => !l.endsWith(" 0"))).toHaveLength(1)
+		// Count mode never exports the shadow series, so the new in_flight / pool_busy reasons are invisible.
+		expect(renderRankTypedMetrics()).not.toContain("rank_typed_shadow")
 	})
 
 	it("counts the unsupported reasons", async () => {

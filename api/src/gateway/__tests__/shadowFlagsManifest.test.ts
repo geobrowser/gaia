@@ -224,7 +224,7 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 		name: "GEODB_RANK_TYPED_SHADOW_BURST",
 		reader: "gateway/rankTypedShadow.ts",
 		kind: "shadow",
-		recognised: "finite number in (0, 50] (default 3)",
+		recognised: "finite number in (0, 50] (default 10)",
 		validate: isNumberIn(0, 50, true),
 	},
 
@@ -367,6 +367,13 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 		validate: isOnOff,
 	},
 	{
+		name: "GEODB_EMPTY_PROBE_EXTENDED",
+		reader: "geodb/config.ts",
+		kind: "shadow",
+		recognised: '"on" | "off" (default off)',
+		validate: isOnOff,
+	},
+	{
 		name: "GEODB_EVERY_SPACE_CHUNKS",
 		reader: "geodb/config.ts",
 		kind: "shadow",
@@ -500,6 +507,13 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 		validate: isOnOff,
 	},
 	{
+		name: "GEODB_RELATION_FACETS_ROOT_CAP",
+		reader: "geodb/config.ts",
+		kind: "shadow",
+		recognised: '"on" | "off" (default off)',
+		validate: isOnOff,
+	},
+	{
 		name: "GEODB_NESTED_TARGET_VALUES_SHADOW",
 		reader: "geodb/config.ts",
 		kind: "shadow",
@@ -556,6 +570,13 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 		kind: "shadow",
 		recognised: "integer in [1, 60000] (default 3000)",
 		validate: isIntIn(1, 60_000),
+	},
+	{
+		name: "NAMES_DEADLINE_MS",
+		reader: "gateway/searchShadow.ts",
+		kind: "shadow",
+		recognised: "integer in [0, 60000] (default 0 = no deadline)",
+		validate: isIntIn(0, 60_000),
 	},
 	{
 		name: "GEODB_SEARCH_TYPE_FILTER",

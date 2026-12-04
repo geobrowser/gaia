@@ -25,6 +25,7 @@ function sourceFiles(dir: string): string[] {
 const SCOPED_BY: Record<string, string> = {
 	"gateway/spaceServe.ts": "gateway/gateway.ts",
 	"gateway/spacesShadow.ts": "gateway/gateway.ts",
+	"gateway/pointReadShadows.ts": "gateway/gateway.ts",
 	"pairFit/userVotesTwin.ts": "pairFit/userVotesShadow.ts",
 }
 

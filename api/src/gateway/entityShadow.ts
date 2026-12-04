@@ -92,6 +92,7 @@ import type {FieldShadow} from "./gateway"
 import {analyzeLightEntityMulti, type LightOutcome, noteUnsupported, runLightEntitiesMulti} from "./lightShadow"
 import {
 	activateGatewayMetrics,
+	recordGatewayFeederLagWouldUncompare,
 	recordGatewayMismatchParts,
 	recordGatewayOrderCheckSkipped,
 	recordGatewayShadow,
@@ -1593,6 +1594,8 @@ export type EntityShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	 * a filtered list reads its Space under `budget`, an unfiltered one every Space under `everySpaceBudget`.
 	 */
 	backlinks?: boolean
+	/** Run the observe-only extended empty-answer probe after a `relationsConnection` answer is counted skipped `empty_answer` (`GEODB_EMPTY_PROBE_EXTENDED`). */
+	emptyProbeExtended?: boolean
 	/**
 	 * Looks up Postgres relation types for unmatched backlink referrers when the GraphQL selection omitted `typeId`,
 	 * so referrers reached solely through derived relation types (`DERIVED_PROPERTIES`) are skipped instead of
@@ -1654,6 +1657,8 @@ export type EntityShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	relationFacets?: boolean
 	/** Compare a `relationsConnection` grouped distinct-count facet against geo-db's grouped relations form (`GEODB_RELATION_GROUPED_FACETS_SHADOW`; relationFacetsShadow.ts). */
 	relationGroupedFacets?: boolean
+	/** Refuse a grouped-facets operation with more than 8 `relationsConnection` roots as `batch_size` (`GEODB_RELATION_FACETS_ROOT_CAP`; off by default). */
+	relationFacetsRootCap?: boolean
 	/** Settle a nested name geo-db prints as none (named in a Space outside the read) from its Name in every Space (`GEODB_CROSS_SPACE_NAMES_SHADOW`). */
 	crossSpaceNames?: boolean
 	/** Re-judge a `cross_space` comparison against the card read across every Space the entity lives in (`GEODB_CROSS_SPACE_HOLDERS_SHADOW`; `widenCrossSpace`). */
@@ -1670,6 +1675,13 @@ export type EntityShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	 * `uncompared{feeder_lag}` instead of a mismatch: the write has not reached geo-db yet. Absent: no guard.
 	 */
 	feederLagSeconds?: () => Promise<number | null>
+	/**
+	 * Observe-only twin of `feederLagSeconds`: the same lag source and the same test, but the outcome is NOT changed. The card
+	 * diff stays a mismatch and no `uncompared{feeder_lag}` is counted; when the guard would have fired the check carries
+	 * `feederLagWouldUncompare` and the caller bumps `gaia_api_gateway_shadow_feeder_lag_would_uncompare_total{field}`.
+	 * Ignored when `feederLagSeconds` is set.
+	 */
+	feederLagObserve?: () => Promise<number | null>
 }
 
 /** A feeder lag under this is ordinary pipeline delay, not an outage the card diff should excuse. */
@@ -1684,6 +1696,8 @@ export type CardCheck =
 			detail: Record<string, unknown>
 			/** Reasons in the plan's `uncompared` that this check judged after all (`property_info`, `membership_only`). */
 			settles?: UncomparedReason[]
+			/** Observe-only feeder-lag guard (`feederLagObserve`) would have turned this mismatch into `uncompared{feeder_lag}`. */
+			feederLagWouldUncompare?: true
 	  }
 
 /** Most spaces one wide comparison reads one by one; an entity in more is not compared (`many_spaces`). A multi-Space line is capped at MAX_LINE_SPACES instead. */
@@ -2350,17 +2364,21 @@ export async function checkCard(
 	// Only Postgres-side statements missing from geo-db, while the feeder lags: the write is in flight, not wrong. An entity
 	// Postgres last updated before the lag began cannot be in flight, so it still counts.
 	let lag: number | null = null
-	if (deps.feederLagSeconds && diff.onlyPostgres.length > 0 && diff.onlyGeoDb.length === 0 && wrong.length === 0) {
+	const lagSource = deps.feederLagSeconds ?? deps.feederLagObserve
+	if (lagSource && diff.onlyPostgres.length > 0 && diff.onlyGeoDb.length === 0 && wrong.length === 0) {
 		try {
-			lag = await deps.feederLagSeconds()
+			lag = await lagSource()
 		} catch {
 			lag = null
 		}
 	}
-	const inFlight =
+	const lagFires =
 		lag !== null &&
 		lag >= FEEDER_LAG_MIN_SECONDS &&
 		(postgres.updatedAt == null || postgres.updatedAt >= Math.floor(Date.now() / 1000) - lag - TIME_LAG_SECONDS)
+	// Observe-only (no `feederLagSeconds`): the outcome below stays exactly what it is without a guard.
+	const inFlight = lagFires && deps.feederLagSeconds !== undefined
+	const wouldUncompare = lagFires && !inFlight
 	if (inFlight) uncompared.push("feeder_lag")
 	const result = (isEmptyDiff(diff) || inFlight) && wrong.length === 0 ? "match" : "mismatch"
 	const detail: Record<string, unknown> = {
@@ -2380,7 +2398,7 @@ export async function checkCard(
 	}
 	// The mismatching parts, as the light path's detail lists them, so a breakdown query reads either path alike.
 	if (result === "mismatch") detail.parts = mismatchPartsOf(detail)
-	return {result, uncompared, detail}
+	return {result, uncompared, detail, ...(wouldUncompare ? {feederLagWouldUncompare: true as const} : {})}
 }
 
 /** Counts a light outcome under `field`, and logs a mismatch or failure. */
@@ -2561,6 +2579,9 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 			}
 			let result = check.result
 			let detail = check.detail
+			let lagWould = check.feederLagWouldUncompare === true
+			// A mismatch the lag guard would not have cleared (it is not lag alone): the would-uncompare count must not claim it.
+			let otherMismatch = check.result === "mismatch" && !lagWould
 			const reasons = new Set([...plan.uncompared, ...check.uncompared])
 			if (deps.nestedEntity === true && postgres.nestedEntities && reasons.has("nested_entity")) {
 				const nested = await checkNestedEntities(deps, postgres.nestedEntities, "gateway entity shadow")
@@ -2571,6 +2592,7 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 					const wrong = Object.keys(nested.mismatches)
 					if (wrong.length > 0) {
 						result = "mismatch"
+						otherMismatch = true
 						detail = {...detail, nestedMismatches: nested.mismatches}
 					}
 				}
@@ -2582,6 +2604,7 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 					if (verdict.settled) reasons.delete("property_info")
 					if (Object.keys(verdict.mismatches).length > 0) {
 						result = "mismatch"
+						otherMismatch = true
 						detail = {...detail, propertyInfoMismatches: verdict.mismatches}
 					}
 				}
@@ -2618,6 +2641,7 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 						reasons.delete("membership_only")
 						if (verdict.mismatch) {
 							result = "mismatch"
+							otherMismatch = true
 							detail = {...detail, relationsMembership: verdict.detail}
 						}
 					}
@@ -2633,15 +2657,18 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 					"gateway entity shadow",
 				)
 				if (rr.checked) {
+					if (rr.feederLagWouldUncompare) lagWould = true
 					reasons.delete("root_relations")
 					for (const r of rr.uncompared) reasons.add(r)
 					if (rr.result === "mismatch") {
 						result = "mismatch"
+						if (!rr.feederLagWouldUncompare) otherMismatch = true
 						detail = {...detail, rootRelations: rr.detail}
 					}
 				}
 			}
 			for (const reason of reasons) recordGatewayUncompared(ENTITY_FIELD, reason)
+			if (lagWould && result === "mismatch" && !otherMismatch) recordGatewayFeederLagWouldUncompare(ENTITY_FIELD)
 			recordGatewayShadow(ENTITY_FIELD, result)
 			if (result === "mismatch") recordGatewayMismatchParts(ENTITY_FIELD, mismatchPartsOf(detail))
 			if (result === "mismatch")

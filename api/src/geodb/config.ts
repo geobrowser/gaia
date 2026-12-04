@@ -48,6 +48,13 @@ export type GeoDbCardConfig = {
 	 */
 	backlinkReads?: boolean
 	/**
+	 * After the gateway's `relationsConnection` shadow counts an empty answer skipped `empty_answer`, also probe the
+	 * wider first-page shapes (no Space, several Spaces, a backlink) and count what geo-db holds on
+	 * gaia_api_gateway_shadow_empty_probe_total. Observe-only: the shadow's outcome does not change. Its reads draw on
+	 * the shared budgets, so it is off by default. GEODB_EMPTY_PROBE_EXTENDED=on.
+	 */
+	emptyProbeExtended?: boolean
+	/**
 	 * Let the `entities` shadow compare the EntitiesBatch selection (`entities(filter: {id: {in}}, spaceId) { .. allValuesList
 	 * allRelationsList relationsList .. }`): its unfiltered `allRelationsList { spaceId }` projection is accepted (counted
 	 * `membership_only`) instead of refusing the whole operation. Off by default. GEODB_ENTITIES_BATCH_SHADOW=on.
@@ -146,6 +153,12 @@ export type GeoDbCardConfig = {
 	 */
 	relationGroupedFacets?: boolean
 	/**
+	 * Refuse a grouped-facets operation with more than 8 `relationsConnection` roots as `batch_size` before any read.
+	 * Off by default: planning is unchanged and only `gaia_api_gateway_relation_facets_roots_over_cap_total` counts them.
+	 * GEODB_RELATION_FACETS_ROOT_CAP=on.
+	 */
+	relationFacetsRootCap?: boolean
+	/**
 	 * Compare the `valuesList` a relations list selects on each `toEntity` against geo-db's cards of those targets, read
 	 * together (`.args.ids`; needs a serve of geo-db 8df213cbac or later). Off by default. GEODB_NESTED_TARGET_VALUES_SHADOW=on.
 	 */
@@ -232,6 +245,7 @@ export function readGeoDbCardConfig(env: Record<string, string | undefined>): Ge
 		everySpaceReads: env.GEODB_EVERY_SPACE_READS?.trim().toLowerCase() === "on",
 		everySpaceEntities: env.GEODB_EVERY_SPACE_ENTITIES?.trim().toLowerCase() === "on",
 		backlinkReads: env.GEODB_BACKLINK_READS?.trim().toLowerCase() === "on",
+		emptyProbeExtended: env.GEODB_EMPTY_PROBE_EXTENDED?.trim().toLowerCase() === "on",
 		everySpaceChunks: env.GEODB_EVERY_SPACE_CHUNKS?.trim().toLowerCase() === "on",
 		...(Number(env.GEODB_EVERY_SPACE_TIMEOUT_MS) > 0
 			? {everySpaceTimeoutMs: Number(env.GEODB_EVERY_SPACE_TIMEOUT_MS)}
@@ -255,6 +269,7 @@ export function readGeoDbCardConfig(env: Record<string, string | undefined>): Ge
 		relationsTypeFilter: env.GEODB_RELATIONS_TYPE_FILTER_SHADOW?.trim().toLowerCase() === "on",
 		relationFacets: env.GEODB_RELATION_FACETS_SHADOW?.trim().toLowerCase() === "on",
 		relationGroupedFacets: env.GEODB_RELATION_GROUPED_FACETS_SHADOW?.trim().toLowerCase() === "on",
+		relationFacetsRootCap: env.GEODB_RELATION_FACETS_ROOT_CAP?.trim().toLowerCase() === "on",
 		nestedTargetValues: env.GEODB_NESTED_TARGET_VALUES_SHADOW?.trim().toLowerCase() === "on",
 		crossSpaceNames: env.GEODB_CROSS_SPACE_NAMES_SHADOW?.trim().toLowerCase() === "on",
 		crossSpaceHolders: env.GEODB_CROSS_SPACE_HOLDERS_SHADOW?.trim().toLowerCase() === "on",

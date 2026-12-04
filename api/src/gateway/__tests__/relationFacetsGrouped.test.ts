@@ -8,6 +8,10 @@ import {stripWhitespace} from "../../test-support/stripWhitespace"
 import type {EntityShadowDeps} from "../entityShadow"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
 import {createPointReadShadows} from "../pointReadShadows"
+import {
+	__resetRelationFacetsRootsOverCapForTests,
+	renderRelationFacetsRootsOverCapMetrics,
+} from "../relationFacetsRootsOverCap"
 import {analyzeRelationFacets, checkRelationFacets, type RelationFacetsPlan} from "../relationFacetsShadow"
 
 const SPACE = "0123456789ab4bcd8ef0123456789abc"
@@ -110,6 +114,38 @@ describe("analyzeRelationFacets", () => {
 			ok: false,
 			reason: "batch_size",
 		})
+	})
+
+	it("neutral by default: past 8 roots planning is unchanged (all planned) and only the new over-cap counter moves", () => {
+		const root = (n: number) => `r${n}: relationsConnection(filter: ${FILTER}) { ${FACET} }`
+		const operation = (roots: number) => `query { ${Array.from({length: roots}, (_, i) => root(i)).join(" ")} }`
+		__resetRelationFacetsRootsOverCapForTests()
+		const nine = analyze(operation(9))
+		expect(nine.ok).toBe(true)
+		if (nine.ok) expect(nine.plan.roots).toHaveLength(9)
+		expect(renderRelationFacetsRootsOverCapMetrics()).toContain(
+			"gaia_api_gateway_relation_facets_roots_over_cap_total 1",
+		)
+		const eight = analyze(operation(8))
+		expect(eight.ok).toBe(true)
+		expect(renderRelationFacetsRootsOverCapMetrics()).toContain(
+			"gaia_api_gateway_relation_facets_roots_over_cap_total 1",
+		)
+	})
+
+	it("is batch_size past 8 relationsConnection roots only with the root cap flag on", () => {
+		const root = (n: number) => `r${n}: relationsConnection(filter: ${FILTER}) { ${FACET} }`
+		const operation = (roots: number) => `query { ${Array.from({length: roots}, (_, i) => root(i)).join(" ")} }`
+		__resetRelationFacetsRootsOverCapForTests()
+		const doc = parse(operation(9))
+		expect(analyzeRelationFacets(doc, null, {}, {capRoots: true})).toEqual({ok: false, reason: "batch_size"})
+		expect(renderRelationFacetsRootsOverCapMetrics()).toContain(
+			"gaia_api_gateway_relation_facets_roots_over_cap_total 1",
+		)
+		const eight = analyzeRelationFacets(parse(operation(8)), null, {}, {capRoots: true})
+		expect(eight.ok).toBe(true)
+		expect(readGeoDbCardConfig({}).relationFacetsRootCap).toBe(false)
+		expect(readGeoDbCardConfig({GEODB_RELATION_FACETS_ROOT_CAP: "on"}).relationFacetsRootCap).toBe(true)
 	})
 })
 

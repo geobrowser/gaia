@@ -104,9 +104,12 @@ import {
 } from "./src/geodb/proposalDiffShadow"
 import {
 	createAppliedBlockFreshness,
+	createAppliedBlockLagSeconds,
 	createPostgresScoresPorts,
 	createRankedReadsServe,
+	DEFAULT_FEEDER_LAG_CACHE_MS,
 	readPgHeadBlock,
+	readPgOldestUnappliedSeconds,
 	readRankedReadsServeConfig,
 } from "./src/geodb/rankedReadsServe"
 import {
@@ -1118,6 +1121,19 @@ if (sharedGeoDb) {
 		)
 	}
 }
+// Feeder lag in seconds from the applied-block row (GEODB_APPLIED_BLOCK=1) against public.edit_versions:
+// shared by the entity and point-read card shadows. Observe-only: a Postgres-only diff during a feeder outage (>= 60 s)
+// still counts as a mismatch; gaia_api_gateway_shadow_feeder_lag_would_uncompare_total counts those the guard would clear.
+const entityShadowFeederLag =
+	gatewayShadowsAny &&
+	sharedGeoDb &&
+	(gatewayShadowFields.has(ENTITY_FIELD) || POINT_READ_FIELDS.some((field) => gatewayShadowFields.has(field)))
+		? createAppliedBlockLagSeconds({
+				reader: createDerivedReader(geoDbCardConfig),
+				oldestUnappliedSeconds: (afterBlock) => readPgOldestUnappliedSeconds(db, afterBlock),
+				cacheMs: DEFAULT_FEEDER_LAG_CACHE_MS,
+			})
+		: undefined
 const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 	config: gatewayConfig,
 	readSourceSwitch,
@@ -1141,6 +1157,7 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										...sharedGeoDb,
 										log,
 										budget: wideReadBudget,
+										feederLagObserve: entityShadowFeederLag,
 										multiSpace: geoDbCardConfig.multiSpaceReads === true,
 										backlinks: geoDbCardConfig.backlinkReads === true,
 										...(geoDbCardConfig.backlinkReads === true
@@ -1175,8 +1192,10 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							...sharedGeoDb,
 							log,
 							budget: wideReadBudget,
+							feederLagObserve: entityShadowFeederLag,
 							multiSpace: geoDbCardConfig.multiSpaceReads === true,
 							backlinks: geoDbCardConfig.backlinkReads === true,
+							emptyProbeExtended: geoDbCardConfig.emptyProbeExtended === true,
 							...(geoDbCardConfig.backlinkReads === true
 								? {backlinkTypesOf: createBacklinkTypesReader(db)}
 								: {}),
@@ -1187,6 +1206,7 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							relationsTypeFilter: geoDbCardConfig.relationsTypeFilter === true,
 							relationFacets: geoDbCardConfig.relationFacets === true,
 							relationGroupedFacets: geoDbCardConfig.relationGroupedFacets === true,
+							relationFacetsRootCap: geoDbCardConfig.relationFacetsRootCap === true,
 							relationsCount: geoDbCardConfig.relationsCount === true,
 							...(geoDbCardConfig.shadowPointReadTimeoutMs
 								? {shadowPointReadTimeoutMs: geoDbCardConfig.shadowPointReadTimeoutMs}

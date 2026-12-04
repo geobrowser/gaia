@@ -10,6 +10,7 @@ import {
 	MAX_EXACT_LEG_WORDS,
 	newRankTrace,
 	rankAsServed,
+	readNamesDeadlineMs,
 	TIE_KEYS_DEADLINE_MS,
 } from "../searchShadow"
 
@@ -895,6 +896,35 @@ describe("rankAsServed names deadline", () => {
 		expect(out).toContain('gaia_api_search_names_timeout_total{path="shadow"} 1')
 		expect(out).toContain('gaia_api_search_names_timeout_total{path="serve"} 0')
 		expect(trace.names).toBe("timeout")
+	})
+
+	it("neutral by default (NAMES_DEADLINE_MS unset): a slow Names read is awaited, nothing is counted, trace names=ok", async () => {
+		__resetSearchCallMetricsForTests()
+		const trace = newRankTrace()
+		expect(await rankAsServed(search(), q, {tieKeys, names: slowNames, trace})).toEqual([B, A])
+		expect(trace.names).toBe("ok")
+		const out = renderSearchCallMetrics()
+		expect(out).toContain('gaia_api_search_names_timeout_total{path="serve"} 0')
+		expect(out).toContain('gaia_api_search_names_timeout_total{path="shadow"} 0')
+		// a failed read still reads names=failed, as on origin/main
+		const failedTrace = newRankTrace()
+		await rankAsServed(search(), q, {
+			tieKeys,
+			names: async () => {
+				throw new Error("cards down")
+			},
+			trace: failedTrace,
+		})
+		expect(failedTrace.names).toBe("failed")
+	})
+
+	it("reads NAMES_DEADLINE_MS: only a positive integer up to 60000 turns the deadline on", () => {
+		expect(readNamesDeadlineMs({})).toBe(0)
+		expect(readNamesDeadlineMs({NAMES_DEADLINE_MS: "0"})).toBe(0)
+		expect(readNamesDeadlineMs({NAMES_DEADLINE_MS: "abc"})).toBe(0)
+		expect(readNamesDeadlineMs({NAMES_DEADLINE_MS: "-5"})).toBe(0)
+		expect(readNamesDeadlineMs({NAMES_DEADLINE_MS: "70000"})).toBe(0)
+		expect(readNamesDeadlineMs({NAMES_DEADLINE_MS: " 400 "})).toBe(400)
 	})
 
 	it("changes nothing when the Names answer inside the deadline", async () => {

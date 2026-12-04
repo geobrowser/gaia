@@ -53,7 +53,7 @@ export type RankTypedConfig = {
 	mode: RankTypedMode
 	/** Fraction of ranking-ordered operations the shadow compares, 0 to 1. */
 	sampleRate: number
-	/** Sustained comparisons per second, and the most that may be spent at once. */
+	/** Sustained geo-db reads per second, and the most that may be spent at once (a rows page costs up to MAX_ROWS). */
 	perSecond: number
 	burst: number
 }
@@ -73,7 +73,7 @@ export function readRankTypedConfig(env: Record<string, string | undefined>): Ra
 		mode: flag === "on" || flag === "1" || flag === "true" ? "on" : flag === "count" ? "count" : "off",
 		sampleRate: fraction(env.GEODB_RANK_TYPED_SHADOW_SAMPLE, 0.25),
 		perSecond: positive(env.GEODB_RANK_TYPED_SHADOW_PER_SECOND, 0.5, 10),
-		burst: positive(env.GEODB_RANK_TYPED_SHADOW_BURST, 3, 50),
+		burst: positive(env.GEODB_RANK_TYPED_SHADOW_BURST, 10, 50),
 	}
 }
 
@@ -103,6 +103,8 @@ export const UNSUPPORTED_REASONS = [
 	"bad_layout",
 	"ties",
 	"throttled",
+	"in_flight",
+	"pool_busy",
 ] as const
 export const UNCOMPARED_REASONS = [
 	"filter",
@@ -520,7 +522,9 @@ export async function checkOp(deps: RankTypedDeps, op: RankOp, data: unknown): P
 	if (!page) return refuse("no_ids")
 	const exact = !op.narrowed && !op.cursor
 	const mode: Mode = exact ? "page" : "rows"
-	if (!deps.budget.tryAcquire(1)) return refuse("throttled", mode)
+	// One token per geo-db read: an exact page is one scan, a rows page is one get per sampled node.
+	const reads = exact ? 1 : Math.min(MAX_ROWS, page.length)
+	if (!deps.budget.tryAcquire(reads)) return refuse("throttled", mode)
 	const typeHex = op.typeHex
 	let outcome: Outcome
 	try {
@@ -572,6 +576,9 @@ export function createRankTypedObserver(deps: RankTypedDeps): ResponseObserver {
 			if (ops.length === 0) return false
 			countRankOps(ops)
 			return config.mode === "on" && draw() < config.sampleRate
+		},
+		skipped(reason) {
+			bump(unsupported, reason)
 		},
 		async observe({document, params, response}: ShadowContext) {
 			const ops = rankOps(document, params.operationName, params.variables)
