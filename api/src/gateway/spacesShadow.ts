@@ -281,12 +281,14 @@ export type SpacesShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	/** Timeout in ms for space shadow point reads (`GEODB_SHADOW_POINT_READ_TIMEOUT_MS`). */
 	shadowPointReadTimeoutMs?: number
 	/**
-	 * Seconds the feeder is behind Postgres, or null when that cannot be told (same contract as `createEntityShadow`'s dep).
-	 * OBSERVE-ONLY: a members or editors difference that is only people Postgres holds and geo-db does not, while the lag is at
-	 * least FEEDER_LAG_MIN_SECONDS, is still a mismatch exactly as without this dep; the comparison is additionally counted in
-	 * `gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total` when that was the only thing making it a mismatch.
-	 * Absent: nothing is counted.
+	 * Seconds the feeder is behind Postgres, or null when that cannot be told (same contract as `createEntityShadow`'s
+	 * `feederLagObserve` dep). OBSERVE-ONLY: a members or editors difference that is only people Postgres holds and geo-db
+	 * does not, while the lag is at least FEEDER_LAG_MIN_SECONDS, is still a mismatch exactly as without this dep; the
+	 * comparison is additionally counted in `gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total` when that was
+	 * the only thing making it a mismatch. Absent: nothing is counted.
 	 */
+	feederLagObserve?: () => Promise<number | null>
+	/** Legacy observe-only alias of `feederLagObserve` (still observe-only; prefer `feederLagObserve`). */
 	feederLagSeconds?: () => Promise<number | null>
 }
 
@@ -413,9 +415,10 @@ export async function runSpaces(
 	const listDiff = {member: {missing: 0, extra: 0}, editor: {missing: 0, extra: 0}}
 	// One read of the feeder's lag per comparison, and only once a members/editors difference needs it.
 	let lagRead: Promise<boolean> | null = null
+	const lagSource = deps.feederLagObserve ?? deps.feederLagSeconds
 	const feederLagging = (): Promise<boolean> => {
-		if (!deps.feederLagSeconds) return Promise.resolve(false)
-		lagRead ??= deps.feederLagSeconds().then(
+		if (!lagSource) return Promise.resolve(false)
+		lagRead ??= lagSource().then(
 			(lag) => lag !== null && lag >= FEEDER_LAG_MIN_SECONDS,
 			() => false,
 		)

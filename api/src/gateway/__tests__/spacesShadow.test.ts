@@ -1,7 +1,9 @@
+import {readFileSync} from "node:fs"
 import {parse} from "graphql"
 import {beforeEach, describe, expect, it, vi} from "vitest"
 import {conformingId, type GeoCardRow} from "../../geodb/card"
 import {GeoDbError} from "../../geodb/client"
+import {createAppliedBlockLagSeconds} from "../../geodb/rankedReadsServe"
 import {entityRef, idPart, recordEntityId} from "../../proposals/governance/recordKey"
 import {createMetasShadow} from "../metasShadow"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
@@ -654,7 +656,7 @@ describe("space / spaces members, editors and voting settings", () => {
 		[MEMBER, M2],
 		[EDITOR, M3],
 	]
-	const run = async (d: ReturnType<typeof make>, body: unknown, query = Q) => {
+	const run = async (d: Parameters<typeof createSpaceShadow>[0], body: unknown, query = Q) => {
 		await createSpaceShadow(d)({
 			classification: {operationName: null, operationType: "query", rootFields: ["space"]},
 			params: {query, operationName: null, variables: {id: SPACE_A}},
@@ -885,6 +887,103 @@ describe("space / spaces members, editors and voting settings", () => {
 			expect(unc("feeder_lag")).toBe(0)
 			expect(would()).toBe(0)
 			expect(d.feederLagSeconds).toHaveBeenCalledTimes(1)
+		})
+		it("neutrality (feederLagObserve + createAppliedBlockLagSeconds): space and spaces keep mismatch and move only would_uncompare", async () => {
+			const nowMs = Date.now()
+			const lagRow = {group: "0".repeat(32), score: 0, value: Buffer.from('100:{"0":100}')}
+			const laggingSource = createAppliedBlockLagSeconds({
+				reader: {get: async () => lagRow},
+				oldestUnappliedSeconds: async () => Math.floor(nowMs / 1000) - 90,
+				cacheMs: 15_000,
+				now: () => nowMs,
+			})
+			await run({...make({roles: geoRoles, voting: votingRows()}), feederLagObserve: laggingSource}, served())
+			const spaceObserved = {
+				mismatch: verdict("mismatch"),
+				match: verdict("match"),
+				members: m('part="space_members"'),
+				lag: unc("feeder_lag"),
+			}
+			expect(spaceObserved).toEqual({mismatch: 1, match: 0, members: 1, lag: 0})
+			expect(would()).toBe(1)
+
+			// Same input with no lag dep: identical old series, new counter at zero.
+			__resetGatewayMetricsForTests()
+			await run(make({roles: geoRoles, voting: votingRows()}), served())
+			expect({
+				mismatch: verdict("mismatch"),
+				match: verdict("match"),
+				members: m('part="space_members"'),
+				lag: unc("feeder_lag"),
+			}).toEqual(spaceObserved)
+			expect(would()).toBe(0)
+
+			// Unknown lag (missing cursor row) moves nothing.
+			__resetGatewayMetricsForTests()
+			const unknownSource = createAppliedBlockLagSeconds({
+				reader: {get: async () => null},
+				oldestUnappliedSeconds: async () => Math.floor(nowMs / 1000) - 90,
+				cacheMs: 0,
+				now: () => nowMs,
+			})
+			await run({...make({roles: geoRoles, voting: votingRows()}), feederLagObserve: unknownSource}, served())
+			expect(verdict("mismatch")).toBe(1)
+			expect(unc("feeder_lag")).toBe(0)
+			expect(would()).toBe(0)
+
+			// Same neutrality check on createSpacesShadow (field="spaces").
+			__resetGatewayMetricsForTests()
+			const spacesQuery = `query S { spaces(first: 10) { id membersList { memberSpaceId } editorsList { memberSpaceId } } }`
+			const runSpacesField = (extra: {feederLagObserve?: () => Promise<number | null>} = {}) =>
+				createSpacesShadow({...make({roles: geoRoles, voting: votingRows()}), ...extra})({
+					classification: {operationName: "S", operationType: "query", rootFields: ["spaces"]},
+					params: {query: spacesQuery, operationName: "S", variables: {}},
+					document: parse(spacesQuery),
+					response: Response.json({data: {spaces: [served()]}}),
+				})
+			await runSpacesField({feederLagObserve: laggingSource})
+			const spacesObserved = {
+				mismatch: metric("gaia_api_gateway_shadow_total", 'field="spaces",result="mismatch"'),
+				match: metric("gaia_api_gateway_shadow_total", 'field="spaces",result="match"'),
+				members: metric("gaia_api_gateway_shadow_mismatch_total", 'field="spaces",part="space_members"'),
+				lag: metric("gaia_api_gateway_shadow_uncompared_total", 'field="spaces",reason="feeder_lag"'),
+			}
+			expect(spacesObserved).toEqual({mismatch: 1, match: 0, members: 1, lag: 0})
+			expect(metric("gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total", 'field="spaces"')).toBe(1)
+
+			__resetGatewayMetricsForTests()
+			await runSpacesField()
+			expect({
+				mismatch: metric("gaia_api_gateway_shadow_total", 'field="spaces",result="mismatch"'),
+				match: metric("gaia_api_gateway_shadow_total", 'field="spaces",result="match"'),
+				members: metric("gaia_api_gateway_shadow_mismatch_total", 'field="spaces",part="space_members"'),
+				lag: metric("gaia_api_gateway_shadow_uncompared_total", 'field="spaces",reason="feeder_lag"'),
+			}).toEqual(spacesObserved)
+			expect(metric("gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total", 'field="spaces"')).toBe(0)
+		})
+		it("main.ts wires createAppliedBlockLagSeconds via feederLagObserve into createSpacesShadow and createSpaceShadow", () => {
+			const strip = (s: string) => s.replace(/\s+/g, "")
+			const main = strip(readFileSync(new URL("../../../main.ts", import.meta.url), "utf8"))
+			const lagStart = main.indexOf(strip("const entityShadowFeederLag ="))
+			const lagEnd = main.indexOf(strip("createAppliedBlockLagSeconds({"), lagStart)
+			expect(lagStart).toBeGreaterThan(0)
+			expect(lagEnd).toBeGreaterThan(lagStart)
+			expect(main.slice(lagStart, lagEnd)).toContain(strip("gatewayShadowFields.has(SPACES_FIELD)"))
+			expect(main.slice(lagStart, lagEnd)).toContain(strip("gatewayShadowFields.has(SPACE_FIELD)"))
+
+			const spacesStart = main.indexOf(strip("createSpacesShadow({"))
+			const spaceStart = main.indexOf(strip("createSpaceShadow({"), spacesStart)
+			const metasStart = main.indexOf(strip("createMetasShadow({"), spaceStart)
+			expect(spacesStart).toBeGreaterThan(0)
+			expect(spaceStart).toBeGreaterThan(spacesStart)
+			expect(metasStart).toBeGreaterThan(spaceStart)
+
+			const spacesCall = main.slice(spacesStart, spaceStart)
+			const spaceCall = main.slice(spaceStart, metasStart)
+			expect(spacesCall).toContain(strip("feederLagObserve: entityShadowFeederLag"))
+			expect(spacesCall).not.toContain("feederLagSeconds")
+			expect(spaceCall).toContain(strip("feederLagObserve: entityShadowFeederLag"))
+			expect(spaceCall).not.toContain("feederLagSeconds")
 		})
 	})
 	it("voting: null on both sides for a Personal Space with no record; a record PostgreSQL lacks is a mismatch", async () => {
