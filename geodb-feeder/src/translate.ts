@@ -40,6 +40,14 @@ export type TranslateContext = {
 	knownStmtHere?(statement: string): boolean
 	markStmt(statement: string): void
 	/**
+	 * Whether an earlier Edit closed `statement` in this context's Space and nothing has opened it since (the feeder's
+	 * closed-statements journal). geo-db answers a create of a closed statement with a no-op, so a create of one must
+	 * re-open it. Optional: a context without it knows no closed statement.
+	 */
+	closedStmt?(statement: string): boolean
+	/** Record that this Edit closed (`closed` true) or re-opened `statement`; journaled when the message has applied. */
+	markClosed?(statement: string, closed: boolean): void
+	/**
 	 * What the feeder recorded of a relation when it created it (`RelationRecord`), or undefined for one it never saw
 	 * (made before the record existed). Optional: a context without it cannot move a relation's position.
 	 */
@@ -367,6 +375,7 @@ export function translateOps(ops: GrcOp[], ctx: TranslateContext, opts: Translat
 	// statement held. A relation the same call created is still pending, so its `add` takes the position instead.
 	const reopenRelation = (sid: string, from: string, prop: string, op: GrcOp) => {
 		closedRelations.delete(sid)
+		ctx.markClosed?.(sid, false)
 		const rec = ctx.relation?.(sid)
 		const current = rec?.current ?? sid
 		intents.push(`.{ .set_active = .{ .statement = "${current}", .active = true } }`)
@@ -525,6 +534,15 @@ export function translateOps(ops: GrcOp[], ctx: TranslateContext, opts: Translat
 					break
 				}
 				if ((ctx.knownStmtHere ?? ctx.knownStmt)(sid)) {
+					if (ctx.closedStmt?.(sid)) {
+						// Closed by an earlier Edit (the journal) and created again: gaia's upsert keeps the relation,
+						// geo-db ignores a plain add of a closed statement, so re-open it as in the same-Edit case.
+						reopenRelation(sid, from, cid("entity", op.relationType as string | Uint8Array), op)
+						bump("relation-recreated-after-edit")
+						changed.add(from)
+						touched.push(from)
+						break
+					}
 					bump("create-of-known-relation")
 					break
 				}
@@ -698,6 +716,7 @@ export function translateOps(ops: GrcOp[], ctx: TranslateContext, opts: Translat
 					break
 				}
 				closedRelations.add(sid)
+				ctx.markClosed?.(sid, true)
 				// A moved relation is open under its replacement's id.
 				intents.push(
 					`.{ .set_active = .{ .statement = "${ctx.relation?.(sid)?.current ?? sid}", .active = false } }`,

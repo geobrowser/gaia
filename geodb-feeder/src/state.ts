@@ -12,6 +12,10 @@
  * - `known-relations.log`: append-only journal of each relation's cell and current statement id (`RelationRecord`),
  *   one JSON line per change, the last line for a relation winning. It exists only where GEODB_RELATION_POSITIONS is
  *   on; a position move needs it, and it is written under the same rule as the other journals.
+ * - `known-closed-statements.log`: `+<space>|<statement>` when an Edit closed a relation's statement, `-<space>|<statement>`
+ *   when one re-opened it; the last line for a statement wins. geo-db ignores a create of a closed statement (only
+ *   `set_active true` re-opens), so a create of an id this journal holds closed becomes a re-open. It holds only closed
+ *   statements, and is written under the same rule as the other journals.
  * - `spaces.json`: gaia Space -> geo-db Space (`geo` is null while a founding is in flight).
  */
 import {
@@ -100,6 +104,7 @@ export class Store {
 	private readonly statements: Set<string>
 	private readonly spaceStatements: Set<string>
 	private readonly relations = new Map<string, RelationRecord>()
+	private readonly closed = new Set<string>()
 
 	constructor(dir: string) {
 		this.dir = dir
@@ -114,6 +119,10 @@ export class Store {
 		this.entities = loadSet(`${dir}/known-entities.log`)
 		this.statements = loadSet(`${dir}/known-statements.log`)
 		this.spaceStatements = loadSet(`${dir}/known-space-statements.log`)
+		eachLine(`${dir}/known-closed-statements.log`, (l) => {
+			if (l.startsWith("+")) this.closed.add(l.slice(1))
+			else if (l.startsWith("-")) this.closed.delete(l.slice(1))
+		})
 		eachLine(`${dir}/known-relations.log`, (l) => {
 			const {s, r} = JSON.parse(l) as {s: string; r: RelationRecord}
 			this.relations.set(s, r)
@@ -128,6 +137,8 @@ export class Store {
 	hasStatement = (statement: string) => this.statements.has(statement)
 	/** True when `statement` was journaled as created in `space`. Entries from before the per-Space journal are not in it. */
 	hasStatementIn = (space: string, statement: string) => this.spaceStatements.has(`${space}|${statement}`)
+	/** True when the journal holds `statement` closed in `space`. */
+	isClosed = (space: string, statement: string) => this.closed.has(`${space}|${statement}`)
 	relationOf = (statement: string): RelationRecord | undefined => this.relations.get(statement)
 	/** Every entity the journal holds for `space`, in journal order. */
 	entitiesOf(space: string): string[] {
@@ -149,6 +160,7 @@ export class Store {
 		statements: string[],
 		relations: ReadonlyMap<string, RelationRecord> = new Map(),
 		space?: string,
+		closed: ReadonlyMap<string, boolean> = new Map(),
 	): void {
 		if (space !== undefined) {
 			const scoped = statements.map((s) => `${space}|${s}`).filter((s) => !this.spaceStatements.has(s))
@@ -161,6 +173,18 @@ export class Store {
 			`${this.dir}/known-relations.log`,
 			[...relations].map(([s, r]) => `${JSON.stringify({s, r})}\n`).join(""),
 		)
+		if (space !== undefined) {
+			// Only a change from the journal's view is written, so a replayed message appends nothing.
+			const changes = [...closed].filter(([s, c]) => this.closed.has(`${space}|${s}`) !== c)
+			appendDurable(
+				`${this.dir}/known-closed-statements.log`,
+				changes.map(([s, c]) => `${c ? "+" : "-"}${space}|${s}\n`).join(""),
+			)
+			for (const [s, c] of changes) {
+				if (c) this.closed.add(`${space}|${s}`)
+				else this.closed.delete(`${space}|${s}`)
+			}
+		}
 		for (const [s, r] of relations) this.relations.set(s, r)
 		for (const e of entities) this.entities.add(e)
 		for (const s of statements) this.statements.add(s)
@@ -233,6 +257,7 @@ export class Overlay implements TranslateContext {
 	private readonly entities = new Set<string>()
 	private readonly statements = new Set<string>()
 	private readonly relations = new Map<string, RelationRecord>()
+	private readonly closed = new Map<string, boolean>()
 
 	constructor(
 		private readonly store: Store,
@@ -245,6 +270,8 @@ export class Overlay implements TranslateContext {
 	/** Created in this Space (this edit or the journal): the question a create asks, since a statement is (Space, id). */
 	knownStmtHere = (s: string) => this.statements.has(s) || this.store.hasStatementIn(this.space, s)
 	markStmt = (s: string) => void this.statements.add(s)
+	closedStmt = (s: string) => this.closed.get(s) ?? this.store.isClosed(this.space, s)
+	markClosed = (s: string, closed: boolean) => void this.closed.set(s, closed)
 	relation = (s: string) => this.relations.get(s) ?? this.store.relationOf(s)
 	markRelation = (s: string, r: RelationRecord) => void this.relations.set(s, r)
 
@@ -259,6 +286,7 @@ export class Overlay implements TranslateContext {
 			[...this.statements],
 			this.relations,
 			this.space,
+			this.closed,
 		)
 	}
 }
