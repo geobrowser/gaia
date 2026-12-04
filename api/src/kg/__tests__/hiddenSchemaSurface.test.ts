@@ -116,4 +116,20 @@ describe("hidden schema surface", () => {
 			expect(fields[name]?.args.map((a) => a.name)).toEqual(expect.arrayContaining(["spaceIds", "earlierDays"]))
 		}
 	})
+
+	// GEO-3939: the topic claim order, single and batch, as lists and connections; its helpers stay private.
+	it("exposes topicClaims and topicClaimsBatch with their arguments", () => {
+		const fields = postgraphileSchema.getQueryType()?.getFields() ?? {}
+		const args = {
+			topicClaims: ["topicId", "spaceId", "claimsLimit"],
+			topicClaimsBatch: ["topicIds", "spaceIds", "claimsLimit"],
+		}
+		for (const [base, expected] of Object.entries(args)) {
+			for (const name of [base, `${base}Connection`]) {
+				expect(queryFields).toContain(name)
+				expect(fields[name]?.args.map((a) => a.name)).toEqual(expect.arrayContaining(expected))
+			}
+		}
+		expect(queryFields.filter((f) => /^topic(Order|ClaimRows)/.test(f))).toEqual([])
+	})
 })

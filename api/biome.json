@@ -37,6 +37,11 @@
 	},
 
 	"files": {
-		"includes": ["./**/*", "!drizzle/**", "!**/__tests__/fixtures/golden*.json"]
+		"includes": [
+			"./**/*",
+			"!drizzle/**",
+			"!**/__tests__/fixtures/golden*.json",
+			"!**/__tests__/fixtures/topic-claim-order.fixture.json"
+		]
 	}
 }
