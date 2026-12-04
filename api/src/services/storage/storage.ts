@@ -3,6 +3,7 @@ import {Redacted} from "effect"
 import {Pool} from "pg"
 
 import {EnvironmentLive} from "../environment"
+import {guardPoolClients} from "../pgClientGuard"
 import {parseStatementBudgetMs, useStatementBudget} from "../statementBudget"
 import {log} from "../telemetry"
 import {
@@ -39,6 +40,12 @@ const pool = new Pool({
 
 pool.on("error", (err) => {
 	log.error("PostgreSQL pool error", {error: String(err)})
+})
+
+// Checked-out clients have no pg-pool error listener; without this a backend disconnect (e.g. a
+// Postgres failover) between queries exits the process. See ../pgClientGuard.ts.
+guardPoolClients(pool, (err) => {
+	log.error("PostgreSQL checked-out client error", {error: String(err)})
 })
 
 // Server-side budget for every REST / background statement on this pool. Without it this pool
