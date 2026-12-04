@@ -32,6 +32,16 @@ export type Top1RankBucket = (typeof TOP1_RANK_BUCKETS)[number]
  */
 export const TOP1_NAME_RESULTS = ["same", "different", "unresolved"] as const
 export type Top1NameResult = (typeof TOP1_NAME_RESULTS)[number]
+/**
+ * Third top1 measure, beside the id bar and the name bar: does geo-db's answer lead with what PostGraphile's does, allowing
+ * for the three ways two correct rankers differ at the top. `same_id`: the same entity. `same_name`: another entity carrying
+ * the same normalized Name (a duplicate). `near`: PostGraphile's first result is geo-db's second or third. `different`:
+ * none of those. A new series alongside top1_total, which stays the strict bar.
+ */
+export const TOP1_FAIR_RESULTS = ["same_id", "same_name", "near", "different"] as const
+export type Top1FairResult = (typeof TOP1_FAIR_RESULTS)[number]
+/** What the tie-key read did in the ranking behind a comparison (RankTrace.tieKeys): a timeout leaves geo-db's raw order. */
+export const TOP1_TIE_KEY_STATES = ["ok", "timeout", "failed", "none"] as const
 /** Case-folded, whitespace collapsed to single spaces, trimmed. */
 export const normalizeName = (name: string): string => name.toLowerCase().replace(/\s+/gu, " ").trim()
 /**
@@ -265,6 +275,30 @@ export function recordSearchComparison(
 	return verdict
 }
 
+/**
+ * Records the fair top1 verdict and, by the tie-key state of the ranking behind it, the strict top1 id verdict (so a
+ * same/different gap between `timeout` and `ok` shows the shadow's own harness, not geo-db). `rank` is geo-db's 1-based
+ * rank of PostGraphile's first result (undefined: absent); `nameSame` undefined: a name could not be read.
+ */
+export function recordTop1Fair(
+	field: string,
+	input: {rank: number | undefined; nameSame?: boolean; tieKeys: (typeof TOP1_TIE_KEY_STATES)[number]},
+	origin: SearchOrigin = "organic",
+	scope: SearchScope = "every",
+): Top1FairResult {
+	const result: Top1FairResult =
+		input.rank === 1
+			? "same_id"
+			: input.nameSame === true
+				? "same_name"
+				: input.rank === 2 || input.rank === 3
+					? "near"
+					: "different"
+	bump(`top1fair\t${field}\t${origin}\t${scope}\t${result}`)
+	bump(`top1tie\t${field}\t${origin}\t${input.tieKeys}\t${input.rank === 1 ? "same" : "different"}`)
+	return result
+}
+
 /** Records the name-level top1 verdict of a compared search; a missing name on either side is `unresolved`. */
 export function recordTop1Name(
 	field: string,
@@ -336,6 +370,28 @@ export function renderSearchMetrics(): string {
 				lines.push(
 					`gaia_api_gateway_shadow_search_top1_name_total{field="${f}",origin="${g}",result="${r}"${build}} ${get(`top1name\t${f}\t${g}\t${r}`)}`,
 				)
+	lines.push(
+		"# HELP gaia_api_gateway_shadow_search_top1_fair_total Compared searches by a fairer top1 verdict beside top1_total: same_id, same_name (a duplicate entity with the same normalized Name), near (PostGraphile's first result is geo-db's 2nd or 3rd) or different, by origin and scope.",
+		"# TYPE gaia_api_gateway_shadow_search_top1_fair_total counter",
+	)
+	for (const f of fields)
+		for (const g of SEARCH_ORIGINS)
+			for (const sc of SEARCH_SCOPES)
+				for (const r of TOP1_FAIR_RESULTS)
+					lines.push(
+						`gaia_api_gateway_shadow_search_top1_fair_total{field="${f}",origin="${g}",scope="${sc}",result="${r}"${build}} ${get(`top1fair\t${f}\t${g}\t${sc}\t${r}`)}`,
+					)
+	lines.push(
+		"# HELP gaia_api_gateway_shadow_search_top1_by_tie_keys_total Compared searches' strict top1 id verdict by what the ranking's tie-key read did (ok, timeout, failed, none); a timeout keeps geo-db's raw order, so a gap against ok is the shadow's own ranking, not geo-db.",
+		"# TYPE gaia_api_gateway_shadow_search_top1_by_tie_keys_total counter",
+	)
+	for (const f of fields)
+		for (const g of SEARCH_ORIGINS)
+			for (const t of TOP1_TIE_KEY_STATES)
+				for (const r of TOP1_RESULTS)
+					lines.push(
+						`gaia_api_gateway_shadow_search_top1_by_tie_keys_total{field="${f}",origin="${g}",tie_keys="${t}",result="${r}"${build}} ${get(`top1tie\t${f}\t${g}\t${t}\t${r}`)}`,
+					)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_judged_total Compared searches judged ok, ok_exact or degraded, with the class of a degraded or ok_exact one: ok when PostGraphile's first result is in geo-db's top twenty or at least 3 of its top ten are; ok_exact when PostGraphile's first result is not named like the query but geo-db's is; degraded otherwise (a known ranking difference, geo-db ISS-565-842, is ok). Empty sides are not judged.",
 		"# TYPE gaia_api_gateway_shadow_search_judged_total counter",
