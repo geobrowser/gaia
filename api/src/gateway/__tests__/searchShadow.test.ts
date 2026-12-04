@@ -28,6 +28,7 @@ import {
 	extractRankedIds,
 	MAX_EXACT_LEG_WORDS,
 	newRankTrace,
+	orderLikePostgres,
 	parseSearchFilter,
 	queryTokens,
 	rankAsServed,
@@ -2626,4 +2627,52 @@ describe("top1 by normalized name", () => {
 			"field=search,origin=organic,outcome=compared": 1,
 		})
 	})
+})
+
+describe("rankAsServed starts the card_exclude read beside the tie keys", () => {
+	const CLAIM = "96f859ef-a1ca-4b22-9372-c86ad58b694b"
+	const typeRow = (entity: string, type: string) => ({prop: TYPES_PROPERTY, raw: geo(type), entity})
+	const all = ids(60).map(geo)
+	// Every hit ties on score and name text, so the global score alone decides the rerank (reverses the order).
+	const lexical = () => ({
+		searchLexical: vi.fn(async () => []),
+		searchLexicalScored: vi.fn(async (a: {optional?: boolean}) =>
+			a.optional ? [] : all.map((entity) => ({entity, score: 1, texts: ["something else"]})),
+		),
+	})
+	const keys = (ids: string[]) => new Map(ids.map((id, i) => [id, {score: i, id}]))
+	const excludedAmongTop = new Set([all[0], all[3], all[40]] as string[])
+
+	for (const first of [3, 20]) {
+		it(`gives the same answer as reading the cards after the rerank (first ${first})`, async () => {
+			const readCards = vi.fn(async ({entityIds}: {entityIds: string[]}) =>
+				entityIds.filter((id) => excludedAmongTop.has(id)).map((id) => typeRow(id, CLAIM)),
+			)
+			const exclude = (hits: string[], limit: number) => withoutExcludedTypes(readCards, [GEO_SPACE], hits, limit)
+			const args = {geoSpaceIds: [GEO_SPACE], text: "ada", first}
+
+			// Tie keys that never settle before the card read has been asked for: it must not wait for them.
+			let release: (m: ReadonlyMap<string, {score: number; id: string}>) => void = () => {}
+			const gate = new Promise<ReadonlyMap<string, {score: number; id: string}>>((r) => {
+				release = r
+			})
+			const pending = rankAsServed(lexical(), args, {
+				exclude,
+				tieKeys: (ids) => {
+					queueMicrotask(() => setTimeout(() => release(keys(ids)), 20))
+					return gate
+				},
+			})
+			await new Promise((r) => setTimeout(r, 5))
+			expect(readCards).toHaveBeenCalledTimes(1)
+			const served = await pending
+
+			// The reference: rank without the exclude hook, then exclude after, as before.
+			const scoredHits = all.map((entity) => ({entity, score: 1, texts: ["something else"]}))
+			const ranked = await orderLikePostgres(scoredHits, "ada", first, async (ids) => keys(ids))
+			const expected = await exclude(ranked, first)
+			expect(served).toEqual(expected)
+			expect(served?.some((id) => excludedAmongTop.has(id))).toBe(false)
+		})
+	}
 })
