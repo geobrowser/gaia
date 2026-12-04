@@ -1906,6 +1906,44 @@ lines((line) => {
 		client.close()
 	})
 
+	it("sends any_of for union count and rejects invalid anyOf", async () => {
+		const R2 = "d7b3e5a1c2f44a6e9b8d0f1a2b3c4d5e"
+		const Y = "22222222222242228222222222222222"
+		const {client} = fakePipe(`
+process.stdout.write("ready\\n")
+lines((line) => {
+	const [spaces, doc] = line.split("\\t")
+	const ok = spaces === "${SPACE}" && doc.includes(".count = true") && doc.includes('.any_of = .{ .@"${R}" = .{ .in = .{ "${X}", "${Y}" } }, .@"${R2}" = .{ .eq = "${Y}" } }')
+	if (!ok) return frame("-", "bad document " + doc)
+	frame("+", "4\\t12\\t1\\n")
+})
+`)
+		await expect(
+			client.readTypeCount?.({
+				geoSpaceIds: [SPACE],
+				typeId: T,
+				anyOf: [
+					{property: R, targets: [X, Y]},
+					{property: R2, targets: [Y]},
+				],
+			}),
+		).resolves.toEqual({members: 4, scanned: 12, complete: true})
+		await expect(
+			client.readTypeCount?.({
+				geoSpaceIds: [SPACE],
+				typeId: T,
+				anyOf: [
+					{property: R, targets: [X]},
+					{property: R, targets: [Y]},
+				],
+			}),
+		).rejects.toMatchObject({reason: "bad_request"})
+		await expect(client.readTypeCount?.({geoSpaceIds: [SPACE], typeId: T, anyOf: []})).rejects.toMatchObject({
+			reason: "bad_request",
+		})
+		client.close()
+	})
+
 	it("uses the every-Space scope and surfaces a refusal", async () => {
 		const {client} = fakePipe(`
 process.stdout.write("ready\\n")
