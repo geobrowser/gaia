@@ -19,6 +19,7 @@ geodb_requests_refused_by_code_total{code} = NotFoundOrRestricted VersionNotFoun
 *{claim_class} = construction maintenance query_eval
 *{class} = pinned live write bulk
 *{quantile} = 0.500 0.990
+*{stage} = bm25 typeahead typeahead_fallback scope_fanout name_reads fuse
 *{kind} = flush compaction_merge branch_consolidation space_compaction file_reclaim value_index_rebuild
 *{session} = *
 *{collection} = *

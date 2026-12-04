@@ -1,7 +1,8 @@
 # Grafana dashboard for the geo-db serve's Plan 10.35 U5 counters: geodb_store_fold_refused_total,
 # geodb_aura_sync_wait_ns_total and geodb_store_aura_warm_jobs_total, plus a post-roll watch row (geodb_store_fenced,
 # sts/geodb ready replicas and serve restarts from kube-state-metrics, geodb_wire_refused_total by reason; geodb/RUNBOOK.md 8e),
-# and a serve-open br_* span breakdown plus ResourceExhausted refusals by reason row.
+# and a serve-open br_* span breakdown plus ResourceExhausted refusals by reason row,
+# and a per-stage search duration row (geodb_search_stage_duration_us{stage,quantile}, _sum, _count; ISS-863-418).
 # Alerts: ./geodb-serve-alerts.yaml (GeoDbStoreFoldRefused, GeoDbStoreFenced, GeoDbWireRevisionRefused, GeoDbResourceExhaustedByReason).
 # Loaded by the Grafana sidecar via the grafana_dashboard label. Checked by tests/dashboard-check.sh (run.sh).
 #   kubectl apply -f monitoring/k8s/v2/geodb-serve-dashboard.yaml
@@ -1002,6 +1003,227 @@ data:
               "noValue": "None"
             },
             "overrides": []
+          }
+        },
+        {
+          "type": "row",
+          "title": "Search stage duration (ISS-863-418)",
+          "id": 20,
+          "gridPos": {
+            "h": 1,
+            "w": 24,
+            "x": 0,
+            "y": 53
+          },
+          "collapsed": false,
+          "panels": []
+        },
+        {
+          "type": "timeseries",
+          "title": "Search stage duration p50 by stage",
+          "description": "geodb_search_stage_duration_us{quantile=\"0.500\"} by stage (bm25, typeahead, typeahead_fallback, scope_fanout, name_reads, fuse): median duration in microseconds (upper bound of the 18-bucket histogram; ISS-863-418). Shows data after a serve image containing geo-db 0ccc3c4f0d is rolled.",
+          "id": 21,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 54
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "max by (stage) (geodb_search_stage_duration_us{namespace=\"gaia\", job=\"geodb\", quantile=\"0.500\"})",
+              "refId": "A",
+              "legendFormat": "{{stage}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "µs",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "lastNotNull",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Search stage duration p99 by stage",
+          "description": "geodb_search_stage_duration_us{quantile=\"0.990\"} by stage (bm25, typeahead, typeahead_fallback, scope_fanout, name_reads, fuse): 99th-percentile duration in microseconds (upper bound of the 18-bucket histogram; ISS-863-418). Shows data after a serve image containing geo-db 0ccc3c4f0d is rolled.",
+          "id": 22,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 54
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "max by (stage) (geodb_search_stage_duration_us{namespace=\"gaia\", job=\"geodb\", quantile=\"0.990\"})",
+              "refId": "A",
+              "legendFormat": "{{stage}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "µs",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "lastNotNull",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Search stage mean duration by stage",
+          "description": "Per-stage mean duration in microseconds over the scrape interval: rate(geodb_search_stage_duration_us_sum) / rate(geodb_search_stage_duration_us_count) by stage. Shows data after a serve image containing geo-db 0ccc3c4f0d is rolled.",
+          "id": 23,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 62
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum by (stage) (rate(geodb_search_stage_duration_us_sum{namespace=\"gaia\", job=\"geodb\"}[$__rate_interval])) / (sum by (stage) (rate(geodb_search_stage_duration_us_count{namespace=\"gaia\", job=\"geodb\"}[$__rate_interval])) > 0)",
+              "refId": "A",
+              "legendFormat": "{{stage}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "µs",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "mean",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Search stage entries by stage",
+          "description": "Rate of geodb_search_stage_duration_us_count by stage: searches per second entering each stage (bm25, typeahead, typeahead_fallback, scope_fanout, name_reads, fuse). Shows data after a serve image containing geo-db 0ccc3c4f0d is rolled.",
+          "id": 24,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 62
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum by (stage) (rate(geodb_search_stage_duration_us_count{namespace=\"gaia\", job=\"geodb\"}[$__rate_interval]))",
+              "refId": "A",
+              "legendFormat": "{{stage}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "mean",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
           }
         }
       ]
