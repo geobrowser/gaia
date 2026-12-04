@@ -337,6 +337,62 @@ describe("applyIntents", () => {
 		}
 	})
 
+	it("logs the refused intent and held card row (or null when absent/closed) on a dead-lettered ConflictingStatementBody", async () => {
+		const otherRow = `${P1}\t${"b".repeat(32)}\t${S1}\t${E1}\t1`
+		const cases: Array<{label: string; card: string | null; expectedHeld: string | null | undefined}> = [
+			{label: "active with different target", card: `${otherRow}\n`, expectedHeld: otherRow},
+			{label: "absent or closed on entity", card: "", expectedHeld: null},
+			{label: "card read failed", card: null, expectedHeld: undefined},
+		]
+		for (const {card, expectedHeld} of cases) {
+			const dir = tmp()
+			const fake = fakeDb(conflicting)
+			const m = {...withCard(fake, card), store: new Store(dir)}
+			const logs: string[] = []
+			const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+				logs.push(String(chunk))
+				return true
+			})
+			try {
+				const r = await applyIntents(
+					m,
+					{...space, keyed: true},
+					{space: GAIA, partition: 0, offset: "103064", edit: "6821967d"},
+					[posAdd()],
+					1,
+					0,
+					() => {},
+				)
+				expect(r).toEqual({applied: 0, deadLettered: 1})
+			} finally {
+				writeSpy.mockRestore()
+			}
+			const deadLetter = JSON.parse(readFileSync(`${dir}/errors.jsonl`, "utf8").trim()) as Record<string, unknown>
+			expect(deadLetter).toMatchObject({offset: "103064", edit: "6821967d", intent: posAdd()})
+			if (expectedHeld === undefined) {
+				expect("held" in deadLetter).toBe(false)
+			} else {
+				expect(deadLetter.held).toBe(expectedHeld)
+			}
+			const warnEntry = logs
+				.flatMap((chunk) =>
+					chunk
+						.trim()
+						.split("\n")
+						.filter(Boolean)
+						.map((line) => JSON.parse(line) as Record<string, unknown>),
+				)
+				.find((e) => e.level === "warn" && e.msg === "intent refused by geo-db, skipped")
+			expect(warnEntry).toBeDefined()
+			expect(warnEntry?.intent).toBe(posAdd())
+			if (expectedHeld === undefined) {
+				expect("held" in (warnEntry ?? {})).toBe(false)
+			} else {
+				expect(warnEntry?.held).toBe(expectedHeld)
+			}
+		}
+	})
+
 	it("still dead-letters ConflictingStatementBody on an intent that is not a positioned add", async () => {
 		const dir = tmp()
 		const store = new Store(dir)
