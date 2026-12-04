@@ -81,6 +81,7 @@ import {
 	recordTieKeysTimeout,
 	recordTypeaheadFallback,
 	type SearchCall,
+	TIE_KEYS_FAIL_REASONS,
 	type TieKeysFailReason,
 	type TieKeysPath,
 	timedSearchCall,
@@ -386,14 +387,20 @@ export function readNamesDeadlineMs(env: Record<string, string | undefined>): nu
 	return Number.isInteger(n) && n > 0 && n <= 60_000 ? n : 0
 }
 
+/** Bounded rejection codes for `RankTrace.tieKeysReason`: PR #2399's `TIE_KEYS_FAIL_REASONS` plus deadline `"timeout"`. */
+export const TIE_KEYS_REJECTION_REASONS = [...TIE_KEYS_FAIL_REASONS, "timeout"] as const
+export type TieKeysRejectionReason = (typeof TIE_KEYS_REJECTION_REASONS)[number]
+
 /**
  * What one `rankAsServed` did, for a log line that must say whether the ranking ran. Enums and counts only.
  *   tieKeys: ok (read), timeout (deadline missed, geo-db order kept), failed (rejected, geo-db order kept), none (no rerank needed or no reader).
+ *   tieKeysReason: present when tieKeys is `failed` or `timeout`, carrying the bounded rejection code (refused, worker_lost, backing_off, read_timeout, other, timeout).
  *   names: ok / timeout (deadline missed, matched-text coverage kept) / failed (the non-exact rerank's Name read), none (not attempted).
  *   exactLeg: ran (answered), skipped (every search slot was busy), failed (rejected), off (text too long, or the client reports no scores).
  */
 export type RankTrace = {
 	tieKeys: "ok" | "timeout" | "failed" | "none"
+	tieKeysReason?: TieKeysRejectionReason
 	names: "ok" | "timeout" | "failed" | "none"
 	exactLeg: "ran" | "skipped" | "failed" | "off"
 	/** Hits whose matched text is the query itself, after the exact leg was merged in. */
@@ -539,7 +546,15 @@ export async function orderLikePostgres(
 				if (trace) trace.tieKeys = "ok"
 			} catch (error) {
 				keys = null
-				if (trace) trace.tieKeys = error instanceof TieKeysTimeout ? "timeout" : "failed"
+				if (trace) {
+					if (error instanceof TieKeysTimeout) {
+						trace.tieKeys = "timeout"
+						trace.tieKeysReason = "timeout"
+					} else {
+						trace.tieKeys = "failed"
+						trace.tieKeysReason = classifyTieKeysFailure(error)
+					}
+				}
 			}
 			// The Names of the hits being reranked, for their coverage; a failed read leaves them on their matched texts.
 			let nameOf: ReadonlyMap<string, string> = new Map()

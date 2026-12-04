@@ -2,10 +2,15 @@ import {parse} from "graphql"
 import {beforeEach, describe, expect, it, vi} from "vitest"
 import {conformingId} from "../../geodb/card"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
+import {TIE_KEYS_FAIL_REASONS} from "../searchCallMetrics"
 import {__resetSearchMetricsForTests, renderSearchMetrics} from "../searchMetrics"
 import {
 	classifyTop1MissQuery,
 	createSearchShadows,
+	newRankTrace,
+	rankAsServed,
+	TIE_KEYS_REJECTION_REASONS,
+	type TieKeysRejectionReason,
 	TOP1_MISS_QUERY_CLASSES,
 	type Top1MissQueryClass,
 } from "../searchShadow"
@@ -155,5 +160,78 @@ describe("top1 miss log line emits queryClass and tokenCount without changing Pr
 		expect(a.gateway).not.toContain("query_class")
 		expect(a.gateway).not.toContain("tokenCount")
 		expect(a.gateway).not.toContain("token_count")
+	})
+
+	it("exposes TIE_KEYS_REJECTION_REASONS reusing TIE_KEYS_FAIL_REASONS plus timeout", () => {
+		expect(TIE_KEYS_REJECTION_REASONS).toEqual([...TIE_KEYS_FAIL_REASONS, "timeout"])
+	})
+
+	it("emits tieKeysReason on the top1 miss log line for every rejection reason and omits it when ok", async () => {
+		const geoHits = [pg[5], pg[1]].map((id) => ({entity: geo(id as string), score: 1, texts: ["ada"]}))
+		const runServeMiss = async (tieKeys: () => Promise<ReadonlyMap<string, {score: number; id: string}>>) => {
+			__resetGatewayMetricsForTests()
+			__resetSearchMetricsForTests()
+			const log = {info: vi.fn(), warn: vi.fn()}
+			const shadows = createSearchShadows({
+				search: {
+					searchLexical: vi.fn(async () => []),
+					searchLexicalScored: vi.fn(async (a: {optional?: boolean}) => (a.optional ? [] : geoHits)),
+				},
+				allGeoSpaces: async () => [GEO_SPACE],
+				geoSpaceOf: async (space) => (space === SPACE.replaceAll("-", "") ? GEO_SPACE : null),
+				log,
+				tieKeys,
+			})
+			await shadows.get("search")?.({
+				classification: {operationName: null, operationType: "query", rootFields: ["search"]},
+				params: {query: SEARCH, operationName: null, variables: {q: "ada", spaceId: SPACE}},
+				document: parse(SEARCH),
+				response: Response.json(body),
+			})
+			return log.warn.mock.calls.filter((c) => String(c[0]).includes("top1 miss"))
+		}
+
+		const failureCases: Array<{message: string; reason: TieKeysRejectionReason}> = [
+			{message: "derived read refused: bad key", reason: "refused"},
+			{message: "derived pipe exited unexpectedly", reason: "worker_lost"},
+			{message: "derived reader backing off after start failure", reason: "backing_off"},
+			{message: "derived read took longer than 500 ms", reason: "read_timeout"},
+			{message: "id map unavailable", reason: "other"},
+		]
+		for (const c of failureCases) {
+			const lines = await runServeMiss(async () => {
+				throw new Error(c.message)
+			})
+			expect(lines, c.reason).toHaveLength(1)
+			expect(lines[0]?.[1], c.reason).toMatchObject({
+				tieKeys: "failed",
+				tieKeysReason: c.reason,
+			})
+			expect(JSON.stringify(lines[0]), c.reason).not.toContain(c.message)
+		}
+
+		// Timeout via rankAsServed trace (fast deterministic deadline)
+		const timeoutTrace = newRankTrace()
+		await rankAsServed(
+			{
+				searchLexical: vi.fn(async () => []),
+				searchLexicalScored: vi.fn(async (a: {optional?: boolean}) => (a.optional ? [] : geoHits)),
+			},
+			{geoSpaceIds: [GEO_SPACE], text: "ada", first: 3},
+			{
+				tieKeys: () => new Promise<never>(() => {}),
+				tieKeysDeadlineMs: 5,
+				trace: timeoutTrace,
+			},
+		)
+		expect(timeoutTrace).toMatchObject({tieKeys: "timeout", tieKeysReason: "timeout"})
+
+		// Healthy tieKeys omits tieKeysReason
+		const okLines = await runServeMiss(
+			async () => new Map(geoHits.map((h) => [h.entity, {score: 0.5, id: h.entity}])),
+		)
+		expect(okLines).toHaveLength(1)
+		expect(okLines[0]?.[1]).toMatchObject({tieKeys: "ok"})
+		expect(okLines[0]?.[1]).not.toHaveProperty("tieKeysReason")
 	})
 })
