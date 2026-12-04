@@ -326,7 +326,7 @@ tests:
               description: >-
                 A founding past geodb_spaces_max is refused ResourceExhausted, so the feeder dead-letters
                 space_cap and a new Space gets no geo-db copy. Raise spaces in the geodb-serve-config ConfigMap
-                (serve.cfg; one serve restart; RUNBOOK capacity section) before the table fills.
+                (serve.cfg; one serve restart; RUNBOOK 2d) before the table fills.
 
   - name: rooms near cap warn after 10m, at cap go critical after 5m, below stay silent
     interval: 1m

@@ -1195,3 +1195,96 @@ tests:
         exp_samples:
           - labels: 'geodb:read_source_roll_freeze_active{}'
             value: 0
+  # entity: 100 operations in 15m, 10 of them truncated (10%): fires. search: 2 of 100 (2%): silent.
+  # relations: 50% truncated but only 10 served in 15m, under the floor of 20: silent.
+  - name: truncated share over 5 percent fires for that field only, with a served floor
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="entity", source="geodb"}'
+        values: '0+4x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="entity", source="postgres"}'
+        values: '0+3x60'
+      - series: 'gaia_api_gateway_serve_truncated_total{namespace="gaia", job="api", field="entity", shape="type_scan"}'
+        values: '0+0.7x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="search", source="geodb"}'
+        values: '0+7x60'
+      - series: 'gaia_api_gateway_serve_truncated_total{namespace="gaia", job="api", field="search", shape="unknown"}'
+        values: '0+0.14x60'
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="relations", source="postgres"}'
+        values: '0+0.6x60'
+      - series: 'gaia_api_gateway_serve_truncated_total{namespace="gaia", job="api", field="relations", shape="node_relations"}'
+        values: '0+0.3x60'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: GatewayServeTruncatedHigh, exp_alerts: []}
+      - eval_time: 40m
+        alertname: GatewayServeTruncatedHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              field: entity
+            exp_annotations:
+              summary: More than 5% of served entity operations are declined as truncated (15m, at least 20 served)
+              description: >-
+                geo-db answered entity with a page cut short by its cap in more than 5% of the
+                operations in the last 15m, sustained for 15m, so they were handed to Postgres. Find the
+                page shape with
+                sum by (shape) (increase(gaia_api_gateway_serve_truncated_total{field="entity"}[15m])).
+                RUNBOOK section 13.
+
+  - name: truncated alert silent at zero
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="entity", source="geodb"}'
+        values: '0+10x60'
+      - series: 'gaia_api_gateway_serve_truncated_total{namespace="gaia", job="api", field="entity", shape="type_scan"}'
+        values: '0x60'
+    alert_rule_test:
+      - {eval_time: 40m, alertname: GatewayServeTruncatedHigh, exp_alerts: []}
+  # tie_keys: 10 reads a minute. 2 a minute time out on the shadow path (20%): fires. Healthy run: 0.5 a minute (5%): silent.
+  - name: tie_keys timeout share over 10 percent fires, 5 percent stays silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_search_geo_call_seconds_count{namespace="gaia", job="api", call="tie_keys"}'
+        values: '0+10x150'
+      - series: 'gaia_api_search_tie_keys_timeout_total{namespace="gaia", job="api", path="shadow"}'
+        values: '0+2x150'
+      - series: 'gaia_api_search_tie_keys_timeout_total{namespace="gaia", job="api", path="serve"}'
+        values: '0x150'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: SearchTieKeysTimeoutShareHigh, exp_alerts: []}
+      - eval_time: 120m
+        alertname: SearchTieKeysTimeoutShareHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+            exp_annotations:
+              summary: More than 10% of ranked search tie_keys reads passed their deadline (1h, at least 100 reads)
+              description: >-
+                Ranked searches whose tie_keys read timed out went on with geo-db's order, which depresses
+                search top1. Split serve from shadow with
+                sum by (path) (increase(gaia_api_search_tie_keys_timeout_total[1h])). This is a share of the
+                tie_keys calls in gaia_api_search_geo_call_seconds_count{call="tie_keys"}. RUNBOOK section 7.
+
+  - name: tie_keys timeout share at 5 percent or under the read floor is silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_search_geo_call_seconds_count{namespace="gaia", job="api", call="tie_keys"}'
+        values: '0+10x150'
+      - series: 'gaia_api_search_tie_keys_timeout_total{namespace="gaia", job="api", path="shadow"}'
+        values: '0+0.5x150'
+    alert_rule_test:
+      - {eval_time: 120m, alertname: SearchTieKeysTimeoutShareHigh, exp_alerts: []}
+
+  - name: tie_keys timeout share silent under the 100 read floor
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_search_geo_call_seconds_count{namespace="gaia", job="api", call="tie_keys"}'
+        values: '0+1x150'
+      - series: 'gaia_api_search_tie_keys_timeout_total{namespace="gaia", job="api", path="shadow"}'
+        values: '0+1x150'
+    alert_rule_test:
+      - {eval_time: 120m, alertname: SearchTieKeysTimeoutShareHigh, exp_alerts: []}

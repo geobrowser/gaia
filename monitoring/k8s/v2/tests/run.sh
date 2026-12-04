@@ -12,6 +12,10 @@
 # annotation-labels-lint.sh fails an alert whose annotation uses $labels.k that the expr aggregates away.
 # feeder-stalled-lint.sh guards the per-consumer GeoDbFeeder*Stalled alerts against sibling drift.
 # runbook-alerts-lint.sh checks every alert name in monitoring/k8s/v2 appears in geodb/RUNBOOK.md (with a shrinking allowlist).
+# alert-coverage.sh fails when an alert has no alertname: case in its test file and is not in untested-alerts-baseline.txt.
+# check-alert-labels.sh checks every alert has a warning|critical severity (baseline: alert-severity-baseline.txt) and summary + description.
+# check-runbook-refs.sh checks that every RUNBOOK section an alert cites is a real heading in geodb/RUNBOOK.md.
+# lint-for-window.sh flags alerts whose `for` is under half their longest range window (baseline: for-window-baseline.txt).
 # Needs promtool (brew install prometheus) and yq. Run from anywhere.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -46,4 +50,6 @@ run_dir "${here}/../../tests"
 "${here}/annotation-labels-lint.sh" || status=1
 "${here}/feeder-stalled-lint.sh" || status=1
 "${here}/runbook-alerts-lint.sh" || status=1
+"${here}/check-alert-labels.sh" || status=1
+"${here}/lint-for-window.sh" || status=1
 exit "${status}"

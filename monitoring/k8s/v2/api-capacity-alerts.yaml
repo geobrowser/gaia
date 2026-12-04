@@ -91,9 +91,42 @@ spec:
               not answering new workers. Check geodb-0 load (GeoDbWorkerPoolSaturated) and
               sum by (reason) (rate(gaia_api_geodb_worker_start_failed_total[10m])).
 
+        # ApiGeoDbWorkerHandshakeFailing only counts workers that die before printing `ready`. A worker that
+        # handshakes cleanly and then dies mid-flight (dead_session, exit, broken, refusal, timeout) increments
+        # gaia_api_geodb_worker_ends_total without touching worker_start_failed_total. Planned token-TTL
+        # recycling (reason="recycled", ~240s per worker) is excluded; requires both >50% unplanned share and
+        # >0.5/s fleet-wide unplanned ends for 10m so idle pools and normal low-level noise stay quiet.
+        - alert: ApiGeoDbWorkerChurnHigh
+          expr: |
+            (
+              sum(rate(gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason!="recycled"}[10m]))
+              /
+              clamp_min(sum(rate(gaia_api_geodb_worker_ends_total{namespace="gaia", job="api"}[10m])), 1e-9)
+            ) > 0.5
+            and
+            sum(rate(gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason!="recycled"}[10m])) > 0.5
+          for: 10m
+          labels:
+            severity: warning
+            service: api
+          annotations:
+            summary: geodb-client workers are churning outside planned recycles
+            description: >-
+              More than 50% of API geodb-client worker terminations ({{ $value | humanizePercentage }})
+              over the last 10 minutes were unplanned (not reason="recycled") and exceeded 0.5/s across
+              the fleet. Unlike ApiGeoDbWorkerHandshakeFailing, this catches workers that handshake
+              cleanly and then die mid-flight. Break it down with
+              sum by (reason) (rate(gaia_api_geodb_worker_ends_total{namespace="gaia", job="api"}[10m]))
+              (dead_session, refusal, exit, timeout, broken vs recycled) and compare against
+              gaia_api_geodb_worker_starts_total.
+
         # Restores the old cluster's pairing: saturation alone is normal and
         # self-correcting, saturation WITH a latency tail is not. Firing on the
         # replica count by itself produced false alarms on a healthy API.
+        #
+        # `and on()` because api:gateway_p99_latency_seconds:5m is `sum by (le)` and so carries no labels: a bare
+        # `and` matches on every label, the HPA series' {namespace, horizontalpodautoscaler} never match the empty
+        # set, and the alert could never fire.
         #
         # Threshold raised from the old cluster's 2s to 5s: p99 here measures
         # only the Envoy -> pod leg but currently sits at ~4.4s against a p50 of
@@ -105,7 +138,7 @@ spec:
             kube_horizontalpodautoscaler_status_current_replicas{namespace="gaia", horizontalpodautoscaler="api"}
             >=
             kube_horizontalpodautoscaler_spec_max_replicas{namespace="gaia", horizontalpodautoscaler="api"}
-            and api:gateway_p99_latency_seconds:5m > 5
+            and on() api:gateway_p99_latency_seconds:5m > 5
           for: 10m
           labels:
             severity: critical

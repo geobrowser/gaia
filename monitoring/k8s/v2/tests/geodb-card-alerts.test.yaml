@@ -12,6 +12,7 @@ tests:
       - {eval_time: 40m, alertname: ApiGeoDbCardFallbackRateHigh, exp_alerts: []}
       - {eval_time: 40m, alertname: ApiGeoDbCardShadowDiffs, exp_alerts: []}
       - {eval_time: 40m, alertname: ApiGeoDbCardShadowFailing, exp_alerts: []}
+      - {eval_time: 40m, alertname: ApiGeoDbRowSkippedJump, exp_alerts: []}
 
   - name: silent at zero
     interval: 1m
@@ -26,10 +27,13 @@ tests:
         values: '0x60'
       - series: 'gaia_api_geodb_card_shadow_total{namespace="gaia", job="api", result="failed"}'
         values: '0x60'
+      - series: 'gaia_api_geodb_row_skipped_total{namespace="gaia", job="api", reason="statement_entity"}'
+        values: '0x60'
     alert_rule_test:
       - {eval_time: 40m, alertname: ApiGeoDbCardFallbackRateHigh, exp_alerts: []}
       - {eval_time: 40m, alertname: ApiGeoDbCardShadowDiffs, exp_alerts: []}
       - {eval_time: 40m, alertname: ApiGeoDbCardShadowFailing, exp_alerts: []}
+      - {eval_time: 40m, alertname: ApiGeoDbRowSkippedJump, exp_alerts: []}
 
   # 10% fallback (12/min = 0.2/s > 0.1/s floor; 108/min served from geodb). Postgres-sourced serves do not dilute.
   - name: card fallback over 5% and 0.1/s fires after 10m; postgres-sourced serves do not dilute the ratio
@@ -206,3 +210,73 @@ tests:
         values: '0+10x60'
     alert_rule_test:
       - {eval_time: 30m, alertname: ApiGeoDbCardReadLatencyHigh, exp_alerts: []}
+
+  # Sudden jump from 0 to 10/min (150 in 15m >= 50, > 3x 6h baseline) fires after 10m with info severity.
+  - name: row skipped sudden jump from zero fires after 10m
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_row_skipped_total{namespace="gaia", job="api", reason="statement_entity"}'
+        values: '0x300 10+10x40'
+    alert_rule_test:
+      - {eval_time: 308m, alertname: ApiGeoDbRowSkippedJump, exp_alerts: []}
+      - eval_time: 325m
+        alertname: ApiGeoDbRowSkippedJump
+        exp_alerts:
+          - exp_labels:
+              reason: statement_entity
+              severity: info
+              service: api
+              namespace: gaia
+            exp_annotations:
+              summary: geo-db skipped rows jumped for reason=statement_entity
+              description: >-
+                gaia_api_geodb_row_skipped_total{reason="statement_entity"} jumped to more than 3x its 6h
+                baseline with at least 50 skipped rows in 15m for 10m. A skipped row is a statement:<hex> cell
+                returned where an entity id was expected (statement_referrer, statement_entity, or statement_hit),
+                meaning a card or search hit could not be translated for Postgres-shaped callers. Check
+                sum by (reason) (rate(gaia_api_geodb_row_skipped_total[15m])) and recent feeder writes or schema
+                changes.
+
+  # Sudden jump from a steady 1/min baseline to 10/min fires after 10m.
+  - name: row skipped sudden jump from steady baseline fires after 10m
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_row_skipped_total{namespace="gaia", job="api", reason="statement_referrer"}'
+        values: '0+1x360 370+10x40'
+    alert_rule_test:
+      - {eval_time: 368m, alertname: ApiGeoDbRowSkippedJump, exp_alerts: []}
+      - eval_time: 385m
+        alertname: ApiGeoDbRowSkippedJump
+        exp_alerts:
+          - exp_labels:
+              reason: statement_referrer
+              severity: info
+              service: api
+              namespace: gaia
+            exp_annotations:
+              summary: geo-db skipped rows jumped for reason=statement_referrer
+              description: >-
+                gaia_api_geodb_row_skipped_total{reason="statement_referrer"} jumped to more than 3x its 6h
+                baseline with at least 50 skipped rows in 15m for 10m. A skipped row is a statement:<hex> cell
+                returned where an entity id was expected (statement_referrer, statement_entity, or statement_hit),
+                meaning a card or search hit could not be translated for Postgres-shaped callers. Check
+                sum by (reason) (rate(gaia_api_geodb_row_skipped_total[15m])) and recent feeder writes or schema
+                changes.
+
+  # Steady high rate (10/min for 7h: 150 in 15m, but 15m rate == 6h rate) is not a sudden jump and stays silent.
+  - name: row skipped steady rate stays silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_row_skipped_total{namespace="gaia", job="api", reason="statement_hit"}'
+        values: '0+10x420'
+    alert_rule_test:
+      - {eval_time: 400m, alertname: ApiGeoDbRowSkippedJump, exp_alerts: []}
+
+  # Jump from 0 to 2/min (30 in 15m < 50 floor) stays silent.
+  - name: row skipped small jump under 50 in 15m stays silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_row_skipped_total{namespace="gaia", job="api", reason="statement_entity"}'
+        values: '0x300 2+2x40'
+    alert_rule_test:
+      - {eval_time: 330m, alertname: ApiGeoDbRowSkippedJump, exp_alerts: []}

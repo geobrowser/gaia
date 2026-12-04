@@ -462,3 +462,245 @@ tests:
       - {eval_time: 6m, alertname: ApiEventLoopLagHigh, exp_alerts: []}
       - {eval_time: 15m, alertname: ApiEventLoopLagHigh, exp_alerts: []}
       - {eval_time: 25m, alertname: ApiEventLoopLagHigh, exp_alerts: []}
+
+  # ApiReadinessDegraded: 3 of 6 running api pods ready (0.5 < 0.75) for the whole window fires once the 5m `for` has elapsed.
+  - name: api readiness degraded fires when half the pods are not ready
+    interval: 1m
+    input_series:
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-0"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-1"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-2"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-3"}'
+        values: '0x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-4"}'
+        values: '0x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-5"}'
+        values: '0x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-0"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-1"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-2"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-3"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-4"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-5"}'
+        values: '1x20'
+    alert_rule_test:
+      - {eval_time: 3m, alertname: ApiReadinessDegraded, exp_alerts: []}
+      - eval_time: 10m
+        alertname: ApiReadinessDegraded
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+            exp_annotations:
+              summary: API readiness ratio is degraded
+              description: Fewer than 75% of running API pods are ready for 5 minutes.
+
+  # 5 of 6 ready (0.83) is above the 0.75 line: silent.
+  - name: api readiness with one pod not ready stays silent
+    interval: 1m
+    input_series:
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-0"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-1"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-2"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-3"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-4"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-5"}'
+        values: '0x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-0"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-1"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-2"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-3"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-4"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-5"}'
+        values: '1x20'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: ApiReadinessDegraded, exp_alerts: []}
+
+
+  # ApiRestartingRepeatedly: the api container restart counter climbs 0 -> 4 within the hour (increase >= 3), fires after the 5m `for`.
+  - name: api restarting repeatedly fires when the counter climbs by four
+    interval: 1m
+    input_series:
+      - series: 'kube_pod_container_status_restarts_total{namespace="gaia", container="api", pod="api-0"}'
+        values: '0x5 1 2 3 4x60'
+    alert_rule_test:
+      - {eval_time: 5m, alertname: ApiRestartingRepeatedly, exp_alerts: []}
+      - eval_time: 20m
+        alertname: ApiRestartingRepeatedly
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+            exp_annotations:
+              summary: API pods are restarting repeatedly
+              description: >-
+                4 api container restarts in the last hour.
+                Confirm the cause with `kubectl get pods -n gaia -l app=api -o
+                jsonpath='{range .items[*]}{.status.containerStatuses[0].lastState.terminated.reason}{"\n"}{end}'`.
+                If OOMKilled: this has always been a SINGLE-REQUEST serialization
+                kill, not capacity and not concurrency. One bulk query can allocate
+                ~1.5GB against the 2Gi limit. Find the caller in the pod logs —
+                grep for '"first":1000' and for nested `relations(first: 1000)`,
+                then read `clientIp` / `userAgent` on the "High GraphQL query cost"
+                lines. Do NOT add nodes (this is a cgroup limit, not node
+                pressure) and do NOT lower GRAPHQL_MAX_CONCURRENT_EXPENSIVE
+                (measured 2026-08-19: 6 doubled 503s to 1414/h with no OOM
+                reduction). Precedent: geo-explorers/postgres_to_geo was sweeping
+                at root first:1000, fixed in their PR #36.
+
+  # Two restarts in the hour (increase < 3): silent.
+  - name: api restarting twice in the hour stays silent
+    interval: 1m
+    input_series:
+      - series: 'kube_pod_container_status_restarts_total{namespace="gaia", container="api", pod="api-0"}'
+        values: '0x5 1 2x60'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: ApiRestartingRepeatedly, exp_alerts: []}
+
+  # Maxed HPA (36/36) with p99 above 5s for the whole window: fires once the 10m `for` has elapsed, not before.
+  - name: hpa maxed with high p99 fires after 10m
+    interval: 1m
+    input_series:
+      - series: 'kube_horizontalpodautoscaler_spec_max_replicas{namespace="gaia", horizontalpodautoscaler="api"}'
+        values: '36x30'
+      - series: 'kube_horizontalpodautoscaler_status_current_replicas{namespace="gaia", horizontalpodautoscaler="api"}'
+        values: '36x30'
+      - series: 'api:gateway_p99_latency_seconds:5m'
+        values: '8x30'
+    alert_rule_test:
+      - {eval_time: 5m, alertname: ApiHpaMaxedWithHighP99, exp_alerts: []}
+      - eval_time: 15m
+        alertname: ApiHpaMaxedWithHighP99
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: api
+              namespace: gaia
+              horizontalpodautoscaler: api
+            exp_annotations:
+              summary: API HPA is maxed while p99 latency is high
+              description: >-
+                API is at max replicas with sustained p99 latency above 5s. Unlike
+                a bare max-replicas condition this means requests are actually
+                suffering, not merely that the autoscaler has hit its ceiling.
+
+  # Maxed but p99 under the 5s threshold (the ~4.4s steady state): silent.
+  - name: hpa maxed with p99 under 5s stays silent
+    interval: 1m
+    input_series:
+      - series: 'kube_horizontalpodautoscaler_spec_max_replicas{namespace="gaia", horizontalpodautoscaler="api"}'
+        values: '36x30'
+      - series: 'kube_horizontalpodautoscaler_status_current_replicas{namespace="gaia", horizontalpodautoscaler="api"}'
+        values: '36x30'
+      - series: 'api:gateway_p99_latency_seconds:5m'
+        values: '4.4x30'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: ApiHpaMaxedWithHighP99, exp_alerts: []}
+
+  # High p99 but the HPA still has headroom (20/36): silent.
+  - name: high p99 without a maxed hpa stays silent
+    interval: 1m
+    input_series:
+      - series: 'kube_horizontalpodautoscaler_spec_max_replicas{namespace="gaia", horizontalpodautoscaler="api"}'
+        values: '36x30'
+      - series: 'kube_horizontalpodautoscaler_status_current_replicas{namespace="gaia", horizontalpodautoscaler="api"}'
+        values: '20x30'
+      - series: 'api:gateway_p99_latency_seconds:5m'
+        values: '8x30'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: ApiHpaMaxedWithHighP99, exp_alerts: []}
+  # Unplanned worker churn after successful handshakes (zero start_failed) fires ApiGeoDbWorkerChurnHigh after 10m
+  # while ApiGeoDbWorkerHandshakeFailing stays silent.
+  - name: unplanned geodb worker churn without handshake failures fires after 10m
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason="dead_session", pod="api-a"}'
+        values: '0+60x30'
+      - series: 'gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason="recycled", pod="api-a"}'
+        values: '0+20x30'
+      - series: 'gaia_api_geodb_worker_start_failed_total{namespace="gaia", job="api", reason="exit", pod="api-a"}'
+        values: '0x30'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: ApiGeoDbWorkerChurnHigh, exp_alerts: []}
+      - {eval_time: 20m, alertname: ApiGeoDbWorkerHandshakeFailing, exp_alerts: []}
+      - eval_time: 20m
+        alertname: ApiGeoDbWorkerChurnHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+            exp_annotations:
+              summary: geodb-client workers are churning outside planned recycles
+              description: >-
+                More than 50% of API geodb-client worker terminations (75%)
+                over the last 10 minutes were unplanned (not reason="recycled") and exceeded 0.5/s across
+                the fleet. Unlike ApiGeoDbWorkerHandshakeFailing, this catches workers that handshake
+                cleanly and then die mid-flight. Break it down with
+                sum by (reason) (rate(gaia_api_geodb_worker_ends_total{namespace="gaia", job="api"}[10m]))
+                (dead_session, refusal, exit, timeout, broken vs recycled) and compare against
+                gaia_api_geodb_worker_starts_total.
+
+  # Planned token-TTL recycling alone (reason="recycled") stays silent.
+  - name: planned geodb worker recycling alone stays silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason="recycled", pod="api-a"}'
+        values: '0+60x30'
+      - series: 'gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason="dead_session", pod="api-a"}'
+        values: '0x30'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: ApiGeoDbWorkerChurnHigh, exp_alerts: []}
+
+  # 100% unplanned share but below the 0.5/s rate floor (0.2/s) stays silent.
+  - name: low-rate unplanned worker ends stay silent below rate floor
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason="broken", pod="api-a"}'
+        values: '0+12x30'
+      - series: 'gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason="recycled", pod="api-a"}'
+        values: '0x30'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: ApiGeoDbWorkerChurnHigh, exp_alerts: []}
+
+  # Unplanned rate above 0.5/s (0.6/s) but <=50% of all ends (37.5% vs 1.0/s recycled) stays silent.
+  - name: unplanned worker ends below 50% share stay silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason="timeout", pod="api-a"}'
+        values: '0+36x30'
+      - series: 'gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason="recycled", pod="api-a"}'
+        values: '0+60x30'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: ApiGeoDbWorkerChurnHigh, exp_alerts: []}
+
+  # Brief unplanned churn burst that exceeds 0.5/s and >50% share for ~8m but clears before the 10m `for` stays silent.
+  - name: brief unplanned worker churn burst stays silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason="exit", pod="api-a"}'
+        values: '0+120x4 480x30'
+      - series: 'gaia_api_geodb_worker_ends_total{namespace="gaia", job="api", reason="recycled", pod="api-a"}'
+        values: '0+20x34'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: ApiGeoDbWorkerChurnHigh, exp_alerts: []}
+      - {eval_time: 15m, alertname: ApiGeoDbWorkerChurnHigh, exp_alerts: []}
+      - {eval_time: 25m, alertname: ApiGeoDbWorkerChurnHigh, exp_alerts: []}
+
