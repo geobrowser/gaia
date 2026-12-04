@@ -94,6 +94,73 @@ pub fn filter_eligible(
         .collect()
 }
 
+/// Who may vote on a ranking-property key (GEO-3945): the key's resolved
+/// Voters setting (`ranks.ranking_keys.restriction_id`). Ranking Blocks don't
+/// use this; their restriction keeps meaning what [`filter_eligible`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyVoters {
+    /// Members and editors of the key's canonical spaces (the default).
+    MembersAndEditors,
+    /// Editors of the key's canonical spaces.
+    EditorsOnly,
+    /// Everyone, except excluded accounts.
+    AllOfGeo,
+}
+
+impl KeyVoters {
+    /// The Voters option entity id -> mode. `None` for an unknown option.
+    pub fn from_restriction(id: Uuid) -> Option<Self> {
+        use sdk::core::ids::*;
+        let is = |s: &str| Uuid::parse_str(s).ok() == Some(id);
+        if is(RANK_RESTRICTION_MEMBERS_AND_EDITORS_ID) {
+            Some(KeyVoters::MembersAndEditors)
+        } else if is(RANK_RESTRICTION_EDITORS_ONLY_ID) {
+            Some(KeyVoters::EditorsOnly)
+        } else if is(RANK_RESTRICTION_ALL_OF_GEO_ID) {
+            Some(KeyVoters::AllOfGeo)
+        } else {
+            None
+        }
+    }
+}
+
+/// Does a key admit a ballot from `voter` (the ballot's personal space id)?
+///
+/// `members` and `editors` are the voter ids that are a member (or editor) /
+/// an editor of **any canonical space** of the key: the target's home space if
+/// a DAO, and DAO spaces that tag the target Featured. Personal spaces never
+/// count. With no canonical space both sets are empty, so the members-based
+/// modes admit nobody. `excluded` (`ranks.account_exclusions`) is refused in
+/// every mode.
+pub fn key_admits(
+    mode: KeyVoters,
+    voter: Uuid,
+    members: &HashSet<Uuid>,
+    editors: &HashSet<Uuid>,
+    excluded: &HashSet<Uuid>,
+) -> bool {
+    if excluded.contains(&voter) {
+        return false;
+    }
+    match mode {
+        KeyVoters::AllOfGeo => true,
+        KeyVoters::MembersAndEditors => members.contains(&voter) || editors.contains(&voter),
+        KeyVoters::EditorsOnly => editors.contains(&voter),
+    }
+}
+
+/// A key voter's weight: `editor_weight` for an editor of any canonical space
+/// (counted once), else 1. v1 resolves `editor_weight` to 1 for every key, so
+/// every ballot weighs 1; this is the hook that lets editor weight return
+/// without a migration.
+pub fn key_voter_weight(voter: Uuid, editors: &HashSet<Uuid>, editor_weight: f64) -> f64 {
+    if editors.contains(&voter) {
+        editor_weight
+    } else {
+        1.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,5 +326,70 @@ mod tests {
         let kept = filter_eligible(&b, SpaceKind::Personal, &members, subs);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].submitted_at, t(150).into());
+    }
+
+    // ---- Ranking-property keys (GEO-3945) ----
+
+    fn set(ids: &[u128]) -> HashSet<Uuid> {
+        ids.iter().map(|i| Uuid::from_u128(*i)).collect()
+    }
+
+    #[test]
+    fn key_voters_parse_the_three_options() {
+        use sdk::core::ids::*;
+        let id = |s: &str| Uuid::parse_str(s).unwrap();
+        assert_eq!(
+            KeyVoters::from_restriction(id(RANK_RESTRICTION_MEMBERS_AND_EDITORS_ID)),
+            Some(KeyVoters::MembersAndEditors)
+        );
+        assert_eq!(
+            KeyVoters::from_restriction(id(RANK_RESTRICTION_EDITORS_ONLY_ID)),
+            Some(KeyVoters::EditorsOnly)
+        );
+        assert_eq!(
+            KeyVoters::from_restriction(id(RANK_RESTRICTION_ALL_OF_GEO_ID)),
+            Some(KeyVoters::AllOfGeo)
+        );
+        assert_eq!(KeyVoters::from_restriction(Uuid::from_u128(5)), None);
+    }
+
+    #[test]
+    fn key_admits_per_mode_and_refuses_excluded_accounts() {
+        let members = set(&[1, 2]);
+        let editors = set(&[2, 3]);
+        let excluded = set(&[4]);
+        let admits =
+            |mode, voter| key_admits(mode, Uuid::from_u128(voter), &members, &editors, &excluded);
+        assert!(admits(KeyVoters::MembersAndEditors, 1));
+        assert!(admits(KeyVoters::MembersAndEditors, 3));
+        assert!(!admits(KeyVoters::MembersAndEditors, 9));
+        assert!(!admits(KeyVoters::EditorsOnly, 1));
+        assert!(admits(KeyVoters::EditorsOnly, 2));
+        assert!(admits(KeyVoters::AllOfGeo, 9));
+        assert!(!admits(KeyVoters::AllOfGeo, 4));
+        let none = HashSet::new();
+        assert!(!key_admits(
+            KeyVoters::MembersAndEditors,
+            Uuid::from_u128(1),
+            &none,
+            &none,
+            &none
+        ));
+        assert!(key_admits(
+            KeyVoters::AllOfGeo,
+            Uuid::from_u128(1),
+            &none,
+            &none,
+            &none
+        ));
+    }
+
+    #[test]
+    fn key_voter_weight_is_one_in_v1_and_the_hook_applies_once_per_editor() {
+        let editors = set(&[2]);
+        assert_eq!(key_voter_weight(Uuid::from_u128(2), &editors, 1.0), 1.0);
+        assert_eq!(key_voter_weight(Uuid::from_u128(1), &editors, 1.0), 1.0);
+        assert_eq!(key_voter_weight(Uuid::from_u128(2), &editors, 3.0), 3.0);
+        assert_eq!(key_voter_weight(Uuid::from_u128(1), &editors, 3.0), 1.0);
     }
 }

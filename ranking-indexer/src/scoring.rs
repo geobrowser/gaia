@@ -99,6 +99,9 @@ pub struct ScoreRow {
     /// How many eligible ballots include this row (GEO-3676). Undecayed: a
     /// Rolling block's old ballot still counts as one.
     pub ballots: i32,
+    /// Summed voter weight of the counted ballots that include the row.
+    /// Ranking-property keys only (GEO-3945); `None` on every Ranking Block row.
+    pub weight: Option<f64>,
 }
 
 /// How a block combines its ballots (`ranks.ranking_block_config.scoring_mode`).
@@ -323,6 +326,7 @@ pub fn aggregate_with(
                     score,
                     position: (i as i32) + 1,
                     ballots,
+                    weight: None,
                 })
                 .collect()
         }
@@ -393,6 +397,7 @@ fn aggregate_average(
             score: score as f64 / AVERAGE_SCORE_UNITS,
             position: (i as i32) + 1,
             ballots,
+            weight: None,
         })
         .collect()
 }
@@ -410,6 +415,28 @@ fn aggregate_average(
 /// (under two space ids) keeps its better place and the list is renumbered
 /// without the repeat.
 pub fn ballot_points(items: &[RankingItem], lo: f64, hi: f64) -> Vec<(Uuid, Uuid, f64)> {
+    let ordered = ballot_order(items);
+
+    let n = ordered.len();
+    ordered
+        .iter()
+        .enumerate()
+        .map(|(rank, item)| {
+            let points = if n > 1 {
+                hi - (hi - lo) * (rank as f64) / ((n - 1) as f64)
+            } else {
+                hi
+            };
+            (item.entity_id, item.space_id, points)
+        })
+        .collect()
+}
+
+/// A ballot's items best-first, one per distinct entity: the order
+/// [`ballot_points`] scores and [`key_points`] places. By relation position;
+/// items without one follow, by weight descending, then entity id, then space
+/// id. An entity on the ballot twice keeps its better place.
+pub(crate) fn ballot_order(items: &[RankingItem]) -> Vec<&RankingItem> {
     let mut ordered: Vec<&RankingItem> = items.iter().collect();
     ordered.sort_by(|a, b| {
         (a.position.is_none(), &a.position)
@@ -425,19 +452,135 @@ pub fn ballot_points(items: &[RankingItem], lo: f64, hi: f64) -> Vec<(Uuid, Uuid
     });
     let mut seen: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
     ordered.retain(|item| seen.insert(item.entity_id));
-
-    let n = ordered.len();
     ordered
+}
+
+// ---- Ranking-property keys (GEO-3945) ----
+//
+// A key (a topic's "Top claims", say) scores its ballots with fixed position
+// points: a place earns the same points whatever the ballot's length, so a
+// 300-item dump can't outscore a careful top 3. Ranking Blocks never reach
+// this code.
+
+/// Every this-many places halve a place's points (before the floor).
+pub const KEY_POINTS_HALF_PLACES: f64 = 10.0;
+/// The floor of a place's points, equal to the prior: a place from #11 down is
+/// neutral, so listing a claim low can't push it below "unranked".
+pub const KEY_POINTS_FLOOR: f64 = 0.5;
+/// Average mode's prior: [`KEY_PRIOR_WEIGHT`] phantom ballots at this many points.
+pub const KEY_PRIOR_POINTS: f64 = 0.5;
+/// How much ballot weight the prior counts as (two regular voters).
+pub const KEY_PRIOR_WEIGHT: f64 = 2.0;
+/// Default row cap of a key (`ranks.ranking_keys.max_rows`).
+pub const KEY_DEFAULT_MAX_ROWS: usize = 2000;
+
+/// Points of place `p` (1 = best): `max(0.5, 2^(-(p-1)/10))`. In (0.5, 1] for
+/// places 1..=10, 0.5 from place 11 on, and independent of ballot length.
+pub fn key_place_points(place: usize) -> f64 {
+    let p = place.max(1) as f64;
+    2f64.powf(-(p - 1.0) / KEY_POINTS_HALF_PLACES)
+        .max(KEY_POINTS_FLOOR)
+}
+
+/// One ballot's `(entity, space, points)` under [`key_place_points`], in
+/// [`ballot_order`]. Remove items that don't count before calling this, so the
+/// places renumber over the ones that do.
+pub fn key_points(items: &[RankingItem]) -> Vec<(Uuid, Uuid, f64)> {
+    ballot_order(items)
         .iter()
         .enumerate()
-        .map(|(rank, item)| {
-            let points = if n > 1 {
-                hi - (hi - lo) * (rank as f64) / ((n - 1) as f64)
-            } else {
-                hi
+        .map(|(i, item)| (item.entity_id, item.space_id, key_place_points(i + 1)))
+        .collect()
+}
+
+#[derive(Default)]
+struct KeyAcc {
+    points: f64,
+    weight: f64,
+    ballots: i32,
+    spaces: HashMap<Uuid, i32>,
+}
+
+/// Aggregate a key's counted ballots into its ordered rows.
+///
+/// `weight_of` gives each ballot's weight: the voter weight (1 for every
+/// voter in v1) times the fade GEO-3946 defines (`fade(0) = 1`,
+/// non-increasing). A ballot of weight 0 or less is skipped.
+///
+/// - [`ScoringMode::Average`]: `score = (Σ w·points + KEY_PRIOR_POINTS·KEY_PRIOR_WEIGHT)
+///   / (Σ w + KEY_PRIOR_WEIGHT)`, in [0.5, 1).
+/// - [`ScoringMode::Sum`]: `score = Σ w·points`, no prior.
+///
+/// Rows are per entity, carrying the space id the most ballots used (ties: the
+/// lowest). `weight` = Σ w of the ballots that include the row. Score and weight
+/// are rounded to [`AVERAGE_SCORE_UNITS`] so equal values compare equal and a
+/// reader's `weight >= 2.0` isn't missed by float error. Order: score desc, then
+/// weight desc, then ballots desc, then entity id. Capped at `max_rows`.
+pub fn aggregate_key(
+    ballots: &[(&Ranking, Vec<RankingItem>)],
+    weight_of: impl Fn(&Ranking) -> f64,
+    mode: ScoringMode,
+    max_rows: usize,
+) -> Vec<ScoreRow> {
+    let mut acc: HashMap<Uuid, KeyAcc> = HashMap::new();
+    for (ranking, items) in ballots {
+        let weight = weight_of(ranking);
+        if weight.is_nan() || weight <= 0.0 {
+            continue;
+        }
+        for (entity_id, space_id, points) in key_points(items) {
+            let a = acc.entry(entity_id).or_default();
+            a.points += points * weight;
+            a.weight += weight;
+            a.ballots += 1;
+            *a.spaces.entry(space_id).or_insert(0) += 1;
+        }
+    }
+
+    let mut rows: Vec<(Uuid, Uuid, i64, i64, i32)> = acc
+        .into_iter()
+        .map(|(entity_id, a)| {
+            let score = match mode {
+                ScoringMode::Average => {
+                    (a.points + KEY_PRIOR_POINTS * KEY_PRIOR_WEIGHT) / (a.weight + KEY_PRIOR_WEIGHT)
+                }
+                ScoringMode::Sum => a.points,
             };
-            (item.entity_id, item.space_id, points)
+            let space_id = a
+                .spaces
+                .iter()
+                .max_by(|x, y| x.1.cmp(y.1).then_with(|| y.0.cmp(x.0)))
+                .map(|(s, _)| *s)
+                .expect("an accumulated entity has at least one space");
+            (
+                entity_id,
+                space_id,
+                average_score_key(score),
+                average_score_key(a.weight),
+                a.ballots,
+            )
         })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| b.4.cmp(&a.4))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    rows.into_iter()
+        .take(max_rows)
+        .enumerate()
+        .map(
+            |(i, (entity_id, space_id, score, weight, ballots))| ScoreRow {
+                entity_id,
+                space_id,
+                score: score as f64 / AVERAGE_SCORE_UNITS,
+                position: (i as i32) + 1,
+                ballots,
+                weight: Some(weight as f64 / AVERAGE_SCORE_UNITS),
+            },
+        )
         .collect()
 }
 
@@ -1078,5 +1221,241 @@ mod tests {
             assert_eq!(ScoringMode::parse(mode.as_str()), Some(mode));
         }
         assert_eq!(ScoringMode::parse("mean"), None);
+    }
+
+    // ---- Ranking-property keys (GEO-3945) ----
+
+    fn key_ballot(id: u128, places: &[(u128, usize)]) -> (Ranking, Vec<RankingItem>) {
+        // Positions sort as strings, so pad them: "a0001" < "a0010".
+        let items = places
+            .iter()
+            .map(|(entity, place)| item(*entity, Some(&format!("a{place:04}")), None))
+            .collect();
+        (ranking(id, "ORDINAL"), items)
+    }
+
+    fn key_rows(
+        ballots: &[(Ranking, Vec<RankingItem>)],
+        mode: ScoringMode,
+        max_rows: usize,
+    ) -> Vec<ScoreRow> {
+        let refs: Vec<(&Ranking, Vec<RankingItem>)> =
+            ballots.iter().map(|(r, i)| (r, i.clone())).collect();
+        aggregate_key(&refs, |_| 1.0, mode, max_rows)
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    #[test]
+    fn key_place_points_are_pinned_and_floored_at_neutral() {
+        assert_eq!(key_place_points(1), 1.0);
+        assert!(close(key_place_points(2), 0.933033));
+        assert!(close(key_place_points(3), 0.870551));
+        assert!(close(key_place_points(10), 0.535887));
+        assert_eq!(key_place_points(11), 0.5);
+        assert_eq!(key_place_points(12), 0.5);
+        assert_eq!(key_place_points(100), 0.5);
+        for p in 1..300 {
+            assert!(
+                key_place_points(p) >= key_place_points(p + 1),
+                "non-increasing at {p}"
+            );
+        }
+    }
+
+    #[test]
+    fn key_points_do_not_depend_on_ballot_length() {
+        let short: Vec<RankingItem> = (1..=3)
+            .map(|e| item(e, Some(&format!("a{e:04}")), None))
+            .collect();
+        let long: Vec<RankingItem> = (1..=300)
+            .map(|e| item(e, Some(&format!("a{e:04}")), None))
+            .collect();
+        let third = |pts: Vec<(Uuid, Uuid, f64)>| pts[2].2;
+        assert_eq!(third(key_points(&short)), third(key_points(&long)));
+    }
+
+    #[test]
+    fn worked_example_a_a_careful_top_three_beats_a_dumps_middle() {
+        let short = key_ballot(10, &[(1, 1), (2, 2), (3, 3)]);
+        let rows = key_rows(&[short], ScoringMode::Average, KEY_DEFAULT_MAX_ROWS);
+        assert!(close(row(&rows, 1).score, 0.666667));
+        assert!(close(row(&rows, 3).score, 0.623517));
+        assert_eq!(row(&rows, 3).weight, Some(1.0));
+
+        let dump: Vec<(u128, usize)> = (1..=300).map(|e| (1000 + e as u128, e)).collect();
+        let rows = key_rows(
+            &[key_ballot(11, &dump)],
+            ScoringMode::Average,
+            KEY_DEFAULT_MAX_ROWS,
+        );
+        assert_eq!(rows.len(), 300);
+        assert!(
+            close(row(&rows, 1003).score, 0.623517),
+            "a place scores the same on any ballot length"
+        );
+        assert_eq!(
+            row(&rows, 1150).score,
+            0.5,
+            "#150 is neutral, below a top-3's #3"
+        );
+    }
+
+    #[test]
+    fn worked_example_b_broad_agreement_beats_one_first_place() {
+        let mut ballots = Vec::new();
+        for (i, place) in [1, 1, 1, 2, 2, 2, 3, 3, 4, 5].iter().enumerate() {
+            // Claim 7 at `place`, filler claims above it.
+            let filler = 100 * (i as u128 + 1);
+            let mut places: Vec<(u128, usize)> =
+                (1..*place).map(|f| (filler + f as u128, f)).collect();
+            places.push((7, *place));
+            ballots.push(key_ballot(20 + i as u128, &places));
+        }
+        ballots.push(key_ballot(40, &[(8, 1)]));
+        let rows = key_rows(&ballots, ScoringMode::Average, KEY_DEFAULT_MAX_ROWS);
+        assert!(close(row(&rows, 7).score, 0.842526));
+        assert_eq!(row(&rows, 7).weight, Some(10.0));
+        assert!(close(row(&rows, 8).score, 0.666667));
+        assert_eq!(rows[0].entity_id, Uuid::from_u128(7));
+
+        // Two more ballots listing claim 7 at #50 no longer bury it (the floor).
+        for b in [50u128, 51] {
+            let mut places: Vec<(u128, usize)> =
+                (1..50).map(|f| (b * 1000 + f as u128, f)).collect();
+            places.push((7, 50));
+            ballots.push(key_ballot(b, &places));
+        }
+        let rows = key_rows(&ballots, ScoringMode::Average, KEY_DEFAULT_MAX_ROWS);
+        assert!(close(row(&rows, 7).score, 0.793594));
+        assert_eq!(rows[0].entity_id, Uuid::from_u128(7));
+    }
+
+    #[test]
+    fn two_ballots_low_on_the_list_stay_at_the_prior() {
+        // T11's ranked group is weight >= 2.0 AND score > 0.5: two voters at #30
+        // reach the weight but not the score, two at #10 reach both.
+        let filler: Vec<(u128, usize)> = (1..30).map(|f| (100 + f as u128, f)).collect();
+        let mut at30 = filler.clone();
+        at30.push((7, 30));
+        let rows = key_rows(
+            &[key_ballot(1, &at30), key_ballot(2, &at30)],
+            ScoringMode::Average,
+            KEY_DEFAULT_MAX_ROWS,
+        );
+        assert_eq!(row(&rows, 7).weight, Some(2.0));
+        assert_eq!(row(&rows, 7).score, 0.5);
+        let at10: Vec<(u128, usize)> = (1..=10).map(|e| (100 + e as u128, e)).collect();
+        let rows = key_rows(
+            &[key_ballot(1, &at10), key_ballot(2, &at10)],
+            ScoringMode::Average,
+            KEY_DEFAULT_MAX_ROWS,
+        );
+        assert!(row(&rows, 110).score > 0.5);
+        assert!(close(row(&rows, 110).score, 0.517943));
+    }
+
+    #[test]
+    fn sum_mode_adds_weighted_points_with_no_prior() {
+        let ballots = [key_ballot(1, &[(7, 1), (8, 2)]), key_ballot(2, &[(7, 1)])];
+        let refs: Vec<(&Ranking, Vec<RankingItem>)> =
+            ballots.iter().map(|(r, i)| (r, i.clone())).collect();
+        // The weight hook applies in sum mode too.
+        let rows = aggregate_key(
+            &refs,
+            |r| if r.id == Uuid::from_u128(1) { 3.0 } else { 1.0 },
+            ScoringMode::Sum,
+            KEY_DEFAULT_MAX_ROWS,
+        );
+        assert_eq!(row(&rows, 7).score, 4.0);
+        assert_eq!(row(&rows, 7).weight, Some(4.0));
+        assert!(close(row(&rows, 8).score, 3.0 * 0.933033));
+    }
+
+    #[test]
+    fn a_ballot_weighing_nothing_counts_nothing() {
+        let ballots = [key_ballot(1, &[(7, 1)]), key_ballot(2, &[(8, 1)])];
+        let refs: Vec<(&Ranking, Vec<RankingItem>)> =
+            ballots.iter().map(|(r, i)| (r, i.clone())).collect();
+        let rows = aggregate_key(
+            &refs,
+            |r| if r.id == Uuid::from_u128(1) { 0.0 } else { 1.0 },
+            ScoringMode::Average,
+            KEY_DEFAULT_MAX_ROWS,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].entity_id, Uuid::from_u128(8));
+    }
+
+    #[test]
+    fn key_places_renumber_over_the_items_passed_in() {
+        // The item rule removes item 5 before scoring: item 6 is then #1.
+        let items = vec![item(6, Some("a0002"), None)];
+        assert_eq!(key_points(&items)[0].2, 1.0);
+    }
+
+    #[test]
+    fn key_ties_break_by_weight_then_ballots_then_entity_id() {
+        // Sum mode gives equal scores with unequal weight: entity 9 at #1 on one
+        // ballot (1.0, weight 1), entity 8 at #11 on two (0.5 + 0.5, weight 2).
+        let ballots = [
+            key_ballot(1, &[(9, 1)]),
+            key_ballot(2, &[(8, 11)]),
+            key_ballot(3, &[(8, 11)]),
+        ];
+        // Pad ballot 2 and 3 so 8 really sits at #11.
+        let ballots: Vec<(Ranking, Vec<RankingItem>)> = ballots
+            .into_iter()
+            .map(|(r, mut items)| {
+                if r.id != Uuid::from_u128(1) {
+                    items.extend((1..11).map(|f| item(100 + f, Some(&format!("a{f:04}")), None)));
+                }
+                (r, items)
+            })
+            .collect();
+        let rows = key_rows(&ballots, ScoringMode::Sum, KEY_DEFAULT_MAX_ROWS);
+        // 9: 1.0 (weight 1); 8: 0.5 + 0.5 = 1.0 (weight 2) -> 8 first.
+        assert_eq!(row(&rows, 9).score, row(&rows, 8).score);
+        assert!(row(&rows, 8).position < row(&rows, 9).position);
+        // Equal score and weight: lower entity id first.
+        let rows = key_rows(
+            &[key_ballot(1, &[(5, 1)]), key_ballot(2, &[(4, 1)])],
+            ScoringMode::Average,
+            KEY_DEFAULT_MAX_ROWS,
+        );
+        assert_eq!(rows[0].entity_id, Uuid::from_u128(4));
+    }
+
+    #[test]
+    fn key_rows_are_capped_at_max_rows() {
+        let places: Vec<(u128, usize)> = (1..=2001).map(|e| (e as u128, e)).collect();
+        let rows = key_rows(
+            &[key_ballot(1, &places)],
+            ScoringMode::Average,
+            KEY_DEFAULT_MAX_ROWS,
+        );
+        assert_eq!(rows.len(), 2000);
+        assert_eq!(KEY_DEFAULT_MAX_ROWS, 2000);
+    }
+
+    #[test]
+    fn key_weight_is_rounded_so_the_bar_compares_exactly() {
+        let ballots = [
+            key_ballot(1, &[(7, 1)]),
+            key_ballot(2, &[(7, 1)]),
+            key_ballot(3, &[(7, 1)]),
+        ];
+        let refs: Vec<(&Ranking, Vec<RankingItem>)> =
+            ballots.iter().map(|(r, i)| (r, i.clone())).collect();
+        // 0.4 + 1.4 + 0.2 = 1.9999999999999998 in floats.
+        let w = |r: &Ranking| match r.id.as_u128() {
+            1 => 0.4,
+            2 => 1.4,
+            _ => 0.2,
+        };
+        let rows = aggregate_key(&refs, w, ScoringMode::Average, KEY_DEFAULT_MAX_ROWS);
+        assert!(rows[0].weight.unwrap() >= 2.0);
     }
 }
