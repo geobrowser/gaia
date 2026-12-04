@@ -385,6 +385,11 @@ spec:
               value: "engine"
             - name: GEODB_SEARCH_TIMEOUT_MS
               value: "6000"
+            # Deadline in ms for the non-exact search rerank's Name read (searchShadow.ts rankAsServed). 0 = off: the read
+            # is awaited as before and gaia_api_search_names_timeout_total stays 0. Above 0 a late read leaves coverage on
+            # the matched texts, as after a failed read.
+            - name: NAMES_DEADLINE_MS
+              value: "0"
             # Per-pod bounds on the geo-db search client (geodb/search.ts), which only the search shadow and the (off)
             # search serve resolver use. The 2 / 150 ms defaults shed a request's third leg as failed{overloaded} (about 3 to
             # 8% of search outcomes); 4 slots and a 1 s wait keep it queued. geo-db carries ~1.2 search calls/s fleet-wide.
