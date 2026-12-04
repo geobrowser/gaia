@@ -948,6 +948,27 @@ describe("rankAsServed names deadline", () => {
 	}
 	const neverNames = () => new Promise<Map<string, string>>(() => {})
 
+	it("starts the Names read beside the tie keys, so a slow pair costs the slower wait, not the sum", async () => {
+		const started: string[] = []
+		const slowKeys: typeof tieKeys = async (ids, ...rest) => {
+			started.push("tieKeys")
+			await new Promise((r) => setTimeout(r, 100))
+			return tieKeys(ids, ...rest)
+		}
+		const names = async () => {
+			started.push("names")
+			await new Promise((r) => setTimeout(r, 100))
+			return new Map([
+				[A, "Acme Corp"],
+				[B, "Amazon Web Services"],
+			])
+		}
+		const t0 = Date.now()
+		expect(await rankAsServed(search(), q, {tieKeys: slowKeys, names})).toEqual([B, A])
+		expect(started).toEqual(["tieKeys", "names"])
+		expect(Date.now() - t0).toBeLessThan(180)
+	})
+
 	it("a names reader that never resolves does not hold the ranking, and the order is the failed-read order", async () => {
 		__resetSearchCallMetricsForTests()
 		const failing = async () => {
