@@ -5,6 +5,7 @@ name: geodb image tag lint
 # geodb/k8s/v2/geodb.yaml. Prints each file:line and tag that differs.
 
 on:
+  merge_group:
   push:
     branches: [main]
     paths:

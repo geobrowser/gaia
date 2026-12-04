@@ -5,6 +5,7 @@ name: Search Admin Check
 # documents, so its tests should run on every change.
 
 on:
+  merge_group:
   push:
     branches: [main]
     paths:

@@ -1,6 +1,7 @@
 name: geodb kafka-rewind tests
 
 on:
+  merge_group:
   push:
     branches: [main]
     paths:
