@@ -1,0 +1,23 @@
+name: geodb pin-roll script tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/pin-roll.sh'
+      - 'scripts/test-pin-roll.sh'
+      - '.github/workflows/pin-roll-tests.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/pin-roll.sh'
+      - 'scripts/test-pin-roll.sh'
+      - '.github/workflows/pin-roll-tests.yml'
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash -n scripts/pin-roll.sh scripts/test-pin-roll.sh
+      - run: bash scripts/test-pin-roll.sh
