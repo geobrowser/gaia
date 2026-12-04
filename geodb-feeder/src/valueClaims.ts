@@ -18,6 +18,9 @@
  * A claim already on the statement is kept whatever its value: this pass never changes a claim, so a value Postgres
  * now implies differently is the live path's job (`claimsAlreadyHeld` counts it).
  *
+ * `maxEntities` (BACKFILL_MAX_ENTITIES) is checked before each batch, so the cap is rounded up to a whole batch: batch 3
+ * with a cap of 4 stops after 6 entities. A rerun resumes at the Space's cursor.
+ *
  * A property with two or more statements in the entity's cell is skipped and counted (`cellsAmbiguous`): which of them
  * holds the Postgres value cannot be told.
  *
