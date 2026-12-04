@@ -198,6 +198,15 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 		validate: isIntIn(1, 60_000),
 	},
 
+	// api/src/gateway/metasShadow.ts (readMetasShadowCompareV2Enabled)
+	{
+		name: "GEODB_METAS_SHADOW_COMPARE_V2",
+		reader: "gateway/metasShadow.ts",
+		kind: "shadow",
+		recognised: '"1" | "on" | "true" | "0" | "off" | "false" (default "0" / off)',
+		validate: isBoolLike,
+	},
+
 	// api/src/gateway/rankTypedShadow.ts (readRankTypedConfig)
 	{
 		name: "GEODB_RANK_TYPED_SHADOW",

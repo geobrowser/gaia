@@ -24,9 +24,12 @@ import {sql} from "drizzle-orm"
 import type {Database} from "../forYou/queries"
 import {MAX_SAMPLED_ROWS, METAS_FIELD, type MetasPlan, runMetas, runMetasScan} from "../gateway/metasShadow"
 import {
+	activateGatewayFieldMismatchParts,
 	activateGatewayMetrics,
+	METAS_MISMATCH_PARTS,
 	observeGatewayGeoDb,
 	observeGatewayPostgres,
+	recordGatewayMismatchParts,
 	recordGatewayShadow,
 	recordGatewayUncompared,
 	recordGatewayUnsupported,
@@ -79,10 +82,14 @@ export function createMetaShadow(deps: {
 	reader: Pick<DerivedReader, "get"> & Partial<Pick<DerivedScanReader, "scan">>
 	log: {warn: (message: string, data?: Record<string, unknown>) => void}
 	readBody?: (db: Database) => Promise<unknown>
+	/** Enables metas shadow compare v2 (scan-only serve-parity mode + field-scoped mismatch parts). Defaults to false. */
+	compareV2?: boolean
 }): MetaShadow {
 	const {config, db, reader, log} = deps
+	const compareV2 = deps.compareV2 === true
 	const readBody = deps.readBody ?? readPostgresMetas
 	activateGatewayMetrics(METAS_FIELD)
+	if (compareV2) activateGatewayFieldMismatchParts(METAS_FIELD, METAS_MISMATCH_PARTS)
 
 	async function pass(): Promise<void> {
 		let body: unknown
@@ -95,18 +102,28 @@ export function createMetaShadow(deps: {
 		}
 		observeGatewayPostgres(METAS_FIELD, (performance.now() - pgStarted) / 1000)
 		// A timer pass has no gateway failure scope, so open one per path: it carries the reader's error to the `failed` count.
-		// Two paths are compared and counted: the per-id `get` the shadow always ran, and the one `scan(10, "0", 64)` the serve
-		// resolver reads. geo-db's time is both together, as the other fields' geodb_seconds is read plus compare.
+		// Under compareV2 with a scan-capable reader, only the serve path (`scan(10, "0", 64)`) runs (1 wire op instead of 3).
+		// When compareV2 is off (default), both per-id `get` and `scan` run as before so existing metrics stay byte-identical.
 		const started = performance.now()
 		try {
-			await withFailureScope(async () => {
-				record(await runMetas(reader as DerivedReader, PLAN, body), "get")
-			})
-			const {scan} = reader
-			if (scan)
+			if (compareV2 && reader.scan) {
+				const {scan} = reader
 				await withFailureScope(async () => {
-					record(await runMetasScan({scan: scan.bind(reader)}, PLAN, body), "scan")
+					record(
+						await runMetasScan({scan: scan.bind(reader)}, PLAN, body, undefined, {compareV2: true}),
+						"scan",
+					)
 				})
+			} else {
+				await withFailureScope(async () => {
+					record(await runMetas(reader as DerivedReader, PLAN, body), "get")
+				})
+				const {scan} = reader
+				if (scan)
+					await withFailureScope(async () => {
+						record(await runMetasScan({scan: scan.bind(reader)}, PLAN, body), "scan")
+					})
+			}
 		} finally {
 			observeGatewayGeoDb(METAS_FIELD, (performance.now() - started) / 1000)
 		}
@@ -130,7 +147,10 @@ export function createMetaShadow(deps: {
 		}
 		for (const reason of new Set(outcome.uncompared)) recordGatewayUncompared(METAS_FIELD, reason)
 		recordGatewayShadow(METAS_FIELD, outcome.result)
-		if (outcome.result === "mismatch") log.warn("meta shadow mismatch", outcome.detail)
+		if (outcome.result === "mismatch") {
+			if (compareV2) recordGatewayMismatchParts(METAS_FIELD, outcome.parts)
+			log.warn("meta shadow mismatch", compareV2 ? {...outcome.detail, parts: outcome.parts} : outcome.detail)
+		}
 	}
 
 	return createIntervalSampler({
