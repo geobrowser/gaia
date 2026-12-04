@@ -550,6 +550,140 @@ describe("analyzeSearchOperation", () => {
 		expect(analyze("searchConnection", ORGANIC, {q: "bitcoin", space: {}})).toEqual({ok: false, reason: "args"})
 	})
 
+	it("pins searchConnection empty-string cursor, null first, and offset zero edge cases", () => {
+		const withBeforeVar = ORGANIC.replace("$after: Cursor", "$before: Cursor").replace(
+			"after: $after",
+			"before: $before",
+		)
+		const withFirstVar = ORGANIC.replace("$q: String!", "$q: String!, $first: Int").replace(
+			"first: 20",
+			"first: $first",
+		)
+		const withOffsetVar = ORGANIC.replace("$q: String!", "$q: String!, $offset: Int").replace(
+			"after: $after",
+			"offset: $offset",
+		)
+		const combined = `query ($q: String!, $after: Cursor, $first: Int, $offset: Int, $space: UUID) { searchConnection(query: $q, spaceId: $space, first: $first, after: $after, offset: $offset) { nodes { id } } }`
+
+		// Empty-string and non-empty `before` cursors are refused; null/unset `before` is page one.
+		expect(analyze("searchConnection", withBeforeVar, {q: "bitcoin", before: ""})).toEqual({
+			ok: false,
+			reason: "args",
+		})
+		expect(analyze("searchConnection", ORGANIC.replace("after: $after", 'before: ""'), {q: "bitcoin"})).toEqual({
+			ok: false,
+			reason: "args",
+		})
+		expect(analyze("searchConnection", withBeforeVar, {q: "bitcoin", before: "WyJjdXJzb3IiXQ=="})).toEqual({
+			ok: false,
+			reason: "args",
+		})
+		expect(analyze("searchConnection", withBeforeVar, {q: "bitcoin", before: null})).toMatchObject({
+			ok: true,
+			idKey: "id",
+			nodesKey: "nodes",
+		})
+		expect(analyze("searchConnection", withBeforeVar, {q: "bitcoin"})).toMatchObject({ok: true})
+		expect(
+			analyze("searchConnection", ORGANIC.replace("after: $after", "before: null"), {q: "bitcoin"}),
+		).toMatchObject({ok: true})
+
+		// Unset `first` variable is page one; zero, negative, or non-numeric `first` is refused.
+		expect(analyze("searchConnection", withFirstVar, {q: "bitcoin"})).toMatchObject({
+			ok: true,
+			idKey: "id",
+			nodesKey: "nodes",
+		})
+		expect(analyze("searchConnection", ORGANIC.replace("first: 20", "first: 0"), {q: "bitcoin"})).toEqual({
+			ok: false,
+			reason: "args",
+		})
+		expect(analyze("searchConnection", withFirstVar, {q: "bitcoin", first: 0})).toEqual({ok: false, reason: "args"})
+		expect(analyze("searchConnection", withFirstVar, {q: "bitcoin", first: -1})).toEqual({
+			ok: false,
+			reason: "args",
+		})
+		expect(analyze("searchConnection", withFirstVar, {q: "bitcoin", first: "10"})).toEqual({
+			ok: false,
+			reason: "args",
+		})
+
+		// Literal `offset: 0` and null/unset `offset` are page one; nonzero, negative, string, or boolean offsets are refused.
+		expect(
+			analyze("searchConnection", ORGANIC.replace("after: $after", "offset: 0"), {q: "bitcoin"}),
+		).toMatchObject({
+			ok: true,
+			idKey: "id",
+			nodesKey: "nodes",
+		})
+		expect(
+			analyze("searchConnection", ORGANIC.replace("after: $after", "offset: null"), {q: "bitcoin"}),
+		).toMatchObject({ok: true})
+		expect(analyze("searchConnection", withOffsetVar, {q: "bitcoin", offset: null})).toMatchObject({ok: true})
+		expect(analyze("searchConnection", withOffsetVar, {q: "bitcoin"})).toMatchObject({ok: true})
+		expect(analyze("searchConnection", ORGANIC.replace("after: $after", "offset: 1"), {q: "bitcoin"})).toEqual({
+			ok: false,
+			reason: "args",
+		})
+		expect(analyze("searchConnection", withOffsetVar, {q: "bitcoin", offset: 1})).toEqual({
+			ok: false,
+			reason: "args",
+		})
+		expect(analyze("searchConnection", withOffsetVar, {q: "bitcoin", offset: -1})).toEqual({
+			ok: false,
+			reason: "args",
+		})
+		expect(analyze("searchConnection", ORGANIC.replace("after: $after", 'offset: "0"'), {q: "bitcoin"})).toEqual({
+			ok: false,
+			reason: "args",
+		})
+		expect(analyze("searchConnection", withOffsetVar, {q: "bitcoin", offset: false})).toEqual({
+			ok: false,
+			reason: "args",
+		})
+
+		// Combined page-one shape accepts null first + null cursor + offset 0, but still refuses an empty-string cursor.
+		expect(
+			analyze("searchConnection", combined, {q: "bitcoin", first: null, after: null, offset: 0}),
+		).toMatchObject({ok: true, idKey: "id", nodesKey: "nodes"})
+		expect(analyze("searchConnection", combined, {q: "bitcoin", first: null, after: "", offset: 0})).toEqual({
+			ok: false,
+			reason: "args",
+		})
+	})
+
+	it("shadow skips geo-db on searchConnection empty-string cursor and compares null first with offset 0", async () => {
+		const pg = ids(3)
+		const body = {data: {searchConnection: {nodes: pg.map((id) => ({id}))}}}
+		const query = `query ($q: String!, $spaceId: UUID, $after: Cursor, $first: Int, $offset: Int) { searchConnection(query: $q, spaceId: $spaceId, first: $first, after: $after, offset: $offset) { nodes { id } } }`
+
+		const refused = setup(pg.map(geo))
+		await run(refused.shadows, "searchConnection", query, body, {
+			q: "ada",
+			spaceId: SPACE,
+			first: null,
+			after: "",
+			offset: 0,
+		})
+		expect(refused.searchLexical).not.toHaveBeenCalled()
+		expect(metric("gaia_api_gateway_shadow_unsupported_total")).toEqual({
+			"field=searchConnection,reason=args": 1,
+		})
+
+		const compared = setup(pg.map(geo))
+		await run(compared.shadows, "searchConnection", query, body, {
+			q: "ada",
+			spaceId: SPACE,
+			first: null,
+			after: null,
+			offset: 0,
+		})
+		expect(compared.searchLexical).toHaveBeenCalledTimes(1)
+		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
+			"field=searchConnection,origin=organic,scope=one,verdict=ok,class=none": 1,
+		})
+	})
+
 	it("refuses a query geo-db cannot take, and a bad space", () => {
 		expect(analyze("search", SEARCH, {q: "a"})).toEqual({ok: false, reason: "args"})
 		expect(analyze("search", SEARCH, {q: "--limit"})).toEqual({ok: false, reason: "args"})

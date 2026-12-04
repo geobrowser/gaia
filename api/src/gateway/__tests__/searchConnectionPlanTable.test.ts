@@ -32,6 +32,13 @@ const table: Row[] = [
 	{shape: "first a float", query: conn(`query: "ada", first: 2.5`), reason: "args"},
 	{shape: "first a string", query: conn(`query: "ada", first: "20"`), reason: "args"},
 	{shape: "first missing", query: conn(`query: "ada"`), reason: "args"},
+	{shape: "first null", query: conn(`query: "ada", first: null`), reason: "args"},
+	{
+		shape: "first null from a variable",
+		query: `query Q($n: Int) { searchConnection(query: "ada", first: $n) { nodes { id } } }`,
+		variables: {n: null},
+		reason: "args",
+	},
 	{
 		shape: "first from a variable",
 		query: `query Q($n: Int!) { searchConnection(query: "ada", first: $n) { nodes { id } } }`,
@@ -45,9 +52,14 @@ const table: Row[] = [
 		reason: "args",
 	},
 	{shape: "after cursor", query: conn(`${base}, after: "Y3Vyc29y"`), reason: "args"},
+	{shape: "after empty string", query: conn(`${base}, after: ""`), reason: "args"},
 	{shape: "before cursor", query: conn(`${base}, before: "Y3Vyc29y"`), reason: "args"},
+	{shape: "before empty string", query: conn(`${base}, before: ""`), reason: "args"},
+	{shape: "before: null is the same as no cursor", query: conn(`${base}, before: null`), reason: null},
 	{shape: "last", query: conn(`query: "ada", last: 5`), reason: "args"},
 	{shape: "offset", query: conn(`${base}, offset: 5`), reason: "args"},
+	{shape: "offset zero", query: conn(`${base}, offset: 0`), reason: "args"},
+	{shape: "offset: null is the same as no offset", query: conn(`${base}, offset: null`), reason: null},
 	{shape: "after: null is the same as no cursor", query: conn(`${base}, after: null`), reason: null},
 	{
 		shape: "after from an unset variable is the same as no cursor",
