@@ -2817,7 +2817,7 @@ Alertmanager silences:
 
 ### Reading the geo-db latency tail: slow-request lines, parking, worker queue wait, and search stages
 
-When gateway read latency spikes or `GeoDbParkWaitSustained`, `GeoDbWorkerQueueGrowing`, `GeoDbWorkerPoolSaturated`, or `GatewayShadowSlowerThanPostgres` fires, read the signals in order so you do not attribute one caller's work to another or confuse load-burst correlation with causality.
+When gateway read latency spikes or `GeoDbParkWaitSustained`, `GeoDbWorkerQueueGrowing`, `GeoDbWorkerPoolSaturated`, `GeoDbWorkerPoolSaturatedQueueDeep`, or `GatewayShadowSlowerThanPostgres` fires, read the signals in order so you do not attribute one caller's work to another or confuse load-burst correlation with causality.
 
 #### 1. Isolate the caller before blaming `geodb-0`
 
@@ -2893,6 +2893,23 @@ rate(geodb_node_lock_hold_seconds_total{namespace="gaia", job="geodb"}[5m])
 ```
 
 `control` (handshakes) runs on a handshake lane capped at half the worker pool (`>= 1` worker) so handshake bursts on `node_mutex` leave workers for read lanes; high `control` queue wait with low `control` busy time is expected under connection churn.
+
+Alert rows for the pool (`monitoring/k8s/v2/geodb-serve-alerts.yaml`, all `severity: warning`, no paging):
+
+| alert | means | first check | action |
+| --- | --- | --- | --- |
+| `GeoDbWorkerPoolSaturated` | `geodb_workers_busy_max` at `geodb_workers_pool_size` and `geodb_worker_queue_depth_max` above 0 in every scrape of 15m, for 10m | the two recording rules `geodb:workers_busy_max:max5m` and `geodb:worker_queue_depth_max:max5m`, then the queries above | Find a slow or stuck job; raise the reactor worker count only if the load is real |
+| `GeoDbWorkerPoolSaturatedQueueDeep` | `min_over_time(geodb_workers_busy_max[10m]) >= geodb_workers_pool_size` and `quantile_over_time(0.95, geodb_worker_queue_depth_max[10m]) > 30`, `for: 10m`: the pool is pinned and the queue is deep (baseline median 23), the load profile of the relation and entity p99 spikes of 12-02..12-04 | `rate(geodb_worker_queue_wait_seconds_total[5m])` and `rate(geodb_worker_busy_seconds_total[5m])` by `op` (every_space `lexical_search` and `execute_query` first=4096 dominated), `sum by (cause) (rate(geodb_requests_parked_by_cause_total[10m]))`, and the api callers (step 1: `*_shadow` callers were 87% of calls) | Shed or cap the heavy lane (shadow-class reads, every_space search) before adding workers; do not restart `geodb-0` |
+
+Threshold backtest for `> 30` (geodb-0 pod up 12-02 23:00Z to 12-04 21:05Z, 1 m samples of `geodb_workers_busy_max` and `geodb_worker_queue_depth_max`, pool size 8, 8 episodes of 30 m relation shadow p99 above 0.5 s; "quiet" is no such window within 60 m):
+
+| queue p95 threshold | active alert minutes | quiet-hour firings | episodes caught |
+| --- | --- | --- | --- |
+| 20 | 209 | 4 | 7 of 8 |
+| 25 | 112 | 2 | 6 of 8 |
+| 30 (chosen) | 97 | 1 (12-03 00:12Z, one minute) | 5 of 8; the 3 misses peaked at 0.55 to 0.60 s relation p99 |
+| 40 | 15 | 1 | 5 of 8 |
+| 50 | 3 | 1 | 2 of 8 |
 
 #### 5. Per-stage search timing (`geodb_search_stage_duration_us*`)
 
