@@ -299,7 +299,7 @@ data:
         {
           "type": "table",
           "title": "Search compared % (range)",
-          "description": "Search shadows are ranked, so the bar is compared >= 95 % of shadows: gaia_api_gateway_shadow_search_total{outcome=\"compared\"} / (all shadow_search_total outcomes + gaia_api_gateway_shadow_total for the field), the same definition as bin/scorecard.py.",
+          "description": "Search shadows are ranked, so the bar is compared >= 95 % of shadows: gaia_api_gateway_shadow_search_total{outcome=\"compared\"} / (all shadow_search_total outcomes + gaia_api_gateway_shadow_total for the field), the same definition as bin/scorecard.py, with the probe's deliberate no-hit query (outcome probe_no_hit) left out of the denominator.",
           "id": 4,
           "gridPos": {
             "h": 9,
@@ -317,7 +317,7 @@ data:
                 "type": "prometheus",
                 "uid": "$datasource"
               },
-              "expr": "100 * sum by (field)(increase(gaia_api_gateway_shadow_search_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\", outcome=\"compared\"}[$__range])) / (sum by (field)(increase(gaia_api_gateway_shadow_search_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\"}[$__range])) + sum by (field)(increase(gaia_api_gateway_shadow_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\"}[$__range])))",
+              "expr": "100 * sum by (field)(increase(gaia_api_gateway_shadow_search_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\", outcome=\"compared\"}[$__range])) / (sum by (field)(increase(gaia_api_gateway_shadow_search_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\", outcome!=\"probe_no_hit\"}[$__range])) + sum by (field)(increase(gaia_api_gateway_shadow_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\"}[$__range])))",
               "refId": "A",
               "format": "table",
               "legendFormat": "{{field}}",

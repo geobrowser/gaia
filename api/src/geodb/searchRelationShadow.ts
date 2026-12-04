@@ -25,6 +25,7 @@
 import {sql} from "drizzle-orm"
 import type {NodePgDatabase} from "drizzle-orm/node-postgres"
 import {RELATION_QUERY, sampleRelationIds} from "../gateway/probe"
+import {PROBE_NO_HIT_QUERY} from "../gateway/searchMetrics"
 import {createIntervalSampler, DEFAULT_SAMPLER_INTERVAL_MS, type IntervalSampler} from "./intervalSampler"
 
 type Database = NodePgDatabase<Record<string, unknown>>
@@ -64,7 +65,7 @@ export const SEARCH_CONNECTION_SCOPED_QUERY =
 export const PROBE_SHAPES = ["multi_word", "prefix", "typo", "no_hit", "scoped", "every_space"] as const
 export type ProbeShape = (typeof PROBE_SHAPES)[number]
 /** A string no entity name contains. Code-defined, so it needs no sample and captures nothing. */
-export const NO_HIT_QUERY = "zqxjvkwpqzv"
+export const NO_HIT_QUERY = PROBE_NO_HIT_QUERY
 const MAX_MULTI_WORD = 3
 
 export type ProbeName = {text: string; spaceId: string | null}

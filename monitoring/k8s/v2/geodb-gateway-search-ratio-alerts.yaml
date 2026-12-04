@@ -8,6 +8,14 @@
 #                                      gaia_api_gateway_shadow_search_total plus gaia_api_gateway_shadow_total, per
 #                                      field. The same denominator as friday-read.sh and bin/scorecard.py. Friday bar 0.95.
 #
+#   gaia:search_compared_ratio_with_probe_no_hit:rate1h
+#                                      the same ratio with the probe's deliberate no-hit query (outcome="probe_no_hit")
+#                                      left IN the denominator, kept so the bar can be read both ways.
+#
+# The probe_no_hit outcome is the in-pod probe's no-hit query ("zqxjvkwpqzv") coming back empty on both sides: a
+# liveness check, not traffic, so gaia:search_compared_ratio:rate1h and GatewaySearchComparedLow leave it out of the
+# denominator. Organic both_empty is a different outcome and stays counted.
+#
 # Both are raw (roll minutes are not excluded; the scorecard does that) and are empty while the 1h window holds no
 # samples, so they never read as 0. field is search or searchConnection.
 #
@@ -31,6 +39,14 @@ spec:
               / sum by (field) (rate(gaia_api_gateway_shadow_search_top1_total{namespace="gaia", job="api", field=~"search|searchConnection", origin=~"organic|probe", result=~"same|different"}[1h]))
 
         - record: gaia:search_compared_ratio:rate1h
+          expr: |
+            sum by (field) (rate(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field=~"search|searchConnection", outcome="compared"}[1h]))
+              / (
+                sum by (field) (rate(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field=~"search|searchConnection", outcome!="probe_no_hit"}[1h]))
+                + sum by (field) (rate(gaia_api_gateway_shadow_total{namespace="gaia", job="api", field=~"search|searchConnection"}[1h]))
+              )
+
+        - record: gaia:search_compared_ratio_with_probe_no_hit:rate1h
           expr: |
             sum by (field) (rate(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field=~"search|searchConnection", outcome="compared"}[1h]))
               / (
