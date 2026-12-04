@@ -368,6 +368,18 @@ function withNamesDeadline<T>(read: Promise<T>, ms: number, path: TieKeysPath): 
 }
 
 /**
+ * Postgres's final tie-break (`buildResultSort`: `entity_id asc`): compare gaia ids when both hits were placed,
+ * keep a placed hit ahead of an unplaced one (its reverse-map miss means Postgres cannot have it), and fall back
+ * to the geo-db entity id ascending (identical to gaia's lowercase dashless id for every UUIDv4 entity).
+ */
+function compareTieId(aEntity: string, ka: TieKey | undefined, bEntity: string, kb: TieKey | undefined): number {
+	if (ka && kb) return ka.id < kb.id ? -1 : ka.id > kb.id ? 1 : 0
+	if (ka) return -1
+	if (kb) return 1
+	return aEntity < bEntity ? -1 : aEntity > bEntity ? 1 : 0
+}
+
+/**
  * Orders typeahead fallback hits, which carry no text score, by global score (highest first, clamped like the rerank;
  * an unscored hit counts UNSCORED), then the key id ascending, as Postgres's sort does among hits with no text score
  * to tell them apart. Only the first NON_EXACT_RERANK_MAX are read and moved; the rest keep geo-db's order after them.
@@ -393,11 +405,7 @@ async function orderByGlobalScore(ids: string[], tieKeys?: TieKeys): Promise<str
 		.sort((a, b) => {
 			const ka = keys.get(a.id)
 			const kb = keys.get(b.id)
-			return (
-				global(b.id) - global(a.id) ||
-				(ka && kb ? (ka.id < kb.id ? -1 : ka.id > kb.id ? 1 : 0) : 0) ||
-				a.i - b.i
-			)
+			return global(b.id) - global(a.id) || compareTieId(a.id, ka, b.id, kb) || a.i - b.i
 		})
 		.map((r) => r.id)
 	return [...sorted, ...ids.slice(NON_EXACT_RERANK_MAX)]
@@ -433,12 +441,18 @@ export async function orderLikePostgres(
 		const cased = exact === 1 && hit.texts.some((t) => foldApostrophes(t) === wantRaw) ? 1 : 0
 		return {hit, i, exact, cased}
 	})
-	// Array.sort is stable: equal exactness and score keep geo-db's order.
+	// Equal exactness, case and finite score break by entity id ascending (geo-db breaks BM25 ties by internal
+	// entity_ord, whereas Postgres's buildResultSort breaks ties by entity_id asc, which equals geo-db's entity id
+	// for every UUIDv4). That keeps tie order aligned with Postgres even when tieKeys is absent, times out, fails,
+	// or when more than EXACT_RERANK_MAX exact hits tie before the window slice.
 	rows.sort(
 		(a, b) =>
 			b.exact - a.exact ||
 			b.cased - a.cased ||
-			(Number.isNaN(a.hit.score) || Number.isNaN(b.hit.score) ? a.i - b.i : b.hit.score - a.hit.score),
+			(Number.isNaN(a.hit.score) || Number.isNaN(b.hit.score)
+				? a.i - b.i
+				: b.hit.score - a.hit.score ||
+					(a.hit.entity < b.hit.entity ? -1 : a.hit.entity > b.hit.entity ? 1 : a.i - b.i)),
 	)
 	const exactEnd = rows.findIndex((r) => r.exact === 0)
 	const exactCount = exactEnd === -1 ? rows.length : exactEnd
@@ -492,7 +506,7 @@ export async function orderLikePostgres(
 						return (
 							b.cased - a.cased ||
 							combined(b) - combined(a) ||
-							(ka && kb ? (ka.id < kb.id ? -1 : ka.id > kb.id ? 1 : 0) : 0) ||
+							compareTieId(a.hit.entity, ka, b.hit.entity, kb) ||
 							a.i - b.i
 						)
 					})
@@ -520,9 +534,7 @@ export async function orderLikePostgres(
 						const ka = keys.get(a.hit.entity)
 						const kb = keys.get(b.hit.entity)
 						return (
-							combined(b) - combined(a) ||
-							(ka && kb ? (ka.id < kb.id ? -1 : ka.id > kb.id ? 1 : 0) : 0) ||
-							a.i - b.i
+							combined(b) - combined(a) || compareTieId(a.hit.entity, ka, b.hit.entity, kb) || a.i - b.i
 						)
 					})
 					rows.splice(exactCount, restRun.length, ...sorted)
@@ -540,15 +552,24 @@ export function exactNameHits(found: SearchHit[], text: string): SearchHit[] {
 }
 
 /**
- * Puts exact-name hits bm25 did not return ahead of the window. They take the best bm25 score so they tie among
- * themselves and with bm25's exact hits (typeahead scores are not on bm25's scale), and `orderLikePostgres` then orders
- * them by global score and id. A hit bm25 returned keeps its own score.
+ * Puts exact-name hits bm25 did not return ahead of the window. They take the best bm25 score among bm25's own
+ * exact-name hits (when `text` is given and bm25 has one, else the best bm25 score overall) so they tie among
+ * themselves and with bm25's exact hits (typeahead/exact scores are not on bm25's scale), and `orderLikePostgres`
+ * then orders them by global score and id. A hit bm25 returned keeps its own score.
  */
-export function mergeExact(bm25: SearchHit[], exact: SearchHit[]): SearchHit[] {
+export function mergeExact(bm25: SearchHit[], exact: SearchHit[], text?: string): SearchHit[] {
 	const seen = new Set(bm25.map((h) => h.entity))
 	const extra = exact.filter((h) => !seen.has(h.entity))
 	if (extra.length === 0) return bm25
-	const top = bm25.find((h) => !Number.isNaN(h.score))?.score ?? Number.NaN
+	const want = text === undefined ? "" : foldName(text)
+	let top = Number.NaN
+	if (want !== "") {
+		for (const h of bm25) {
+			if (Number.isNaN(h.score)) continue
+			if (h.texts.some((t) => foldName(t) === want) && (Number.isNaN(top) || h.score > top)) top = h.score
+		}
+	}
+	if (Number.isNaN(top)) top = bm25.find((h) => !Number.isNaN(h.score))?.score ?? Number.NaN
 	return [...extra.map((h) => ({...h, score: Number.isNaN(top) ? h.score : top})), ...bm25]
 }
 
@@ -659,7 +680,7 @@ export async function rankAsServed(
 		if (hooks.aborted?.()) return null
 		if (hooks.trace && exactLegApplies(text))
 			hooks.trace.exactLeg = legSkipped ? "skipped" : legFailed ? "failed" : "ran"
-		bm25 = await orderLikePostgres(mergeExact(scored, exact), text, first, tieKeys, names, hooks.trace)
+		bm25 = await orderLikePostgres(mergeExact(scored, exact, text), text, first, tieKeys, names, hooks.trace)
 	} else
 		bm25 = await timedSearchCall("bm25", () =>
 			search.searchLexical({...base, text: capBm25Text(text), mode: "bm25"}),
@@ -688,7 +709,12 @@ export async function rankAsServed(
 		})
 		if (hooks.aborted?.()) return null
 		const seen = new Set(bm25)
-		const survivors = await keep([...bm25, ...typeahead.filter((id) => !seen.has(id))], first)
+		const fallback = await orderByGlobalScore(
+			typeahead.filter((id) => !seen.has(id)),
+			tieKeys,
+		)
+		if (hooks.aborted?.()) return null
+		const survivors = await keep([...bm25, ...fallback], first)
 		const fromBm25 = survivors.filter((id) => seen.has(id)).length
 		if (typeaheadError !== undefined && fromBm25 < first) throw typeaheadError
 		recordTypeaheadFallback(fromBm25 < first ? "fired" : "not_needed")
