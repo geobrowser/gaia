@@ -875,6 +875,8 @@ type Slot = {
 	readyAt: number
 	/** The Space of the slot's last read, which the keep-warm read names. */
 	lastSpace: string | null
+	/** Reserved exclusively for served/card callers (`readClassOf(caller) === "served"`). */
+	dedicated: boolean
 }
 
 /** How busy a pool is: its workers, those holding a read, and the reads waiting for one. */
@@ -930,7 +932,11 @@ export function createPipeGeoDbClient(
 		capMs: options.backoffCapMs,
 		random: options.random,
 	})
-	const slots: Slot[] = Array.from({length: Math.max(1, config.poolSize)}, () => ({
+	const totalSlots = Math.max(1, config.poolSize)
+	const rawDedicated = Math.floor(Number(config.cardDedicatedSlots ?? 0))
+	const dedicatedCount =
+		Number.isFinite(rawDedicated) && rawDedicated > 0 ? Math.min(rawDedicated, totalSlots - 1) : 0
+	const slots: Slot[] = Array.from({length: totalSlots}, (_, index) => ({
 		child: null,
 		ready: false,
 		buffer: Buffer.alloc(0),
@@ -939,6 +945,7 @@ export function createPipeGeoDbClient(
 		activeAt: 0,
 		readyAt: 0,
 		lastSpace: null,
+		dedicated: index < dedicatedCount,
 	}))
 	// Served reads (a response waits on them) are always handed to a worker before shadow reads, except that one
 	// in every `SHADOW_EVERY` hand-outs goes to a waiting shadow read, so shadows still progress under steady served load.
@@ -1219,11 +1226,12 @@ export function createPipeGeoDbClient(
 	}
 
 	/** The idle slot a request should take: a ready worker, else one still starting, else an empty slot. */
-	function idleSlot(): Slot | undefined {
+	function idleSlot(shadow: boolean): Slot | undefined {
 		let starting: Slot | undefined
 		let empty: Slot | undefined
 		for (const s of slots) {
 			if (s.request !== null) continue
+			if (shadow && s.dedicated) continue
 			if (s.child && s.ready) return s
 			if (s.child) starting ??= s
 			else empty ??= s
@@ -1234,13 +1242,14 @@ export function createPipeGeoDbClient(
 	/** Hand queued requests to idle slots, deferring new worker starts while backoff is active. */
 	function pump() {
 		while (queued() > 0) {
-			const slot = idleSlot()
+			const slot = idleSlot(queue.length === 0)
 			if (!slot) return
 			if (!slot.child && backoff.remainingMs(now()) > 0) {
 				schedulePump()
 				return
 			}
-			const request = nextQueued() as Request
+			const request = slot.dedicated ? queue.shift() : nextQueued()
+			if (!request) return
 			assign(slot, request)
 		}
 	}
@@ -1342,7 +1351,7 @@ export function createPipeGeoDbClient(
 				shadow: readClassOf(caller) === "shadow",
 			}
 			const waiting = request.shadow ? shadowQueue : queue
-			const idle = idleSlot()
+			const idle = idleSlot(Boolean(request.shadow))
 			if (idle) assign(idle, request)
 			else if (waiting.length >= maxQueue) {
 				clearTimeout(request.timer)

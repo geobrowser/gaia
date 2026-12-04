@@ -334,6 +334,13 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 		validate: isIntIn(1, 64),
 	},
 	{
+		name: "GEODB_CARD_DEDICATED_SLOTS",
+		reader: "geodb/config.ts",
+		kind: "config",
+		recognised: "integer in [0, 63]; clamped to poolSize - 1 (default 0 = off)",
+		validate: isIntIn(0, 63),
+	},
+	{
 		name: "GEODB_GRANT_TTL_S",
 		reader: "geodb/config.ts",
 		kind: "config",
