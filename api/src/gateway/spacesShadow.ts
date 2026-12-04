@@ -63,6 +63,7 @@ import {
 	SPACE_ADDRESS_KIND,
 	SPACE_TOPIC_COLUMNS,
 	SPACE_TOPIC_KIND,
+	SPACE_VOTING_KIND,
 	spaceTypeOf,
 	VOTING_FIELDS,
 	votingFromRows,
@@ -484,26 +485,61 @@ export async function runSpaces(
 			const out: Prefetch = {held, parts: {}}
 			if (plan.settings.typeKey || plan.roles.length > 0 || plan.voting)
 				out.rows = gated(() => askGeoDb(deps, conformingId("entity", spaceId), spaceId, timeout))
-			if (plan.roles.length > 0 && governance)
-				out.keyed = gated(() => membershipKeyedRead(deps, governance, spaceId, deps.shadowPointReadTimeoutMs))
-			if (plan.voting && governance)
-				out.voting = gated(() => votingRead(deps, governance, spaceId, deps.shadowPointReadTimeoutMs))
-			if (plan.settings.addressKey && governance)
-				out.address = gated(() =>
-					deps.geoDb.readCard({
-						geoSpaceId: governance,
-						entityId: recordEntityId(SPACE_ADDRESS_KIND, [idPart(spaceId)]),
-						...timeout,
-					}),
-				)
-			if (plan.settings.topicIdKey && governance)
-				out.topic = gated(() =>
-					deps.geoDb.readCard({
-						geoSpaceId: governance,
-						entityId: recordEntityId(SPACE_TOPIC_KIND, [idPart(spaceId)]),
-						...timeout,
-					}),
-				)
+			// The governance-record cards of one Space (membership, voting, address, topic) are one batched read of
+			// distinct entities in one Space, not up to four: each read holds a geo-db worker claim and may park, and
+			// the run waits for the slowest of them.
+			const govWanted: {slot: "keyed" | "voting" | "address" | "topic"; entityId: string}[] = []
+			if (governance) {
+				if (plan.roles.length > 0) govWanted.push({slot: "keyed", entityId: conformingId("entity", spaceId)})
+				if (plan.voting)
+					govWanted.push({slot: "voting", entityId: recordEntityId(SPACE_VOTING_KIND, [idPart(spaceId)])})
+				if (plan.settings.addressKey)
+					govWanted.push({slot: "address", entityId: recordEntityId(SPACE_ADDRESS_KIND, [idPart(spaceId)])})
+				if (plan.settings.topicIdKey)
+					govWanted.push({slot: "topic", entityId: recordEntityId(SPACE_TOPIC_KIND, [idPart(spaceId)])})
+			}
+			const readCards = deps.geoDb.readCards?.bind(deps.geoDb)
+			if (governance && readCards && new Set(govWanted.map((w) => w.entityId)).size >= 2) {
+				const ids = [...new Set(govWanted.map((w) => w.entityId))]
+				const batch = gated(async () => {
+					const rows = await readCards({geoSpaceIds: [governance], entityIds: ids, ...timeout})
+					const byEntity = new Map<string, GeoCardRow[]>(ids.map((id) => [id, []]))
+					for (const {entity, space: _space, ...rest} of rows) {
+						const bucket = entity ? byEntity.get(entity) : undefined
+						if (!bucket)
+							throw new GeoDbError(
+								"client_failed",
+								`geo-db answered a row of an unrequested entity: ${entity}`,
+							)
+						bucket.push(rest)
+					}
+					return byEntity
+				})
+				for (const w of govWanted) out[w.slot] = batch.then((m) => (m?.get(w.entityId) ?? []) as GeoCardRow[])
+			} else {
+				if (plan.roles.length > 0 && governance)
+					out.keyed = gated(() =>
+						membershipKeyedRead(deps, governance, spaceId, deps.shadowPointReadTimeoutMs),
+					)
+				if (plan.voting && governance)
+					out.voting = gated(() => votingRead(deps, governance, spaceId, deps.shadowPointReadTimeoutMs))
+				if (plan.settings.addressKey && governance)
+					out.address = gated(() =>
+						deps.geoDb.readCard({
+							geoSpaceId: governance,
+							entityId: recordEntityId(SPACE_ADDRESS_KIND, [idPart(spaceId)]),
+							...timeout,
+						}),
+					)
+				if (plan.settings.topicIdKey && governance)
+					out.topic = gated(() =>
+						deps.geoDb.readCard({
+							geoSpaceId: governance,
+							entityId: recordEntityId(SPACE_TOPIC_KIND, [idPart(spaceId)]),
+							...timeout,
+						}),
+					)
+			}
 			for (const kind of ["page", "topic"] as const) {
 				const part = plan.parts[kind]
 				if (!part) continue
