@@ -217,4 +217,3 @@ The following crates are from the pre-Hermes architecture and are sunset. They a
 - `indexer_utils/` — legacy indexer utilities
 
 </details>
-<!-- ci-gate probe -->
