@@ -8,6 +8,8 @@
 #   ApiGeoDbCardShadowDiffs      — mode shadow: more than 1% of comparisons differ for 30m. Expect a
 #       small steady rate from known mapping gaps (see the PR); alert on a change, not on zero.
 #   ApiGeoDbCardShadowFailing    — mode shadow: geo-db could not be asked at all.
+#   ApiGeoDbRowSkippedJump       — info: sudden jump (>3x 6h baseline, >=50 rows in 15m for 10m) in
+#       gaia_api_geodb_row_skipped_total by reason (statement_referrer, statement_entity, statement_hit).
 #
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
@@ -88,3 +90,24 @@ spec:
           annotations:
             summary: Shadow geo-db reads are failing
             description: geo-db could not be asked for more than 20% of shadow comparisons; the comparison is blind.
+
+        - alert: ApiGeoDbRowSkippedJump
+          expr: |
+            sum by (reason) (rate(gaia_api_geodb_row_skipped_total{namespace="gaia", job="api"}[15m]))
+              > 3 * sum by (reason) (rate(gaia_api_geodb_row_skipped_total{namespace="gaia", job="api"}[6h]))
+            and
+            sum by (reason) (increase(gaia_api_geodb_row_skipped_total{namespace="gaia", job="api"}[15m])) >= 50
+          for: 10m
+          labels:
+            severity: info
+            service: api
+            namespace: gaia
+          annotations:
+            summary: geo-db skipped rows jumped for reason={{ $labels.reason }}
+            description: >-
+              gaia_api_geodb_row_skipped_total{reason="{{ $labels.reason }}"} jumped to more than 3x its 6h
+              baseline with at least 50 skipped rows in 15m for 10m. A skipped row is a statement:<hex> cell
+              returned where an entity id was expected (statement_referrer, statement_entity, or statement_hit),
+              meaning a card or search hit could not be translated for Postgres-shaped callers. Check
+              sum by (reason) (rate(gaia_api_geodb_row_skipped_total[15m])) and recent feeder writes or schema
+              changes.

@@ -713,6 +713,86 @@ describe("capBm25Text boundaries and separators", () => {
 		expect(capBm25Text(twelveComma)).toBe(words(MAX_BM25_WORDS).join(" "))
 		expect(capBm25Text(twelveMixed)).toBe(words(MAX_BM25_WORDS).join(" "))
 	})
+
+	it.each([
+		["space", " "],
+		["tab", "\t"],
+		["LF", "\n"],
+		["CRLF", "\r\n"],
+		["NBSP", "\u00a0"],
+		["ideographic space", "\u3000"],
+		["comma", ","],
+		["semicolon", ";"],
+		["pipe", "|"],
+	])(
+		"enforces the exact 10/11 word boundary for %s separators, including leading and trailing padding",
+		(_name, sep) => {
+			const expectedCapped = words(MAX_BM25_WORDS).join(" ")
+			const ten = words(MAX_BM25_WORDS).join(sep)
+			const eleven = words(MAX_BM25_WORDS + 1).join(sep)
+			const tenPadded = `${sep}${sep}${ten}${sep}${sep}`
+			const elevenPadded = `${sep}${sep}${eleven}${sep}${sep}`
+			expect(capBm25Text(ten)).toBe(ten)
+			expect(capBm25Text(eleven)).toBe(expectedCapped)
+			expect(capBm25Text(tenPadded)).toBe(tenPadded)
+			expect(capBm25Text(elevenPadded)).toBe(expectedCapped)
+		},
+	)
+
+	it("returns empty and separator-only strings unchanged", () => {
+		for (const input of ["", ",,,;;;|", "\t\n\r\u00a0\u3000", " , ; | \t\r\n "]) {
+			expect(capBm25Text(input)).toBe(input)
+		}
+	})
+
+	it("collapses consecutive mixed whitespace and punctuation runs without inflating the word count", () => {
+		const tenRuns = words(MAX_BM25_WORDS).join(",,  ;;\t\r\n|| ")
+		const elevenRuns = words(MAX_BM25_WORDS + 1).join(",,  ;;\t\r\n|| ")
+		expect(capBm25Text(tenRuns)).toBe(tenRuns)
+		expect(capBm25Text(elevenRuns)).toBe(words(MAX_BM25_WORDS).join(" "))
+	})
+
+	it("keeps non-separator punctuation attached to words so hyphenated, dotted, and slashed tokens are not over-split", () => {
+		const tokens = [
+			"geo-db",
+			"don't",
+			"v1.2.3",
+			"a/b",
+			"key:val",
+			"snake_case",
+			"foo+bar",
+			"x@y",
+			"tag#1",
+			"100%",
+			"extra-word",
+		]
+		const ten = tokens.slice(0, MAX_BM25_WORDS).join(" ")
+		const eleven = tokens.join(" ")
+		expect(capBm25Text(ten)).toBe(ten)
+		expect(capBm25Text(eleven)).toBe(ten)
+	})
+
+	it("preserves non-ASCII words and surrogate pairs across the 10/11 word boundary", () => {
+		const unicodeWords = ["café", "naïve", "東京", "🌍", "über", "αβγ", "résumé", "🚀", "日本語", "fiancé", "extra"]
+		const ten = unicodeWords.slice(0, MAX_BM25_WORDS).join("\u3000")
+		const eleven = unicodeWords.join("\u3000")
+		expect(capBm25Text(ten)).toBe(ten)
+		expect(capBm25Text(eleven)).toBe(unicodeWords.slice(0, MAX_BM25_WORDS).join(" "))
+	})
+
+	it("is idempotent at, below, and above the word cap", () => {
+		const samples = [
+			"",
+			"single",
+			words(MAX_BM25_WORDS).join(" , "),
+			words(MAX_BM25_WORDS + 1).join("\t"),
+			words(25).join("; "),
+		]
+		for (const sample of samples) {
+			const once = capBm25Text(sample)
+			expect(capBm25Text(once)).toBe(once)
+		}
+	})
 })
 
 describe("rankAsServed tie-keys deadline", () => {

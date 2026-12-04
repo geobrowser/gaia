@@ -10,6 +10,9 @@
 # geodb_requests_refused_by_code_total and geodb_requests_refused_by_reason_total added by hand from geo-db tests/server/metrics_names.txt (live on rev-10 serve).
 # geodb_requests_refused_by_reason_total (geo-db ca1173027e) added by hand from geo-db src/server/http.zig on origin/final.
 # geodb_workers_pool_size (geo-db db2635bc34) added by hand from geo-db tests/server/metrics_names.txt (live on geodb-0).
+# geodb_search_stage_duration_us{quantile,stage}, _sum{stage}, _count{stage} (geo-db 0ccc3c4f0d, ISS-863-418) added by hand from geo-db tests/server/metrics_names.txt (on final; shows data after the next serve roll).
+# geodb_requests_parked_by_cause_total{cause,class} and {cause,class,session} (geo-db 64875f66dd) added by hand from geo-db tests/server/metrics_names.txt (on final; shows data after the next serve roll).
+# geodb_worker_queue_wait_seconds_total{op} added by hand from geo-db tests/server/metrics_names.txt (on final).
 # Used only by lint-series.sh (label values for each series: geodb-label-values.txt). To refresh: copy the file again and update the commit above.
 geodb_aura_sync_wait_ns_total
 geodb_claim_bytes_held{class,session}
@@ -67,6 +70,8 @@ geodb_requests_park_wait_us_max{class,session}
 geodb_requests_park_wait_us_max{class}
 geodb_requests_park_wait_us_sum{class,session}
 geodb_requests_park_wait_us_sum{class}
+geodb_requests_parked_by_cause_total{cause,class,session}
+geodb_requests_parked_by_cause_total{cause,class}
 geodb_requests_parked_now{class,session}
 geodb_requests_parked_now{class}
 geodb_requests_parked_total{class,session}
@@ -77,6 +82,9 @@ geodb_requests_refused_total{class,session}
 geodb_requests_refused_total{class}
 geodb_rooms_max
 geodb_rooms_taken
+geodb_search_stage_duration_us_count{stage}
+geodb_search_stage_duration_us_sum{stage}
+geodb_search_stage_duration_us{quantile,stage}
 geodb_sessions_by_wire_payload{revision}
 geodb_sessions_open
 geodb_spaces_in_use
@@ -243,6 +251,7 @@ geodb_work_rows
 geodb_work_rows_max
 geodb_worker_queue_depth
 geodb_worker_queue_depth_max
+geodb_worker_queue_wait_seconds_total{op}
 geodb_workers_busy
 geodb_workers_busy_max
 geodb_workers_pool_size

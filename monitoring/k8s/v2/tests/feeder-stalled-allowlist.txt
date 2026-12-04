@@ -1,3 +1,2 @@
 # `<alert> # why`: GeoDbFeeder*Stalled alerts allowed to omit the `unless ... _events_total` clause.
 # See feeder-stalled-lint.py.
-GeoDbFeederMembershipStalled # membership consumer has no events_total unless clause yet

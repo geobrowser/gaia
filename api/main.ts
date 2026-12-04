@@ -1122,12 +1122,15 @@ if (sharedGeoDb) {
 	}
 }
 // Feeder lag in seconds from the applied-block row (GEODB_APPLIED_BLOCK=1) against public.edit_versions:
-// shared by the entity and point-read card shadows. Observe-only: a Postgres-only diff during a feeder outage (>= 60 s)
-// still counts as a mismatch; gaia_api_gateway_shadow_feeder_lag_would_uncompare_total counts those the guard would clear.
+// shared by the entity, point-read, space and spaces shadows. Observe-only: a Postgres-only diff during a feeder outage (>= 60 s)
+// still counts as a mismatch; the `*_feeder_lag_would_uncompare_total` series count those the guard would clear.
 const entityShadowFeederLag =
 	gatewayShadowsAny &&
 	sharedGeoDb &&
-	(gatewayShadowFields.has(ENTITY_FIELD) || POINT_READ_FIELDS.some((field) => gatewayShadowFields.has(field)))
+	(gatewayShadowFields.has(ENTITY_FIELD) ||
+		POINT_READ_FIELDS.some((field) => gatewayShadowFields.has(field)) ||
+		gatewayShadowFields.has(SPACES_FIELD) ||
+		gatewayShadowFields.has(SPACE_FIELD))
 		? createAppliedBlockLagSeconds({
 				reader: createDerivedReader(geoDbCardConfig),
 				oldestUnappliedSeconds: (afterBlock) => readPgOldestUnappliedSeconds(db, afterBlock),
@@ -1285,6 +1288,7 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 									createSpacesShadow({
 										...sharedGeoDb,
 										log,
+										feederLagObserve: entityShadowFeederLag,
 										systemSpaceOf: createSystemSpaceLookup(geoDbCardConfig.spaceMapPath),
 										gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
 										...(geoDbCardConfig.shadowPointReadTimeoutMs
@@ -1302,6 +1306,7 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 									createSpaceShadow({
 										...sharedGeoDb,
 										log,
+										feederLagObserve: entityShadowFeederLag,
 										systemSpaceOf: createSystemSpaceLookup(geoDbCardConfig.spaceMapPath),
 										gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
 										...(geoDbCardConfig.shadowPointReadTimeoutMs

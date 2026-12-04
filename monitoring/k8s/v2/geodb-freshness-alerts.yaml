@@ -60,4 +60,4 @@ spec:
             description: >-
               Messages are waiting on the edits topic and the newest one the feeder applied was stamped more
               than 10 minutes ago (geodb:feeder_behind_seconds). Do not flip or keep any read flag on; revert
-              a flipped field first (see the read-cutover runbook), then find the stall.
+              a flipped field first (see geodb/RUNBOOK.md section 13), then find the stall.

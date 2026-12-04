@@ -14,10 +14,11 @@
 # Needs yq, jq, promtool and python3. Run from anywhere; run.sh calls it.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+gateway_shadow_required="gaia_api_gateway_shadow_total gaia_api_gateway_shadow_failed_total gaia_api_gateway_shadow_mismatch_total gaia_api_geodb_card_shadow_total gaia_api_geodb_row_skipped_total gaia_api_gateway_shadow_unsupported_shape_total gaia_api_gateway_shadow_order_check_skipped_total"
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
 
-serve_required="geodb_store_fold_refused_total geodb_aura_sync_wait_ns_total geodb_store_aura_warm_jobs_total geodb_store_fenced geodb_wire_refused_total geodb_start_phase_seconds geodb_requests_refused_by_reason_total kube_statefulset_status_replicas_ready kube_pod_container_status_restarts_total geodb:read_source_last_flip_timestamp_seconds geodb:read_source_roll_freeze_active gaia_api_gateway_read_source_auto_revert_total"
+serve_required="geodb_store_fold_refused_total geodb_aura_sync_wait_ns_total geodb_store_aura_warm_jobs_total geodb_store_fenced geodb_wire_refused_total geodb_start_phase_seconds geodb_requests_refused_by_reason_total geodb_search_stage_duration_us{ quantile=\"0.500\" quantile=\"0.990\" geodb_search_stage_duration_us_sum geodb_search_stage_duration_us_count geodb_requests_parked_by_cause_total geodb_worker_queue_wait_seconds_total kube_statefulset_status_replicas_ready kube_pod_container_status_restarts_total geodb:read_source_last_flip_timestamp_seconds geodb:read_source_roll_freeze_active gaia_api_gateway_read_source_auto_revert_total"
 relations_required="gaia_api_gateway_shadow_total gaia_api_gateway_shadow_unsupported_total gaia_api_gateway_shadow_failed_total gaia_api_gateway_shadow_mismatch_total gaia_api_gateway_shadow_geodb_seconds_bucket gaia_api_gateway_shadow_postgres_seconds_bucket relationsConnection"
 scorecard_required="gaia_api_gateway_shadow_total gaia_api_gateway_shadow_mismatch_total gaia_api_gateway_shadow_geodb_seconds_bucket gaia_api_gateway_shadow_postgres_seconds_bucket gaia_api_gateway_shadow_search_total geodb:read_source_last_flip_timestamp_seconds"
 feeder_required="geodb:feeder_behind_seconds geodb_feeder_serve_up geodb_feeder_consumer_running geodb_feeder_consumer_lag geodb_feeder_last_applied_timestamp_seconds geodb_feeder_membership_consumer_lag geodb_feeder_votes_consumer_lag geodb_feeder_proposal_votes_consumer_lag geodb_feeder_proposal_actions_consumer_lag geodb_feeder_proposal_versions_consumer_lag geodb_feeder_proposal_status_consumer_lag geodb_feeder_subspaces_consumer_lag geodb_feeder_space_voting_settings_consumer_lag geodb_feeder_space_topics_consumer_lag geodb_feeder_space_addresses_consumer_lag geodb_feeder_ranks_consumer_lag geodb_feeder_vote_events_total geodb_feeder_proposal_vote_events_total geodb_feeder_proposal_action_events_total geodb_feeder_proposal_version_events_total geodb_feeder_proposal_status_events_total geodb_feeder_subspace_events_total geodb_feeder_space_voting_settings_events_total geodb_feeder_space_topics_events_total geodb_feeder_space_addresses_events_total geodb_feeder_ranks_events_total geodb_feeder_dead_letters_total geodb_feeder_chunks_total geodb_feeder_applied_block_puts_total geodb_feeder_translate_total deleteRelation-predates-window kube_pod_container_status_restarts_total container_memory_working_set_bytes kube_pod_container_resource_limits"
@@ -31,6 +32,7 @@ required_for() {
     geodb-gateway-scorecard.json) echo "${scorecard_required}" ;;
     geodb-feeder.json) echo "${feeder_required}" ;;
     geodb-search-quality.json) echo "${search_quality_required}" ;;
+    geodb-gateway-shadow.json) echo "${gateway_shadow_required}" ;;
     *) echo "" ;;
   esac
 }
@@ -107,6 +109,11 @@ expect_fail "${work}/geodb-serve-u5.json" "${serve_required}" "request refusals 
 expect_fail "${work}/geodb-serve-u5.json" "${serve_required}" "unparsable annotation PromQL" '.annotations.list[1].expr = "changes(geodb:read_source_last_flip_timestamp_seconds[2m]"'
 expect_fail "${work}/geodb-serve-u5.json" "${serve_required}" "read-source roll-freeze panel dropped" '.panels |= map(select(.id != 18))'
 expect_fail "${work}/geodb-serve-u5.json" "${serve_required}" "read-source auto-revert annotation dropped" '.annotations.list |= map(select(.name != "Read-source auto-revert"))'
+expect_fail "${work}/geodb-serve-u5.json" "${serve_required}" "search stage duration p50 panel dropped" '.panels |= map(select(.id != 21))'
+expect_fail "${work}/geodb-serve-u5.json" "${serve_required}" "search stage duration p99 panel dropped" '.panels |= map(select(.id != 22))'
+expect_fail "${work}/geodb-serve-u5.json" "${serve_required}" "search stage mean duration panel dropped" '.panels |= map(select(.id != 23))'
+expect_fail "${work}/geodb-serve-u5.json" "${serve_required}" "requests parked by cause panel dropped" '.panels |= map(select(.id != 26))'
+expect_fail "${work}/geodb-serve-u5.json" "${serve_required}" "worker queue wait by op panel dropped" '.panels |= map(select(.id != 27))'
 expect_fail "${work}/geodb-relations-shadow.json" "${relations_required}" "relations shadow unparsable PromQL" '.panels[1].targets[0].expr = "sum(rate(gaia_api_gateway_shadow_total[5m])"'
 expect_fail "${work}/geodb-relations-shadow.json" "${relations_required}" "relations shadow latency panel dropped" '.panels |= map(select(.id != 5 and .id != 9))'
 expect_fail "${work}/geodb-gateway-scorecard.json" "${scorecard_required}" "scorecard unparsable PromQL" '.panels[1].targets[0].expr = "sum by (field)(increase(gaia_api_gateway_shadow_total[$__range])"'
@@ -129,3 +136,6 @@ expect_fail "${work}/served.json" "" "gateway-served bogus gaia_api_ series" '.p
 expect_fail "${work}/served.json" "" "gateway-served bogus geodb_ series" '.panels[1].targets[0].expr = "sum(geodb_no_such_series_total)"'
 yq -r '.data["gaia-api-security.json"]' "${here}/../api-security-dashboard.yaml" > "${work}/sec.json"
 expect_fail "${work}/sec.json" "" "api-security duplicate panel id" '.panels[2].id = .panels[1].id'
+expect_fail "${work}/geodb-gateway-shadow.json" "${gateway_shadow_required}" "gateway shadow unparsable PromQL" '.panels[1].targets[0].expr = "sum by (field) (rate(gaia_api_gateway_shadow_total[5m])"'
+expect_fail "${work}/geodb-gateway-shadow.json" "${gateway_shadow_required}" "gateway shadow duplicate panel id" '.panels[2].id = .panels[1].id'
+expect_fail "${work}/geodb-gateway-shadow.json" "${gateway_shadow_required}" "gateway shadow skip-counter panels dropped" '.panels |= map(select(.id != 28 and .id != 29 and .id != 30))'

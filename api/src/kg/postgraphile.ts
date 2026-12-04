@@ -17,6 +17,7 @@ import {
 	SLOW_ACQUIRE_MS,
 	shouldShedPoolTraffic,
 } from "../services/dbSaturation"
+import {guardPoolClients} from "../services/pgClientGuard"
 import {graphqlQueryFingerprint} from "../services/queryFingerprint"
 import {parseStatementBudgetMs, useStatementBudget} from "../services/statementBudget"
 import {log} from "../services/telemetry"
@@ -251,6 +252,22 @@ pgPool.on("error", (err) => {
 	const episode = poolEpisodes.record(`pool_error:${failureClass}`)
 	if (!episode.shouldLog) return
 	log.error("PostGraphile pool error", {
+		error: String(err),
+		failureClass,
+		poolStats: getGraphqlPoolStats(),
+		...episodeFields(episode),
+	})
+})
+
+// pg-pool only listens for `error` on idle clients. A checked-out client (every GraphQL request
+// holds one for its whole execution) has no listener, so a backend disconnect between queries,
+// such as a Postgres failover, was an uncaught exception that exited the process. Handle it:
+// log, and the dead client is dropped on release. Same episode throttling as the pool handler.
+guardPoolClients(pgPool, (err) => {
+	const failureClass = classifyDbFailure(err)
+	const episode = poolEpisodes.record(`client_error:${failureClass}`)
+	if (!episode.shouldLog) return
+	log.error("PostGraphile checked-out client error", {
 		error: String(err),
 		failureClass,
 		poolStats: getGraphqlPoolStats(),

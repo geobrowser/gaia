@@ -1,0 +1,20 @@
+# Alerts with no tests/<file>.test.yaml alertname: case when alert-coverage.sh landed. Only delete lines.
+api-capacity-alerts.yaml:Api5xxRateHigh
+api-capacity-alerts.yaml:ApiHpaMaxedWithHighP99
+api-capacity-alerts.yaml:ApiReadinessDegraded
+api-capacity-alerts.yaml:ApiRestartingRepeatedly
+geodb-feeder-alerts.yaml:GeoDbFeederConsumerStartFailed
+geodb-feeder-alerts.yaml:GeoDbFeederDown
+geodb-feeder-alerts.yaml:GeoDbFeederLagHigh
+geodb-feeder-alerts.yaml:GeoDbFeederMembershipStalled
+geodb-feeder-alerts.yaml:GeoDbFeederProposalActionsStalled
+geodb-feeder-alerts.yaml:GeoDbFeederProposalStatusStalled
+geodb-feeder-alerts.yaml:GeoDbFeederProposalVersionsStalled
+geodb-feeder-alerts.yaml:GeoDbFeederProposalVotesStalled
+geodb-feeder-alerts.yaml:GeoDbFeederRanksStalled
+geodb-feeder-alerts.yaml:GeoDbFeederSpaceAddressesStalled
+geodb-feeder-alerts.yaml:GeoDbFeederSpaceTopicsStalled
+geodb-feeder-alerts.yaml:GeoDbFeederSpaceVotingSettingsStalled
+geodb-feeder-alerts.yaml:GeoDbFeederStalled
+geodb-feeder-alerts.yaml:GeoDbFeederSubspacesStalled
+geodb-feeder-alerts.yaml:GeoDbFeederVotesStalled

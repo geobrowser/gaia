@@ -1,0 +1,80 @@
+# Alerts for the proposal-diff shadow (GEODB_PROPOSAL_DIFF_SHADOW, api/src/geodb/proposalDiffShadow.ts).
+#
+# Counters:
+#   gaia_api_proposal_diff_shadow_total{result}          match, mismatch, unsupported, failed
+#   gaia_api_proposal_diff_shadow_mismatch_total{field}  base_missing
+#   gaia_api_proposal_diff_shadow_statements_total{outcome} found, missing
+#   gaia_api_proposal_diff_shadow_failed_total{why}      timeout, client_failed, bad_request, non_geodb
+#   gaia_api_proposal_diff_shadow_unsupported_total{reason} as_of, unmapped_space, no_base, client, busy
+#   gaia_api_proposal_diff_shadow_skipped_total{reason}  sample, rate
+#   gaia_api_proposal_diff_shadow_base_total{resolved}   edit_id, timestamp, edit_miss, edit_unsupported
+#
+# Series exist only once the shadow is mounted (flag off exports nothing), so both rules stay silent with it off.
+#
+#   ProposalDiffShadowFailedRatioHigh    more than 5% of attempted shadow reads (match|mismatch|failed) failed over 1h,
+#                                        with at least 20 attempted, sustained 30m (warning)
+#   ProposalDiffShadowMismatchRatioHigh  more than 5% of compared shadow reads (match|mismatch) mismatched over 1h,
+#                                        with at least 20 compared, sustained 30m (warning)
+#
+# unsupported (as_of, unmapped_space, no_base, client, busy) is excluded from both denominators so add-only proposals
+# or unmapped Spaces neither dilute the ratio nor satisfy the minimum-traffic guard. The 1h window and 30m hold absorb
+# a normal single api or geo-db roll without muting rules.
+#
+# Tests: monitoring/k8s/v2/tests/run.sh.
+#
+# Applied by .github/workflows/deploy-monitoring-rules.yml on merge to main.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: proposal-diff-shadow
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: proposal-diff.shadow
+      rules:
+        - alert: ProposalDiffShadowFailedRatioHigh
+          expr: |
+            sum(increase(gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", result="failed"}[1h]))
+              / sum(increase(gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[1h]))
+              > 0.05
+            and
+            sum(increase(gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[1h])) >= 20
+          for: 30m
+          labels:
+            severity: warning
+            service: api
+            namespace: gaia
+          annotations:
+            summary: More than 5% of proposal-diff shadow reads failed (1h, at least 20 attempted)
+            description: >-
+              More than 5% of attempted proposal-diff shadow reads (match, mismatch, failed; excluding unsupported)
+              failed over the last 1h, sustained for 30m, with at least 20 attempted. The shadow never changes or
+              delays a response, but sustained failures blind the diff comparison. Break it down with
+              sum by (why) (increase(gaia_api_proposal_diff_shadow_failed_total{namespace="gaia", job="api"}[1h])) and
+              sum by (result) (increase(gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api"}[1h])).
+              RUNBOOK section 6.
+
+        - alert: ProposalDiffShadowMismatchRatioHigh
+          expr: |
+            sum(increase(gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", result="mismatch"}[1h]))
+              / sum(increase(gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", result=~"match|mismatch"}[1h]))
+              > 0.05
+            and
+            sum(increase(gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", result=~"match|mismatch"}[1h])) >= 20
+          for: 30m
+          labels:
+            severity: warning
+            service: api
+            namespace: gaia
+          annotations:
+            summary: More than 5% of compared proposal-diff shadow reads mismatched (1h, at least 20 compared)
+            description: >-
+              More than 5% of compared proposal-diff shadow reads (match, mismatch; excluding failed and unsupported)
+              had at least one base-side statement missing from geo-db over the last 1h, sustained for 30m, with at
+              least 20 compared. Break it down with
+              sum by (field) (increase(gaia_api_proposal_diff_shadow_mismatch_total{namespace="gaia", job="api"}[1h])),
+              sum by (outcome) (increase(gaia_api_proposal_diff_shadow_statements_total{namespace="gaia", job="api"}[1h])),
+              and sum by (resolved) (increase(gaia_api_proposal_diff_shadow_base_total{namespace="gaia", job="api"}[1h])).
+              RUNBOOK section 6.
