@@ -2937,6 +2937,96 @@ A 24 h Prometheus and 26 h `geodb-0` slow-log investigation established the foll
 - **Ruled out — search head-of-line blocking as the dominant cause of point-read wait:** 24 h `geodb_worker_queue_wait_seconds_total` vs. `geodb_worker_busy_seconds_total` showed `lexical_search` at 815 s wait / 25,206 s busy (0.03 s wait per busy s) vs. `execute_query` at 5,412 s wait / 48,509 s busy (0.11 s wait per busy s — 3.6× higher per unit of work), `derived_read` at 3,592 s / 636 s (5.6×), and `control` at 12,167 s / 805 s (15.1×, handshake lane). Search rarely queued behind itself or others; point reads lost time in the **lane queue**, not behind search head-of-line blocking.
 - **Also ruled out:** feeder applies, commit rounds, compaction/flush bursts (`r ≈ 0` or negative), page-cache misses (`r = 0.00`), `every_pin` misses (`0`), gateway client pool wait (`stage="wait"` p99 ~1 ms), and a single session hitting its in-flight cap in slow logs (busiest session had 23 slow lines across 4,283 sessions; the 8 parked slow lines came from 8 different sessions).
 
+### geodb p99 spike triage
+
+Use this procedure when gateway `geo-db` shadow or serve p99 spikes (for example, `relation` and `entity` 30 m p99 rising above 0.5 s together) and you need to separate shared worker-pool contention on `geodb-0` from background writes, memory pressure, or gateway/caller overhead.
+
+#### 1. Prometheus series to read
+
+Read these six groups over the spike window and a 24–48 h baseline (5 m step):
+
+| group | Prometheus series | what to read |
+| --- | --- | --- |
+| Worker pool busy | `geodb_workers_busy`, `geodb_workers_busy_max`, `geodb_workers_pool_size`, `geodb_worker_busy_seconds_total{op}` | Mean pool load (`rate(..._busy_seconds_total[10m])`) can look modest (~11% of an 8-worker pool) while `geodb_workers_busy_max` hits `geodb_workers_pool_size` in every 10 m window, indicating burst saturation. Break busy time down by `op` (`lexical_search`, `execute_query`, `apply_edit`, `mutate_other`, etc.). |
+| Worker queue depth & op wait | `geodb_worker_queue_depth`, `geodb_worker_queue_depth_max`, `geodb_worker_queue_wait_seconds_total{op}` | Instant and 60 s peak queue depth plus per-op queue wait (`rate(...[10m])`). Rising queue depth and wait alongside `workers_busy_max == pool_size` confirms queueing behind bursts. |
+| Per-lane queue wait | `geodb_worker_lane_queue_wait_seconds_total{lane}` | Queue wait split by reactor `lane` (`control`, `pinned`, `live`, `write`, `bulk`, `handshake`). Sums across all `lane` values equal sums across all `op` values in `geodb_worker_queue_wait_seconds_total`. Available once a serve image carrying the per-lane counter is rolled. |
+| Parks by cause | `geodb_requests_parked_by_cause_total{cause,class}` (always select `session=""`) | Node-level park breakdown across `claim_short`, `claim_queue_cap`, `session_cap`, and `no_free_context`. On older images where this counter is empty, compare `geodb_requests_parked_total` against `geodb_requests_claim_parked_total` (`session=""`). |
+| Per-field shadow p99 | `gaia_api_gateway_shadow_geodb_seconds_bucket{field}`, `gaia_api_gateway_shadow_postgres_seconds_bucket{field}` | Compute `histogram_quantile(0.99, sum by (field, le) (rate(...[30m])))` for both `geo-db` and `Postgres` (e.g., `field="relation"`, `field="entity"`). If Postgres p99 rises on the same field at the same time, part of the spike is shared `api`/gateway overhead or traffic shape rather than `geodb-0` alone. |
+| `api -> geodb` caller read-seconds | `gaia_api_geodb_reads_by_caller_seconds_total{caller,shape}`, `gaia_api_geodb_reads_by_caller_total{caller,shape}` | Shows which gateway callers drive call volume vs. read-seconds (also recorded as `caller:geodb_reads_seconds:rate5m`). |
+
+Also check the standard control series to rule out non-pool causes: `geodb_store_edits_committed_total`, `geodb_store_checkpoint_bytes_written_total`, `geodb_store_sync_nanos_total`, `geodb_store_page_cache_misses_total`, and `container_memory_working_set_bytes` (Zig has no GC; flat RSS across spikes rules out memory pressure, though RSS headroom against the 7 GiB limit still matters for OOM risk).
+
+#### 2. Quartile check (dose-response)
+
+Point-by-point Pearson correlation (`r`) against a 30 m p99 series is noisy (often `r <= 0.55` even for a real driver) because 30 m tail quantiles have high variance on low-volume fields. Instead, pull 24–48 h of 30 m p99 points (5 m step) alongside 10 m rates of each candidate feature, sort the points into quartiles (**Q1** lowest load through **Q4** highest load), and compare **Q4 vs. Q1 median p99** and the **share of windows exceeding the spike bar** (e.g., `> 0.5 s`):
+
+- **Pool contention signature (monotone Q1 → Q4):** on testnet (46 h pre-roll), sorting by `geodb_worker_busy_seconds_total` moved median p99 monotonically from Q1 to Q4 (`relation` 0.10 s → 0.26 s, **2.6×**; `entity` 0.24 s → 0.49 s, **2.0×**; share of windows with `relation` p99 > 0.5 s: **0% → 32%**). Sorting by `geodb_worker_queue_wait_seconds_total` (`relation` 0.10 s → 0.31 s, **3.1×**; `entity` 0.25 s → 0.61 s, **2.4×**; **1% → 36%**) and `geodb_worker_queue_depth_max` (`relation` 0.10 s → 0.35 s, **3.5×**; `entity` 0.24 s → 0.74 s, **3.1×**; **0% → 37%**) showed the same monotone step-up.
+- **Non-cause signature (flat Q1 → Q4):** `apply_edit` busy time (`relation` 0.19 s → 0.23 s; spike share 7% → 17%) and `container_memory_working_set_bytes` (`relation` 0.22 s → 0.22 s; spike share 12% → 16%) stayed flat across quartiles, confirming that write bursts and memory pressure were not the shared driver.
+
+When Q4/Q1 median p99 is 2–3.5× higher on worker busy, queue wait, and queue depth while edit load and RSS are flat, treat the spike as shared worker-pool contention rather than a write or background-job regression.
+
+#### 3. Interpreting parks by cause
+
+Query the node-level fold (`session=""`) so per-session rows are never double-counted:
+
+```promql
+sum by (class, cause) (increase(geodb_requests_parked_by_cause_total{namespace="gaia", job="geodb", session=""}[1h]))
+```
+
+Value-frame parks have no boundary cause, so the four causes sum to `<= geodb_requests_parked_total`. Read each `cause` as follows:
+
+| `cause` | what it means | triage direction |
+| --- | --- | --- |
+| `claim_short` | Request parked because the query-eval claim region did not have enough free bytes (`geodb_claims_short_total`). | Heavy concurrent reads (`every_space` `lexical_search`, large `execute_query` pages) are exhausting the claim budget; inspect top slow ops and shadow load. |
+| `claim_queue_cap` | The claim wait queue reached its cap while earlier requests held claim bytes. | Sustained claim-region pressure; check `geodb_claims_in_use_max`, `geodb_query_region_free_bytes`, and whether bursts of heavy reads are queueing behind each other. |
+| `session_cap` | A session hit its per-session in-flight request limit (`live = 16`, `pinned = 8`, `bulk = 1` when `session_requests_in_flight = 8` and `live_requests_in_flight` is unset). | Check `api` client pooling / per-session concurrency and consider tuning `live_requests_in_flight` in `geodb-serve-config` rather than engine internals. |
+| `no_free_context` | Reactor request-context slots were exhausted node-wide. | Connection and in-flight fan-out exceeded reactor capacity; check `geodb_sessions_open`, `geodb_requests_in_flight`, and `api` worker churn. |
+
+On serve images that predate `geodb_requests_parked_by_cause_total`, `geodb_requests_parked_total - geodb_requests_claim_parked_total` leaves non-claim parks unlabeled; do not assume unlabeled parks are claim parks.
+
+#### 4. Shadow traffic share (`*_shadow` callers)
+
+Before blaming organic user traffic or engine regressions, measure how much of `geodb-0`'s load comes from `api`'s own shadow callers:
+
+```promql
+# Shadow share of api -> geodb read calls
+sum(increase(gaia_api_geodb_reads_by_caller_total{namespace="gaia", job="api", caller=~".*_shadow"}[2h]))
+  / sum(increase(gaia_api_geodb_reads_by_caller_total{namespace="gaia", job="api"}[2h]))
+
+# Shadow share of api -> geodb read-seconds
+sum(increase(gaia_api_geodb_reads_by_caller_seconds_total{namespace="gaia", job="api", caller=~".*_shadow"}[2h]))
+  / sum(increase(gaia_api_geodb_reads_by_caller_seconds_total{namespace="gaia", job="api"}[2h]))
+
+# Breakdown by caller (calls and read-seconds)
+topk(10, sum by (caller) (increase(gaia_api_geodb_reads_by_caller_seconds_total{namespace="gaia", job="api"}[2h])))
+```
+
+On testnet, `*_shadow` callers (`governance_queries_shadow`, `keyed_records_shadow`, `governance_shadow`, `config_shadow`, `versioned_shadow`, etc.) accounted for roughly **87% of `api -> geodb` read calls** and **53% of read-seconds**, while `search` + `searchConnection` (`every_space`) were only **~3% of calls** but **~34% of read-seconds**. High shadow volume means the latency tail measured on shadow histograms can be partly self-inflicted contention on the shared 8-worker pool.
+
+#### 5. Slow-log fields and time decomposition
+
+Always pass `--timestamps` when pulling slow lines (`$K logs geodb-0 --timestamps --since=1h | grep 'slow=1'`); lines have no built-in timestamp and are capped at 5 lines/s (`suppressed=<N>` counts dropped lines). Focus on these fields to attribute a spike:
+
+- **`plan`, `root`, `first`** (on `op=execute_query`): identifies the query shape and page size — for example, `plan=geoql root=entity first=4096` flags 4,096-row entity pages (typically ~325 ms p50 on testnet). Note that `relation` lookups also log `root=entity`. Pair with `op=lexical_search` (`search_scope=every_space`, `search_mode=typeahead|bm25`) and `op=apply_edit` (writes appearing in slow logs alongside reads confirm shared-pool contention rather than a read-only issue).
+- **`park_cause`**: prints the boundary park cause (`session_cap`, `claim_queue_cap`, `claim_short`, `no_free_context`) when the request parked at its boundary (present on serve images with the slow-log park-cause field; absent on older images).
+- **`worker_queue_wait_us`**: microseconds the request's worker-pool jobs waited in the lane queue before a worker thread started executing them (printed when `> 0` on serve images that carry it).
+- **`park_wait_ms` and `exec_ms` decomposition**: convert the raw microsecond fields (`duration_us`, `park_wait_us`, `worker_queue_wait_us`) into milliseconds to see where the slow request actually spent its time:
+  - `park_wait_ms = park_wait_us / 1000` (admission/claim parking before dispatch)
+  - `queue_wait_ms = worker_queue_wait_us / 1000` (waiting in the worker-pool lane queue)
+  - `exec_ms = (duration_us - park_wait_us - worker_queue_wait_us) / 1000` (work on the worker thread itself)
+
+#### 6. Sample-size caveat: what a 30-minute window (~280 samples) can and cannot tell you
+
+On testnet, a 30-minute `relation` shadow window holds roughly **270–285 samples**, making p99 approximately the **3rd-slowest sample**. One slow read or brief burst moves 30 m p99 by tens of percent.
+
+- **What a 30 m window can tell you:**
+  - **Median (p50) direction:** a real per-request speedup shows up cleanly in p50 even at ~280 samples.
+  - **Immediate post-roll health:** whether queue depth, parks, or `failed` counts jumped abnormally after `Ready`, and whether `Postgres` shadow p99 moved in lockstep on the same field (pointing to shared gateway/traffic effects rather than `geodb-0`).
+- **What a 30 m window cannot tell you:**
+  - **Whether a roll fixed or regressed a p99 gate:** do not declare a p99 pass or regression from a single 30 m window.
+  - **Clean before/after parity across a restart:** the first window after a serve roll starts with a cold page cache and rebuilt `every_pin` state, and a day-before comparison window at the same clock time may have overlapped its own spike episode.
+- **Recommended readback cadence:** skip at least 3 minutes after `geodb-0` reaches `Ready` so startup reads are excluded, treat the 30 m check as an early smoke signal only, and wait for a **1 h** readback plus a **+6 h** (or 24 h quartile) readback on the same `gaia_api_gateway_shadow_{geodb,postgres}_seconds` histograms before judging p99.
+
 ### DigitalOcean Postgres maintenance and failover
 
 A managed DigitalOcean Postgres maintenance window or primary failover drops active backend connections and stalls upstream indexers briefly while a new primary is promoted. Use this section to separate transient failover noise from permanent geo-db drift, verify recovery, and identify which follow-up actions are lead-only.
