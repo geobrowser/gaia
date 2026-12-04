@@ -140,6 +140,10 @@ export const HIDDEN_SURFACE = {
 		// GEO-3592's listing helpers (migration 0118).
 		"newestListing",
 		"claimSource",
+		// GEO-3939's topic claim order helpers (migration 0131); public only as topicClaims and
+		// topicClaimsBatch.
+		"topicOrder",
+		"topicClaimRows",
 	],
 	/** The omitted volatile functions, by their mutation names. */
 	mutations: [
