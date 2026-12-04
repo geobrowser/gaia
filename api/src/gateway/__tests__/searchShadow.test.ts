@@ -368,7 +368,7 @@ describe("probe_no_hit outcome (excluded from the compared-share denominator)", 
 		)
 		expect(total()).toEqual({
 			"field=search,origin=probe,outcome=both_empty": 1,
-			"field=search,origin=probe,outcome=postgres_empty": 1,
+			"field=search,origin=probe,outcome=geodb_empty": 1,
 		})
 	})
 })
