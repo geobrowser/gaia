@@ -161,7 +161,7 @@ Rules that are deliberately not loaded:
 | rule | why |
 |---|---|
 | `geodb:feeder_behind_seconds`, `GeoDbBehindPostgres`, `GeoDbBehindPostgresCritical` (`k8s/v2/geodb-freshness-alerts.yaml`) | its header says it is not applied to the cluster; applying it is a separate manual step, so there is no `geodb-freshness` PrometheusRule live |
-| everything in `k8s/api-ingress-rules.yaml`, `k8s/gaia-v2-ingress-rules.yaml`, `k8s/api-capacity-alerts.yaml` | the old cluster's nginx-ingress copies; `nginx_ingress_controller_*` does not exist here (see `k8s/v2/README.md`, "Deliberately not ported") |
+| everything in `k8s/api-ingress-rules.yaml`, `k8s/gaia-v2-ingress-rules.yaml` | the old cluster's nginx-ingress copies; `nginx_ingress_controller_*` does not exist here (see `k8s/v2/README.md`, "Deliberately not ported") |
 
 Fixed 2026-11-30: `ApiHpaMaxedWithHighP99` and `Api5xxRateHigh` read `api:gateway_*`, which were empty because
 the API moved from Cilium's Gateway to Envoy Gateway and nothing scraped the new proxies (see
