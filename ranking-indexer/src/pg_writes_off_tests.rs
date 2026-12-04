@@ -84,6 +84,7 @@ async fn call_every_write(s: &Storage) -> Vec<Result<(), crate::error::IndexerEr
         score: 1.0,
         position: 1,
         ballots: 1,
+        weight: None,
     };
     let proj = RankPositionRow {
         entity_id: a,

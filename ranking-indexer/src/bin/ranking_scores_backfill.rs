@@ -93,6 +93,7 @@ async fn main() -> Result<(), IndexerError> {
                     position: r.4,
                     // The geo-db mirror does not carry the ballot count (GEO-3676).
                     ballots: 0,
+                    weight: None,
                 })
                 .collect();
             puts.extend(derived_mirror::plan(block, &scores, &[]).0);

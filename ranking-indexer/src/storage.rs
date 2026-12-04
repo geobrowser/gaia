@@ -145,6 +145,7 @@ impl Storage {
                 score,
                 position,
                 ballots,
+                weight: None,
             })
             .collect();
             out.push((block, rows));
@@ -1543,9 +1544,11 @@ impl Storage {
             let scores: Vec<f64> = rows.iter().map(|r| r.score).collect();
             let positions: Vec<i32> = rows.iter().map(|r| r.position).collect();
             let ballots: Vec<i32> = rows.iter().map(|r| r.ballots).collect();
+            // NULL on every Ranking Block row; set on ranking-property key rows (GEO-3945).
+            let weights: Vec<Option<f64>> = rows.iter().map(|r| r.weight).collect();
             sqlx::query(
-                "INSERT INTO ranks.ranking_scores (block_id, entity_id, space_id, score, position, ballots) \
-                 SELECT $1, * FROM UNNEST($2::uuid[], $3::uuid[], $4::float8[], $5::int4[], $6::int4[])",
+                "INSERT INTO ranks.ranking_scores (block_id, entity_id, space_id, score, position, ballots, weight) \
+                 SELECT $1, * FROM UNNEST($2::uuid[], $3::uuid[], $4::float8[], $5::int4[], $6::int4[], $7::float8[])",
             )
             .bind(block_id)
             .bind(&entity_ids)
@@ -1553,6 +1556,7 @@ impl Storage {
             .bind(&scores)
             .bind(&positions)
             .bind(&ballots)
+            .bind(&weights)
             .execute(&mut *tx)
             .await?;
         }

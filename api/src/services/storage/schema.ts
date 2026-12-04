@@ -1345,6 +1345,11 @@ export const rankings = ranks.table(
 		updatedAt: timestamp("updated_at", {withTimezone: true, mode: "date"}).notNull().defaultNow(),
 		/** The RANK_BLOCK relation behind `block_id`, so deleting it unlinks the rank (GEO-3591, 0125). */
 		blockRelationId: uuid("block_relation_id"),
+		/**
+		 * The "Ranking property" relation of a ballot that ranks for an (entity, ranking property) key
+		 * (GEO-3945, 0132); its "Ranked for" relation is `block_relation_id`. NULL on Ranking Block ballots.
+		 */
+		rankingPropertyRelationId: uuid("ranking_property_relation_id"),
 	},
 	(table) => [
 		primaryKey({columns: [table.id, table.spaceId]}),
@@ -1354,6 +1359,9 @@ export const rankings = ranks.table(
 		index("rankings_block_relation_id_idx")
 			.on(table.blockRelationId)
 			.where(sql`${table.blockRelationId} IS NOT NULL`),
+		index("rankings_ranking_property_relation_id_idx")
+			.on(table.rankingPropertyRelationId)
+			.where(sql`${table.rankingPropertyRelationId} IS NOT NULL`),
 	],
 )
 
@@ -1456,11 +1464,45 @@ export const rankingScores = ranks.table(
 		position: integer().notNull(),
 		/** Eligible ballots that include the row (GEO-3676, 0123). 0 until the block is next recomputed. */
 		ballots: integer().notNull().default(0),
+		/** Ranking-property keys only (GEO-3945, 0132): summed voter weight of the row's ballots. NULL on blocks. */
+		weight: doublePrecision(),
 	},
 	(table) => [
 		primaryKey({columns: [table.blockId, table.entityId, table.spaceId]}),
 		index("ranking_scores_block_position_idx").on(table.blockId, table.position),
 	],
+)
+
+/**
+ * One row per rankable (target entity, ranking property) key (GEO-3945, 0132). `id` =
+ * uuidv5("ranking-property:{target}:{property}") and is the `block_id` of the key's ballots and score rows. Exists
+ * only while the target's type lists the property in the type's home space; holds the config the ranking-indexer
+ * resolved from the graph (re-read hourly). CHECKs are in 0132.
+ */
+export const rankingKeys = ranks.table(
+	"ranking_keys",
+	{
+		id: uuid().primaryKey(),
+		targetEntityId: uuid("target_entity_id").notNull(),
+		rankingPropertyId: uuid("ranking_property_id").notNull(),
+		configTypeId: uuid("config_type_id").notNull(),
+		configHomeSpaceId: uuid("config_home_space_id").notNull(),
+		restrictionId: uuid("restriction_id").notNull(),
+		/** Always 1 in v1; kept so editor weight can return without a migration. */
+		editorWeight: doublePrecision("editor_weight").notNull().default(1),
+		scoringMode: text("scoring_mode").notNull().default("average"),
+		maxRows: integer("max_rows").notNull().default(2000),
+		itemTypeId: uuid("item_type_id"),
+		itemRelationId: uuid("item_relation_id"),
+		itemDirection: text("item_direction"),
+		halfLifeHours: doublePrecision("half_life_hours"),
+		targetHomeSpaceId: uuid("target_home_space_id"),
+		canonicalSpaceIds: uuid("canonical_space_ids").array().notNull().default(sql`'{}'`),
+		absentSweeps: integer("absent_sweeps").notNull().default(0),
+		createdAt: timestamp("created_at", {withTimezone: true}).notNull().defaultNow(),
+		updatedAt: timestamp("updated_at", {withTimezone: true}).notNull().defaultNow(),
+	},
+	(table) => [uniqueIndex("ranking_keys_target_property_idx").on(table.targetEntityId, table.rankingPropertyId)],
 )
 
 /**

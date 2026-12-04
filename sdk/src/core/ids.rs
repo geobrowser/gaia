@@ -96,6 +96,34 @@ pub const RANK_ROLLING_TYPE_ID: &str = "d00ddc89-b23c-4a20-a63f-ebf545ddc139";
 // completeness so the full block ontology is pinned in one place.
 pub const RANK_DATA_SOURCE_TYPE_PROPERTY_ID: &str = "1f69cc98-80d4-44ab-ad49-3df6a7b15ee4";
 
+// Ranking-property ballots (GEO-3945). A Rank that targets an entity and a
+// ranking property (e.g. a topic's "Top claims") instead of a Ranking Block
+// carries a "Ranked for" relation (rank -> target) and a "Ranking property"
+// relation (rank -> property) in the same edit. Canonical values from
+// geo-sdk#118 (`src/core/ids/system.ts`).
+pub const RANKED_FOR_RELATION_TYPE_ID: &str = "2cd2f298-92a6-4d0d-99fd-84a9f29b9492";
+pub const RANKING_PROPERTY_RELATION_TYPE_ID: &str = "b298c8b3-f16a-49d2-a007-2ad2a9e01108";
+pub const RANKING_PROPERTY_TYPE_ID: &str = "8de484ef-30a0-4ffe-a753-c98f55afacf0";
+// Existing system ids the key discovery reads (also used in
+// api/drizzle/0004_functions.sql): the `Type` type, a type's `Properties`
+// relation, and the `Featured` tag.
+pub const SCHEMA_TYPE_ID: &str = "e7d737c5-3676-4c60-9fa1-6aa64a8c90ad";
+pub const PROPERTIES_RELATION_TYPE_ID: &str = "01412f83-8189-4ab1-8365-65c7fd358cc1";
+pub const FEATURED_TAG_ID: &str = "ec3086a5-4ddf-43d8-aaef-d6cc6e1b0556";
+// Ranking-property settings (minted 4 Dec 2026 for GEO-3947, which publishes
+// them). gaia reads them by id from the type's Properties relation entity
+// first, then from the ranking property entity. Voters reuses
+// RANK_AGGREGATION_RESTRICTION_PROPERTY_ID. "Editor weight" was dropped from
+// v1: every eligible ballot weighs 1.
+pub const RANKED_ITEM_TYPE_PROPERTY_ID: &str = "7ed1ba33-af4b-4d12-b3f0-58189702a6ff";
+pub const ITEM_RELATION_PROPERTY_ID: &str = "b11e1b4a-5652-4545-97b9-2100d38aa986";
+pub const ITEM_DIRECTION_PROPERTY_ID: &str = "b487e425-2d5f-45c9-8d78-ecd71c164b67";
+pub const MAX_ROWS_PROPERTY_ID: &str = "e5aaa701-2d0c-4eeb-a84d-5af213fae19f";
+pub const HALF_LIFE_PROPERTY_ID: &str = "d438b9da-ea36-4115-9768-194df012e14d";
+pub const SCORING_MODE_PROPERTY_ID: &str = "22984469-3f56-4519-8ec0-59c59560b26b";
+pub const RANK_RESTRICTION_ALL_OF_GEO_ID: &str = "0e17c9c4-cc5c-47f9-b552-90fbd6a0e333";
+pub const RANK_RESTRICTION_EDITORS_ONLY_ID: &str = "2bb1a72c-1930-4db6-ba14-7db78f710029";
+
 // Indexer-owned ranking output IDs. System-minted (not SDK shapes), assigned as
 // a random v4 like SCORE_PROPERTY_ID. `RANK_POSITION` is the relation type the
 // ranking-indexer publishes per ranked target — no user edit may author it, so

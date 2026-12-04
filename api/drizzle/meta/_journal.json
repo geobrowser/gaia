@@ -925,6 +925,13 @@
       "when": 1795314722975,
       "tag": "0131_topic_claims",
       "breakpoints": true
+    },
+    {
+      "idx": 132,
+      "version": "7",
+      "when": 1795401122975,
+      "tag": "0132_ranking_property_keys",
+      "breakpoints": true
     }
   ]
 }

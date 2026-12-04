@@ -44,6 +44,8 @@ struct DetectIds {
     rank_type_property: Uuid,
     rank_votes_relation: Uuid,
     rank_block_relation: Uuid,
+    ranked_for_relation: Uuid,
+    ranking_property_relation: Uuid,
     vote_weighted_value_property: Uuid,
     filter_property: Uuid,
     start_date_property: Uuid,
@@ -66,6 +68,8 @@ static IDS: LazyLock<DetectIds> = LazyLock::new(|| {
         rank_type_property: uid(RANK_TYPE_PROPERTY_ID),
         rank_votes_relation: uid(RANK_VOTES_RELATION_TYPE_ID),
         rank_block_relation: uid(RANK_BLOCK_RELATION_TYPE_ID),
+        ranked_for_relation: uid(RANKED_FOR_RELATION_TYPE_ID),
+        ranking_property_relation: uid(RANKING_PROPERTY_RELATION_TYPE_ID),
         vote_weighted_value_property: uid(VOTE_WEIGHTED_VALUE_PROPERTY_ID),
         filter_property: uid(RANK_FILTER_PROPERTY_ID),
         start_date_property: uid(RANK_START_DATE_PROPERTY_ID),
@@ -180,6 +184,32 @@ pub struct BlockLink {
     pub relation_id: Uuid,
 }
 
+/// A Rank's "Ranked for" + "Ranking property" pair (GEO-3945): the ballot
+/// ranks for `target_entity_id` under `ranking_property_id` instead of a
+/// Ranking Block. Emitted only when the edit carries both relations for the
+/// rank (the SDK always sends them together); storage links it only to a Rank
+/// already registered in the edit's space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetLink {
+    pub ranking_id: Uuid,
+    pub target_entity_id: Uuid,
+    pub ranking_property_id: Uuid,
+    /// The "Ranked for" relation's id (stored as `block_relation_id`).
+    pub ranked_for_relation_id: Uuid,
+    /// The "Ranking property" relation's id (`ranking_property_relation_id`).
+    pub property_relation_id: Uuid,
+    /// The "Ranked for" op's index in the edit, used as `update_index`.
+    pub op_index: i64,
+}
+
+/// One half of a [`TargetLink`] as pass 2 collects it.
+#[derive(Debug, Clone, Copy)]
+struct PairHalf {
+    to: Uuid,
+    relation_id: Uuid,
+    op_index: i64,
+}
+
 /// The rank-relevant ops extracted from a single edit.
 #[derive(Debug, Default)]
 pub struct DetectedEdit {
@@ -188,6 +218,8 @@ pub struct DetectedEdit {
     pub items: Vec<RankingItem>,
     /// Links from `RANK_BLOCK` relations.
     pub block_links: Vec<BlockLink>,
+    /// Ranking-property pairs (GEO-3945), one per rank that has both halves.
+    pub target_links: Vec<TargetLink>,
     /// Every relation id the edit deletes (of any type; storage keeps only the
     /// ones it knows as a vote or a block link).
     pub deleted_relations: Vec<Uuid>,
@@ -207,6 +239,7 @@ impl DetectedEdit {
             && self.rankings.is_empty()
             && self.items.is_empty()
             && self.block_links.is_empty()
+            && self.target_links.is_empty()
             && self.deleted_relations.is_empty()
             && self.deleted_entities.is_empty()
     }
@@ -261,6 +294,11 @@ pub fn detect(
             _ => {}
         }
     }
+
+    // "Ranked for" / "Ranking property" halves per rank, in op order. Paired
+    // after pass 2 so deletes later in the edit can drop either half.
+    let mut ranked_for: HashMap<Uuid, Vec<PairHalf>> = HashMap::new();
+    let mut ranking_property: HashMap<Uuid, Vec<PairHalf>> = HashMap::new();
 
     // Pass 2: classify ops using the resolved types.
     for (op_index, op) in edit.ops.iter().enumerate() {
@@ -363,6 +401,20 @@ pub fn detect(
                         block_id: id_to_uuid(&relation.to),
                         relation_id: id_to_uuid(&relation.id),
                     });
+                } else if type_id == ids.ranked_for_relation
+                    || type_id == ids.ranking_property_relation
+                {
+                    let half = PairHalf {
+                        to: id_to_uuid(&relation.to),
+                        relation_id: id_to_uuid(&relation.id),
+                        op_index: op_index as i64,
+                    };
+                    let halves = if type_id == ids.ranked_for_relation {
+                        &mut ranked_for
+                    } else {
+                        &mut ranking_property
+                    };
+                    halves.entry(from).or_default().push(half);
                 }
             }
             Grc20Op::DeleteRelation(relation) => {
@@ -371,6 +423,9 @@ pub fn detect(
                 // never existed as far as the result is concerned.
                 out.items.retain(|it| it.relation_id != Some(id));
                 out.block_links.retain(|l| l.relation_id != id);
+                for halves in ranked_for.values_mut().chain(ranking_property.values_mut()) {
+                    halves.retain(|h| h.relation_id != id);
+                }
                 out.deleted_relations.push(id);
             }
             Grc20Op::DeleteEntity(entity) => {
@@ -383,11 +438,42 @@ pub fn detect(
                 out.rankings.retain(|r| r.id != id);
                 out.items.retain(|it| it.ranking_id != id);
                 out.block_links.retain(|l| l.ranking_id != id);
+                if out.deleted_ranks.contains(&id) {
+                    ranked_for.remove(&id);
+                    ranking_property.remove(&id);
+                }
                 out.deleted_entities.push(id);
             }
             _ => {}
         }
     }
+
+    // One TargetLink per rank with both halves, the last of each by op index.
+    // A half pair is dropped here; the hourly backfill links a pair split
+    // across edits.
+    for (ranking_id, fors) in &ranked_for {
+        let Some(for_half) = fors.last() else {
+            continue;
+        };
+        let Some(prop_half) = ranking_property.get(ranking_id).and_then(|v| v.last()) else {
+            tracing::debug!(ranking = %ranking_id, "Ranked for without Ranking property in the edit; not linked");
+            continue;
+        };
+        out.target_links.push(TargetLink {
+            ranking_id: *ranking_id,
+            target_entity_id: for_half.to,
+            ranking_property_id: prop_half.to,
+            ranked_for_relation_id: for_half.relation_id,
+            property_relation_id: prop_half.relation_id,
+            op_index: for_half.op_index,
+        });
+    }
+    for (ranking_id, props) in &ranking_property {
+        if !props.is_empty() && ranked_for.get(ranking_id).is_none_or(|v| v.is_empty()) {
+            tracing::debug!(ranking = %ranking_id, "Ranking property without Ranked for in the edit; not linked");
+        }
+    }
+    out.target_links.sort_by_key(|l| l.op_index);
 
     out
 }
@@ -878,5 +964,148 @@ mod tests {
             .build();
         let detected = detect(&edit, space_uuid(), 100, 0);
         assert!(detected.rankings.is_empty());
+    }
+
+    // ---- Ranking-property pairs (GEO-3945) ----
+
+    const TARGET: u128 = 50;
+    const PROPERTY: u128 = 51;
+
+    fn with_pair(
+        b: EditBuilder,
+        for_id: u128,
+        prop_id: u128,
+        target: u128,
+        property: u128,
+    ) -> EditBuilder {
+        b.create_relation(|r| {
+            r.id(gid(for_id))
+                .relation_type(sid(RANKED_FOR_RELATION_TYPE_ID))
+                .from(gid(RANK))
+                .to(gid(target))
+                .to_space(gid(PERSPECTIVE))
+        })
+        .create_relation(|r| {
+            r.id(gid(prop_id))
+                .relation_type(sid(RANKING_PROPERTY_RELATION_TYPE_ID))
+                .from(gid(RANK))
+                .to(gid(property))
+        })
+    }
+
+    fn link(for_id: u128, prop_id: u128, target: u128, op_index: i64) -> TargetLink {
+        TargetLink {
+            ranking_id: Uuid::from_u128(RANK),
+            target_entity_id: Uuid::from_u128(target),
+            ranking_property_id: Uuid::from_u128(PROPERTY),
+            ranked_for_relation_id: Uuid::from_u128(for_id),
+            property_relation_id: Uuid::from_u128(prop_id),
+            op_index,
+        }
+    }
+
+    #[test]
+    fn detects_a_target_pair_with_a_rank_create() {
+        let edit = EditBuilder::new(gid(0))
+            .create_relation(|r| {
+                r.id(gid(10))
+                    .relation_type(sid(TYPE_RELATION_TYPE_ID))
+                    .from(gid(RANK))
+                    .to(sid(RANK_TYPE_ID))
+            })
+            .create_entity(gid(RANK), |e| {
+                e.text(sid(RANK_TYPE_PROPERTY_ID), "ORDINAL", None)
+            });
+        let edit = with_pair(edit, 60, 61, TARGET, PROPERTY).build();
+        let detected = detect(&edit, space_uuid(), 100, 0);
+        assert_eq!(detected.rankings.len(), 1);
+        assert_eq!(detected.target_links, vec![link(60, 61, TARGET, 2)]);
+        assert!(detected.block_links.is_empty());
+        assert!(!detected.is_empty());
+    }
+
+    #[test]
+    fn a_half_pair_is_not_linked() {
+        let edit = EditBuilder::new(gid(0))
+            .create_relation(|r| {
+                r.id(gid(60))
+                    .relation_type(sid(RANKED_FOR_RELATION_TYPE_ID))
+                    .from(gid(RANK))
+                    .to(gid(TARGET))
+            })
+            .build();
+        assert!(detect(&edit, space_uuid(), 100, 0).target_links.is_empty());
+        let edit = EditBuilder::new(gid(0))
+            .create_relation(|r| {
+                r.id(gid(61))
+                    .relation_type(sid(RANKING_PROPERTY_RELATION_TYPE_ID))
+                    .from(gid(RANK))
+                    .to(gid(PROPERTY))
+            })
+            .build();
+        assert!(detect(&edit, space_uuid(), 100, 0).target_links.is_empty());
+    }
+
+    #[test]
+    fn an_update_shaped_edit_detects_the_new_pair() {
+        // ranks.update: delete the old pair and votes, re-send the pair, add votes.
+        // No Rank CreateEntity in the edit.
+        let edit = EditBuilder::new(gid(0))
+            .delete_relation(gid(40))
+            .delete_relation(gid(41))
+            .delete_relation(gid(42));
+        let edit = with_pair(edit, 60, 61, TARGET, PROPERTY)
+            .create_relation(|r| {
+                r.id(gid(70))
+                    .relation_type(sid(RANK_VOTES_RELATION_TYPE_ID))
+                    .from(gid(RANK))
+                    .to(gid(RANKED_ENTITY))
+                    .to_space(gid(PERSPECTIVE))
+                    .position("a0")
+            })
+            .build();
+        let detected = detect(&edit, space_uuid(), 100, 0);
+        assert!(detected.rankings.is_empty());
+        assert_eq!(detected.target_links, vec![link(60, 61, TARGET, 3)]);
+        assert_eq!(detected.items.len(), 1);
+        assert_eq!(detected.deleted_relations.len(), 3);
+    }
+
+    #[test]
+    fn a_pair_created_then_deleted_in_one_edit_is_dropped() {
+        for deleted in [60u128, 61] {
+            let edit = with_pair(EditBuilder::new(gid(0)), 60, 61, TARGET, PROPERTY)
+                .delete_relation(gid(deleted))
+                .build();
+            let detected = detect(&edit, space_uuid(), 100, 0);
+            assert!(detected.target_links.is_empty(), "deleted {deleted}");
+            assert_eq!(detected.deleted_relations, vec![Uuid::from_u128(deleted)]);
+        }
+    }
+
+    #[test]
+    fn two_pairs_for_one_rank_keep_the_last_of_each() {
+        let edit = with_pair(EditBuilder::new(gid(0)), 60, 61, TARGET, PROPERTY);
+        let edit = with_pair(edit, 62, 63, TARGET + 1, PROPERTY).build();
+        let detected = detect(&edit, space_uuid(), 100, 0);
+        assert_eq!(detected.target_links, vec![link(62, 63, TARGET + 1, 2)]);
+    }
+
+    #[test]
+    fn a_rank_created_then_deleted_drops_its_pair() {
+        let edit = EditBuilder::new(gid(0))
+            .create_relation(|r| {
+                r.id(gid(10))
+                    .relation_type(sid(TYPE_RELATION_TYPE_ID))
+                    .from(gid(RANK))
+                    .to(sid(RANK_TYPE_ID))
+            })
+            .create_entity(gid(RANK), |e| e);
+        let edit = with_pair(edit, 60, 61, TARGET, PROPERTY)
+            .delete_entity(gid(RANK))
+            .build();
+        let detected = detect(&edit, space_uuid(), 100, 0);
+        assert!(detected.target_links.is_empty());
+        assert_eq!(detected.deleted_ranks, vec![Uuid::from_u128(RANK)]);
     }
 }
