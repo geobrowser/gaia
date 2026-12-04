@@ -52,12 +52,12 @@ describe("shipped sample for fields short of the compared bar", () => {
 	it("pins the second-raise rates (every field forecast >= 10k compared in 48 h)", () => {
 		const want: Record<string, number> = {
 			metas: 0.15,
-			entitiesConnection: 0.25,
+			entitiesConnection: 0.15, // 12-04: pool relief (#2404), ~3.3-4k compared per 6h
 			space: 0.1,
-			spaces: 0.25, // 12-03: raised for the 10k compared bar (W-AG3: ~9.4k at 0.1)
+			spaces: 0.2, // 12-03 raised for the 10k bar (W-AG3: ~9.4k at 0.1); 12-04 0.25 -> 0.2 for pool relief
 			relations: 0.6,
-			relationsConnection: 1,
-			entitiesOrderedByProperty: 0.2,
+			relationsConnection: 0.2, // 12-04: ~15.7k compared per 6h at 1, so ~3.1k at 0.2
+			entitiesOrderedByProperty: 0.1, // 12-04: 1.5x its 0.065 need
 			entitiesOrderedByPropertyConnection: 1,
 			search: 1,
 			searchConnection: 1,

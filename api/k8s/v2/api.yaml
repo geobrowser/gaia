@@ -317,7 +317,7 @@ spec:
             # relationsConnection 1 -> 0.2, entitiesOrderedByProperty 0.2 -> 0.05, ...Connection 1 -> 0.4. space, entities, relations,
             # metas, search, searchConnection unchanged (at or below the ~3000 per 6h floor, or no pool reads).
             - name: GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD
-              value: "metas=0.15,entitiesConnection=0.15,space=0.1,spaces=0.2,relations=0.6,relationsConnection=0.2,entitiesOrderedByProperty=0.05,entitiesOrderedByPropertyConnection=0.4,search=1,searchConnection=1,entity=0.02"
+              value: "metas=0.15,entitiesConnection=0.15,space=0.1,spaces=0.2,relations=0.6,relationsConnection=0.2,entitiesOrderedByProperty=0.1,entitiesOrderedByPropertyConnection=1,search=1,searchConnection=1,entity=0.02"
             # 12-02 (second raise): the 48 h forecast (W-ZAZJ) put these fields under 10k compared at the old rates, so each now
             # samples enough for >= 10k on the lower of two rate estimates. Added load is ~0.9 shadows/s cluster-wide (~5% of
             # geo-db's ~200 req/s). entitiesOrderedByProperty is the largest contributor (~3.2k eligible/h): 0.2 (4x its
