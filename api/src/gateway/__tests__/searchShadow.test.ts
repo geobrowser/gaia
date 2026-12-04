@@ -377,22 +377,22 @@ describe("origin label (probe or organic)", () => {
 	const families = ["judged", "top1", "overlap", "results"].map((n) => `gaia_api_gateway_shadow_search_${n}_total`)
 	const originsOf = (name: string) => new Set(Object.keys(metric(name)).map((k) => /origin=(\w+)/.exec(k)?.[1]))
 
-	it.each([
-		"search",
-		"searchConnection",
-	] as const)("labels a probe request origin=probe on every series for %s", async (field) => {
-		const pg = ids(10)
-		const query = field === "search" ? SEARCH : CONNECTION
-		const body =
-			field === "search"
-				? {data: {search: pg.map((id) => ({id}))}}
-				: {data: {searchConnection: {nodes: pg.map((id) => ({id}))}}}
-		await run(setup(pg.map(geo)).shadows, field, query, body, undefined, true)
-		for (const name of families) expect(originsOf(name)).toEqual(new Set(["probe"]))
-		expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
-			[`field=${field},origin=probe,scope=one,verdict=ok,class=none`]: 1,
-		})
-	})
+	it.each(["search", "searchConnection"] as const)(
+		"labels a probe request origin=probe on every series for %s",
+		async (field) => {
+			const pg = ids(10)
+			const query = field === "search" ? SEARCH : CONNECTION
+			const body =
+				field === "search"
+					? {data: {search: pg.map((id) => ({id}))}}
+					: {data: {searchConnection: {nodes: pg.map((id) => ({id}))}}}
+			await run(setup(pg.map(geo)).shadows, field, query, body, undefined, true)
+			for (const name of families) expect(originsOf(name)).toEqual(new Set(["probe"]))
+			expect(metric("gaia_api_gateway_shadow_search_judged_total")).toEqual({
+				[`field=${field},origin=probe,scope=one,verdict=ok,class=none`]: 1,
+			})
+		},
+	)
 
 	it("labels a request without the probe flag origin=organic", async () => {
 		const pg = ids(10)
@@ -1061,20 +1061,20 @@ describe("search shadow", () => {
 		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({})
 	})
 
-	it.each([
-		"search",
-		"searchConnection",
-	] as const)("notes a timeout or client_failed read in the gateway failed reason for %s, not other", async (field) => {
-		const query = field === "search" ? SEARCH : CONNECTION
-		const body = {data: {[field]: field === "search" ? [] : {nodes: []}}}
-		for (const error of [new GeoDbError("timeout", "slow"), new GeoDbError("client_failed", "broken pipe")]) {
-			await withFailureScope(async () => run(setup(error).shadows, field, query, body))
-		}
-		expect(metric("gaia_api_gateway_shadow_failed_total")).toEqual({
-			[`field=${field},reason=timeout,scope=one,error_code=none`]: 1,
-			[`field=${field},reason=client_failed,scope=one,error_code=other_client`]: 1,
-		})
-	})
+	it.each(["search", "searchConnection"] as const)(
+		"notes a timeout or client_failed read in the gateway failed reason for %s, not other",
+		async (field) => {
+			const query = field === "search" ? SEARCH : CONNECTION
+			const body = {data: {[field]: field === "search" ? [] : {nodes: []}}}
+			for (const error of [new GeoDbError("timeout", "slow"), new GeoDbError("client_failed", "broken pipe")]) {
+				await withFailureScope(async () => run(setup(error).shadows, field, query, body))
+			}
+			expect(metric("gaia_api_gateway_shadow_failed_total")).toEqual({
+				[`field=${field},reason=timeout,scope=one,error_code=none`]: 1,
+				[`field=${field},reason=client_failed,scope=one,error_code=other_client`]: 1,
+			})
+		},
+	)
 
 	// The text the pin's `geodb-client search` prints (api pod logs, 2026-11-21: `GeoDbError: refused: DefiniteRefusal DefiniteRefusal`).
 	const REFUSAL = "refused: DefiniteRefusal DefiniteRefusal"
