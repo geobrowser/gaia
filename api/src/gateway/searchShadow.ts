@@ -1457,6 +1457,7 @@ function createSearchShadow(
 				names,
 				origin,
 				plan.spaceId ? "one" : "every",
+				plan.query,
 			)
 			if (verdict.verdict === "degraded" && sampleDegraded())
 				deps.log.warn(`${label} degraded (sampled 1 in 50)`, {

@@ -11,7 +11,14 @@ import {foldName} from "./searchFold"
 export const OVERLAP_BUCKETS = ["0", "1-49", "50-99", "100"] as const
 export const RESULT_COUNT_BUCKETS = ["0", "1-4", "5-9", "10-19", "20+"] as const
 /** What a completed comparison found: both sides had results (`compared`) or one or both were empty. */
-export const SEARCH_OUTCOMES = ["compared", "both_empty", "postgres_empty", "geodb_empty"] as const
+/**
+ * `probe_no_hit`: the synthetic probe's deliberate no-hit query (PROBE_NO_HIT_QUERY) came back empty on both sides. It is
+ * a liveness check, not traffic, so the compared-share bar leaves it out of the denominator. Organic both_empty keeps
+ * its own outcome and stays counted.
+ */
+export const SEARCH_OUTCOMES = ["compared", "both_empty", "postgres_empty", "geodb_empty", "probe_no_hit"] as const
+/** A string no entity name contains; the probe sends it to prove the no-hit path. Code-defined, so it captures nothing. */
+export const PROBE_NO_HIT_QUERY = "zqxjvkwpqzv"
 export const TOP1_RESULTS = ["same", "different"] as const
 /**
  * Where PostGraphile's first result sits in geo-db's list (the first GEODB_LIMIT ids), 1-based. A near miss (2, 3) is a
@@ -235,6 +242,7 @@ export function recordSearchComparison(
 	names?: {query: string; postgresName?: string; geodbName?: string},
 	origin: SearchOrigin = "organic",
 	scope: SearchScope = "every",
+	query?: string,
 ): ReturnType<typeof compareRanked> & {class?: SearchClass} {
 	const verdict: ReturnType<typeof compareRanked> & {class?: SearchClass} = compareRanked(postgres, geodb)
 	if (verdict.verdict === "degraded") {
@@ -242,7 +250,8 @@ export function recordSearchComparison(
 		verdict.verdict = refined.verdict
 		verdict.class = refined.class
 	} else if (verdict.verdict === "ok") verdict.class = "none"
-	bump(`outcome\t${field}\t${origin}\t${verdict.outcome}`)
+	const probeNoHit = origin === "probe" && verdict.outcome === "both_empty" && query === PROBE_NO_HIT_QUERY
+	bump(`outcome\t${field}\t${origin}\t${probeNoHit ? "probe_no_hit" : verdict.outcome}`)
 	bump(`results\t${field}\t${origin}\tpostgres\t${resultCountBucket(postgres.length)}`)
 	bump(`results\t${field}\t${origin}\tgeodb\t${resultCountBucket(geodb.length)}`)
 	if (verdict.outcome === "compared") {

@@ -16,6 +16,7 @@ import {
 	judgeCompared,
 	normalizeName,
 	overlapBucket,
+	PROBE_NO_HIT_QUERY,
 	resultCountBucket,
 	sampleGeodbEmpty,
 	sampleTop1Miss,
@@ -337,6 +338,38 @@ describe("organic geo-db-empty diagnostic log", () => {
 		// the next minute opens a new window
 		const later = Array.from({length: 4}, () => sampleGeodbEmpty(t + 60_000))
 		expect(later.filter(Boolean)).toHaveLength(1)
+	})
+})
+
+describe("probe_no_hit outcome (excluded from the compared-share denominator)", () => {
+	const empty = {data: {search: []}}
+	const total = () => metric("gaia_api_gateway_shadow_search_total")
+
+	it("a probe's no-hit query that comes back empty on both sides is probe_no_hit, not both_empty", async () => {
+		await run(setup([]).shadows, "search", SEARCH, empty, {q: PROBE_NO_HIT_QUERY, spaceId: SPACE}, true)
+		expect(total()).toEqual({"field=search,origin=probe,outcome=probe_no_hit": 1})
+	})
+
+	it("organic both_empty stays both_empty, even for the same text", async () => {
+		await run(setup([]).shadows, "search", SEARCH, empty, {q: PROBE_NO_HIT_QUERY, spaceId: SPACE})
+		await run(setup([]).shadows, "search", SEARCH, empty, {q: "ada", spaceId: SPACE})
+		expect(total()).toEqual({"field=search,origin=organic,outcome=both_empty": 2})
+	})
+
+	it("a probe's other query that is empty on both sides stays both_empty, and a no-hit that finds hits stays honest", async () => {
+		await run(setup([]).shadows, "search", SEARCH, empty, {q: "ada", spaceId: SPACE}, true)
+		await run(
+			setup([]).shadows,
+			"search",
+			SEARCH,
+			{data: {search: ids(2).map((id) => ({id}))}},
+			{q: PROBE_NO_HIT_QUERY, spaceId: SPACE},
+			true,
+		)
+		expect(total()).toEqual({
+			"field=search,origin=probe,outcome=both_empty": 1,
+			"field=search,origin=probe,outcome=geodb_empty": 1,
+		})
 	})
 })
 

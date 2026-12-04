@@ -279,18 +279,18 @@ spec:
           expr: |
             (
               sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search", outcome="compared"}[30m]))
-                or sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search"}[30m])) * 0
+                or sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search", outcome!="probe_no_hit"}[30m])) * 0
             )
               / (
-                sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search"}[30m]))
+                sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search", outcome!="probe_no_hit"}[30m]))
                   + (
                     sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="search"}[30m]))
-                      or sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search"}[30m])) * 0
+                      or sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search", outcome!="probe_no_hit"}[30m])) * 0
                   )
               )
               < 0.95
             and
-            sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search"}[30m])) >= 100
+            sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search", outcome!="probe_no_hit"}[30m])) >= 100
           for: 30m
           labels:
             severity: warning
