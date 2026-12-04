@@ -50,8 +50,33 @@ describe("analyzeRelationsDistinctCount", () => {
 						aggregatesKey: "aggregates",
 						spaceId: SPACE,
 						typeId: CLAIM_TYPE,
-						relationTypeId: TOPICS,
-						targets: [T1, T2],
+						branches: [{relationTypeId: TOPICS, targets: [T1, T2]}],
+						excludeId: CLAIM,
+					},
+				],
+			},
+		})
+	})
+
+	it("lowers a multi-branch or (Topics-or-Sources ClaimRecordCounts) sharing Space, type, and exclusion", () => {
+		const branch = (rel: string, targets: string) =>
+			`{fromEntity: {id: {isNot: "${CLAIM}"}, spaceIds: {overlaps: ["${SPACE}"]}, typeIds: {overlaps: ["${CLAIM_TYPE}"]}}, spaceId: {is: "${SPACE}"}, toEntityId: {in: [${targets}]}, typeId: {is: "${rel}"}}`
+		const a = analyze(
+			`query { claims: relationsConnection(filter: {or: [${branch(TOPICS, `"${T1}", "${T2}"`)}, ${branch(SOURCES, `"${T2}"`)}]}) { ${COUNT} } }`,
+		)
+		expect(a).toEqual({
+			ok: true,
+			plan: {
+				roots: [
+					{
+						key: "claims",
+						aggregatesKey: "aggregates",
+						spaceId: SPACE,
+						typeId: CLAIM_TYPE,
+						branches: [
+							{relationTypeId: TOPICS, targets: [T1, T2]},
+							{relationTypeId: SOURCES, targets: [T2]},
+						],
 						excludeId: CLAIM,
 					},
 				],
@@ -85,10 +110,42 @@ describe("analyzeRelationsDistinctCount", () => {
 				},
 			},
 		)
-		expect(a.ok && a.plan.roots.map((r) => [r.key, r.typeId, r.targets, r.excludeId])).toEqual([
-			["claims", CLAIM_TYPE, [T1], CLAIM],
-			["debates", DEBATE_TYPE, [CLAIM], null],
+		expect(a.ok && a.plan.roots.map((r) => [r.key, r.typeId, r.branches, r.excludeId])).toEqual([
+			["claims", CLAIM_TYPE, [{relationTypeId: TOPICS, targets: [T1]}], CLAIM],
+			["debates", DEBATE_TYPE, [{relationTypeId: SOURCES, targets: [CLAIM]}], null],
 		])
+	})
+
+	it("merges branches sharing a relation property and refuses more than 32 total targets", () => {
+		const branch = (rel: string, targets: string) =>
+			`{fromEntity: {spaceIds: {overlaps: ["${SPACE}"]}, typeIds: {overlaps: ["${CLAIM_TYPE}"]}}, spaceId: {is: "${SPACE}"}, toEntityId: {in: [${targets}]}, typeId: {is: "${rel}"}}`
+		const merged = analyze(
+			`query { n: relationsConnection(filter: {or: [${branch(TOPICS, `"${T1}"`)}, ${branch(TOPICS, `"${T1}", "${T2}"`)}]}) { ${COUNT} } }`,
+		)
+		expect(merged).toEqual({
+			ok: true,
+			plan: {
+				roots: [
+					{
+						key: "n",
+						aggregatesKey: "aggregates",
+						spaceId: SPACE,
+						typeId: CLAIM_TYPE,
+						branches: [{relationTypeId: TOPICS, targets: [T1, T2]}],
+						excludeId: null,
+					},
+				],
+			},
+		})
+		// 9 distinct properties x 4 targets = 36 > MAX_ANY_OF_SCANS (32)
+		const four = [1, 2, 3, 4].map((n) => `"${String(n).repeat(8)}-0000-4000-8000-000000000000"`).join(", ")
+		const nineBranches = Array.from({length: 9}, (_, i) =>
+			branch(`0000000000004000800000000000000${i + 1}`, four),
+		).join(", ")
+		expect(analyze(`query { n: relationsConnection(filter: {or: [${nineBranches}]}) { ${COUNT} } }`)).toEqual({
+			ok: false,
+			reason: "count_only",
+		})
 	})
 
 	it("names more than four targets", () => {
@@ -99,15 +156,26 @@ describe("analyzeRelationsDistinctCount", () => {
 		})
 	})
 
-	it("refuses what it cannot state: two branches, two Spaces, another filter key, another selection, a derived Type", () => {
+	it("refuses what it cannot state: branches across two Spaces, differing type or exclusion, empty or, another filter key, another selection, a derived Type", () => {
 		const refused = {ok: false, reason: "count_only"}
-		const branch = (t: string) =>
-			`{fromEntity: {spaceIds: {overlaps: ["${SPACE}"]}, typeIds: {overlaps: ["${CLAIM_TYPE}"]}}, spaceId: {is: "${SPACE}"}, toEntityId: {in: ["${T1}"]}, typeId: {is: ${t}}}`
+		const branch = (rel: string, space = SPACE, type = CLAIM_TYPE, exclude = "") =>
+			`{fromEntity: {${exclude}spaceIds: {overlaps: ["${space}"]}, typeIds: {overlaps: ["${type}"]}}, spaceId: {is: "${space}"}, toEntityId: {in: ["${T1}"]}, typeId: {is: "${rel}"}}`
 		expect(
 			analyze(
-				`query { n: relationsConnection(filter: {or: [${branch(`"${TOPICS}"`)}, ${branch(`"${SOURCES}"`)}]}) { ${COUNT} } }`,
+				`query { n: relationsConnection(filter: {or: [${branch(TOPICS, SPACE)}, ${branch(SOURCES, OTHER_SPACE)}]}) { ${COUNT} } }`,
 			),
 		).toEqual(refused)
+		expect(
+			analyze(
+				`query { n: relationsConnection(filter: {or: [${branch(TOPICS, SPACE, CLAIM_TYPE)}, ${branch(SOURCES, SPACE, DEBATE_TYPE)}]}) { ${COUNT} } }`,
+			),
+		).toEqual(refused)
+		expect(
+			analyze(
+				`query { n: relationsConnection(filter: {or: [${branch(TOPICS, SPACE, CLAIM_TYPE, `id: {isNot: "${CLAIM}"}, `)}, ${branch(SOURCES, SPACE, CLAIM_TYPE)}]}) { ${COUNT} } }`,
+			),
+		).toEqual(refused)
+		expect(analyze(`query { n: relationsConnection(filter: {or: []}) { ${COUNT} } }`)).toEqual(refused)
 		expect(
 			analyze(
 				`query { n: relationsConnection(filter: ${claimFilter(`"${T1}"`).replace(`overlaps: ["${SPACE}"]`, `overlaps: ["${OTHER_SPACE}"]`)}) { ${COUNT} } }`,
@@ -149,8 +217,7 @@ const PLAN: RelationsDistinctPlan = {
 			aggregatesKey: "aggregates",
 			spaceId: SPACE,
 			typeId: CLAIM_TYPE,
-			relationTypeId: TOPICS,
-			targets: [T1, T2],
+			branches: [{relationTypeId: TOPICS, targets: [T1, T2]}],
 			excludeId: CLAIM,
 		},
 	],
@@ -198,6 +265,77 @@ describe("checkRelationsDistinctCount", () => {
 			await checkRelationsDistinctCount(deps({readTypeCount: counted(3), readCard}), plan, body("3"), "t"),
 		).toMatchObject({result: "match"})
 		expect(readCard).not.toHaveBeenCalled()
+	})
+
+	it("issues one readTypeCount with anyOf for multi-branch or, counting overlapping members once and subtracting excluded entity on any branch", async () => {
+		const branch = (rel: string, targets: string) =>
+			`{fromEntity: {id: {isNot: "${CLAIM}"}, spaceIds: {overlaps: ["${SPACE}"]}, typeIds: {overlaps: ["${CLAIM_TYPE}"]}}, spaceId: {is: "${SPACE}"}, toEntityId: {in: [${targets}]}, typeId: {is: "${rel}"}}`
+		const analyzed = analyze(
+			`query { n: relationsConnection(filter: {or: [${branch(TOPICS, `"${T1}"`)}, ${branch(SOURCES, `"${T2}"`)}]}) { ${COUNT} } }`,
+		)
+		expect(analyzed.ok).toBe(true)
+		if (!analyzed.ok) return
+
+		// Fake store: E1 holds both branches (must count once), E2 holds branch 2 only, CLAIM holds branch 2 only.
+		const store: Record<string, {prop: string; raw: string}[]> = {
+			e1: [
+				{prop: TYPES, raw: CLAIM_TYPE},
+				{prop: TOPICS, raw: T1},
+				{prop: SOURCES, raw: T2},
+			],
+			e2: [
+				{prop: TYPES, raw: CLAIM_TYPE},
+				{prop: SOURCES, raw: T2},
+			],
+			[CLAIM]: [
+				{prop: TYPES, raw: CLAIM_TYPE},
+				{prop: SOURCES, raw: T2},
+			],
+		}
+		const fakeReadTypeCount = vi.fn(
+			async (req: {typeId: string; anyOf?: {property: string; targets: string[]}[]}) => {
+				const matched = Object.values(store).filter(
+					(rows) =>
+						rows.some((r) => r.prop === TYPES && r.raw === req.typeId) &&
+						(req.anyOf ?? []).some((b) =>
+							rows.some((r) => r.prop === b.property && b.targets.includes(r.raw)),
+						),
+				)
+				return {members: matched.length, scanned: matched.length, complete: true}
+			},
+		)
+		const runWithSelf = (rows: {prop: string; raw: string}[], expected: string) =>
+			checkRelationsDistinctCount(
+				deps({readTypeCount: fakeReadTypeCount, readCard: selfCard(rows)}),
+				analyzed.plan,
+				body(expected),
+				"t",
+			)
+
+		// All 3 match anyOf (E1 once despite holding both branches), minus CLAIM (holds branch 2) = 2.
+		expect(await runWithSelf(store[CLAIM] as never, "2")).toMatchObject({result: "match"})
+		expect(fakeReadTypeCount).toHaveBeenCalledWith({
+			geoSpaceIds: [GEO_SPACE],
+			typeId: CLAIM_TYPE,
+			anyOf: [
+				{property: TOPICS, targets: [T1]},
+				{property: SOURCES, targets: [T2]},
+			],
+		})
+		// CLAIM holds both branches: still subtracted only once -> 2.
+		expect(
+			await runWithSelf(
+				[
+					{prop: TYPES, raw: CLAIM_TYPE},
+					{prop: TOPICS, raw: T1},
+					{prop: SOURCES, raw: T2},
+				],
+				"2",
+			),
+		).toMatchObject({result: "match"})
+		// CLAIM holds neither branch (or is untyped): not subtracted -> 3.
+		expect(await runWithSelf([{prop: TYPES, raw: CLAIM_TYPE}], "3")).toMatchObject({result: "match"})
+		expect(await runWithSelf([{prop: SOURCES, raw: T2}], "3")).toMatchObject({result: "match"})
 	})
 
 	it("is count_refused on an old serve, count_incomplete on an unfinished walk, failed on an error, throttled when dry", async () => {
@@ -293,6 +431,58 @@ describe("the relationsConnection shadow with GEODB_RELATIONS_COUNT_SHADOW (Clai
 	it("counts a different count as a mismatch", async () => {
 		await run(deps({readTypeCount: counted(4), readCard: selfCard([])}), body("5"))
 		expect(totals("relationsConnection")).toEqual({mismatch: 1})
+	})
+
+	it("compares a 2-branch ClaimRecordCounts or counter via anyOf", async () => {
+		const twoBranchVars = {
+			c: {
+				or: [
+					{
+						fromEntity: {
+							id: {isNot: CLAIM},
+							spaceIds: {overlaps: [SPACE]},
+							typeIds: {overlaps: [CLAIM_TYPE]},
+						},
+						spaceId: {is: SPACE},
+						toEntityId: {in: [T1]},
+						typeId: {is: TOPICS},
+					},
+					{
+						fromEntity: {
+							id: {isNot: CLAIM},
+							spaceIds: {overlaps: [SPACE]},
+							typeIds: {overlaps: [CLAIM_TYPE]},
+						},
+						spaceId: {is: SPACE},
+						toEntityId: {in: [T2]},
+						typeId: {is: SOURCES},
+					},
+				],
+			},
+		}
+		const read = counted(4)
+		const shadow = createPointReadShadows(deps({readTypeCount: read, readCard: selfCard([])}), [
+			"relationsConnection",
+		]).get("relationsConnection")
+		await shadow?.({
+			classification: {
+				operationName: "ClaimRecordCounts",
+				operationType: "query",
+				rootFields: ["relationsConnection"],
+			},
+			params: {query, operationName: "ClaimRecordCounts", variables: twoBranchVars},
+			document: parse(query),
+			response: Response.json(body("4")),
+		})
+		expect(totals("relationsConnection")).toEqual({match: 1})
+		expect(read).toHaveBeenCalledWith({
+			geoSpaceIds: [GEO_SPACE],
+			typeId: CLAIM_TYPE,
+			anyOf: [
+				{property: TOPICS, targets: [T1]},
+				{property: SOURCES, targets: [T2]},
+			],
+		})
 	})
 
 	it("stays unsupported_selection{count_only} and reads nothing when the flag is off", async () => {
