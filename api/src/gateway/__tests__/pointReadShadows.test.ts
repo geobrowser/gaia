@@ -235,6 +235,7 @@ describe("analyzePointRead: relation and relations", () => {
 				limit: 100,
 				slice: null,
 				probe: null,
+				extProbe: null,
 				paged: false,
 			})
 			// The space is pinned by the filter, so the edge is checkable without selecting it.
@@ -2369,6 +2370,221 @@ describe("relationsConnection shadow: every sampled exit is counted, never dropp
 			await probe([], rankerVars, RANKERS)
 			const sum = (m: Record<string, number>) => Object.values(m).reduce((a, b) => a + b, 0)
 			expect(sum(totals("relationsConnection")) + sum(skipped())).toBe(3)
+		})
+	})
+
+	describe("extended empty-answer probe (GEODB_EMPTY_PROBE_EXTENDED): old outcome stays, new counter moves", () => {
+		const empty = () => Response.json({data: {relationsConnection: {nodes: []}}})
+		const NO_SPACE = `query Q($from: [UUID!], $types: [UUID!]) {
+  relationsConnection(first: 100, filter: {fromEntityId: {in: $from}, typeId: {in: $types}}) {
+    nodes { fromEntityId spaceId typeId toEntityId }
+  }
+}`
+		const NO_SPACE_UNTYPED = `query Q($from: UUID!) {
+  relationsConnection(first: 100, filter: {fromEntityId: {is: $from}}) {
+    nodes { fromEntityId spaceId typeId toEntityId }
+  }
+}`
+		const MULTI_SPACE = `query Q($from: [UUID!], $types: [UUID!], $spaces: [UUID!]) {
+  relationsConnection(first: 100, filter: {fromEntityId: {in: $from}, typeId: {in: $types}, spaceId: {in: $spaces}}) {
+    nodes { fromEntityId spaceId typeId toEntityId }
+  }
+}`
+		const SCOPED_BACKLINK = `query B($typeId: UUID!, $blockId: UUID!, $spaceId: UUID!) {
+  relationsConnection(first: 100, filter: {typeId: {is: $typeId}, toEntityId: {is: $blockId}, spaceId: {is: $spaceId}}) {
+    nodes { fromEntityId spaceId typeId toEntityId }
+  }
+}`
+		const UNTYPED_BACKLINK = `query B($blockId: UUID!) {
+  relationsConnection(first: 100, filter: {toEntityId: {is: $blockId}}) {
+    nodes { fromEntityId spaceId typeId toEntityId }
+  }
+}`
+		const probeCounter = () =>
+			renderGatewayMetrics()
+				.split("\n")
+				.filter((l) => l.startsWith("gaia_api_gateway_shadow_empty_probe_total{") && !l.endsWith(" 0"))
+		const shapeOf = () =>
+			renderGatewayMetrics()
+				.split("\n")
+				.filter(
+					(l) =>
+						l.startsWith(
+							'gaia_api_gateway_shadow_skipped_total{field="relationsConnection",reason="empty_answer"',
+						) && !l.endsWith(" 0"),
+				)
+		const run = async (
+			query: string,
+			variables: Record<string, unknown>,
+			overrides: Record<string, unknown> = {},
+		) => {
+			const readCards = vi.fn(async () => [])
+			const readCardSpaces = vi.fn(async () => [])
+			const readBacklinkPage = vi.fn(async () => [])
+			const readRelationCount = vi.fn(async () => ({members: 0, scanned: 0, complete: true}))
+			const readBacklinks = vi.fn(async () => [])
+			const geoDb = {
+				readCard: vi.fn(async () => []),
+				readCards,
+				readCardSpaces,
+				readBacklinkPage,
+				readRelationCount,
+				readBacklinks,
+				...((overrides.geoDb as Record<string, unknown> | undefined) ?? {}),
+			}
+			const shadows = createPointReadShadows({
+				geoDb,
+				geoSpaceOf: async () => GEO_SPACE,
+				allGeoSpaces: async () => [GEO_SPACE],
+				multiSpace: true,
+				backlinks: true,
+				emptyProbeExtended: true,
+				shadowPointReadTimeoutMs: 1200,
+				everySpaceTimeoutMs: 4500,
+				log: {info: vi.fn(), warn: vi.fn()},
+				...overrides,
+				...(overrides.geoDb ? {geoDb} : {}),
+			} as never)
+			await shadows.get("relationsConnection")?.({
+				classification: {operationName: null, operationType: "query", rootFields: ["relationsConnection"]},
+				params: {query, operationName: null, variables},
+				document: parse(query),
+				response: empty(),
+			})
+			return {readCards, readCardSpaces, readBacklinkPage, readRelationCount, readBacklinks}
+		}
+
+		const OLD_NO_SPACE =
+			'gaia_api_gateway_shadow_skipped_total{field="relationsConnection",reason="empty_answer",shape="no_space"} 1'
+		const OLD_BACKLINK =
+			'gaia_api_gateway_shadow_skipped_total{field="relationsConnection",reason="empty_answer",shape="backlink"} 1'
+		const probed = (shape: string, result: string) =>
+			`gaia_api_gateway_shadow_empty_probe_total{shape="${shape}",result="${result}"} 1`
+
+		it("no_space every-Space: old outcome stays skipped empty_answer, new counter says both_empty", async () => {
+			const {readCards} = await run(NO_SPACE, {from: [FROM], types: [TYPE]})
+			expect(totals("relationsConnection")).toEqual({})
+			expect(shapeOf()).toEqual([OLD_NO_SPACE])
+			expect(probeCounter()).toEqual([probed("no_space", "both_empty")])
+			expect(readCards).toHaveBeenCalledWith({
+				geoSpaceIds: "every",
+				entityIds: [hex(FROM)],
+				property: TYPE,
+				timeoutMs: 4500,
+			})
+		})
+
+		it("no_space: geo-db rows move the new counter to postgres_empty, never the shadow outcome", async () => {
+			await run(
+				NO_SPACE,
+				{from: [FROM], types: [TYPE]},
+				{
+					geoDb: {
+						readCards: vi.fn(async () =>
+							rowsFromGeoDbOutput(`${TYPE}\t${T1}\ts1\t${FROM.replaceAll("-", "")}\t1`, null),
+						),
+					},
+				},
+			)
+			expect(totals("relationsConnection")).toEqual({})
+			expect(shapeOf()).toEqual([OLD_NO_SPACE])
+			expect(probeCounter()).toEqual([probed("no_space", "postgres_empty")])
+		})
+
+		it("flag off (the default): old outcome only, no extra read, no new series", async () => {
+			const {readCards, readCardSpaces} = await run(
+				NO_SPACE,
+				{from: [FROM], types: [TYPE]},
+				{emptyProbeExtended: undefined},
+			)
+			expect(totals("relationsConnection")).toEqual({})
+			expect(shapeOf()).toEqual([OLD_NO_SPACE])
+			expect(probeCounter()).toEqual([])
+			expect(readCards).not.toHaveBeenCalled()
+			expect(readCardSpaces).not.toHaveBeenCalled()
+		})
+
+		it("multi-Space and untyped no_space shapes are probed, old outcome unchanged", async () => {
+			const S2 = "33333333-3333-4333-8333-333333333333"
+			const GEO_S2 = "33333333333343338333333333333333"
+			await run(
+				MULTI_SPACE,
+				{from: [FROM], types: [TYPE], spaces: [SPACE, S2]},
+				{geoSpaceOf: async (s: string) => (s === hex(SPACE) ? GEO_SPACE : GEO_S2)},
+			)
+			expect(totals("relationsConnection")).toEqual({})
+			expect(probeCounter()).toEqual([probed("no_space", "both_empty")])
+			__resetGatewayMetricsForTests()
+			const {readCardSpaces} = await run(NO_SPACE_UNTYPED, {from: FROM})
+			expect(readCardSpaces).toHaveBeenCalled()
+			expect(shapeOf()).toEqual([OLD_NO_SPACE])
+			expect(probeCounter()).toEqual([probed("no_space", "both_empty")])
+		})
+
+		it("an exhausted everySpaceBudget is counted unprobed; the old outcome stays", async () => {
+			const {readCards} = await run(
+				NO_SPACE,
+				{from: [FROM], types: [TYPE]},
+				{everySpaceBudget: {tryAcquire: () => false}},
+			)
+			expect(shapeOf()).toEqual([OLD_NO_SPACE])
+			expect(probeCounter()).toEqual([probed("no_space", "unprobed")])
+			expect(readCards).not.toHaveBeenCalled()
+		})
+
+		it("first-page backlink shapes: readBacklinkPage, readRelationCount and readBacklinks, old outcome unchanged", async () => {
+			const one = await run(SCOPED_BACKLINK, {typeId: TYPE, blockId: T1, spaceId: SPACE})
+			expect(one.readBacklinkPage).toHaveBeenCalled()
+			expect(totals("relationsConnection")).toEqual({})
+			expect(probeCounter()).toEqual([probed("backlink", "both_empty")])
+			__resetGatewayMetricsForTests()
+			await run(RANKERS, rankerVars, {
+				geoDb: {readRelationCount: vi.fn(async () => ({members: 1, scanned: 2, complete: true}))},
+			})
+			expect(shapeOf()).toEqual([OLD_BACKLINK])
+			expect(probeCounter()).toEqual([probed("backlink", "postgres_empty")])
+			__resetGatewayMetricsForTests()
+			await run(RANKERS, rankerVars, {
+				geoDb: {readRelationCount: vi.fn(async () => ({members: 0, scanned: 0, complete: false}))},
+			})
+			expect(shapeOf()).toEqual([OLD_BACKLINK])
+			expect(probeCounter()).toEqual([probed("backlink", "unprobed")])
+			__resetGatewayMetricsForTests()
+			const {readBacklinks} = await run(UNTYPED_BACKLINK, {blockId: T1})
+			expect(readBacklinks).toHaveBeenCalled()
+			expect(shapeOf()).toEqual([OLD_BACKLINK])
+			expect(probeCounter()).toEqual([probed("backlink", "both_empty")])
+		})
+
+		it("cursor-paged backlink stays skipped empty_answer{paged} and is never probed", async () => {
+			const {readBacklinkPage, readRelationCount, readBacklinks} = await run(
+				SCOPED_BACKLINK.replace("first: 100,", 'first: 100, after: "abc",'),
+				{typeId: TYPE, blockId: T1, spaceId: SPACE},
+			)
+			expect(shapeOf()).toEqual([
+				'gaia_api_gateway_shadow_skipped_total{field="relationsConnection",reason="empty_answer",shape="paged"} 1',
+			])
+			expect(probeCounter()).toEqual([])
+			expect(readBacklinkPage).not.toHaveBeenCalled()
+			expect(readRelationCount).not.toHaveBeenCalled()
+			expect(readBacklinks).not.toHaveBeenCalled()
+		})
+
+		it("a failed extended probe is counted failed on the new counter and never fails the shadow", async () => {
+			await run(
+				NO_SPACE,
+				{from: [FROM], types: [TYPE]},
+				{
+					geoDb: {
+						readCards: vi.fn(async () => {
+							throw new GeoDbError("timeout", "slow")
+						}),
+					},
+				},
+			)
+			expect(totals("relationsConnection")).toEqual({})
+			expect(shapeOf()).toEqual([OLD_NO_SPACE])
+			expect(probeCounter()).toEqual([probed("no_space", "failed")])
 		})
 	})
 

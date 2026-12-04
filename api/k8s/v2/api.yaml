@@ -370,6 +370,11 @@ spec:
               value: "on"
             - name: GEODB_BACKLINK_READS
               value: "on"
+            # Extended empty-answer probe: after a relationsConnection shadow is skipped as empty_answer, probe the
+            # no_space and first-page backlink shapes and count the result on gaia_api_gateway_shadow_empty_probe_total.
+            # Its extra reads draw on the shared budgets, so it stays "off" until the read-go; shadow only.
+            - name: GEODB_EMPTY_PROBE_EXTENDED
+              value: "off"
             # The search shadow drops the types Postgres excludes (default block/media types, Comment, Claim) from geo-db's
             # hits before comparing, so the overlap is like for like. "off" compares unfiltered. Shadow only.
             - name: GEODB_SEARCH_TYPE_FILTER
@@ -380,6 +385,11 @@ spec:
               value: "engine"
             - name: GEODB_SEARCH_TIMEOUT_MS
               value: "6000"
+            # Deadline in ms for the non-exact search rerank's Name read (searchShadow.ts rankAsServed). 0 = off: the read
+            # is awaited as before and gaia_api_search_names_timeout_total stays 0. Above 0 a late read leaves coverage on
+            # the matched texts, as after a failed read.
+            - name: NAMES_DEADLINE_MS
+              value: "0"
             # Per-pod bounds on the geo-db search client (geodb/search.ts), which only the search shadow and the (off)
             # search serve resolver use. The 2 / 150 ms defaults shed a request's third leg as failed{overloaded} (about 3 to
             # 8% of search outcomes); 4 slots and a 1 s wait keep it queued. geo-db carries ~1.2 search calls/s fleet-wide.
@@ -433,6 +443,10 @@ spec:
             # against geo-db's grouped relations form (#1749). Independent of GEODB_RELATION_FACETS_SHADOW (card-claims
             # compare). Shadow only; off by default.
             - name: GEODB_RELATION_GROUPED_FACETS_SHADOW
+              value: "off"
+            # Refuse a grouped-facets operation with more than 8 relationsConnection roots as batch_size before any read.
+            # Off: planning is unchanged and gaia_api_gateway_relation_facets_roots_over_cap_total only counts them.
+            - name: GEODB_RELATION_FACETS_ROOT_CAP
               value: "off"
             # Compare a totalCount-only relationsConnection against geo-db's relations count form (summed scanned per target, or
             # the from entity's card). Shadow only; never changes a response (gaia#1745). Only the literal "on" enables it.

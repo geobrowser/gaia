@@ -8,7 +8,9 @@ import {
 	exactLegApplies,
 	MAX_BM25_WORDS,
 	MAX_EXACT_LEG_WORDS,
+	newRankTrace,
 	rankAsServed,
+	readNamesDeadlineMs,
 	TIE_KEYS_DEADLINE_MS,
 } from "../searchShadow"
 
@@ -845,6 +847,90 @@ describe("rankAsServed non-exact hits: coverage from the entity name", () => {
 			names,
 		})
 		expect(asked).toEqual([[A, B]])
+	})
+})
+
+describe("rankAsServed names deadline", () => {
+	const q = {...args, text: "amazon web"}
+	const tieKeys = keys({[A]: {score: 0.4, id: "a"}, [B]: {score: 0.4, id: "b"}})
+	const search = () =>
+		scored([
+			{entity: A, score: 100, texts: ["Acme Corp", "amazon web tools"]},
+			{entity: B, score: 40, texts: ["Amazon Web Services"]},
+		])
+	// Would put B first (coverage measured on the Name) if it arrived in time.
+	const slowNames = async () => {
+		await new Promise((r) => setTimeout(r, 300))
+		return new Map([
+			[A, "Acme Corp"],
+			[B, "Amazon Web Services"],
+		])
+	}
+	const neverNames = () => new Promise<Map<string, string>>(() => {})
+
+	it("a names reader that never resolves does not hold the ranking, and the order is the failed-read order", async () => {
+		__resetSearchCallMetricsForTests()
+		const failing = async () => {
+			throw new Error("cards down")
+		}
+		const expected = await rankAsServed(search(), q, {tieKeys, names: failing})
+		const started = Date.now()
+		expect(await rankAsServed(search(), q, {tieKeys, names: neverNames, namesDeadlineMs: 30})).toEqual(expected)
+		expect(Date.now() - started).toBeLessThan(250)
+		expect(renderSearchCallMetrics()).toContain('gaia_api_search_names_timeout_total{path="serve"} 1')
+	})
+
+	it("counts a late read under the shadow path when the shadow ranks, and records names=timeout in the trace", async () => {
+		__resetSearchCallMetricsForTests()
+		const trace = newRankTrace()
+		expect(
+			await rankAsServed(search(), q, {
+				tieKeys,
+				names: slowNames,
+				namesDeadlineMs: 30,
+				tieKeysPath: "shadow",
+				trace,
+			}),
+		).toEqual([A, B])
+		const out = renderSearchCallMetrics()
+		expect(out).toContain('gaia_api_search_names_timeout_total{path="shadow"} 1')
+		expect(out).toContain('gaia_api_search_names_timeout_total{path="serve"} 0')
+		expect(trace.names).toBe("timeout")
+	})
+
+	it("neutral by default (NAMES_DEADLINE_MS unset): a slow Names read is awaited, nothing is counted, trace names=ok", async () => {
+		__resetSearchCallMetricsForTests()
+		const trace = newRankTrace()
+		expect(await rankAsServed(search(), q, {tieKeys, names: slowNames, trace})).toEqual([B, A])
+		expect(trace.names).toBe("ok")
+		const out = renderSearchCallMetrics()
+		expect(out).toContain('gaia_api_search_names_timeout_total{path="serve"} 0')
+		expect(out).toContain('gaia_api_search_names_timeout_total{path="shadow"} 0')
+		// a failed read still reads names=failed, as on origin/main
+		const failedTrace = newRankTrace()
+		await rankAsServed(search(), q, {
+			tieKeys,
+			names: async () => {
+				throw new Error("cards down")
+			},
+			trace: failedTrace,
+		})
+		expect(failedTrace.names).toBe("failed")
+	})
+
+	it("reads NAMES_DEADLINE_MS: only a positive integer up to 60000 turns the deadline on", () => {
+		expect(readNamesDeadlineMs({})).toBe(0)
+		expect(readNamesDeadlineMs({NAMES_DEADLINE_MS: "0"})).toBe(0)
+		expect(readNamesDeadlineMs({NAMES_DEADLINE_MS: "abc"})).toBe(0)
+		expect(readNamesDeadlineMs({NAMES_DEADLINE_MS: "-5"})).toBe(0)
+		expect(readNamesDeadlineMs({NAMES_DEADLINE_MS: "70000"})).toBe(0)
+		expect(readNamesDeadlineMs({NAMES_DEADLINE_MS: " 400 "})).toBe(400)
+	})
+
+	it("changes nothing when the Names answer inside the deadline", async () => {
+		__resetSearchCallMetricsForTests()
+		expect(await rankAsServed(search(), q, {tieKeys, names: slowNames, namesDeadlineMs: 1000})).toEqual([B, A])
+		expect(renderSearchCallMetrics()).toContain('gaia_api_search_names_timeout_total{path="serve"} 0')
 	})
 })
 

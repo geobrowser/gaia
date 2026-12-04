@@ -1587,6 +1587,8 @@ export type EntityShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	 * a filtered list reads its Space under `budget`, an unfiltered one every Space under `everySpaceBudget`.
 	 */
 	backlinks?: boolean
+	/** Run the observe-only extended empty-answer probe after a `relationsConnection` answer is counted skipped `empty_answer` (`GEODB_EMPTY_PROBE_EXTENDED`). */
+	emptyProbeExtended?: boolean
 	/**
 	 * Looks up Postgres relation types for unmatched backlink referrers when the GraphQL selection omitted `typeId`,
 	 * so referrers reached solely through derived relation types (`DERIVED_PROPERTIES`) are skipped instead of
@@ -1648,6 +1650,8 @@ export type EntityShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	relationFacets?: boolean
 	/** Compare a `relationsConnection` grouped distinct-count facet against geo-db's grouped relations form (`GEODB_RELATION_GROUPED_FACETS_SHADOW`; relationFacetsShadow.ts). */
 	relationGroupedFacets?: boolean
+	/** Refuse a grouped-facets operation with more than 8 `relationsConnection` roots as `batch_size` (`GEODB_RELATION_FACETS_ROOT_CAP`; off by default). */
+	relationFacetsRootCap?: boolean
 	/** Settle a nested name geo-db prints as none (named in a Space outside the read) from its Name in every Space (`GEODB_CROSS_SPACE_NAMES_SHADOW`). */
 	crossSpaceNames?: boolean
 	/** Re-judge a `cross_space` comparison against the card read across every Space the entity lives in (`GEODB_CROSS_SPACE_HOLDERS_SHADOW`; `widenCrossSpace`). */

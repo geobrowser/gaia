@@ -1195,6 +1195,7 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							feederLagObserve: entityShadowFeederLag,
 							multiSpace: geoDbCardConfig.multiSpaceReads === true,
 							backlinks: geoDbCardConfig.backlinkReads === true,
+							emptyProbeExtended: geoDbCardConfig.emptyProbeExtended === true,
 							...(geoDbCardConfig.backlinkReads === true
 								? {backlinkTypesOf: createBacklinkTypesReader(db)}
 								: {}),
@@ -1205,6 +1206,7 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							relationsTypeFilter: geoDbCardConfig.relationsTypeFilter === true,
 							relationFacets: geoDbCardConfig.relationFacets === true,
 							relationGroupedFacets: geoDbCardConfig.relationGroupedFacets === true,
+							relationFacetsRootCap: geoDbCardConfig.relationFacetsRootCap === true,
 							relationsCount: geoDbCardConfig.relationsCount === true,
 							...(geoDbCardConfig.shadowPointReadTimeoutMs
 								? {shadowPointReadTimeoutMs: geoDbCardConfig.shadowPointReadTimeoutMs}

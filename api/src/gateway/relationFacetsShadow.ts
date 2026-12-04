@@ -30,6 +30,7 @@ import {type EntityShadowDeps, fieldsOf, parseOperation, Unsupported} from "./en
 import type {LightOutcome} from "./lightShadow"
 import type {UnsupportedReason} from "./metrics"
 import {RELATIONS_CONNECTION_FIELD, relationFilter} from "./pointReadShadows"
+import {countRootsOverCap} from "./relationFacetsRootsOverCap"
 
 export type RelationFacetsRoot = {
 	/** The root's response key (its alias). */
@@ -44,6 +45,9 @@ export type RelationFacetsRoot = {
 }
 
 export type RelationFacetsPlan = {roots: RelationFacetsRoot[]}
+
+/** Most `relationsConnection` roots one operation may carry once the cap is on; the same bound as the distinct-count shadow. */
+const MAX_ROOTS = 8
 
 /** `first`, `last`, `offset`, `after`, `before` and `orderBy` page the rows, which an aggregate does not read. */
 const PAGING_ARGS = new Set(["filter", "first", "last", "offset", "after", "before", "orderBy"])
@@ -131,11 +135,18 @@ export function analyzeRelationFacets(
 	document: DocumentNode,
 	operationName: string | null,
 	variables: Record<string, unknown>,
+	options: {capRoots?: boolean} = {},
 ): {ok: true; plan: RelationFacetsPlan} | {ok: false; reason: UnsupportedReason} {
 	try {
 		const {fragments, variables: resolved, roots} = parseOperation(document, operationName, variables)
 		const matching = roots.filter((r) => r.name.value === RELATIONS_CONNECTION_FIELD)
 		if (matching.length === 0) return {ok: false, reason: "count_only"}
+		// One sequential, individually timed geo-db read a root. Always counted past the bound; refused as the
+		// distinct-count shadow does only with GEODB_RELATION_FACETS_ROOT_CAP=on (off by default: planning is unchanged).
+		if (matching.length > MAX_ROOTS) {
+			countRootsOverCap()
+			if (options.capRoots === true) return {ok: false, reason: "batch_size"}
+		}
 		const planned: RelationFacetsRoot[] = []
 		const keys = new Set<string>()
 		for (const root of matching) {
