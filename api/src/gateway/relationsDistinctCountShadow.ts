@@ -2,30 +2,32 @@
  * The ungrouped distinct-count `relationsConnection` (the claim record page's counters, `ClaimRecordCounts`):
  *
  *   relationsConnection(filter: {or: [{typeId: {is: R}, spaceId: {is: S}, toEntityId: {in | is: [T ..]},
- *       fromEntity: {typeIds: {overlaps: [K]}, spaceIds: {overlaps: [S]}, id?: {isNot: X}}}]}) {
+ *       fromEntity: {typeIds: {overlaps: [K]}, spaceIds: {overlaps: [S]}, id?: {isNot: X}}}, ..]}) {
  *     aggregates { distinctCount { fromEntityId } }
  *   }
  *
- * (the `or` of one branch, or the branch itself; a debate counter names its one target as `toEntity: {id: {is}}`). Its answer
- * is the number of distinct entities of Type K in Space S holding a relation of Type R to a target, other than X. That is
- * geo-db's entities count form (docs/api/03-queries.md "The count form"): the `entities` root with `.type = K`, the Space S as
- * scope and the reference term `.where = .{ R = .{ .in = targets } }`, the same read `countOnlyShadow.ts` makes for the topic
- * page's `totalCount`. `members` is compared with `distinctCount.fromEntityId`, one read a root. The excluded entity X is
- * subtracted when its own card in S says it would have been counted (it holds K and a statement of R to a target).
+ * (the `or` of one or more branches sharing Space S, Type K and optional exclusion X, or a single branch directly; a debate
+ * counter names its one target as `toEntity: {id: {is}}`). Its answer is the number of distinct entities of Type K in Space S
+ * holding a relation of any branch's Type R to one of that branch's targets, other than X. That is geo-db's entities count
+ * form (docs/api/03-queries.md "The count form" and "The union count form", ISS-864-297): the `entities` root with `.type = K`,
+ * Space S as scope and `.where = .{ R = .{ .in = targets } }` for one branch or `.any_of = .{ R1 = .., R2 = .. }` for
+ * several. `members` is compared with `distinctCount.fromEntityId`, one read a root. The excluded entity X is subtracted once
+ * when its own card in S says it would have been counted (it holds K and a statement of any branch).
  *
  * With `GEODB_RELATIONS_COUNT_SHADOW=on` only (the count form needs a serve whose store has it: an older one refuses the
- * document, counted `count_refused`). It never changes a response. Several branches (an `or` of more than one: the claim
- * record's Topics-or-Sources union, which geo-db has no set union for), a second Space, more than `MAX_COUNT_TARGETS` targets,
- * any other filter key or selection stays `unsupported_selection{count_only}` (`count_only_targets_over_4` for the target
- * bound). The relation's Space and the entity's Space are both S here, which the count's scope holds as one; a Type or relation
- * statement written in another Space is the one known semantic gap. Ids are never logged or labelled: a mismatch logs counts.
+ * document, counted `count_refused`; while `COUNT_WHERE_GUARD.declined` is true, every root is declined `count_where_declined`
+ * without a read). It never changes a response. Branches over more than one Space, differing `fromEntity` types or exclusions,
+ * more than `MAX_COUNT_TARGETS` targets in a branch (`count_only_targets_over_4`), more than `MAX_ANY_OF_SCANS` targets across
+ * all branches, or any other filter key or selection stays `unsupported_selection{count_only}`. The relation's Space and the
+ * entity's Space are both S here, which the count's scope holds as one; a Type or relation statement written in another Space
+ * is the one known semantic gap. Ids are never logged or labelled: a mismatch logs counts.
  */
 
 import type {DocumentNode, FieldNode, SelectionSetNode} from "graphql"
 import {valueFromASTUntyped} from "graphql"
 
 import {conformingId, DERIVED_PROPERTIES} from "../geodb/card"
-import {GeoDbError, MAX_COUNT_TARGETS, type TypeCount} from "../geodb/client"
+import {GeoDbError, MAX_ANY_OF_SCANS, MAX_COUNT_TARGETS, type TypeCount} from "../geodb/client"
 import {observeGeoDbRead} from "../geodb/metrics"
 import {askGeoDb} from "../geodb/service"
 import {COUNT_WHERE_GUARD, geoScopeOf, isCountRefusal} from "./countOnlyShadow"
@@ -33,6 +35,13 @@ import {type EntityShadowDeps, fieldsOf, parseOperation, TYPES_PROPERTY, Unsuppo
 import type {LightOutcome} from "./lightShadow"
 import type {UnsupportedReason} from "./metrics"
 import {RELATIONS_CONNECTION_FIELD} from "./pointReadShadows"
+
+export type RelationsDistinctBranch = {
+	/** The relation property. */
+	relationTypeId: string
+	/** The targets (1 to `MAX_COUNT_TARGETS`). */
+	targets: string[]
+}
 
 export type RelationsDistinctRoot = {
 	/** The root's response key (its alias). */
@@ -42,11 +51,9 @@ export type RelationsDistinctRoot = {
 	spaceId: string
 	/** The Type of the counted from entities. */
 	typeId: string
-	/** The relation property. */
-	relationTypeId: string
-	/** The targets (1 to `MAX_COUNT_TARGETS`). */
-	targets: string[]
-	/** An entity the filter leaves out (`fromEntity: {id: {isNot}}`). */
+	/** The union's branches (1+, distinct relation properties, at most `MAX_ANY_OF_SCANS` targets total). */
+	branches: RelationsDistinctBranch[]
+	/** An entity the filter leaves out (`fromEntity: {id: {isNot}}`), common to every branch. */
 	excludeId: string | null
 }
 
@@ -109,22 +116,13 @@ function planAggregates(set: SelectionSetNode, fragments: Map<string, SelectionS
 	return key ?? refuse("count_only")
 }
 
-function planRoot(
-	root: FieldNode,
-	fragments: Map<string, SelectionSetNode>,
-	variables: Record<string, unknown>,
-): RelationsDistinctRoot {
-	if (!root.selectionSet) return refuse("count_only")
-	const aggregatesKey = planAggregates(root.selectionSet, fragments)
-	const args: Record<string, unknown> = {}
-	for (const arg of root.arguments ?? []) args[arg.name.value] = valueFromASTUntyped(arg.value, variables)
-	for (const name of Object.keys(args)) if (!PAGING_ARGS.has(name)) refuse("count_only")
-	let branch = args.filter
-	if (isRecord(branch) && Object.keys(branch).length === 1 && "or" in branch) {
-		const branches = branch.or
-		if (!Array.isArray(branches) || branches.length !== 1) return refuse("count_only")
-		branch = branches[0]
-	}
+function planBranch(branch: unknown): {
+	spaceId: string
+	typeId: string
+	relationTypeId: string
+	targets: string[]
+	excludeId: string | null
+} {
 	if (!isRecord(branch)) return refuse("count_only")
 	const keys = new Set(Object.keys(branch))
 	const to = keys.has("toEntityId") ? "toEntityId" : keys.has("toEntity") ? "toEntity" : null
@@ -155,14 +153,52 @@ function planRoot(
 		excludeId = conformingId("entity", from.id.isNot)
 	}
 	if (targets.length > MAX_COUNT_TARGETS) return refuse("count_only_targets_over_4")
+	return {spaceId, typeId, relationTypeId, targets, excludeId}
+}
+
+function planRoot(
+	root: FieldNode,
+	fragments: Map<string, SelectionSetNode>,
+	variables: Record<string, unknown>,
+): RelationsDistinctRoot {
+	if (!root.selectionSet) return refuse("count_only")
+	const aggregatesKey = planAggregates(root.selectionSet, fragments)
+	const args: Record<string, unknown> = {}
+	for (const arg of root.arguments ?? []) args[arg.name.value] = valueFromASTUntyped(arg.value, variables)
+	for (const name of Object.keys(args)) if (!PAGING_ARGS.has(name)) refuse("count_only")
+	const filter = args.filter
+	let rawBranches: unknown[]
+	if (isRecord(filter) && Object.keys(filter).length === 1 && "or" in filter) {
+		if (!Array.isArray(filter.or) || filter.or.length === 0) return refuse("count_only")
+		rawBranches = filter.or
+	} else {
+		rawBranches = [filter]
+	}
+	const parsed = rawBranches.map(planBranch)
+	const first = parsed[0]
+	if (!first) return refuse("count_only")
+	const byProperty = new Map<string, string[]>()
+	for (const b of parsed) {
+		if (b.spaceId !== first.spaceId || b.typeId !== first.typeId || b.excludeId !== first.excludeId)
+			return refuse("count_only")
+		const existing = byProperty.get(b.relationTypeId)
+		const merged = existing ? [...new Set([...existing, ...b.targets])] : b.targets
+		if (merged.length > MAX_COUNT_TARGETS) return refuse("count_only_targets_over_4")
+		byProperty.set(b.relationTypeId, merged)
+	}
+	const branches: RelationsDistinctBranch[] = [...byProperty.entries()].map(([relationTypeId, targets]) => ({
+		relationTypeId,
+		targets,
+	}))
+	const totalTargets = branches.reduce((sum, b) => sum + b.targets.length, 0)
+	if (totalTargets > MAX_ANY_OF_SCANS) return refuse("count_only")
 	return {
 		key: root.alias?.value ?? root.name.value,
 		aggregatesKey,
-		spaceId,
-		typeId,
-		relationTypeId,
-		targets,
-		excludeId,
+		spaceId: first.spaceId,
+		typeId: first.typeId,
+		branches,
+		excludeId: first.excludeId,
 	}
 }
 
@@ -225,11 +261,23 @@ async function readRoot(deps: EntityShadowDeps, root: RelationsDistinctRoot, lab
 	const started = performance.now()
 	let count: TypeCount
 	try {
-		count = await readTypeCount({
-			geoSpaceIds: scope.geoSpaceIds,
-			typeId: conformingId("entity", root.typeId),
-			where: {property: conformingId("entity", root.relationTypeId), targets: root.targets},
-		})
+		const [only] = root.branches
+		count = await readTypeCount(
+			root.branches.length === 1 && only
+				? {
+						geoSpaceIds: scope.geoSpaceIds,
+						typeId: conformingId("entity", root.typeId),
+						where: {property: conformingId("entity", only.relationTypeId), targets: only.targets},
+					}
+				: {
+						geoSpaceIds: scope.geoSpaceIds,
+						typeId: conformingId("entity", root.typeId),
+						anyOf: root.branches.map((b) => ({
+							property: conformingId("entity", b.relationTypeId),
+							targets: b.targets,
+						})),
+					},
+		)
 		observeGeoDbRead((performance.now() - started) / 1000, "ok")
 	} catch (error) {
 		observeGeoDbRead((performance.now() - started) / 1000, "error")
@@ -248,8 +296,10 @@ async function readRoot(deps: EntityShadowDeps, root: RelationsDistinctRoot, lab
 		try {
 			const card = await askGeoDb(deps, root.excludeId, root.spaceId)
 			const typed = card.some((r) => r.prop === TYPES_PROPERTY && r.raw === root.typeId)
-			const targets = new Set(root.targets)
-			const related = card.some((r) => r.prop === root.relationTypeId && targets.has(r.raw))
+			const related = root.branches.some((b) => {
+				const targets = new Set(b.targets)
+				return card.some((r) => r.prop === b.relationTypeId && targets.has(r.raw))
+			})
 			if (typed && related) counted -= 1
 		} catch (error) {
 			deps.log.warn(`${label} distinct count excluded card read failed`, {

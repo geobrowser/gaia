@@ -8,6 +8,7 @@
  *
  *   search(query: "..", spaceId: <uuid>, first: N) { id .. }
  *   searchConnection(query: "..", spaceId: <uuid>, first: N) { nodes { id .. } }
+ *   searchConnection(query: "..", spaceId: <uuid>, first: N) { edges { node { id .. } } }
  *
  * Without `spaceId` gaia ranks every Space; geo-db's search takes several Spaces in one request and ranks across
  * them (docs/api/09 §1, a union scope scored against the summed statistics), so the shadow asks it ONE search
@@ -22,7 +23,7 @@
  *   - filter: a connection `filter` changes PostGraphile's set; geo-db's search takes only a type filter.
  *   - args: anything beside query, spaceId and first (offset, cursors, similarityThreshold), or a query the
  *     lexical search cannot take (under two characters, over 250, starting with `-`).
- *   - selection: `id` (or `nodes { id }`) is not selected, or a directive is used.
+ *   - selection: `id` (or `nodes { id }` / `edges { node { id } }`) is not selected, or a directive is used.
  *   - definite_refusal: the serve's lexical search refused the text (`refused: DefiniteRefusal`; the pin takes no typeahead of 65
  *     to 250 code points, nor one that folds under 2). The warn line carries `queryLength` in code points, never the text.
  *   - not_single_root: the field appears twice (aliases) or beside another root field.
@@ -935,13 +936,21 @@ function inlineFields(set: SelectionSetNode, fragments: Map<string, SelectionSet
 	return out
 }
 
-/** The response key of `id` in a selection, or throws when it is not selected as a plain field. */
-function idKeyOf(set: SelectionSetNode | undefined, fragments: Map<string, SelectionSetNode>): string {
-	if (!set) return refuse("selection")
+/** `searchConnection { edges { node { id .. } } }`: response keys of the `edges` list and each edge's `node`. */
+export type SearchEdgesKey = {edgesKey: string; nodeKey: string}
+
+/** The response key of `id` in a selection, or null when not selected as a plain field (directives still throw). */
+function findIdKey(set: SelectionSetNode | undefined, fragments: Map<string, SelectionSetNode>): string | null {
+	if (!set) return null
 	const id = inlineFields(set, fragments).find(
 		(f) => f.name.value === "id" && !f.arguments?.length && !f.selectionSet,
 	)
-	return id ? (id.alias?.value ?? "id") : refuse("selection")
+	return id ? (id.alias?.value ?? "id") : null
+}
+
+/** The response key of `id` in a selection, or throws when it is not selected as a plain field. */
+function idKeyOf(set: SelectionSetNode | undefined, fragments: Map<string, SelectionSetNode>): string {
+	return findIdKey(set, fragments) ?? refuse("selection")
 }
 
 export function analyzeSearchOperation(
@@ -949,7 +958,7 @@ export function analyzeSearchOperation(
 	document: Parameters<typeof parseOperation>[0],
 	operationName: string | null,
 	variables: Record<string, unknown>,
-): SearchAnalysis & {idKey?: string; nodesKey?: string} {
+): SearchAnalysis & {idKey?: string; nodesKey?: string; edges?: SearchEdgesKey} {
 	try {
 		const parsed = parseOperation(document, operationName, variables)
 		if (parsed.roots.length !== 1 || parsed.roots[0]?.name.value !== field) return refuse("not_single_root")
@@ -976,21 +985,42 @@ export function analyzeSearchOperation(
 		const key = root.alias?.value ?? field
 		let idKey: string
 		let nodesKey: string | undefined
+		let edges: SearchEdgesKey | undefined
 		if (field === SEARCH_FIELD) idKey = idKeyOf(root.selectionSet, parsed.fragments)
 		else {
 			if (!root.selectionSet) return refuse("selection")
-			const nodes = inlineFields(root.selectionSet, parsed.fragments).find(
-				(f) => f.name.value === "nodes" && !f.arguments?.length,
-			)
-			if (!nodes) return refuse("selection")
-			nodesKey = nodes.alias?.value ?? "nodes"
-			idKey = idKeyOf(nodes.selectionSet, parsed.fragments)
+			const children = inlineFields(root.selectionSet, parsed.fragments)
+			let foundIdKey: string | null = null
+			for (const child of children) {
+				if (child.name.value !== "nodes" || child.arguments?.length) continue
+				const candidate = findIdKey(child.selectionSet, parsed.fragments)
+				if (candidate !== null && foundIdKey === null) {
+					nodesKey = child.alias?.value ?? "nodes"
+					foundIdKey = candidate
+				}
+			}
+			if (foundIdKey === null) {
+				for (const child of children) {
+					if (child.name.value !== "edges" || child.arguments?.length || !child.selectionSet) continue
+					for (const edgeChild of inlineFields(child.selectionSet, parsed.fragments)) {
+						if (edgeChild.name.value !== "node" || edgeChild.arguments?.length) continue
+						const candidate = findIdKey(edgeChild.selectionSet, parsed.fragments)
+						if (candidate !== null && foundIdKey === null) {
+							edges = {edgesKey: child.alias?.value ?? "edges", nodeKey: edgeChild.alias?.value ?? "node"}
+							foundIdKey = candidate
+						}
+					}
+				}
+			}
+			if (foundIdKey === null) return refuse("selection")
+			idKey = foundIdKey
 		}
 		return {
 			ok: true,
 			plan: {field, key, query: text, spaceId, ...(typeFilter ? {typeFilter} : {})},
 			idKey,
-			nodesKey,
+			...(nodesKey !== undefined ? {nodesKey} : {}),
+			...(edges !== undefined ? {edges} : {}),
 		}
 	} catch (error) {
 		if (error instanceof Unsupported) return {ok: false, reason: error.reason}
@@ -999,11 +1029,22 @@ export function analyzeSearchOperation(
 }
 
 /** PostGraphile's ids in rank order, normalized, or null when the answer is not the expected shape. */
-export function extractRankedIds(body: unknown, plan: SearchPlan, idKey: string, nodesKey?: string): string[] | null {
+export function extractRankedIds(
+	body: unknown,
+	plan: SearchPlan,
+	idKey: string,
+	nodesKey?: string,
+	edges?: SearchEdgesKey,
+): string[] | null {
 	const data = asRecord(asRecord(body)?.data)
 	if (!data) return null
 	let list = data[plan.key]
 	if (nodesKey !== undefined) list = asRecord(list)?.[nodesKey]
+	else if (edges !== undefined) {
+		const rawEdges = asRecord(list)?.[edges.edgesKey]
+		if (!Array.isArray(rawEdges)) return null
+		list = rawEdges.map((edge) => asRecord(edge)?.[edges.nodeKey])
+	}
 	if (!Array.isArray(list)) return null
 	const ids: string[] = []
 	for (const item of list) {
@@ -1015,9 +1056,18 @@ export function extractRankedIds(body: unknown, plan: SearchPlan, idKey: string,
 }
 
 /** The `name` PostGraphile returned for its first result, when the operation selected it. */
-export function extractTop1Name(body: unknown, plan: SearchPlan, nodesKey?: string): string | undefined {
+export function extractTop1Name(
+	body: unknown,
+	plan: SearchPlan,
+	nodesKey?: string,
+	edges?: SearchEdgesKey,
+): string | undefined {
 	let list = asRecord(asRecord(body)?.data)?.[plan.key]
 	if (nodesKey !== undefined) list = asRecord(list)?.[nodesKey]
+	else if (edges !== undefined) {
+		const rawEdges = asRecord(list)?.[edges.edgesKey]
+		list = Array.isArray(rawEdges) ? [asRecord(rawEdges[0])?.[edges.nodeKey]] : undefined
+	}
 	const name = Array.isArray(list) ? asRecord(list[0])?.name : undefined
 	return typeof name === "string" ? name : undefined
 }
@@ -1147,7 +1197,7 @@ function createSearchShadow(
 				recordGatewayShadowSkipped(field, "response_unreadable")
 				return
 			}
-			const postgres = extractRankedIds(body, plan, analysis.idKey ?? "id", analysis.nodesKey)
+			const postgres = extractRankedIds(body, plan, analysis.idKey ?? "id", analysis.nodesKey, analysis.edges)
 			compareMs += performance.now() - parseStart
 			if (!postgres) {
 				deps.log.info(`${label} skipped: PostGraphile answer not comparable`, {})
@@ -1378,7 +1428,7 @@ function createSearchShadow(
 			// A degraded verdict is refined by the first results' names (class, and ok_exact); an unreadable name leaves it degraded, class other.
 			let names: {query: string; postgresName?: string; geodbName?: string} | undefined
 			if (compareRanked(postgres, geodb).verdict === "degraded") {
-				const pgName = extractTop1Name(body, plan, analysis.nodesKey)
+				const pgName = extractTop1Name(body, plan, analysis.nodesKey, analysis.edges)
 				const pgTop = postgres[0] as string
 				const geoTop = geodb[0] as string
 				names = {query: plan.query, ...(pgName !== undefined ? {postgresName: pgName} : {})}
@@ -1407,6 +1457,7 @@ function createSearchShadow(
 				names,
 				origin,
 				plan.spaceId ? "one" : "every",
+				plan.query,
 			)
 			if (verdict.verdict === "degraded" && sampleDegraded())
 				deps.log.warn(`${label} degraded (sampled 1 in 50)`, {

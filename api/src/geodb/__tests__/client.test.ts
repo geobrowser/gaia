@@ -541,6 +541,64 @@ lines(() => frame("+", ""))
 		client.close()
 	})
 
+	it("records pipe read stages by field in gaia_api_geodb_read_stage_by_field_seconds without altering the legacy stage histogram", async () => {
+		const row = [PROP, "Timed", "stmt", ENTITY, "1"].join("\t") + "\n"
+		const {client} = fakePipe(
+			`
+process.stdout.write("ready\\n")
+lines(() => {
+	const body = ${JSON.stringify(row)}
+	process.stdout.write("+" + Buffer.byteLength(body) + " rt_us=4200\\n" + body)
+})
+`,
+			{poolSize: 1, keepWarmMs: 60_000, pipeTimed: true},
+		)
+		activateGeoDbMetrics()
+		const byFieldCount = (field: string, stage: string) =>
+			Number(
+				new RegExp(
+					`gaia_api_geodb_read_stage_by_field_seconds_count\\{field="${field}",stage="${stage}"\\} (\\d+)`,
+				).exec(renderGeoDbCardMetrics())?.[1],
+			)
+		const byFieldSum = (field: string, stage: string) =>
+			Number(
+				new RegExp(
+					`gaia_api_geodb_read_stage_by_field_seconds_sum\\{field="${field}",stage="${stage}"\\} ([0-9.e-]+)`,
+				).exec(renderGeoDbCardMetrics())?.[1],
+			)
+		const legacyCount = (stage: string, shape: string) =>
+			Number(
+				new RegExp(
+					`gaia_api_geodb_read_stage_seconds_count\\{stage="${stage}",shape="${shape}"\\} (\\d+)`,
+				).exec(renderGeoDbCardMetrics())?.[1],
+			)
+
+		const relBefore = {
+			wait: byFieldCount("relation", "wait"),
+			wire: byFieldCount("relation", "wire"),
+			wireSum: byFieldSum("relation", "wire"),
+			firstByte: byFieldCount("relation", "first_byte"),
+			answer: byFieldCount("relation", "answer"),
+			parse: byFieldCount("relation", "parse"),
+		}
+		const otherBefore = byFieldCount("other", "answer")
+		const legacyBefore = legacyCount("answer", "one")
+
+		await withReadCaller("relation", () => client.readCard({geoSpaceId: SPACE, entityId: ENTITY}))
+		await withReadCaller("not-a-known-field" as never, () => client.readCard({geoSpaceId: SPACE, entityId: ENTITY}))
+
+		expect(byFieldCount("relation", "wait") - relBefore.wait).toBe(1)
+		expect(byFieldCount("relation", "wire") - relBefore.wire).toBe(1)
+		expect(byFieldSum("relation", "wire") - relBefore.wireSum).toBeCloseTo(0.0042, 6)
+		expect(byFieldCount("relation", "first_byte") - relBefore.firstByte).toBe(1)
+		expect(byFieldCount("relation", "answer") - relBefore.answer).toBe(1)
+		expect(byFieldCount("relation", "parse") - relBefore.parse).toBe(1)
+		expect(byFieldCount("other", "answer") - otherBefore).toBe(1)
+		expect(legacyCount("answer", "one") - legacyBefore).toBe(2)
+		expect(renderGeoDbCardMetrics()).not.toContain("not-a-known-field")
+		client.close()
+	})
+
 	it("answers many concurrent requests over the pool, each with its own rows", async () => {
 		const {client, starts} = fakePipe(
 			`
@@ -1903,6 +1961,44 @@ lines((line) => {
 		await expect(
 			client.readTypeCount?.({geoSpaceIds: [SPACE], typeId: T, where: {property: R, targets: [X]}}),
 		).resolves.toEqual({members: 5, scanned: 15, complete: true})
+		client.close()
+	})
+
+	it("sends any_of for union count and rejects invalid anyOf", async () => {
+		const R2 = "d7b3e5a1c2f44a6e9b8d0f1a2b3c4d5e"
+		const Y = "22222222222242228222222222222222"
+		const {client} = fakePipe(`
+process.stdout.write("ready\\n")
+lines((line) => {
+	const [spaces, doc] = line.split("\\t")
+	const ok = spaces === "${SPACE}" && doc.includes(".count = true") && doc.includes('.any_of = .{ .@"${R}" = .{ .in = .{ "${X}", "${Y}" } }, .@"${R2}" = .{ .eq = "${Y}" } }')
+	if (!ok) return frame("-", "bad document " + doc)
+	frame("+", "4\\t12\\t1\\n")
+})
+`)
+		await expect(
+			client.readTypeCount?.({
+				geoSpaceIds: [SPACE],
+				typeId: T,
+				anyOf: [
+					{property: R, targets: [X, Y]},
+					{property: R2, targets: [Y]},
+				],
+			}),
+		).resolves.toEqual({members: 4, scanned: 12, complete: true})
+		await expect(
+			client.readTypeCount?.({
+				geoSpaceIds: [SPACE],
+				typeId: T,
+				anyOf: [
+					{property: R, targets: [X]},
+					{property: R, targets: [Y]},
+				],
+			}),
+		).rejects.toMatchObject({reason: "bad_request"})
+		await expect(client.readTypeCount?.({geoSpaceIds: [SPACE], typeId: T, anyOf: []})).rejects.toMatchObject({
+			reason: "bad_request",
+		})
 		client.close()
 	})
 
