@@ -128,7 +128,7 @@ export const SERVE_MIN_ASK = 30
 export const SERVE_MAX_ASK = 100
 
 /**
- * Most words of a query the bm25 call is asked for. geo-db's bm25 costs about 45 ms a query word (live 73e7093303: 1 word
+ * Most words of a query the bm25 call is asked for. geo-db's bm25 costs about 45 ms a query word (live 31494e0070: 1 word
  * 150 ms, 10 words 530 ms, 25 words 1.5 s), so a title-length query is the 2 s tail of `search`. Ten words pick out the
  * entity; the exact-name leg still gets the whole text.
  */
