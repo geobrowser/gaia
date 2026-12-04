@@ -1592,6 +1592,29 @@ describe("search shadow ranks like the serve by default", () => {
 		expect(log.warn).toHaveBeenCalledWith(expect.stringContaining("type filter read failed"), expect.anything())
 	})
 
+	const typeReads = (readCards: {mock: {calls: unknown[][]}}) =>
+		readCards.mock.calls.filter(([a]) => (a as {property?: string}).property === TYPES_PROPERTY)
+
+	it("reads the bm25 head and the typeahead fallback hits in ONE card read, with the same ranked output", async () => {
+		const [a, b, c, d] = ids(4).map(geo) as [string, string, string, string]
+		// bm25 finds a and b (a is a Claim, excluded); the final-token typeahead finds b, c, d.
+		const answers: Record<string, string[]> = {"ada lov": [a, b], lov: [b, c, d]}
+		const readCards = vi.fn(async ({entityIds}: {entityIds: string[]}) =>
+			entityIds.includes(a) ? [typeRow(a, CLAIM)] : [],
+		)
+		const {shadows, searchLexical, log} = setupServe(answers, {readCards})
+		await compare(shadows, "ada lov")
+		expect(typeReads(readCards)).toHaveLength(1)
+		expect(searchLexical.mock.calls.map(([x]) => [x.text, x.mode]).sort()).toEqual([
+			["ada lov", "bm25"],
+			["lov", "typeahead"],
+		])
+		expect(log.info).toHaveBeenCalledWith(
+			expect.stringContaining("compared"),
+			expect.objectContaining({sampleGeoDb: [b, c, d]}),
+		)
+	})
+
 	const makeDeferred = <T>() => {
 		let resolve!: (value: T) => void
 		let reject!: (reason?: unknown) => void
@@ -1602,7 +1625,9 @@ describe("search shadow ranks like the serve by default", () => {
 		return {promise, resolve, reject}
 	}
 
-	it("starts final-token typeahead in parallel with the first card_exclude when bm25 is below first + margin", async () => {
+	// Outside the every-Space scope a short bm25 answer runs the typeahead first and reads the cards once (above); the
+	// speculative overlap below is what the every-Space scope keeps.
+	it("every-Space: starts final-token typeahead in parallel with the first card_exclude when bm25 is below first + margin", async () => {
 		const [a, b, c, d] = ids(4).map(geo) as [string, string, string, string]
 		const events: string[] = []
 		const excludeEntered = makeDeferred<void>()
@@ -1631,7 +1656,11 @@ describe("search shadow ranks like the serve by default", () => {
 			return typeaheadDone.promise
 		})
 
-		const pending = rankAsServed({searchLexical}, {geoSpaceIds: [GEO_SPACE], text: "ada lov", first: 3}, {exclude})
+		const pending = rankAsServed(
+			{searchLexical},
+			{geoSpaceIds: [GEO_SPACE], text: "ada lov", first: 3, everySpace: true},
+			{exclude},
+		)
 
 		await excludeEntered.promise
 		// Typeahead must already have started BEFORE the first card_exclude resolves.
@@ -1649,7 +1678,7 @@ describe("search shadow ranks like the serve by default", () => {
 		expect(excludeCalls).toBe(2)
 	})
 
-	it("discards the speculative typeahead without waiting when card_exclude survivors fill the window", async () => {
+	it("every-Space: discards the speculative typeahead without waiting when card_exclude survivors fill the window", async () => {
 		const hits = ids(5).map(geo)
 		const firstExclude = makeDeferred<string[]>()
 		const typeaheadStarted = makeDeferred<void>()
@@ -1662,7 +1691,11 @@ describe("search shadow ranks like the serve by default", () => {
 			return typeaheadDone.promise
 		})
 
-		const pending = rankAsServed({searchLexical}, {geoSpaceIds: [GEO_SPACE], text: "ada lov", first: 3}, {exclude})
+		const pending = rankAsServed(
+			{searchLexical},
+			{geoSpaceIds: [GEO_SPACE], text: "ada lov", first: 3, everySpace: true},
+			{exclude},
+		)
 		await typeaheadStarted.promise
 		firstExclude.resolve(hits.slice(0, 3))
 
@@ -1794,6 +1827,18 @@ describe("search shadow ranks like the serve by default", () => {
 		expect(typeaheads).toBe(1)
 		blockerTypeahead.resolve([])
 		await holder
+	})
+
+	it("does not read typeahead cards when bm25's survivors already fill the window", async () => {
+		const hits = ids(25).map(geo)
+		const readCards = vi.fn(async () => [])
+		const {shadows, log} = setupServe({"ada lov": hits, lov: ids(3).map(geo)}, {readCards})
+		await compare(shadows, "ada lov")
+		expect(typeReads(readCards)).toHaveLength(1)
+		expect(log.info).toHaveBeenCalledWith(
+			expect.stringContaining("compared"),
+			expect.objectContaining({sampleGeoDb: hits.slice(0, 5)}),
+		)
 	})
 })
 

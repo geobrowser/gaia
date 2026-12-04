@@ -288,7 +288,7 @@ describe("rankAsServed exact-name leg", () => {
 		expect(out).not.toContain(B)
 	})
 
-	it("asks the typeahead leg for the Name property only", async () => {
+	it("asks the exact leg for the Name property only", async () => {
 		const asked: {mode: string; prop?: string}[] = []
 		const search: GeoDbSearchClient = {
 			searchLexical: async () => [],
@@ -298,7 +298,7 @@ describe("rankAsServed exact-name leg", () => {
 			},
 		}
 		await rankAsServed(search, args)
-		expect(asked.find((a) => a.mode === "typeahead")?.prop).toBe(NAME_PROPERTY)
+		expect(asked.find((a) => a.mode === "exact")?.prop).toBe(NAME_PROPERTY)
 		expect(asked.find((a) => a.mode === "bm25")?.prop).toBeUndefined()
 	})
 
@@ -318,7 +318,7 @@ describe("rankAsServed exact-name leg", () => {
 			},
 		}
 		await rankAsServed(search, args)
-		expect(asked.map((a) => a.mode)).toEqual(["bm25", "typeahead"])
+		expect(asked.map((a) => a.mode)).toEqual(["bm25", "exact"])
 		expect(asked[0]?.optional).toBeUndefined()
 		expect(asked[1]?.optional).toBe(true)
 	})
@@ -661,7 +661,7 @@ describe("rankAsServed long-query bm25 cap", () => {
 		const {calls, search} = seen()
 		const twelve = Array.from({length: 12}, (_, i) => `word${i}`).join(" ")
 		await rankAsServed(search, {...args, text: twelve})
-		expect(calls.find((c) => c.mode === "typeahead")?.text).toBe(twelve)
+		expect(calls.find((c) => c.mode === "exact")?.text).toBe(twelve)
 	})
 
 	it("leaves a query of 10 words or fewer untouched", async () => {
@@ -676,7 +676,7 @@ describe("rankAsServed long-query bm25 cap", () => {
 		const twelve = Array.from({length: 12}, (_, i) => `w${i + 1}`).join(",")
 		await rankAsServed(search, {...args, text: twelve})
 		expect(calls.find((c) => c.mode === "bm25")?.text).toBe("w1 w2 w3 w4 w5 w6 w7 w8 w9 w10")
-		expect(calls.find((c) => c.mode === "typeahead")?.text).toBe(twelve)
+		expect(calls.find((c) => c.mode === "exact")?.text).toBe(twelve)
 	})
 })
 
@@ -1022,7 +1022,7 @@ describe("exact-name leg word bound", () => {
 			searchLexical: async () => [],
 			searchLexicalScored: async (a) => {
 				calls.push({mode: a.mode, text: a.text})
-				return a.mode === "typeahead" ? exact : [hit(B, 42, "other")]
+				return a.mode === "exact" ? exact : [hit(B, 42, "other")]
 			},
 		}
 		return {search, calls}
@@ -1057,14 +1057,14 @@ describe("exact-name leg word bound", () => {
 		const text = words(MAX_EXACT_LEG_WORDS)
 		const {search, calls} = spy([hit(A, 5, text)])
 		expect(await rankAsServed(search, {...args, text})).toEqual([A, B])
-		expect(calls.map((c) => c.mode)).toEqual(["bm25", "typeahead"])
+		expect(calls.map((c) => c.mode)).toEqual(["bm25", "exact"])
 	})
 
 	it("a text over the bound makes no typeahead call and answers bm25's order, never an exact hit", async () => {
 		const text = words(MAX_EXACT_LEG_WORDS + 1)
 		const {search, calls} = spy([hit(A, 5, text)])
 		expect(await rankAsServed(search, {...args, text})).toEqual([B])
-		expect(calls.filter((c) => c.mode === "typeahead" && c.text === text)).toEqual([])
+		expect(calls.filter((c) => c.mode === "exact" && c.text === text)).toEqual([])
 		expect(calls[0]?.text).toBe(capBm25Text(text))
 	})
 
@@ -1144,7 +1144,7 @@ describe("rankAsServed slot accounting against the real search queue", () => {
 		await Promise.resolve()
 
 		// Requests a and b took two slots each (bm25, then the exact leg on a free slot); c, d, e queued bm25 only.
-		expect(calls.map((c) => c.mode)).toEqual(["bm25", "typeahead", "bm25", "typeahead"])
+		expect(calls.map((c) => c.mode)).toEqual(["bm25", "exact", "bm25", "exact"])
 
 		// Drain: each freed slot starts one queued bm25, never a typeahead.
 		for (let round = 0; round < 6; round++) {
@@ -1155,7 +1155,7 @@ describe("rankAsServed slot accounting against the real search queue", () => {
 
 		expect(settled.every((s) => "r" in s)).toBe(true)
 		expect(calls.filter((c) => c.mode === "bm25")).toHaveLength(5)
-		expect(calls.filter((c) => c.mode === "typeahead")).toHaveLength(2)
+		expect(calls.filter((c) => c.mode === "exact")).toHaveLength(2)
 	})
 
 	it("releases the slot when a search throws, so the next queued request still runs", async () => {
@@ -1228,5 +1228,47 @@ describe("rankAsServed non-exact rerank: coverage rules", () => {
 
 	it("at equal coverage and length neither hit is preferred: the key id order decides", async () => {
 		expect(await run("red apple", hit(A, 40, "apple red x"), hit(B, 40, "red apple y"))).toEqual([A, B])
+	})
+})
+
+describe("rankAsServed typeahead fallback order", () => {
+	// bm25 finds nothing (an unfinished final word), so the final-token typeahead supplies every hit.
+	const fallback = (ids: string[]): GeoDbSearchClient => ({
+		searchLexical: async () => ids,
+		searchLexicalScored: async () => [],
+	})
+
+	it("orders the appended typeahead hits by global score, highest first, not by geo-db's order", async () => {
+		const tieKeys = keys({
+			[A]: {score: 0.1, id: "a"},
+			[B]: {score: 0.9, id: "b"},
+			[C]: {score: 0.5, id: "c"},
+		})
+		expect(await rankAsServed(fallback([A, B, C]), args, {tieKeys})).toEqual([B, C, A])
+	})
+
+	it("breaks a global-score tie by the key id and puts an unscored hit after scored ones", async () => {
+		const tieKeys = keys({
+			[A]: {score: 0.5, id: "0002"},
+			[B]: {score: 0.5, id: "0001"},
+		})
+		expect(await rankAsServed(fallback([C, A, B]), args, {tieKeys})).toEqual([B, A, C])
+	})
+
+	it("keeps geo-db's order when the key read fails, and with no reader", async () => {
+		const failing = async (): Promise<never> => {
+			throw new Error("down")
+		}
+		expect(await rankAsServed(fallback([A, B, C]), args, {tieKeys: failing})).toEqual([A, B, C])
+		expect(await rankAsServed(fallback([A, B, C]), args)).toEqual([A, B, C])
+	})
+
+	it("never moves a bm25 hit below a fallback hit", async () => {
+		const search: GeoDbSearchClient = {
+			searchLexical: async () => [B, C],
+			searchLexicalScored: async () => [hit(A, 42)],
+		}
+		const tieKeys = keys({[A]: {score: 0, id: "a"}, [B]: {score: 1, id: "b"}, [C]: {score: 0.5, id: "c"}})
+		expect(await rankAsServed(search, args, {tieKeys})).toEqual([A, B, C])
 	})
 })

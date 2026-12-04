@@ -1,5 +1,5 @@
 import {createHash} from "node:crypto"
-import {type GeoDb, classify, poolRefusal} from "./geodb.js"
+import {classify, deadLetterClass, type GeoDb, poolRefusal} from "./geodb.js"
 import {log} from "./log.js"
 import type {Metrics} from "./metrics.js"
 import type {SpaceRecord, Store} from "./state.js"
@@ -142,7 +142,10 @@ export async function applyIntents(
 			return
 		}
 		deps.store.deadLetter({...meta, intent: slice[0], err: outcome.error})
-		deps.metrics.deadLetters.inc({kind: outcome.pool ? "host_pool" : "intent"})
+		deps.metrics.deadLetters.inc({
+			kind: outcome.pool ? "host_pool" : "intent",
+			class: deadLetterClass(outcome.error),
+		})
 		deps.metrics.chunks.inc({result: "dead_letter"})
 		log(conflict ? "warn" : "error", "intent refused by geo-db, skipped", {
 			...meta,

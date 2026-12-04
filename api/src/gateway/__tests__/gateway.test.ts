@@ -489,12 +489,70 @@ describe("shadow in-flight cap", () => {
 			)
 		})
 
+		it("a streamed response past the size cap with no content-length", async () => {
+			const chunk = new Uint8Array(1024 * 1024).fill(32)
+			const streamed = () =>
+				new Response(
+					new ReadableStream({
+						start(c) {
+							c.enqueue(chunk)
+							c.enqueue(chunk)
+							c.close()
+						},
+					}),
+					{headers: {"content-type": "application/json"}},
+				)
+			const big = await run(streamed)
+			await vi.waitFor(() =>
+				expect(renderGatewayMetrics()).toContain(
+					'gaia_api_gateway_shadow_skipped_total{field="metas",reason="response_too_large"} 1',
+				),
+			)
+			expect(big.shadow).not.toHaveBeenCalled()
+			const small = await run(() => new Response('{"data":{}}', {headers: {"content-type": "application/json"}}))
+			expect(small.shadow).toHaveBeenCalledTimes(1)
+		})
+
 		it("never counts a probe's response", async () => {
 			const probe = await run(() => new Response("oops", {status: 500}), {"x-gateway-probe": "1"})
 			expect(probe.metrics).toContain(
 				'gaia_api_gateway_shadow_skipped_total{field="metas",reason="response_unreadable"} 0',
 			)
 		})
+	})
+
+	it("an observer is not handed a streamed answer past the size cap with no content-length", async () => {
+		const observe = vi.fn(async () => {})
+		const chunk = new Uint8Array(1024 * 1024).fill(32)
+		const body = () =>
+			new Response(
+				new ReadableStream({
+					start(c) {
+						c.enqueue(chunk)
+						c.enqueue(chunk)
+						c.close()
+					},
+				}),
+				{headers: {"content-type": "application/json"}},
+			)
+		let make = body
+		const gateway = createGateway({
+			config: readGatewayConfig({GRAPHQL_GATEWAY: "on"}),
+			delegate: async () => make(),
+			observers: [{inspect: () => true, observe}],
+		})
+		const req = () =>
+			new Request("http://api/graphql", {
+				method: "POST",
+				headers: {"content-type": "application/json"},
+				body: JSON.stringify({query: "{ metas { nodes { id } } }"}),
+			})
+		await (await gateway(req(), {})).text()
+		await new Promise((resolve) => setTimeout(resolve, 20))
+		expect(observe).not.toHaveBeenCalled()
+		make = () => new Response('{"data":{}}', {headers: {"content-type": "application/json"}})
+		await (await gateway(req(), {})).text()
+		await vi.waitFor(() => expect(observe).toHaveBeenCalledTimes(1))
 	})
 
 	it("sheds a sampled operation without running its shadow while the geo-db pool is overloaded, counted skipped not failed", async () => {
