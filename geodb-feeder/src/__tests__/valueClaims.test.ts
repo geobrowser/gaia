@@ -483,6 +483,22 @@ describe("runValueClaims", () => {
 		expect(done.done[SPACE]).toBe(7)
 	})
 
+	it("journals an entity geo-db holds but the journal lacks after a clean batch, and a dry run leaves it unknown", async () => {
+		const key = (n: number) => cid("entity", hex(n))
+		const dry = store([2])
+		await runValueClaims(mk(dry, source(), world()), {...OPTS, dryRun: true})
+		expect(dry.hasEntity(SPACE, key(1))).toBe(false)
+		expect(dry.hasEntity(SPACE, key(3))).toBe(false)
+		const s = store([2])
+		const stats = await runValueClaims(mk(s, source(), world()), OPTS)
+		expect(stats.deadLettered).toBe(0)
+		// entities 1 and 3 were unjournaled; the clean batch marked them so a later live `set` finds them
+		expect(s.hasEntity(SPACE, key(1))).toBe(true)
+		expect(s.hasEntity(SPACE, key(3))).toBe(true)
+		// and the mark is durable: a store reopened on the same directory sees it
+		expect(new Store(s.dir).hasEntity(SPACE, key(1))).toBe(true)
+	})
+
 	it("never writes a property the exclude set names", async () => {
 		const w = world()
 		await runValueClaims(mk(store(), source(), w), {
