@@ -14,6 +14,7 @@
 # Needs yq, jq, promtool and python3. Run from anywhere; run.sh calls it.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+gateway_shadow_required="gaia_api_gateway_shadow_total gaia_api_gateway_shadow_failed_total gaia_api_gateway_shadow_mismatch_total gaia_api_geodb_card_shadow_total gaia_api_geodb_row_skipped_total gaia_api_gateway_shadow_unsupported_shape_total gaia_api_gateway_shadow_order_check_skipped_total"
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
 
@@ -31,6 +32,7 @@ required_for() {
     geodb-gateway-scorecard.json) echo "${scorecard_required}" ;;
     geodb-feeder.json) echo "${feeder_required}" ;;
     geodb-search-quality.json) echo "${search_quality_required}" ;;
+    geodb-gateway-shadow.json) echo "${gateway_shadow_required}" ;;
     *) echo "" ;;
   esac
 }
@@ -129,3 +131,6 @@ expect_fail "${work}/served.json" "" "gateway-served bogus gaia_api_ series" '.p
 expect_fail "${work}/served.json" "" "gateway-served bogus geodb_ series" '.panels[1].targets[0].expr = "sum(geodb_no_such_series_total)"'
 yq -r '.data["gaia-api-security.json"]' "${here}/../api-security-dashboard.yaml" > "${work}/sec.json"
 expect_fail "${work}/sec.json" "" "api-security duplicate panel id" '.panels[2].id = .panels[1].id'
+expect_fail "${work}/geodb-gateway-shadow.json" "${gateway_shadow_required}" "gateway shadow unparsable PromQL" '.panels[1].targets[0].expr = "sum by (field) (rate(gaia_api_gateway_shadow_total[5m])"'
+expect_fail "${work}/geodb-gateway-shadow.json" "${gateway_shadow_required}" "gateway shadow duplicate panel id" '.panels[2].id = .panels[1].id'
+expect_fail "${work}/geodb-gateway-shadow.json" "${gateway_shadow_required}" "gateway shadow skip-counter panels dropped" '.panels |= map(select(.id != 28 and .id != 29 and .id != 30))'

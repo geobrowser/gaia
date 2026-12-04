@@ -1,0 +1,11 @@
+# Alerts that deliberately use a severity outside {warning, critical}. One "<alertname> <severity>" per line.
+# Shrink only: change the alert to warning or critical and delete its line.
+GeoDbWireRefusedProbeSustained info
+GeoDbSessionsAtOldestRevision info
+GeoDbAdmissionClaimOverClamp info
+GeoDbDerivedImageNotUsed info
+GovernanceShadowShedGrowing info
+GovernanceQueriesShadowShedGrowing info
+ApiGeoDbRowSkippedJump info
+GeoDbFeederDeleteRelationPredatesWindow info
+GatewaySearchTop1RatioLow info
