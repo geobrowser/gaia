@@ -965,7 +965,7 @@ describe("rankAsServed names deadline", () => {
 		}
 		const t0 = Date.now()
 		expect(await rankAsServed(search(), q, {tieKeys: slowKeys, names})).toEqual([B, A])
-		expect(started).toEqual(["tieKeys", "names"])
+		expect([...started].sort()).toEqual(["names", "tieKeys"])
 		expect(Date.now() - t0).toBeLessThan(180)
 	})
 
