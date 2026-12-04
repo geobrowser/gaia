@@ -552,6 +552,16 @@ export async function orderLikePostgres(
 		const reranked = exactRun.length > 0 && !exactNaN
 		if (trace) trace.restReranked = restReranked
 		if (reranked || restReranked) {
+			// The Names read does not depend on the tie keys, so it starts beside them: the two waits overlap instead of
+			// adding (each is a read on the shared geo-db pool, and a slow pool made the sum the tail of a search). When the
+			// tie keys fail, geo-db's order is kept and the Names read, already sent, is dropped.
+			const namesRead =
+				restReranked && names
+					? names(restRun.map((r) => r.hit.entity)).then(
+							(value) => ({ok: true as const, value}),
+							(error: unknown) => ({ok: false as const, error}),
+						)
+					: undefined
 			let keys: ReadonlyMap<string, TieKey> | null = null
 			try {
 				keys = await tieKeys(
@@ -572,14 +582,12 @@ export async function orderLikePostgres(
 			}
 			// The Names of the hits being reranked, for their coverage; a failed read leaves them on their matched texts.
 			let nameOf: ReadonlyMap<string, string> = new Map()
-			if (keys && restReranked && names) {
-				try {
-					nameOf = await names(restRun.map((r) => r.hit.entity))
+			if (keys && namesRead) {
+				const settled = await namesRead
+				if (settled.ok) {
+					nameOf = settled.value
 					if (trace) trace.names = "ok"
-				} catch (error) {
-					nameOf = new Map()
-					if (trace) trace.names = error instanceof NamesTimeout ? "timeout" : "failed"
-				}
+				} else if (trace) trace.names = settled.error instanceof NamesTimeout ? "timeout" : "failed"
 			}
 			if (keys) {
 				const global = (entity: string) => {
