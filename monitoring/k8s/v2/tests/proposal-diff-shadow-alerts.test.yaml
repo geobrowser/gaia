@@ -1,0 +1,132 @@
+rule_files:
+  - __RULES__
+evaluation_interval: 1m
+tests:
+  - name: failed ratio over 5% with >= 20 attempted fires after 30m hold
+    interval: 1m
+    input_series:
+      # 10% failed (0.1/m failed, 0.9/m match => 6 failed + 54 match = 60 attempted in 1h)
+      - series: 'gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", pod="api-a", result="failed"}'
+        values: '0+0.1x90'
+      - series: 'gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", pod="api-a", result="match"}'
+        values: '0+0.9x90'
+      - series: 'gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", pod="api-a", result="mismatch"}'
+        values: '0x90'
+      - series: 'gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", pod="api-a", result="unsupported"}'
+        values: '0+2x90'
+    alert_rule_test:
+      # At 25m total attempted is 25 (>= 20), condition first becomes true at 20m, so still pending at 45m
+      - {eval_time: 25m, alertname: ProposalDiffShadowFailedRatioHigh, exp_alerts: []}
+      - {eval_time: 45m, alertname: ProposalDiffShadowFailedRatioHigh, exp_alerts: []}
+      # Sustained 30m (20m -> 50m): fires at 50m; mismatch alert stays quiet
+      - eval_time: 55m
+        alertname: ProposalDiffShadowFailedRatioHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+            exp_annotations:
+              summary: More than 5% of proposal-diff shadow reads failed (1h, at least 20 attempted)
+              description: >-
+                More than 5% of attempted proposal-diff shadow reads (match, mismatch, failed; excluding unsupported)
+                failed over the last 1h, sustained for 30m, with at least 20 attempted. The shadow never changes or
+                delays a response, but sustained failures blind the diff comparison. Break it down with
+                sum by (why) (increase(gaia_api_proposal_diff_shadow_failed_total{namespace="gaia", job="api"}[1h])) and
+                sum by (result) (increase(gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api"}[1h])).
+                RUNBOOK section 6.
+      - {eval_time: 55m, alertname: ProposalDiffShadowMismatchRatioHigh, exp_alerts: []}
+
+  - name: failed ratio under 5% stays quiet
+    interval: 1m
+    input_series:
+      # 4% failed (0.04/m failed, 0.96/m match => 2.4 failed + 57.6 match = 60 attempted in 1h)
+      - series: 'gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", pod="api-a", result="failed"}'
+        values: '0+0.04x90'
+      - series: 'gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", pod="api-a", result="match"}'
+        values: '0+0.96x90'
+      - series: 'gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", pod="api-a", result="mismatch"}'
+        values: '0x90'
+    alert_rule_test:
+      - {eval_time: 60m, alertname: ProposalDiffShadowFailedRatioHigh, exp_alerts: []}
+      - {eval_time: 90m, alertname: ProposalDiffShadowFailedRatioHigh, exp_alerts: []}
+
+  - name: failed ratio below min-traffic guard stays quiet even with high unsupported volume
+    interval: 1m
+    input_series:
+      # 100% failed but only 12 attempted in 1h (< 20 guard); 180 unsupported must not satisfy the guard
+      - series: 'gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", pod="api-a", result="failed"}'
+        values: '0+0.2x90'
+      - series: 'gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", pod="api-a", result="match"}'
+        values: '0x90'
+      - series: 'gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", pod="api-a", result="mismatch"}'
+        values: '0x90'
+      - series: 'gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", pod="api-a", result="unsupported"}'
+        values: '0+3x90'
+    alert_rule_test:
+      - {eval_time: 60m, alertname: ProposalDiffShadowFailedRatioHigh, exp_alerts: []}
+      - {eval_time: 90m, alertname: ProposalDiffShadowFailedRatioHigh, exp_alerts: []}
+
+  - name: mismatch ratio over 5% with >= 20 compared fires after 30m hold
+    interval: 1m
+    input_series:
+      # 10% mismatch (0.1/m mismatch, 0.9/m match => 6 mismatch + 54 match = 60 compared in 1h)
+      - series: 'gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", pod="api-a", result="mismatch"}'
+        values: '0+0.1x90'
+      - series: 'gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", pod="api-a", result="match"}'
+        values: '0+0.9x90'
+      - series: 'gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", pod="api-a", result="failed"}'
+        values: '0x90'
+      - series: 'gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", pod="api-a", result="unsupported"}'
+        values: '0+2x90'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: ProposalDiffShadowMismatchRatioHigh, exp_alerts: []}
+      - {eval_time: 45m, alertname: ProposalDiffShadowMismatchRatioHigh, exp_alerts: []}
+      - eval_time: 55m
+        alertname: ProposalDiffShadowMismatchRatioHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+            exp_annotations:
+              summary: More than 5% of compared proposal-diff shadow reads mismatched (1h, at least 20 compared)
+              description: >-
+                More than 5% of compared proposal-diff shadow reads (match, mismatch; excluding failed and unsupported)
+                had at least one base-side statement missing from geo-db over the last 1h, sustained for 30m, with at
+                least 20 compared. Break it down with
+                sum by (field) (increase(gaia_api_proposal_diff_shadow_mismatch_total{namespace="gaia", job="api"}[1h])),
+                sum by (outcome) (increase(gaia_api_proposal_diff_shadow_statements_total{namespace="gaia", job="api"}[1h])),
+                and sum by (resolved) (increase(gaia_api_proposal_diff_shadow_base_total{namespace="gaia", job="api"}[1h])).
+                RUNBOOK section 6.
+      - {eval_time: 55m, alertname: ProposalDiffShadowFailedRatioHigh, exp_alerts: []}
+
+  - name: mismatch ratio under 5% stays quiet
+    interval: 1m
+    input_series:
+      # 4% mismatch (0.04/m mismatch, 0.96/m match => 2.4 mismatch + 57.6 match = 60 compared in 1h)
+      - series: 'gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", pod="api-a", result="mismatch"}'
+        values: '0+0.04x90'
+      - series: 'gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", pod="api-a", result="match"}'
+        values: '0+0.96x90'
+      - series: 'gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", pod="api-a", result="failed"}'
+        values: '0x90'
+    alert_rule_test:
+      - {eval_time: 60m, alertname: ProposalDiffShadowMismatchRatioHigh, exp_alerts: []}
+      - {eval_time: 90m, alertname: ProposalDiffShadowMismatchRatioHigh, exp_alerts: []}
+
+  - name: mismatch ratio below min-traffic guard stays quiet even with failed and unsupported traffic
+    interval: 1m
+    input_series:
+      # 100% mismatch but only 12 compared in 1h (< 20 guard); failed and unsupported must not satisfy the guard
+      - series: 'gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", pod="api-a", result="mismatch"}'
+        values: '0+0.2x90'
+      - series: 'gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", pod="api-a", result="match"}'
+        values: '0x90'
+      - series: 'gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", pod="api-a", result="failed"}'
+        values: '0+1x90'
+      - series: 'gaia_api_proposal_diff_shadow_total{namespace="gaia", job="api", pod="api-a", result="unsupported"}'
+        values: '0+3x90'
+    alert_rule_test:
+      - {eval_time: 60m, alertname: ProposalDiffShadowMismatchRatioHigh, exp_alerts: []}
+      - {eval_time: 90m, alertname: ProposalDiffShadowMismatchRatioHigh, exp_alerts: []}
