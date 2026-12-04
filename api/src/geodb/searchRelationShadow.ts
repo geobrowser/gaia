@@ -24,8 +24,8 @@
 
 import {sql} from "drizzle-orm"
 import type {NodePgDatabase} from "drizzle-orm/node-postgres"
-import {PROBE_NO_HIT_QUERY} from "../gateway/searchMetrics"
 import {RELATION_QUERY, sampleRelationIds} from "../gateway/probe"
+import {PROBE_NO_HIT_QUERY} from "../gateway/searchMetrics"
 import {createIntervalSampler, DEFAULT_SAMPLER_INTERVAL_MS, type IntervalSampler} from "./intervalSampler"
 
 type Database = NodePgDatabase<Record<string, unknown>>
