@@ -2814,6 +2814,111 @@ Alertmanager silences:
 - Upgrading geo-db: build a new image tag, change the pinned tag in `geodb/k8s/v2/geodb.yaml` and
   `api/k8s/v2/api.yaml` together, and redeploy. Read the geo-db release notes for store-format changes first. A change of the store's persistent revision needs §8 first.
 
+### Reading the geo-db latency tail: slow-request lines, parking, worker queue wait, and search stages
+
+When gateway read latency spikes or `GeoDbParkWaitSustained`, `GeoDbWorkerQueueGrowing`, `GeoDbWorkerPoolSaturated`, or `GatewayShadowSlowerThanPostgres` fires, read the signals in order so you do not attribute one caller's work to another or confuse load-burst correlation with causality.
+
+#### 1. Isolate the caller before blaming `geodb-0`
+
+- **Do not read `gaia_api_geodb_read_stage_seconds` `shape="several"` as a single field's tail.** That histogram pools every multi-Space / unscoped caller (`search`, `searchConnection`, `relation`, `entity`, `entities`, `entitiesConnection`). Compare `stage="wait"` against `stage="first_byte"` only to separate `api` client-pool queueing from time inside `geodb-0` (`wait` p99 ~1 ms with high `first_byte` means the time is inside `geodb-0`).
+- **Isolate per field and per caller:**
+  ```promql
+  # Per-field geo-db shadow p99 (dashboard: geodb-gateway-shadow-dashboard)
+  histogram_quantile(0.99, sum by (field, le) (rate(gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api"}[1h])))
+
+  # Mean latency and share of reads per caller within shape="several"
+  sum by (caller) (increase(gaia_api_geodb_reads_by_caller_seconds_total{namespace="gaia", job="api", shape="several"}[6h]))
+    / sum by (caller) (increase(gaia_api_geodb_reads_by_caller_total{namespace="gaia", job="api", shape="several"}[6h]))
+  ```
+
+#### 2. Slow-request log lines (`$K logs geodb-0`)
+
+`geodb-0` writes a slow-request line to stderr (`src/server/request_log.zig`) even with `request_log` off whenever a request's `duration_us` or `park_wait_us` exceeds `100_000` us (100 ms). Output is capped at 5 lines/s; dropped lines are counted into `suppressed=<N>` on the next line. Lines carry no timestamp of their own — pass `--timestamps` to `kubectl logs`.
+
+| field(s) | meaning and caveats |
+| --- | --- |
+| `class=`, `session=`, `reading=`, `document=` | Request class (`pinned`, `live`, `write`, `bulk`), session id, and 16-hex hashes of `db_ref` and request payload. |
+| `claim=`, `taken=`, `outcome=` | Lent claim front in bytes, bytes actually taken, and `ok`, `refused:<code>`, or `cut:<code>`. |
+| `duration_us=`, `park_wait_us=`, `slow=1`, `suppressed=` | Total duration in microseconds; `park_wait_us=` prints only when `> 0`; `suppressed=` prints only when lines were dropped by the 5/s quota since the previous line. |
+| `op=` | Wire opcode name (`lexical_search`, `execute_query`, `read_blob`, `derived_scan`, `apply_edit`, `derived_get`, etc.). |
+| `query_fp=`, `plan=`, `plan_shape=`, `root=`, `first=` | For `execute_query`: normalized 16-hex query fingerprint (no literals), query kind (`geoql`, `gql`, `plan`), `count_only` or `page`, root field name (`entity`, `entities`), and page size. Note: relation lookups print `root=entity` (never `root=relation`). |
+| `search_mode=`, `search_scope=`, `search_pins=`, `search_words=`, `search_k=`, `search_first=` | For `lexical_search`: `bm25` or `typeahead`, scope kind (`every_space`, `source_vector`, etc.), explicit Space pin count, word count, `k`, and page size. Query text is never logged. |
+| `wait_us=`, `wait_cause=`, `wait_holder=` | Lock wait details when `wait_us > 0`. |
+| `every_space=1`, `blob_pieces=`, `blob_hold_memo_*` | For `read_blob`: whether the read scanned every Space, piece count, and `BlobHoldMemo` hit/miss/invalidation counters. |
+| `derived_kind=`, `derived_collection=`, `derived_topic=`, `derived_rows=` | For `derived_scan` / derived reads: `page` or `count`, collection id, 32-hex topic/group id, and row count. |
+
+**What the slow line does *not* carry:** it does not print a **park cause** (`session_cap`, `claim_queue_cap`, `claim_short`, `no_free_context`) and it does not carry **worker queue wait**. Read both from Prometheus below.
+
+#### 3. Park counters and deployed admission caps (`job="geodb"`)
+
+Always include `session=""` on per-class `geodb_requests_*` selectors. Per-session rows are off by default (`metrics_session_rows = false`); if enabled for debugging, `session=""` keeps only the node-level fold and avoids double-counting live rooms.
+
+- **Parks and park wait (live on `geodb:73e7093303` and `final`):**
+  ```promql
+  # Total parks vs. claim-region parks by class
+  increase(geodb_requests_parked_total{namespace="gaia", job="geodb", session=""}[1h])
+  increase(geodb_requests_claim_parked_total{namespace="gaia", job="geodb", session=""}[1h])
+
+  # Mean park wait (us) and peak park wait (us); alert GeoDbParkWaitSustained fires > 100000 us for 10m
+  sum by (class) (rate(geodb_requests_park_wait_us_sum{namespace="gaia", job="geodb", session=""}[5m]))
+    / sum by (class) (rate(geodb_requests_park_wait_us_count{namespace="gaia", job="geodb", session=""}[5m]))
+  geodb_requests_park_wait_us_max{namespace="gaia", job="geodb", session=""}
+  geodb_requests_parked_now{namespace="gaia", job="geodb", session=""}
+  ```
+- **Client-visible failures vs. request ends:** clients observe a failure on `geodb_requests_refused_total + geodb_requests_cut_total + geodb_requests_reply_cut_total`. A `reply_cut` was already counted in `geodb_requests_finished_total`, so never add `reply_cut` to `finished + refused + cut` when counting total ended requests.
+- **Deployed caps (`geodb/k8s/v2/geodb.yaml`, ConfigMap `geodb-serve-config`):** `session_requests_in_flight = 8`, `request_deadline_ms = 30000`, `spaces = 2048`, `server_rooms_carving = 67108864`, and no `live_requests_in_flight` key. With `live_requests_in_flight` unset, `Caps.capOf(.live)` defaults to `2 * pinned`, giving per-session caps of **live = 16**, **pinned = 8**, and **bulk = 1**.
+  - **Reading trap:** `geodb_requests_in_flight{class="live", session=""}` is the **node-wide** sum across all open sessions (`geodb_sessions_open`), not a single session's count. Seeing a peak of 16 across ~175 open sessions does not prove one session hit its per-session cap of 16.
+- **Park-by-cause breakdown (post-roll, once the park-by-cause counter is in the pinned serve image):**
+  ```promql
+  sum by (class, cause) (increase(geodb_requests_parked_by_cause_total{namespace="gaia", job="geodb", session=""}[24h]))
+  ```
+  `cause` is `session_cap`, `claim_queue_cap`, `claim_short`, or `no_free_context` (value-frame parks are in no cause, so causes sum to `<= geodb_requests_parked_total`). If `cause="session_cap"` dominates `class="live"` parks after the roll, tune `live_requests_in_flight` in `geodb-serve-config` (or client pooling in `api`) rather than changing engine code.
+
+#### 4. Worker queue wait and busy time by `op`
+
+Both `geodb_worker_queue_wait_seconds_total{op}` and `geodb_worker_busy_seconds_total{op}` use the same 15 bounded `op` labels (`execute_query`, `fetch_next_page`, `entity_versions`, `lexical_search`, `read_blob`, `list_spaces`, `list_versions`, `diff_range`, `derived_read`, `apply_edit`, `mutate_other`, `subscription`, `federation`, `http`, `control`). Compare them alongside `geodb_workers_busy_max` (60 s peak vs. `geodb_workers_pool_size`), `geodb_worker_queue_depth_max`, and the `geodb:workers_busy_max:max5m` / `geodb:worker_queue_depth_max:max5m` recording rules (`GeoDbWorkerQueueGrowing`, `GeoDbWorkerPoolSaturated`):
+
+```promql
+# Average queue depth and average busy workers contributed by each op
+rate(geodb_worker_queue_wait_seconds_total{namespace="gaia", job="geodb"}[5m])
+rate(geodb_worker_busy_seconds_total{namespace="gaia", job="geodb"}[5m])
+
+# Queue wait per busy second by op (separates lane-queue waiting from execution cost)
+increase(geodb_worker_queue_wait_seconds_total{namespace="gaia", job="geodb"}[1h])
+  / increase(geodb_worker_busy_seconds_total{namespace="gaia", job="geodb"}[1h])
+
+# Node lock contention (holds >= 1 s also log "node lock held N ms")
+rate(geodb_node_lock_hold_seconds_total{namespace="gaia", job="geodb"}[5m])
+```
+
+`control` (handshakes) runs on a handshake lane capped at half the worker pool (`>= 1` worker) so handshake bursts on `node_mutex` leave workers for read lanes; high `control` queue wait with low `control` busy time is expected under connection churn.
+
+#### 5. Per-stage search timing (`geodb_search_stage_duration_us*`)
+
+Added in geo-db `0ccc3c4f0d` (ISS-863-418; visible on `/metrics` once a serve image containing it is rolled). Fixed `stage` values: `bm25`, `typeahead`, `typeahead_fallback`, `scope_fanout`, `name_reads`, `fuse`.
+
+```promql
+# Per-stage p50 and p99 (microseconds, upper bound of the 18-bucket histogram)
+geodb_search_stage_duration_us{namespace="gaia", job="geodb", quantile="0.500"}
+geodb_search_stage_duration_us{namespace="gaia", job="geodb", quantile="0.990"}
+
+# Per-stage mean (microseconds) and stage entry rate over a window
+increase(geodb_search_stage_duration_us_sum{namespace="gaia", job="geodb"}[15m])
+  / increase(geodb_search_stage_duration_us_count{namespace="gaia", job="geodb"}[15m])
+```
+
+Use these together with `GeoDbLexicalTypeaheadShareRefusalsHigh` (every-Space typeahead capped at half the worker pool) to see which stage dominates slow every-Space searches.
+
+#### 6. Testnet baseline and what was ruled out (2026-12-03/04 on `geodb:73e7093303`)
+
+A 24 h Prometheus and 26 h `geodb-0` slow-log investigation established the following baseline and eliminated several common false leads:
+
+- **Pooled `shape="several"` p99 (~0.93 s) was search, not `relation`:** over 6 h, `search` (20.9k) + `searchConnection` (17.4k) made up ~83% of `shape="several"` at 0.26–0.27 s mean, whereas `relation` (3.9k) averaged ~60 ms. Isolated `gaia_api_gateway_shadow_geodb_seconds{field="relation"}` (12,286 reads / 24 h) had p50 50 ms, p99 225 ms, 21 reads > 0.5 s, and 5 reads > 1 s (~p99.9).
+- **The ~50 ms `relation` body vs. the 0.7–1.7 s tail:** on `geodb:73e7093303`, unscoped `relation(id)` still walked every Space (~32 us × ~1,582 Spaces ≈ 50 ms), explaining the p50 body (fixed in geo-db `38517a7856` / ISS-864-317, ~2.4 ms for `*`, awaiting roll), not the 0.7–1.7 s tail.
+- **Ruled out — request parking as the cause of the 0.7–1.7 s tail:** 15-minute slow-relation counts correlated (`r = 0.72`) with `geodb_requests_parked_total{class="live"}` (117k live parks / 24 h, only 6% claim parks, `parked_now` max 95). However, in 26 h of `geodb-0` slow logs (8,061 printed slow lines + 4,091 suppressed), only **8 of 8,061 slow lines (0.1%)** carried `park_wait_us > 0` (median 9 ms, max 85 ms), and only **2 of 362 lines in the 0.7–1.7 s band** parked (85 ms and 78 ms). Meanwhile **280 of the 362** were `lexical_search` with `search_scope=every_space` (218 `typeahead`, 62 `bm25`). The `r = 0.72` correlation was a shared load-burst artifact; the 0.7–1.7 s tail was search's own execution time, not parking.
+- **Ruled out — search head-of-line blocking as the dominant cause of point-read wait:** 24 h `geodb_worker_queue_wait_seconds_total` vs. `geodb_worker_busy_seconds_total` showed `lexical_search` at 815 s wait / 25,206 s busy (0.03 s wait per busy s) vs. `execute_query` at 5,412 s wait / 48,509 s busy (0.11 s wait per busy s — 3.6× higher per unit of work), `derived_read` at 3,592 s / 636 s (5.6×), and `control` at 12,167 s / 805 s (15.1×, handshake lane). Search rarely queued behind itself or others; point reads lost time in the **lane queue**, not behind search head-of-line blocking.
+- **Also ruled out:** feeder applies, commit rounds, compaction/flush bursts (`r ≈ 0` or negative), page-cache misses (`r = 0.00`), `every_pin` misses (`0`), gateway client pool wait (`stage="wait"` p99 ~1 ms), and a single session hitting its in-flight cap in slow logs (busiest session had 23 slow lines across 4,283 sessions; the 8 parked slow lines came from 8 different sessions).
+
 ## 8. Migrating the store across a persistent cut
 
 geo-db's store carries a persistent revision (`/data/store/FORMAT`, line `persistent <n> <fingerprint>`). A serve built at
