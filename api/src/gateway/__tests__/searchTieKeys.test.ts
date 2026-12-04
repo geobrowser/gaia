@@ -4,7 +4,7 @@ import type {DerivedReader} from "../../geodb/derived"
 import type {GeoDbSearchClient, SearchHit} from "../../geodb/search"
 import {__resetSearchCallMetricsForTests, renderSearchCallMetrics} from "../searchCallMetrics"
 import {rankAsServed} from "../searchShadow"
-import {createTieKeys} from "../searchTieKeys"
+import {createGlobalScoreCache, createTieKeys, readGlobalScoreCache} from "../searchTieKeys"
 
 const gaiaOf = (n: number) => `aaaaaaaa-aaaa-4aaa-8aaa-${String(n).padStart(12, "0")}`
 
@@ -301,5 +301,95 @@ describe("createTieKeys untested branches", () => {
 		expect(keys.size).toBe(20)
 		expect(keys.get("g0")?.score).toBe(0.3)
 		expect(Number.isNaN(keys.get("g19")?.score)).toBe(true)
+	})
+})
+
+describe("global score cache", () => {
+	const gaia = new Map([
+		["g1", gaiaOf(1)],
+		["g2", gaiaOf(2)],
+		["g3", gaiaOf(3)],
+	])
+	const counting = () => {
+		const calls: [number, string][] = []
+		const reader: DerivedReader = {
+			get: async (c, key) => {
+				calls.push([c, key])
+				return key.endsWith("2") ? null : ({score: 0.5} as never)
+			},
+			close: () => {},
+		}
+		return {calls, reader}
+	}
+	const hitMiss = () => {
+		const m = renderSearchCallMetrics()
+		const n = (r: string) =>
+			Number(new RegExp(`gaia_api_search_global_score_cache_total\\{result="${r}"\\} (\\d+)`).exec(m)?.[1])
+		return [n("hit"), n("miss")]
+	}
+
+	beforeEach(() => __resetSearchCallMetricsForTests())
+
+	it("reads each global score once, including a missing row, and counts hits and misses", async () => {
+		const {calls, reader} = counting()
+		const globalScoreCache = createGlobalScoreCache({ttlMs: 1000, maxEntries: 10})
+		const tieKeys = createTieKeys({gaiaIdsOf: async () => gaia, reader, globalScoreCache})
+		const first = await tieKeys(["g1", "g2", "g3"])
+		const second = await tieKeys(["g1", "g2", "g3"])
+		expect(calls).toHaveLength(3)
+		expect(second).toEqual(first)
+		expect(second.get("g2")?.score).toBeNaN()
+		expect(second.get("g1")?.score).toBe(0.5)
+		expect(hitMiss()).toEqual([3, 3])
+	})
+
+	it("does not cache Space-local reads", async () => {
+		const {calls, reader} = counting()
+		const globalScoreCache = createGlobalScoreCache({ttlMs: 1000, maxEntries: 10})
+		const tieKeys = createTieKeys({gaiaIdsOf: async () => gaia, reader, globalScoreCache})
+		const space = "bbbbbbbb-bbbb-4bbb-8bbb-000000000001"
+		await tieKeys(["g1"], space)
+		await tieKeys(["g1"], space)
+		await tieKeys(["g1"])
+		expect(calls.map(([c]) => c)).toEqual([3, 3, 2])
+	})
+
+	it("does not cache a failed read", async () => {
+		let fail = true
+		const reader: DerivedReader = {
+			get: async () => {
+				if (fail) throw new Error("boom")
+				return {score: 0.7} as never
+			},
+			close: () => {},
+		}
+		const globalScoreCache = createGlobalScoreCache({ttlMs: 1000, maxEntries: 10})
+		const tieKeys = createTieKeys({gaiaIdsOf: async () => gaia, reader, globalScoreCache})
+		await expect(tieKeys(["g1"])).rejects.toThrow("boom")
+		fail = false
+		expect((await tieKeys(["g1"])).get("g1")?.score).toBe(0.7)
+	})
+
+	it("expires entries after the TTL and evicts the least recently used past the cap", () => {
+		let t = 0
+		const c = createGlobalScoreCache({ttlMs: 100, maxEntries: 2, now: () => t})
+		c.set("a", 1)
+		c.set("b", 2)
+		expect(c.get("a")).toBe(1) // a is now most recent
+		c.set("c", 3) // evicts b
+		expect(c.get("b")).toBeUndefined()
+		expect(c.get("a")).toBe(1)
+		expect(c.size).toBe(2)
+		t = 100
+		expect(c.get("a")).toBeUndefined()
+		expect(c.get("c")).toBeUndefined()
+		expect(c.size).toBe(0)
+	})
+
+	it("reads its settings from env: default on, 0 turns it off", () => {
+		expect(readGlobalScoreCache({})).toBeDefined()
+		expect(readGlobalScoreCache({SHADOW_TIE_KEYS_GLOBAL_SCORE_CACHE_TTL_MS: "0"})).toBeUndefined()
+		expect(readGlobalScoreCache({SHADOW_TIE_KEYS_GLOBAL_SCORE_CACHE_MAX_ENTRIES: "0"})).toBeUndefined()
+		expect(readGlobalScoreCache({SHADOW_TIE_KEYS_GLOBAL_SCORE_CACHE_TTL_MS: "junk"})).toBeDefined()
 	})
 })

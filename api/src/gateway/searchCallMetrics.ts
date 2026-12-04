@@ -83,6 +83,12 @@ export function recordNamesTimeout(path: TieKeysPath): void {
 	namesTimeouts.set(path, (namesTimeouts.get(path) ?? 0) + 1)
 }
 
+const globalScoreCache = new Map<CardExcludeHitResult, number>()
+/** One global-score lookup of the shadow's tie-key read: served from the in-process cache (`hit`) or read from geo-db (`miss`). */
+export function recordGlobalScoreCache(result: CardExcludeHitResult, n = 1): void {
+	if (n > 0) globalScoreCache.set(result, (globalScoreCache.get(result) ?? 0) + n)
+}
+
 export function recordTypeaheadFallback(outcome: FallbackOutcome): void {
 	fallback.set(outcome, (fallback.get(outcome) ?? 0) + 1)
 }
@@ -202,6 +208,12 @@ export function renderSearchCallMetrics(): string {
 	)
 	for (const r of CARD_EXCLUDE_HIT_RESULTS)
 		lines.push(`gaia_api_search_card_exclude_hit_ids_60s_total{result="${r}"} ${cardExcludeHitIds60.get(r) ?? 0}`)
+	lines.push(
+		"# HELP gaia_api_search_global_score_cache_total Shadow-only global-score lookups of the tie-key read, by result: hit (in-process cache) or miss (read from geo-db).",
+		"# TYPE gaia_api_search_global_score_cache_total counter",
+	)
+	for (const r of CARD_EXCLUDE_HIT_RESULTS)
+		lines.push(`gaia_api_search_global_score_cache_total{result="${r}"} ${globalScoreCache.get(r) ?? 0}`)
 	return `${lines.join("\n")}\n`
 }
 
@@ -212,6 +224,7 @@ export function __resetSearchCallMetricsForTests(): void {
 	tieKeysTimeouts.clear()
 	namesTimeouts.clear()
 	cardExcludeHitIds.clear()
+	globalScoreCache.clear()
 	cardExcludeSeen.clear()
 	cardExcludeHitIds60.clear()
 	cardExcludeSeen60.clear()
