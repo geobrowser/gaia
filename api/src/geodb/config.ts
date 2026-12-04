@@ -24,6 +24,13 @@ export type GeoDbCardConfig = {
 	/** Long-lived `geodb-client pipe` workers, each one connection and one request at a time. */
 	poolSize: number
 	/**
+	 * Pool slots reserved exclusively for served/card callers (`serve`, `card_route`): shadow-class callers never
+	 * claim them, so served reads do not queue behind shadow bursts or hit cold worker respawns from shadow timeouts.
+	 * Default `0` (off: all slots shared). Clamped to `[0, poolSize - 1]` so at least one shared slot remains for
+	 * shadow reads. GEODB_CARD_DEDICATED_SLOTS.
+	 */
+	cardDedicatedSlots?: number
+	/**
 	 * Read an entity's card across several Spaces in one `geodb-client pipe` line (`<space>,<space>\t<geoql>`).
 	 * Needs a geodb-client built from geo-db 353ab26313 or later; an older one refuses the line and loses its
 	 * worker, so this is off until the image is bumped. GEODB_MULTI_SPACE_READS=on.
@@ -232,6 +239,9 @@ export function parseMode(raw: string | undefined): GeoDbCardMode {
 export function readGeoDbCardConfig(env: Record<string, string | undefined>): GeoDbCardConfig {
 	const timeout = Number(env.GEODB_TIMEOUT_MS)
 	const pool = Math.floor(Number(env.GEODB_POOL_SIZE))
+	const poolSize = Number.isFinite(pool) && pool > 0 ? Math.min(pool, MAX_POOL_SIZE) : DEFAULT_POOL_SIZE
+	const dedicated = Math.floor(Number(env.GEODB_CARD_DEDICATED_SLOTS))
+	const cardDedicatedSlots = Number.isFinite(dedicated) && dedicated > 0 ? Math.min(dedicated, poolSize - 1) : 0
 	const grantTtl = Number(env.GEODB_GRANT_TTL_S)
 	const pipeTimed = env.GEODB_PIPE_TIMED?.trim().toLowerCase()
 	return {
@@ -277,7 +287,8 @@ export function readGeoDbCardConfig(env: Record<string, string | undefined>): Ge
 		propertyInfo: env.GEODB_PROPERTY_INFO_SHADOW?.trim().toLowerCase() === "on",
 		relationsMembership: env.GEODB_RELATIONS_MEMBERSHIP_SHADOW?.trim().toLowerCase() === "on",
 		holdersLookup: env.GEODB_HOLDERS_LOOKUP?.trim().toLowerCase() === "on",
-		poolSize: Number.isFinite(pool) && pool > 0 ? Math.min(pool, MAX_POOL_SIZE) : DEFAULT_POOL_SIZE,
+		poolSize,
+		cardDedicatedSlots,
 		grantTtlS: Number.isFinite(grantTtl) && grantTtl > 0 ? grantTtl : DEFAULT_GRANT_TTL_S,
 		pipeTimed: pipeTimed === "1" || pipeTimed === "on" || pipeTimed === "true",
 	}

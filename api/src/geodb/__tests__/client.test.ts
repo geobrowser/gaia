@@ -2660,3 +2660,215 @@ describe("timed pipe lines default off and unknown-timed replies", () => {
 		client.close()
 	})
 })
+
+describe("GEODB_CARD_DEDICATED_SLOTS reserved served/card pool slots", () => {
+	const okFrame = (body: string) => `+${Buffer.byteLength(body)}\n${body}`
+	const id = (n: number) => n.toString(16).padStart(32, "0")
+	const cardRow = (entityId: string, label: string) => `${[PROP, label, "stmt", entityId, "1"].join("\t")}\n`
+
+	type ControlledWorker = {
+		id: number
+		stdout: PassThrough
+		pendingLines: string[]
+		replyNext: (body?: string) => void
+	}
+
+	function controlledPipe(config: GeoDbCardConfig) {
+		const workers: ControlledWorker[] = []
+		const spawn: SpawnPipe = () => {
+			const stdout = new PassThrough()
+			const emitter = new EventEmitter()
+			const pendingLines: string[] = []
+			let buf = ""
+			const worker: ControlledWorker = {
+				id: workers.length + 1,
+				stdout,
+				pendingLines,
+				replyNext(body = "") {
+					const line = pendingLines.shift()
+					if (!line) throw new Error(`worker ${worker.id} has no pending request`)
+					stdout.write(okFrame(body))
+				},
+			}
+			workers.push(worker)
+			const stdin = new Writable({
+				write(chunk, _encoding, cb) {
+					buf += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk)
+					for (let nl = buf.indexOf("\n"); nl >= 0; nl = buf.indexOf("\n")) {
+						pendingLines.push(buf.slice(0, nl))
+						buf = buf.slice(nl + 1)
+					}
+					cb()
+				},
+			})
+			queueMicrotask(() => stdout.write("ready\n"))
+			return {
+				stdin,
+				stdout,
+				stderr: null,
+				kill: () => true,
+				on: (event, listener) => emitter.on(event, listener),
+			}
+		}
+		const client = createPipeGeoDbClient(config, {spawn, keepWarmMs: 60_000})
+		const tick = () => new Promise<void>((r) => setTimeout(r, 10))
+		return {client, workers, tick}
+	}
+
+	it("default 0 = OFF preserves existing pool behavior and byte-identical Prometheus series", async () => {
+		const metricNames = (text: string) =>
+			text
+				.split("\n")
+				.filter((line) => line.length > 0 && !line.startsWith("#"))
+				.map((line) => line.split(" ")[0])
+
+		const configOff = {...readGeoDbCardConfig({}), poolSize: 3, timeoutMs: 2000}
+		const configZero = {...readGeoDbCardConfig({GEODB_CARD_DEDICATED_SLOTS: "0"}), poolSize: 3, timeoutMs: 2000}
+		expect(configOff.cardDedicatedSlots).toBe(0)
+		expect(configZero.cardDedicatedSlots).toBe(0)
+
+		__resetGeoDbMetricsForTests()
+		activateGeoDbMetrics()
+		const baselineSeries = metricNames(renderGeoDbCardMetrics())
+
+		const {client, workers, tick} = controlledPipe(configZero)
+		// With default 0, shadow callers can occupy all 3 slots (100% existing behavior).
+		const shadows = [1, 2, 3, 4].map((n) =>
+			withReadCaller("governance_shadow", () => client.readCard({geoSpaceId: SPACE, entityId: id(n)})),
+		)
+		await tick()
+		expect(workers).toHaveLength(3)
+		expect(client.load()).toEqual({slots: 3, busy: 3, queued: 1})
+
+		// Complete all 4 reads and verify Prometheus metric series names are byte-identical.
+		for (const w of workers) w.replyNext("")
+		await tick()
+		const active = workers.find((w) => w.pendingLines.length > 0)
+		active?.replyNext("")
+		await Promise.all(shadows)
+
+		expect(metricNames(renderGeoDbCardMetrics())).toEqual(baselineSeries)
+		client.close()
+	})
+
+	it("with GEODB_CARD_DEDICATED_SLOTS=1, shadow callers never occupy the dedicated slot while card_route and serve use it immediately", async () => {
+		const config = {...readGeoDbCardConfig({GEODB_CARD_DEDICATED_SLOTS: "1"}), poolSize: 3, timeoutMs: 2000}
+		expect(config.cardDedicatedSlots).toBe(1)
+
+		const {client, workers, tick} = controlledPipe(config)
+
+		// Saturate the pool with 6 shadow-class reads across different shadow callers (including unlabelled `other`).
+		const shadowReads = [
+			withReadCaller("governance_shadow", () => client.readCard({geoSpaceId: SPACE, entityId: id(1)})),
+			withReadCaller("entity", () => client.readCard({geoSpaceId: SPACE, entityId: id(2)})),
+			client.readCard({geoSpaceId: SPACE, entityId: id(3)}), // unlabelled -> "other" (shadow)
+			withReadCaller("relationsConnection", () => client.readCard({geoSpaceId: SPACE, entityId: id(4)})),
+			withReadCaller("profile_shadow", () => client.readCard({geoSpaceId: SPACE, entityId: id(5)})),
+			withReadCaller("governance_shadow", () => client.readCard({geoSpaceId: SPACE, entityId: id(6)})),
+		]
+		await tick()
+
+		// Only the 2 shared slots are taken by shadow callers; 4 shadows remain queued and the dedicated slot stays free.
+		expect(workers).toHaveLength(2)
+		expect(client.load()).toEqual({slots: 3, busy: 2, queued: 4})
+
+		// A card_route read arrives while all shared slots are blocked by slow shadows: it immediately takes the dedicated slot.
+		const cardRead = withReadCaller("card_route", () => client.readCard({geoSpaceId: SPACE, entityId: id(101)}))
+		await tick()
+		expect(workers).toHaveLength(3)
+		expect(client.load()).toEqual({slots: 3, busy: 3, queued: 4})
+
+		const dedicatedWorker = workers[2]
+		expect(dedicatedWorker?.pendingLines).toHaveLength(1)
+		expect(dedicatedWorker?.pendingLines[0]).toContain(id(101))
+
+		// Complete the card_route read while shadows are still stuck on the shared slots.
+		dedicatedWorker?.replyNext(cardRow(id(101), "card-ok"))
+		expect(await cardRead).toEqual([{prop: PROP, raw: "card-ok"}])
+		await tick()
+
+		// After card_route finishes, pump() MUST NOT hand any of the 4 queued shadows to the dedicated slot!
+		expect(dedicatedWorker?.pendingLines).toHaveLength(0)
+		expect(client.load()).toEqual({slots: 3, busy: 2, queued: 4})
+
+		// A `serve` caller also immediately reuses the warm dedicated slot without spawning a new worker.
+		const serveRead = withReadCaller("serve", () => client.readCard({geoSpaceId: SPACE, entityId: id(102)}))
+		await tick()
+		expect(workers).toHaveLength(3)
+		expect(dedicatedWorker?.pendingLines).toHaveLength(1)
+		expect(dedicatedWorker?.pendingLines[0]).toContain(id(102))
+		dedicatedWorker?.replyNext(cardRow(id(102), "serve-ok"))
+		expect(await serveRead).toEqual([{prop: PROP, raw: "serve-ok"}])
+		await tick()
+		expect(dedicatedWorker?.pendingLines).toHaveLength(0)
+
+		// Now drain the 6 shadow reads through the 2 shared workers; dedicatedWorker never receives a shadow line.
+		for (let step = 0; step < 6; step++) {
+			const sharedBusy = [workers[0], workers[1]].find((w) => (w?.pendingLines.length ?? 0) > 0)
+			expect(sharedBusy).toBeDefined()
+			sharedBusy?.replyNext("")
+			await tick()
+			expect(dedicatedWorker?.pendingLines).toHaveLength(0)
+		}
+		await Promise.all(shadowReads)
+		expect(client.load()).toEqual({slots: 3, busy: 0, queued: 0})
+		client.close()
+	})
+
+	it("clamps invalid or oversized cardDedicatedSlots in createPipeGeoDbClient so shadow callers never deadlock", async () => {
+		// Oversized: poolSize=2, cardDedicatedSlots=5 -> clamps to 1 dedicated + 1 shared.
+		const oversized = controlledPipe({
+			...readGeoDbCardConfig({}),
+			poolSize: 2,
+			cardDedicatedSlots: 5,
+			timeoutMs: 2000,
+		})
+		const s1 = withReadCaller("entity", () => oversized.client.readCard({geoSpaceId: SPACE, entityId: id(1)}))
+		const s2 = withReadCaller("entity", () => oversized.client.readCard({geoSpaceId: SPACE, entityId: id(2)}))
+		await oversized.tick()
+		// 1 shared slot busy, 1 shadow queued; dedicated slot remains free for served callers.
+		expect(oversized.client.load()).toEqual({slots: 2, busy: 1, queued: 1})
+		const c1 = withReadCaller("card_route", () => oversized.client.readCard({geoSpaceId: SPACE, entityId: id(10)}))
+		await oversized.tick()
+		expect(oversized.client.load()).toEqual({slots: 2, busy: 2, queued: 1})
+		oversized.workers[1]?.replyNext("")
+		await c1
+		oversized.workers[0]?.replyNext("")
+		await oversized.tick()
+		oversized.workers[0]?.replyNext("")
+		await Promise.all([s1, s2])
+		oversized.client.close()
+
+		// poolSize=1, cardDedicatedSlots=1 -> clamps to 0 so shadow caller still runs.
+		const single = controlledPipe({
+			...readGeoDbCardConfig({}),
+			poolSize: 1,
+			cardDedicatedSlots: 1,
+			timeoutMs: 2000,
+		})
+		const singleShadow = withReadCaller("entity", () =>
+			single.client.readCard({geoSpaceId: SPACE, entityId: id(1)}),
+		)
+		await single.tick()
+		expect(single.client.load()).toEqual({slots: 1, busy: 1, queued: 0})
+		single.workers[0]?.replyNext("")
+		await singleShadow
+		single.client.close()
+
+		// Invalid negative / NaN -> clamps to 0 (all slots shared).
+		const invalid = controlledPipe({
+			...readGeoDbCardConfig({}),
+			poolSize: 2,
+			cardDedicatedSlots: -3,
+			timeoutMs: 2000,
+		})
+		const inv1 = withReadCaller("entity", () => invalid.client.readCard({geoSpaceId: SPACE, entityId: id(1)}))
+		const inv2 = withReadCaller("entity", () => invalid.client.readCard({geoSpaceId: SPACE, entityId: id(2)}))
+		await invalid.tick()
+		expect(invalid.client.load()).toEqual({slots: 2, busy: 2, queued: 0})
+		invalid.workers[0]?.replyNext("")
+		invalid.workers[1]?.replyNext("")
+		await Promise.all([inv1, inv2])
+		invalid.client.close()
+	})
+})
