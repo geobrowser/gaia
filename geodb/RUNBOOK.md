@@ -2919,6 +2919,41 @@ A 24 h Prometheus and 26 h `geodb-0` slow-log investigation established the foll
 - **Ruled out — search head-of-line blocking as the dominant cause of point-read wait:** 24 h `geodb_worker_queue_wait_seconds_total` vs. `geodb_worker_busy_seconds_total` showed `lexical_search` at 815 s wait / 25,206 s busy (0.03 s wait per busy s) vs. `execute_query` at 5,412 s wait / 48,509 s busy (0.11 s wait per busy s — 3.6× higher per unit of work), `derived_read` at 3,592 s / 636 s (5.6×), and `control` at 12,167 s / 805 s (15.1×, handshake lane). Search rarely queued behind itself or others; point reads lost time in the **lane queue**, not behind search head-of-line blocking.
 - **Also ruled out:** feeder applies, commit rounds, compaction/flush bursts (`r ≈ 0` or negative), page-cache misses (`r = 0.00`), `every_pin` misses (`0`), gateway client pool wait (`stage="wait"` p99 ~1 ms), and a single session hitting its in-flight cap in slow logs (busiest session had 23 slow lines across 4,283 sessions; the 8 parked slow lines came from 8 different sessions).
 
+### DigitalOcean Postgres maintenance and failover
+
+A managed DigitalOcean Postgres maintenance window or primary failover drops active backend connections and stalls upstream indexers briefly while a new primary is promoted. Use this section to separate transient failover noise from permanent geo-db drift, verify recovery, and identify which follow-up actions are lead-only.
+
+#### 1. Incident timeline (2026-12-04 testnet maintenance)
+
+| time (UTC) | event | observed effect |
+| --- | --- | --- |
+| `15:45:43Z`–`16:21:35Z` | `geodb-feeder` logs `1,357` `"intent refused by geo-db, skipped"` lines (`refused: DefiniteRefusal ConflictingStatementBody`) across 23 edits in 3 Spaces (`52c7ae14`, `4582fbbe`, `41e85161`; partition 0 offsets `103060`–`103085`) | `geodb_feeder_dead_letters_total{kind="intent"}` rose by `+1,338` (`+1,245` in the `16:19Z` half-hour, `+93` in `16:49Z`); `geodb_feeder_offset_gaps_total` stayed `0`. Statements were written to Postgres but skipped in geo-db, leaving geo-db a strict subset of Postgres for those entities. |
+| `15:52Z` | DigitalOcean Postgres maintenance starts | Upstream `kg-indexer` stalls (9 batches in the `15:00Z` hour vs. 152 in `16:00Z` while draining the backlog, logging `sqlx` `"server login has been failing"` at `16:02Z`). |
+| `16:00:55Z` | Managed Postgres master promotion completes | Active connections to the old primary are severed. |
+| `16:02:42Z` | All 14 `api` pods exit with code 1 on `'Connection terminated unexpectedly'` (`pg/lib/client.js:136`) | Simultaneous pod restart across `deploy/api`. Caused by `pg-pool` only attaching `error` listeners to idle clients, leaving checked-out GraphQL/storage clients with an unhandled `error` event. Fixed in `#2378` (`api/src/services/pgClientGuard.ts`, `guardPoolClients`), which attaches a permanent `error` listener to every physical client so a future promotion logs, drops the dead client on release, and reconnects without exiting. |
+| `16:03Z`–`16:48Z` | `geodb-feeder` reconnects and drains lag | `geodb-feeder`'s `ReadOnlyPg` (`geodb-feeder/src/pgSource.ts`) attaches an `error` listener to its single `pg.Client`, clears `this.client = null` on disconnect or query error, and opens a fresh client on the next `read()` — `0` feeder restarts. `geodb:feeder_behind_seconds` peaked at `678 s` (`16:03Z`) and `1,529 s` (`16:18Z`), fell to `23 s` (`16:33Z`), and reached `0` by `16:48Z`. |
+| `15:58Z` onward | Gateway shadow mismatches persist after lag returns to `0` | `gaia_api_gateway_shadow_mismatch_total` on `entity` (`statements_missing`), `entitiesOrderedByProperty` (`statements_missing`), and `relationsConnection` (`relation_edge`) jumped from `0–1`/h (prior 26 h baseline) to `50–150` per 10 min and stayed elevated (`~256`/h `entity`, `~97`/h `entitiesOrderedByProperty`, `~118`/h `relationsConnection`) because shadow reads kept hitting the missing statements from the 23 dead-lettered edits. Refusals stopped at `16:21:35Z`; no new damage accumulated after the burst. |
+
+#### 2. What to check during and after a Postgres failover (read-only)
+
+Run read-only checks in order before attributing symptoms to an `api` deploy or `geodb-0`:
+
+| check | command or PromQL | what healthy looks like / what to look for |
+| --- | --- | --- |
+| `api` pod restarts and exit reason | `$K get pods -l app=api`, `$K describe pod <pod>`, `$K logs <pod> --previous --tail=50` | Post-`#2378`: `0` restarts from failover (`PostGraphile checked-out client error` or `PostgreSQL checked-out client error` logged instead). Pre-`#2378` or regression: pods exit code 1 with `'Connection terminated unexpectedly'`. Check `ApiRestartingRepeatedly` and `ApiReadinessFlapping`. |
+| `geodb-feeder` restarts and `ReadOnlyPg` reconnect | `$K get pods -l app=geodb-feeder` and `$K logs deploy/geodb-feeder --since=1h \| tail -n 100` | `0` restarts (`ReadOnlyPg` drops the dead connection and reconnects on the next `read()`). Confirm `geodb:feeder_behind_seconds` and `geodb_feeder_consumer_lag` drain back to `0`. |
+| Feeder dead letters and offset gaps | `sum by (kind) (increase(geodb_feeder_dead_letters_total{namespace="gaia", job="geodb-feeder"}[1h]))` and `sum(increase(geodb_feeder_offset_gaps_total{namespace="gaia", job="geodb-feeder"}[1h]))` | Both stay `0`. Any rise in `kind="intent"` (fires `GeoDbFeederDeadLetters` / `GeoDbFeederDeadLettersGrowing`) with `offset_gaps == 0` means geo-db refused specific intents (e.g. `ConflictingStatementBody`); grep `$K logs deploy/geodb-feeder --since=2h \| grep "intent refused by geo-db, skipped"` to count lines, edits, and Spaces. |
+| Shadow mismatch onset vs. lag | `sum by (field, part) (increase(gaia_api_gateway_shadow_mismatch_total{namespace="gaia", job="api", field=~"entity\|entitiesOrderedByProperty\|relationsConnection", part=~"statements_missing\|relation_edge"}[1h]))` | Compare onset time against the maintenance window and `geodb:feeder_behind_seconds`. Mismatches that clear once `geodb:feeder_behind_seconds == 0` are transient lag; mismatches that persist after lag returns to `0` indicate permanent dead-lettered statements (repeated reads of a fixed missing set once refusals stop, not live write loss). |
+| `kg-indexer` backlog drain | `$K get pods -l app=kg-indexer` and `$K logs deploy/kg-indexer --since=1h --tail=50` | `0` restarts; transient `sqlx` reconnect errors during promotion clear and batch processing resumes to drain the failover backlog. |
+
+#### 3. Lead-only actions (do not run without lead approval)
+
+- **Inspecting `/data/feeder/errors.jsonl` on the feeder PVC** (read-only `kubectl exec` or one-shot pod to extract refused statement ids and intent payloads).
+- **Restarting or scaling `deploy/geodb-feeder` or `sts/geodb`:** a restart does not recover dead-lettered intents or repair missing statements, and scaling the feeder to 0 disrupts lag and soak windows.
+- **Running a backfill or dead-letter repair Job** (e.g., `geodb-replay-deadletters` per §2b-quater-replay or a targeted Space repair Job with dry-run review first).
+- **Editing `roll-exclude-windows.txt` or adding Alertmanager silences:** roll-excluding a Postgres failover window does **not** clear persistent mismatches caused by dead-lettered intents (see "Roll-excluded windows" in §6).
+- **Flipping any geo-db serve or shadow flag** (`geodb-read-source` ConfigMap or `GEODB_*_SERVE` env vars) while post-failover mismatches remain unresolved.
+
 ## 8. Migrating the store across a persistent cut
 
 geo-db's store carries a persistent revision (`/data/store/FORMAT`, line `persistent <n> <fingerprint>`). A serve built at
