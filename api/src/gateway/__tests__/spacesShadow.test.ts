@@ -670,6 +670,21 @@ describe("space / spaces members, editors and voting settings", () => {
 	const unc = (reason: string) =>
 		metric("gaia_api_gateway_shadow_uncompared_total", `field="space",reason="${reason}"`)
 
+	it("reads a Space's governance records (membership, voting) as one batched card read, with the same verdict", async () => {
+		const d = make({roles, voting: votingRows()})
+		const readCards = vi.fn(async ({geoSpaceIds, entityIds}: {geoSpaceIds: string[]; entityIds: string[]}) => {
+			const out: GeoCardRow[] = []
+			for (const entity of entityIds)
+				for (const row of await d.readCard({geoSpaceId: geoSpaceIds[0] as string, entityId: entity}))
+					out.push({...row, entity})
+			return out
+		})
+		await run({...d, geoDb: {readCard: d.readCard, readCards} as never}, served())
+		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="match"')).toBe(1)
+		expect(readCards).toHaveBeenCalledTimes(1)
+		expect(readCards.mock.calls[0]?.[0].entityIds.length).toBe(2)
+	})
+
 	it("matches when counts, id sets (any order) and settings agree, with nothing uncompared", async () => {
 		await run(make({roles, voting: votingRows()}), served())
 		expect(metric("gaia_api_gateway_shadow_total", 'field="space",result="match"')).toBe(1)

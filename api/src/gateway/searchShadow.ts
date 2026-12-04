@@ -77,9 +77,12 @@ import {
 import {
 	recordCardExcludeHitIds,
 	recordNamesTimeout,
+	recordTieKeysFailure,
 	recordTieKeysTimeout,
 	recordTypeaheadFallback,
 	type SearchCall,
+	TIE_KEYS_FAIL_REASONS,
+	type TieKeysFailReason,
 	type TieKeysPath,
 	timedSearchCall,
 } from "./searchCallMetrics"
@@ -261,6 +264,55 @@ const COVERAGE_STOPWORDS = new Set([
 	"or",
 ])
 
+/**
+ * Bounded query shape classes for the sampled `top1 miss` log line (no raw query text).
+ * Precedence: uuid > numeric_id > stopword_prefix > short_prefix > multiword > other.
+ */
+export const TOP1_MISS_QUERY_CLASSES = [
+	"numeric_id",
+	"uuid",
+	"short_prefix",
+	"stopword_prefix",
+	"multiword",
+	"other",
+] as const
+export type Top1MissQueryClass = (typeof TOP1_MISS_QUERY_CLASSES)[number]
+
+const UUID_IN_QUERY = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i
+const HEX32_UUID = /^[0-9a-f]{32}$/i
+const NUMERIC_ID_GROUPED = /^[\d\s._:/-]+$/
+const ID_LIKE_TOKEN = /^[A-Za-z0-9._:/-]+$/
+const COLON_OR_SLASH_ID = /^[A-Za-z0-9]+[:/][A-Za-z0-9._:/-]+$/
+
+/** Classifies a query into a bounded `Top1MissQueryClass` and counts its whitespace/delimiter-separated tokens. */
+export function classifyTop1MissQuery(query: string): {queryClass: Top1MissQueryClass; tokenCount: number} {
+	const trimmed = query.trim()
+	if (trimmed === "") return {queryClass: "other", tokenCount: 0}
+	const tokens = trimmed.split(/[\s,;|]+/u).filter((w) => w.length > 0)
+	const tokenCount = tokens.length
+	if (tokenCount === 0) return {queryClass: "other", tokenCount: 0}
+	if (UUID_IN_QUERY.test(trimmed) || tokens.some((t) => HEX32_UUID.test(t))) {
+		return {queryClass: "uuid", tokenCount}
+	}
+	const first = tokens[0] as string
+	if (
+		(NUMERIC_ID_GROUPED.test(trimmed) && /\d/.test(trimmed)) ||
+		(tokenCount === 1 && ID_LIKE_TOKEN.test(first) && (/\d/.test(first) || COLON_OR_SLASH_ID.test(first)))
+	) {
+		return {queryClass: "numeric_id", tokenCount}
+	}
+	if (tokens.every((t) => COVERAGE_STOPWORDS.has(t.toLowerCase()))) {
+		return {queryClass: "stopword_prefix", tokenCount}
+	}
+	if (tokenCount === 1 && [...first].length <= PREFIX_LIKE_MAX_TOKEN) {
+		return {queryClass: "short_prefix", tokenCount}
+	}
+	if (tokenCount >= 2) {
+		return {queryClass: "multiword", tokenCount}
+	}
+	return {queryClass: "other", tokenCount}
+}
+
 const coverageTokens = (text: string): string[] =>
 	(text.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? []).map((t) =>
 		t.length > 3 && t.endsWith("s") ? t.slice(0, -1) : t,
@@ -289,12 +341,35 @@ function textCoverage(queryTokens: string[], texts: string[]): {coverage: number
 const foldApostrophes = (text: string): string => text.replace(/[\u2018\u2019\u02bc]/g, "'")
 
 /**
- * How long ranking waits for the tie keys, on serve and shadow alike (so the shadow's latency and output predict serve's).
+ * How long serve's ranking waits for the tie keys (the shadow has its own, longer bound: `TIE_KEYS_SHADOW_DEADLINE_MS`).
  * A late read (a cold derived worker, an id-map miss) was 5 to 10 s on p99. Past it the ranking keeps geo-db's order, as
  * for a failed read (`orderLikePostgres` catches the rejection), and the shadow compares that ranking like any other:
  * it is what serving returns. `gaia_api_search_tie_keys_timeout_total{path}` shows how many runs took it.
  */
 export const TIE_KEYS_DEADLINE_MS = 400
+
+/**
+ * `SHADOW_TIE_KEYS_DEADLINE_MS`: the shadow's own bound for the tie keys (default 2000). One tie_keys call is up to
+ * EXACT_RERANK_MAX + NON_EXACT_RERANK_MAX (100) derived gets down a pipe that answers one at a time, and shadow
+ * rankings share that pipe, so at 400 ms about a third of organic shadow compares dropped to geo-db's raw order (and
+ * so ranked worse than serving would). The shadow already takes 1 to 3 s per compare, so waiting longer costs it nothing;
+ * serve keeps `TIE_KEYS_DEADLINE_MS`. Invalid or unset gives the default; the value is capped at 10 s.
+ */
+export const TIE_KEYS_SHADOW_DEADLINE_MS = 2000
+export function readShadowTieKeysDeadlineMs(env: Record<string, string | undefined>): number {
+	const n = Number(env.SHADOW_TIE_KEYS_DEADLINE_MS?.trim())
+	return Number.isInteger(n) && n > 0 && n <= 10_000 ? n : TIE_KEYS_SHADOW_DEADLINE_MS
+}
+
+/** Buckets a tie_keys rejection for `gaia_api_search_tie_keys_failed_total`. */
+export function classifyTieKeysFailure(error: unknown): TieKeysFailReason {
+	const message = error instanceof Error ? error.message : String(error)
+	if (message.includes("derived read refused")) return "refused"
+	if (message.includes("backing off")) return "backing_off"
+	if (message.includes("derived read took longer")) return "read_timeout"
+	if (message.includes("derived pipe")) return "worker_lost"
+	return "other"
+}
 
 /** The tie-keys read outlived its deadline (as opposed to rejecting by itself). */
 class TieKeysTimeout extends Error {}
@@ -312,14 +387,20 @@ export function readNamesDeadlineMs(env: Record<string, string | undefined>): nu
 	return Number.isInteger(n) && n > 0 && n <= 60_000 ? n : 0
 }
 
+/** Bounded rejection codes for `RankTrace.tieKeysReason`: PR #2399's `TIE_KEYS_FAIL_REASONS` plus deadline `"timeout"`. */
+export const TIE_KEYS_REJECTION_REASONS = [...TIE_KEYS_FAIL_REASONS, "timeout"] as const
+export type TieKeysRejectionReason = (typeof TIE_KEYS_REJECTION_REASONS)[number]
+
 /**
  * What one `rankAsServed` did, for a log line that must say whether the ranking ran. Enums and counts only.
  *   tieKeys: ok (read), timeout (deadline missed, geo-db order kept), failed (rejected, geo-db order kept), none (no rerank needed or no reader).
+ *   tieKeysReason: present when tieKeys is `failed` or `timeout`, carrying the bounded rejection code (refused, worker_lost, backing_off, read_timeout, other, timeout).
  *   names: ok / timeout (deadline missed, matched-text coverage kept) / failed (the non-exact rerank's Name read), none (not attempted).
  *   exactLeg: ran (answered), skipped (every search slot was busy), failed (rejected), off (text too long, or the client reports no scores).
  */
 export type RankTrace = {
 	tieKeys: "ok" | "timeout" | "failed" | "none"
+	tieKeysReason?: TieKeysRejectionReason
 	names: "ok" | "timeout" | "failed" | "none"
 	exactLeg: "ran" | "skipped" | "failed" | "off"
 	/** Hits whose matched text is the query itself, after the exact leg was merged in. */
@@ -350,7 +431,9 @@ function withTieKeysDeadline<T>(
 		}, ms)
 	})
 	// The read keeps running after the deadline; its late rejection must not go unhandled.
-	read.catch(() => {})
+	read.catch((error) => {
+		if (!signal.aborted) recordTieKeysFailure(path, classifyTieKeysFailure(error))
+	})
 	return Promise.race([read, late]).finally(() => clearTimeout(timer))
 }
 
@@ -365,6 +448,18 @@ function withNamesDeadline<T>(read: Promise<T>, ms: number, path: TieKeysPath): 
 	// The read keeps running after the deadline; its late rejection must not go unhandled.
 	read.catch(() => {})
 	return Promise.race([read, late]).finally(() => clearTimeout(timer))
+}
+
+/**
+ * Postgres's final tie-break (`buildResultSort`: `entity_id asc`): compare gaia ids when both hits were placed,
+ * keep a placed hit ahead of an unplaced one (its reverse-map miss means Postgres cannot have it), and fall back
+ * to the geo-db entity id ascending (identical to gaia's lowercase dashless id for every UUIDv4 entity).
+ */
+function compareTieId(aEntity: string, ka: TieKey | undefined, bEntity: string, kb: TieKey | undefined): number {
+	if (ka && kb) return ka.id < kb.id ? -1 : ka.id > kb.id ? 1 : 0
+	if (ka) return -1
+	if (kb) return 1
+	return aEntity < bEntity ? -1 : aEntity > bEntity ? 1 : 0
 }
 
 /**
@@ -393,11 +488,7 @@ async function orderByGlobalScore(ids: string[], tieKeys?: TieKeys): Promise<str
 		.sort((a, b) => {
 			const ka = keys.get(a.id)
 			const kb = keys.get(b.id)
-			return (
-				global(b.id) - global(a.id) ||
-				(ka && kb ? (ka.id < kb.id ? -1 : ka.id > kb.id ? 1 : 0) : 0) ||
-				a.i - b.i
-			)
+			return global(b.id) - global(a.id) || compareTieId(a.id, ka, b.id, kb) || a.i - b.i
 		})
 		.map((r) => r.id)
 	return [...sorted, ...ids.slice(NON_EXACT_RERANK_MAX)]
@@ -438,12 +529,18 @@ export async function orderLikePostgres(
 		const cased = exact === 1 && hit.texts.some((t) => foldApostrophes(t) === wantRaw) ? 1 : 0
 		return {hit, i, exact, cased}
 	})
-	// Array.sort is stable: equal exactness and score keep geo-db's order.
+	// Equal exactness, case and finite score break by entity id ascending (geo-db breaks BM25 ties by internal
+	// entity_ord, whereas Postgres's buildResultSort breaks ties by entity_id asc, which equals geo-db's entity id
+	// for every UUIDv4). That keeps tie order aligned with Postgres even when tieKeys is absent, times out, fails,
+	// or when more than EXACT_RERANK_MAX exact hits tie before the window slice.
 	rows.sort(
 		(a, b) =>
 			b.exact - a.exact ||
 			b.cased - a.cased ||
-			(Number.isNaN(a.hit.score) || Number.isNaN(b.hit.score) ? a.i - b.i : b.hit.score - a.hit.score),
+			(Number.isNaN(a.hit.score) || Number.isNaN(b.hit.score)
+				? a.i - b.i
+				: b.hit.score - a.hit.score ||
+					(a.hit.entity < b.hit.entity ? -1 : a.hit.entity > b.hit.entity ? 1 : a.i - b.i)),
 	)
 	const exactEnd = rows.findIndex((r) => r.exact === 0)
 	const exactCount = exactEnd === -1 ? rows.length : exactEnd
@@ -464,6 +561,16 @@ export async function orderLikePostgres(
 				rows.map((r) => r.hit.entity),
 				Math.max(reranked ? exactRun.length : 0, restReranked ? restEnd : 0),
 			)
+			// The Names read does not depend on the tie keys, so it starts beside them: the two waits overlap instead of
+			// adding (each is a read on the shared geo-db pool, and a slow pool made the sum the tail of a search). When the
+			// tie keys fail, geo-db's order is kept and the Names read, already sent, is dropped.
+			const namesRead =
+				restReranked && names
+					? names(restRun.map((r) => r.hit.entity)).then(
+							(value) => ({ok: true as const, value}),
+							(error: unknown) => ({ok: false as const, error}),
+						)
+					: undefined
 			let keys: ReadonlyMap<string, TieKey> | null = null
 			try {
 				keys = await tieKeys(
@@ -472,18 +579,24 @@ export async function orderLikePostgres(
 				if (trace) trace.tieKeys = "ok"
 			} catch (error) {
 				keys = null
-				if (trace) trace.tieKeys = error instanceof TieKeysTimeout ? "timeout" : "failed"
+				if (trace) {
+					if (error instanceof TieKeysTimeout) {
+						trace.tieKeys = "timeout"
+						trace.tieKeysReason = "timeout"
+					} else {
+						trace.tieKeys = "failed"
+						trace.tieKeysReason = classifyTieKeysFailure(error)
+					}
+				}
 			}
 			// The Names of the hits being reranked, for their coverage; a failed read leaves them on their matched texts.
 			let nameOf: ReadonlyMap<string, string> = new Map()
-			if (keys && restReranked && names) {
-				try {
-					nameOf = await names(restRun.map((r) => r.hit.entity))
+			if (keys && namesRead) {
+				const settled = await namesRead
+				if (settled.ok) {
+					nameOf = settled.value
 					if (trace) trace.names = "ok"
-				} catch (error) {
-					nameOf = new Map()
-					if (trace) trace.names = error instanceof NamesTimeout ? "timeout" : "failed"
-				}
+				} else if (trace) trace.names = settled.error instanceof NamesTimeout ? "timeout" : "failed"
 			}
 			if (keys) {
 				const global = (entity: string) => {
@@ -501,7 +614,7 @@ export async function orderLikePostgres(
 						return (
 							b.cased - a.cased ||
 							combined(b) - combined(a) ||
-							(ka && kb ? (ka.id < kb.id ? -1 : ka.id > kb.id ? 1 : 0) : 0) ||
+							compareTieId(a.hit.entity, ka, b.hit.entity, kb) ||
 							a.i - b.i
 						)
 					})
@@ -529,9 +642,7 @@ export async function orderLikePostgres(
 						const ka = keys.get(a.hit.entity)
 						const kb = keys.get(b.hit.entity)
 						return (
-							combined(b) - combined(a) ||
-							(ka && kb ? (ka.id < kb.id ? -1 : ka.id > kb.id ? 1 : 0) : 0) ||
-							a.i - b.i
+							combined(b) - combined(a) || compareTieId(a.hit.entity, ka, b.hit.entity, kb) || a.i - b.i
 						)
 					})
 					rows.splice(exactCount, restRun.length, ...sorted)
@@ -549,15 +660,24 @@ export function exactNameHits(found: SearchHit[], text: string): SearchHit[] {
 }
 
 /**
- * Puts exact-name hits bm25 did not return ahead of the window. They take the best bm25 score so they tie among
- * themselves and with bm25's exact hits (typeahead scores are not on bm25's scale), and `orderLikePostgres` then orders
- * them by global score and id. A hit bm25 returned keeps its own score.
+ * Puts exact-name hits bm25 did not return ahead of the window. They take the best bm25 score among bm25's own
+ * exact-name hits (when `text` is given and bm25 has one, else the best bm25 score overall) so they tie among
+ * themselves and with bm25's exact hits (typeahead/exact scores are not on bm25's scale), and `orderLikePostgres`
+ * then orders them by global score and id. A hit bm25 returned keeps its own score.
  */
-export function mergeExact(bm25: SearchHit[], exact: SearchHit[]): SearchHit[] {
+export function mergeExact(bm25: SearchHit[], exact: SearchHit[], text?: string): SearchHit[] {
 	const seen = new Set(bm25.map((h) => h.entity))
 	const extra = exact.filter((h) => !seen.has(h.entity))
 	if (extra.length === 0) return bm25
-	const top = bm25.find((h) => !Number.isNaN(h.score))?.score ?? Number.NaN
+	const want = text === undefined ? "" : foldName(text)
+	let top = Number.NaN
+	if (want !== "") {
+		for (const h of bm25) {
+			if (Number.isNaN(h.score)) continue
+			if (h.texts.some((t) => foldName(t) === want) && (Number.isNaN(top) || h.score > top)) top = h.score
+		}
+	}
+	if (Number.isNaN(top)) top = bm25.find((h) => !Number.isNaN(h.score))?.score ?? Number.NaN
 	return [...extra.map((h) => ({...h, score: Number.isNaN(top) ? h.score : top})), ...bm25]
 }
 
@@ -614,7 +734,8 @@ export async function rankAsServed(
 				)
 			return withTieKeysDeadline(
 				read,
-				hooks.tieKeysDeadlineMs ?? TIE_KEYS_DEADLINE_MS,
+				hooks.tieKeysDeadlineMs ??
+					(hooks.tieKeysPath === "shadow" ? readShadowTieKeysDeadlineMs(process.env) : TIE_KEYS_DEADLINE_MS),
 				hooks.tieKeysPath ?? "serve",
 			)
 		})
@@ -670,7 +791,7 @@ export async function rankAsServed(
 		if (hooks.aborted?.()) return null
 		if (hooks.trace && exactLegApplies(text))
 			hooks.trace.exactLeg = legSkipped ? "skipped" : legFailed ? "failed" : "ran"
-		const merged = mergeExact(scored, exact)
+		const merged = mergeExact(scored, exact, text)
 		// The card read for the exclusion needs only the Types of the final head, a prefix of the pre-rerank order widened
 		// to the rerank window, so it starts beside the tie-key and Names reads instead of after them. Not when a short
 		// answer takes the one-read typeahead path below, which reads other ids.
@@ -730,7 +851,12 @@ export async function rankAsServed(
 		})
 		if (hooks.aborted?.()) return null
 		const seen = new Set(bm25)
-		const survivors = await keep([...bm25, ...typeahead.filter((id) => !seen.has(id))], first)
+		const fallback = await orderByGlobalScore(
+			typeahead.filter((id) => !seen.has(id)),
+			tieKeys,
+		)
+		if (hooks.aborted?.()) return null
+		const survivors = await keep([...bm25, ...fallback], first)
 		const fromBm25 = survivors.filter((id) => seen.has(id)).length
 		if (typeaheadError !== undefined && fromBm25 < first) throw typeaheadError
 		recordTypeaheadFallback(fromBm25 < first ? "fired" : "not_needed")
@@ -1521,11 +1647,15 @@ function createSearchShadow(
 					postgresTop1: postgres[0],
 					geodbTop1: geodb[0],
 				})
-			// A top1 miss, sampled about once a minute, for offline replay: shape class, scope, sizes, the two top1 ids and
-			// each one's rank on the other side. Ids and numbers only: no query text, no names, no Space ids.
-			if (verdict.outcome === "compared" && verdict.top1Same === false && sampleTop1Miss())
+			// A top1 miss, sampled about once a minute, for offline replay: shape class, bounded query class, token count,
+			// scope, sizes, the two top1 ids and each one's rank on the other side. Ids, enums and numbers only: no query
+			// text, no names, no Space ids.
+			if (verdict.outcome === "compared" && verdict.top1Same === false && sampleTop1Miss()) {
+				const {queryClass, tokenCount} = classifyTop1MissQuery(plan.query)
 				deps.log.warn(`${label} top1 miss (sampled about 1 a minute)`, {
 					class: verdict.class ?? "none",
+					queryClass,
+					tokenCount,
 					scope: plan.spaceId ? "one" : "every",
 					postgresCount: postgres.length,
 					geodbCount: geodb.length,
@@ -1536,6 +1666,7 @@ function createSearchShadow(
 					// What the ranking did for this request, so a miss from a skipped rerank reads differently from a healthy one.
 					...rankTrace,
 				})
+			}
 			// Organic only: why does geo-db return nothing where PostGraphile has hits? Lengths and flags only, no query text.
 			// warn, not info: info is only a Sentry breadcrumb, and only warn and error reach stdout (services/telemetry.ts).
 			if (origin === "organic" && verdict.outcome === "geodb_empty" && sampleGeodbEmpty()) {

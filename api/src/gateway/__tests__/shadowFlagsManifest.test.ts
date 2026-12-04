@@ -156,6 +156,13 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 
 	// api/src/gateway/serveBreaker.ts (readServeBreakerConfig)
 	{
+		name: "SHADOW_TIE_KEYS_DEADLINE_MS",
+		reader: "gateway/searchShadow.ts",
+		kind: "config",
+		recognised: "integer in [1, 10000] (default 2000)",
+		validate: isIntIn(1, 10_000),
+	},
+	{
 		name: "GEODB_SERVE_BREAKER_THRESHOLD",
 		reader: "gateway/serveBreaker.ts",
 		kind: "config",
