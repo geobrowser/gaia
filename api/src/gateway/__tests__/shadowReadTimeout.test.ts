@@ -802,8 +802,8 @@ describe("shadow read timeout routing across all shadow modules", () => {
 					},
 				},
 			)
-			// space card + votingOf + address + topicId + page + topic = 6 reads
-			expect(calls.length).toBe(6)
+			// space card + one batched read of voting, address and topicId + page + topic = 4 reads
+			expect(calls.length).toBe(4)
 			for (const call of calls) {
 				expect(call.timeoutMs, `spaceShadow ${call.method} must forward shadowPointReadTimeoutMs`).toBe(
 					POINT_TIMEOUT,
@@ -830,7 +830,8 @@ describe("shadow read timeout routing across all shadow modules", () => {
 					},
 				],
 			})
-			expect(spacesPool.calls.length).toBe(4)
+			// space card + one batched read of address and topicId + page = 3 reads
+			expect(spacesPool.calls.length).toBe(3)
 			for (const call of spacesPool.calls) {
 				expect(call.timeoutMs).toBe(POINT_TIMEOUT)
 			}

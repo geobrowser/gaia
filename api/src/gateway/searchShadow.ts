@@ -77,9 +77,11 @@ import {
 import {
 	recordCardExcludeHitIds,
 	recordNamesTimeout,
+	recordTieKeysFailure,
 	recordTieKeysTimeout,
 	recordTypeaheadFallback,
 	type SearchCall,
+	type TieKeysFailReason,
 	type TieKeysPath,
 	timedSearchCall,
 } from "./searchCallMetrics"
@@ -338,12 +340,35 @@ function textCoverage(queryTokens: string[], texts: string[]): {coverage: number
 const foldApostrophes = (text: string): string => text.replace(/[\u2018\u2019\u02bc]/g, "'")
 
 /**
- * How long ranking waits for the tie keys, on serve and shadow alike (so the shadow's latency and output predict serve's).
+ * How long serve's ranking waits for the tie keys (the shadow has its own, longer bound: `TIE_KEYS_SHADOW_DEADLINE_MS`).
  * A late read (a cold derived worker, an id-map miss) was 5 to 10 s on p99. Past it the ranking keeps geo-db's order, as
  * for a failed read (`orderLikePostgres` catches the rejection), and the shadow compares that ranking like any other:
  * it is what serving returns. `gaia_api_search_tie_keys_timeout_total{path}` shows how many runs took it.
  */
 export const TIE_KEYS_DEADLINE_MS = 400
+
+/**
+ * `SHADOW_TIE_KEYS_DEADLINE_MS`: the shadow's own bound for the tie keys (default 2000). One tie_keys call is up to
+ * EXACT_RERANK_MAX + NON_EXACT_RERANK_MAX (100) derived gets down a pipe that answers one at a time, and shadow
+ * rankings share that pipe, so at 400 ms about a third of organic shadow compares dropped to geo-db's raw order (and
+ * so ranked worse than serving would). The shadow already takes 1 to 3 s per compare, so waiting longer costs it nothing;
+ * serve keeps `TIE_KEYS_DEADLINE_MS`. Invalid or unset gives the default; the value is capped at 10 s.
+ */
+export const TIE_KEYS_SHADOW_DEADLINE_MS = 2000
+export function readShadowTieKeysDeadlineMs(env: Record<string, string | undefined>): number {
+	const n = Number(env.SHADOW_TIE_KEYS_DEADLINE_MS?.trim())
+	return Number.isInteger(n) && n > 0 && n <= 10_000 ? n : TIE_KEYS_SHADOW_DEADLINE_MS
+}
+
+/** Buckets a tie_keys rejection for `gaia_api_search_tie_keys_failed_total`. */
+export function classifyTieKeysFailure(error: unknown): TieKeysFailReason {
+	const message = error instanceof Error ? error.message : String(error)
+	if (message.includes("derived read refused")) return "refused"
+	if (message.includes("backing off")) return "backing_off"
+	if (message.includes("derived read took longer")) return "read_timeout"
+	if (message.includes("derived pipe")) return "worker_lost"
+	return "other"
+}
 
 /** The tie-keys read outlived its deadline (as opposed to rejecting by itself). */
 class TieKeysTimeout extends Error {}
@@ -399,7 +424,9 @@ function withTieKeysDeadline<T>(
 		}, ms)
 	})
 	// The read keeps running after the deadline; its late rejection must not go unhandled.
-	read.catch(() => {})
+	read.catch((error) => {
+		if (!signal.aborted) recordTieKeysFailure(path, classifyTieKeysFailure(error))
+	})
 	return Promise.race([read, late]).finally(() => clearTimeout(timer))
 }
 
@@ -654,7 +681,8 @@ export async function rankAsServed(
 				)
 			return withTieKeysDeadline(
 				read,
-				hooks.tieKeysDeadlineMs ?? TIE_KEYS_DEADLINE_MS,
+				hooks.tieKeysDeadlineMs ??
+					(hooks.tieKeysPath === "shadow" ? readShadowTieKeysDeadlineMs(process.env) : TIE_KEYS_DEADLINE_MS),
 				hooks.tieKeysPath ?? "serve",
 			)
 		})
