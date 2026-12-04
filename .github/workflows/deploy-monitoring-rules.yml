@@ -1,7 +1,10 @@
 name: Deploy monitoring rules on merge
 
-# Applies every PrometheusRule in monitoring/k8s/v2/*-alerts.yaml to geo-testnet-k8s (namespace
-# monitoring) when a push to main touches one. Until this existed nothing applied them: each file
+# Applies every PrometheusRule in monitoring/k8s/v2/*-alerts.yaml, plus the three root-level rule files
+# listed in RULE_FILES (kafka-consumer-lag, hermes-lag, analytics-source), to geo-testnet-k8s (namespace
+# monitoring) when a push to main touches one. The root files are an explicit list, never a glob, so a new
+# root *-alerts.yaml is not applied until it is added here and in the paths filter.
+# Until this existed nothing applied them: each file
 # ended in a "kubectl apply" comment, and geodb-freshness-alerts.yaml (GeoDbBehindPostgres) was never
 # run by hand, so the rule sat in the repo and not in the cluster.
 #
@@ -18,6 +21,9 @@ on:
     branches: [main]
     paths:
       - 'monitoring/k8s/v2/*-alerts.yaml'
+      - 'monitoring/k8s/kafka-consumer-lag-alerts.yaml'
+      - 'monitoring/k8s/hermes-lag-alerts.yaml'
+      - 'monitoring/k8s/analytics-source-alerts.yaml'
       - '.github/workflows/deploy-monitoring-rules.yml'
   workflow_dispatch:
 
@@ -38,6 +44,12 @@ jobs:
     runs-on: ubuntu-latest
     env:
       CLUSTER: geo-testnet-k8s
+      # Unquoted in the loops below on purpose: bash expands the v2 glob and splits the list.
+      RULE_FILES: >-
+        monitoring/k8s/v2/*-alerts.yaml
+        monitoring/k8s/kafka-consumer-lag-alerts.yaml
+        monitoring/k8s/hermes-lag-alerts.yaml
+        monitoring/k8s/analytics-source-alerts.yaml
     steps:
       - uses: actions/checkout@v7
 
@@ -55,7 +67,7 @@ jobs:
       - name: Check every file is a PrometheusRule in monitoring
         run: |
           set -euo pipefail
-          for f in monitoring/k8s/v2/*-alerts.yaml; do
+          for f in $RULE_FILES; do
             kind="$(grep -m1 '^kind:' "$f" | awk '{print $2}')"
             ns="$(grep -m1 '^  namespace:' "$f" | awk '{print $2}')"
             if [ "$kind" != "PrometheusRule" ] || [ "$ns" != "monitoring" ]; then
@@ -67,14 +79,14 @@ jobs:
       - name: Dry run against the cluster
         run: |
           set -euo pipefail
-          for f in monitoring/k8s/v2/*-alerts.yaml; do
+          for f in $RULE_FILES; do
             kubectl apply --dry-run=server -f "$f"
           done
 
       - name: Apply rules
         run: |
           set -euo pipefail
-          for f in monitoring/k8s/v2/*-alerts.yaml; do
+          for f in $RULE_FILES; do
             kubectl apply -f "$f"
           done
 
