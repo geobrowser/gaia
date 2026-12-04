@@ -16,6 +16,7 @@
 import {existsSync, readFileSync} from "node:fs"
 import {
 	type FailoverRepairDeps,
+	fetchPgPage,
 	fetchPgRelations,
 	type GraphQLPost,
 	parseArgs,
@@ -61,22 +62,36 @@ async function main(): Promise<void> {
 	const args = parseArgs(process.argv.slice(2))
 	const dir = `${env.DATA_DIR ?? "/data"}/feeder`
 	const errorsPath = `${dir}/errors.jsonl`
-	if (!existsSync(errorsPath)) throw new Error(`no dead-letter record at ${errorsPath}`)
-	const record = readFileSync(errorsPath, "utf8")
+	let record = ""
+	if (args.select === "errors") {
+		if (!existsSync(errorsPath)) throw new Error(`no dead-letter record at ${errorsPath}`)
+		record = readFileSync(errorsPath, "utf8")
+	}
 	const spaces = JSON.parse(readFileSync(`${dir}/spaces.json`, "utf8")) as Record<string, {geo: string | null}>
 	const url = required(env.API_GRAPHQL_URL, "API_GRAPHQL_URL")
 	const clientBin = env.GEODB_CLIENT_BIN ?? "geodb-client"
 	const bindingPath = required(env.GEODB_BINDING_PATH, "GEODB_BINDING_PATH")
 	const runDir = env.RUN_DIR ?? "/work/run"
 	const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
-	log("info", "failover-repair starting", {...args, record: errorsPath, recordBytes: record.length, api: url})
+	log("info", "failover-repair starting", {
+		...args,
+		record: args.select === "errors" ? errorsPath : undefined,
+		recordBytes: record.length,
+		api: url,
+	})
 
-	const reader = spawnRunner({clientBin, keyPath: required(env.GEODB_READER_KEY_PATH, "GEODB_READER_KEY_PATH"), bindingPath, cwd: "/"})
+	const reader = spawnRunner({
+		clientBin,
+		keyPath: required(env.GEODB_READER_KEY_PATH, "GEODB_READER_KEY_PATH"),
+		bindingPath,
+		cwd: "/",
+	})
 	const post = graphqlPost(url, sleep)
 	const gap = args.readRps > 0 ? 1000 / args.readRps : 0
 	const deps: FailoverRepairDeps = {
 		record,
 		geoSpaceOf: (s) => spaces[s]?.geo ?? undefined,
+		pgPage: (space, after, type) => fetchPgPage(post, space, after, type),
 		pg: (space, adds) => fetchPgRelations(post, space, adds, {batch: 100, pace: () => sleep(gap)}),
 		card: async (geo, entity) => {
 			const doc = `.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${entity}", .relations = true } } } }`

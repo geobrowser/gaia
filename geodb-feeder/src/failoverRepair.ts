@@ -276,8 +276,156 @@ export async function fetchPgRelations(
 	return out
 }
 
+export const SCAN_PAGE = 1000
+
+/** One id-ordered page (up to SCAN_PAGE) of a gaia Space's relations after `after`, optionally of one type. */
+export async function fetchPgPage(
+	post: GraphQLPost,
+	space: string,
+	after: string,
+	type?: string,
+): Promise<PgRelation[]> {
+	const q = `query FailoverRepairScan($space: UUID!, $after: UUID!${type ? ", $type: UUID!" : ""}) {
+  relations(filter: {spaceId: {is: $space}, id: {greaterThan: $after}${type ? ", typeId: {is: $type}" : ""}}, orderBy: ID_ASC, first: ${SCAN_PAGE}) { id spaceId fromEntityId typeId toEntityId position }
+}`
+	const v: Record<string, unknown> = {space: dash(space), after: dash(after)}
+	if (type) v.type = dash(type)
+	return rowsOf(await post(q, v))
+}
+
+export type ScanOpts = {
+	space: string
+	geo: string
+	type?: string
+	readRps: number
+	concurrency: number
+	progressEvery: number
+	pageSize?: number
+}
+
+export type ScanResult = {
+	adds: DeadAdd[]
+	pg: Map<string, PgRelation>
+	cards: Map<string, CardRow[]>
+	entities: number
+	relations: number
+	activeSame: number
+}
+
+/**
+ * Select by scanning: every Postgres relation of the Space (optionally one type) whose statement id geo-db's card of
+ * its from-entity does not show active on the same cell with the same target. Those are the closed ids (absent from
+ * the card), plus `active-other-body` and `target-held-other-id` ones, which classify reports and never touches.
+ * Postgres is paged by id; then each from-entity's card is read once, `concurrency` at a time under one `readRps` pace.
+ */
+export async function scanSpace(
+	deps: Pick<FailoverRepairDeps, "pgPage" | "card" | "sleep" | "log">,
+	o: ScanOpts,
+): Promise<ScanResult> {
+	const log = deps.log ?? (() => {})
+	const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
+	if (!deps.pgPage) throw new Error("scan selection needs a Postgres page reader")
+	const pageSize = o.pageSize ?? SCAN_PAGE
+	const started = Date.now()
+	const byFrom = new Map<string, PgRelation[]>()
+	let relations = 0
+	let after = "0".repeat(32)
+	for (;;) {
+		const page = await deps.pgPage(o.space, after, o.type)
+		for (const r of page) {
+			const f = cid("entity", r.from)
+			const l = byFrom.get(f)
+			if (l) l.push(r)
+			else byFrom.set(f, [r])
+		}
+		relations += page.length
+		if (page.length < pageSize) break
+		after = (page[page.length - 1] as PgRelation).id
+		if ((relations / pageSize) % 50 === 0) log("info", "failover-repair scan reading Postgres", {relations})
+		await sleep(200)
+	}
+	const keys = [...byFrom.keys()].sort()
+	log("info", "failover-repair scan Postgres read", {
+		relations,
+		fromEntities: keys.length,
+		space: o.space,
+		type: o.type,
+	})
+	const gap = o.readRps > 0 ? 1000 / o.readRps : 0
+	let next = 0
+	const pace = async () => {
+		if (gap <= 0) return
+		const now = Date.now()
+		const at = Math.max(now, next)
+		next = at + gap
+		if (at > now) await sleep(at - now)
+	}
+	const adds: DeadAdd[] = []
+	const pg = new Map<string, PgRelation>()
+	const cards = new Map<string, CardRow[]>()
+	let activeSame = 0
+	let idx = 0
+	let done = 0
+	const worker = async () => {
+		for (;;) {
+			const i = idx++
+			if (i >= keys.length) return
+			const f = keys[i] as string
+			await pace()
+			const card = await deps.card(o.geo, f)
+			let kept = false
+			for (const r of byFrom.get(f) as PgRelation[]) {
+				const add: ParsedAdd = {
+					sid: cid("statement", r.id),
+					entity: f,
+					property: cid("entity", r.type),
+					target: cid("entity", r.to),
+					position: r.position,
+				}
+				if (classifyStatement(add, r, card).klass === "active-same") {
+					activeSame++
+					continue
+				}
+				kept = true
+				pg.set(add.sid, r)
+				adds.push({
+					line: 0,
+					partition: -1,
+					offset: "scan",
+					space: o.space,
+					edit: null,
+					...add,
+					intent: pgBodyAdd(add, r),
+				})
+			}
+			if (kept) cards.set(f, card)
+			byFrom.delete(f)
+			if (++done % o.progressEvery === 0 || done === keys.length)
+				log("info", "failover-repair scan progress", {
+					entities: done,
+					of: keys.length,
+					candidates: adds.length,
+					activeSame,
+					elapsedS: Math.round((Date.now() - started) / 1000),
+				})
+		}
+	}
+	await Promise.all(Array.from({length: Math.max(1, o.concurrency)}, worker))
+	adds.sort((a, b) => (a.sid < b.sid ? -1 : a.sid > b.sid ? 1 : 0))
+	return {adds, pg, cards, entities: keys.length, relations, activeSame}
+}
+
 export type FailoverRepairArgs = Window & {
 	apply: boolean
+	/** `errors`: the dead-letter record's window (default). `scan`: every Postgres relation of --space not active in geo-db. */
+	select: "errors" | "scan"
+	/** Scan only: restrict to one relation type (property id). */
+	type?: string
+	/** Scan only: refuse unless the selection holds at most this many statements. Required with --apply. */
+	expectMax?: number
+	/** Scan only: concurrent card reads, and progress line every N entities. */
+	concurrency: number
+	progressEvery: number
 	/** Refuse unless the selection holds exactly this many statements (the lead's count: 1357). */
 	expect?: number
 	chunk: number
@@ -296,6 +444,8 @@ export type FailoverRepairDeps = {
 	geoSpaceOf: (space: string) => string | undefined
 	/** Postgres relations by statement id for the adds of one gaia Space (fetchPgRelations over the api). */
 	pg: (space: string, adds: readonly DeadAdd[]) => Promise<Map<string, PgRelation>>
+	/** One id-ordered page of a gaia Space's relations after an id (fetchPgPage over the api). Scan selection only. */
+	pgPage?: (space: string, after: string, type?: string) => Promise<PgRelation[]>
 	/** geo-db's card of one entity, relation rows included. Read only (the api's reader key). */
 	card: (geoSpace: string, entity: string) => Promise<CardRow[]>
 	/** Absent in a dry run; a dry run never calls it even when present. */
@@ -311,6 +461,7 @@ export type FailoverRepairResult = {
 	lines: number
 	selected: number
 	skipped: Record<string, number>
+	scan?: {entities: number; relations: number; activeSame: number}
 	classes: Record<Klass, number>
 	bySpace: Record<string, Partial<Record<Klass, number>>>
 	byProperty: Record<string, Partial<Record<Klass, number>>>
@@ -335,7 +486,8 @@ export async function runFailoverRepair(
 	const gap = args.readRps > 0 ? 1000 / args.readRps : 0
 	const pace = () => (gap > 0 ? sleep(gap) : Promise.resolve())
 
-	const sel = selectFailoverAdds(deps.record, args)
+	let sel: Selection = {adds: [], lines: 0, skipped: {}}
+	let scan: ScanResult | undefined
 	const classes = Object.fromEntries(KLASSES.map((k) => [k, 0])) as Record<Klass, number>
 	const bySpace: FailoverRepairResult["bySpace"] = {}
 	const byProperty: FailoverRepairResult["byProperty"] = {}
@@ -343,6 +495,7 @@ export async function runFailoverRepair(
 	const pgOf = new Map<string, PgRelation>()
 	const result = (outcome: FailoverRepairResult["outcome"], extra: Partial<FailoverRepairResult> = {}) => ({
 		outcome,
+		...(scan ? {scan: {entities: scan.entities, relations: scan.relations, activeSame: scan.activeSame}} : {}),
 		lines: sel.lines,
 		selected: sel.adds.length,
 		skipped: sel.skipped,
@@ -356,12 +509,39 @@ export async function runFailoverRepair(
 		raced: 0,
 		...extra,
 	})
+	const scanGeo = args.select === "scan" ? deps.geoSpaceOf(args.spaces?.[0] ?? "") : undefined
+	if (args.select === "scan") {
+		if (args.spaces?.length !== 1) throw new Error("--select=scan needs exactly one --space")
+		if (args.apply && args.expectMax === undefined) throw new Error("--select=scan --apply needs --expect-max")
+		if (!scanGeo) return result("refused", {reason: `gaia space ${args.spaces[0]} has no geo-db space mapped`})
+		try {
+			scan = await scanSpace(deps, {
+				space: args.spaces[0] as string,
+				geo: scanGeo,
+				type: args.type,
+				readRps: args.readRps,
+				concurrency: args.concurrency,
+				progressEvery: args.progressEvery,
+			})
+		} catch (e) {
+			return result("failed", {reason: `scan failed: ${e instanceof Error ? e.message : String(e)}`})
+		}
+		sel = {adds: scan.adds, lines: scan.relations, skipped: {}}
+	} else sel = selectFailoverAdds(deps.record, args)
 	log("info", "failover-repair selection", {lines: sel.lines, selected: sel.adds.length, skipped: sel.skipped})
-	if (args.expect !== undefined && sel.adds.length !== args.expect)
+	if (args.select === "scan") {
+		if (args.expectMax !== undefined && sel.adds.length > args.expectMax)
+			return result("refused", {
+				reason: `scan selected ${sel.adds.length} statements, above --expect-max ${args.expectMax}; check the space and type before writing anything`,
+			})
+	} else if (args.expect !== undefined && sel.adds.length !== args.expect)
 		return result("refused", {
 			reason: `selected ${sel.adds.length} statements, expected ${args.expect}; check the window before writing anything`,
 		})
-	if (sel.adds.length === 0) return result("nothing", {reason: "no dead letter matches the window"})
+	if (sel.adds.length === 0)
+		return result("nothing", {
+			reason: scan ? "every scanned relation is active in geo-db" : "no dead letter matches the window",
+		})
 
 	const count = (a: DeadAdd, k: Klass) => {
 		classes[k]++
@@ -382,8 +562,8 @@ export async function runFailoverRepair(
 			log("error", "failover-repair space unmapped", {space, statements: adds.length})
 			continue
 		}
-		const pg = await deps.pg(space, adds)
-		const cards = new Map<string, CardRow[]>()
+		const pg = scan ? scan.pg : await deps.pg(space, adds)
+		const cards = scan ? scan.cards : new Map<string, CardRow[]>()
 		for (const a of adds) {
 			const p = pg.get(a.sid)
 			let card: CardRow[] = []
@@ -418,6 +598,12 @@ export async function runFailoverRepair(
 					held: k.held,
 				})
 		}
+	}
+	if (scan) {
+		classes["active-same"] += scan.activeSame
+		const space = args.spaces?.[0] as string
+		bySpace[space] ??= {}
+		;(bySpace[space] as Partial<Record<Klass, number>>)["active-same"] = scan.activeSame
 	}
 	log("info", "failover-repair classes", {classes, bySpace, byProperty, planned: planned.length})
 	for (const p of planned) log("info", "failover-repair planned", p)
@@ -557,11 +743,18 @@ const VALUE_FLAGS = [
 	"--read-rps",
 	"--chunk-pause-ms",
 	"--attempts",
+	"--select",
+	"--type",
+	"--expect-max",
+	"--concurrency",
+	"--progress-every",
 ]
 
 /**
- * Arguments: --offsets N-M [--partition 0] [--space <gaia space>]... [--expect <n>] [--chunk 25] [--read-rps 10]
+ * Arguments: [--select=errors] --offsets N-M [--partition 0] [--space <gaia space>]... [--expect <n>] [--chunk 25] [--read-rps 10]
  *            [--chunk-pause-ms 1000] [--attempts 5] [--dry-run|--apply]. Dry run unless --apply. `-` means not given.
+ *            Scan: --select=scan --space <gaia space> [--type <prop>] [--expect-max N] [--concurrency 4]
+ *            [--progress-every 1000] (--expect-max is required with --apply).
  */
 export function parseArgs(argv: string[]): FailoverRepairArgs {
 	if (argv.some((a) => a.includes("__"))) throw new Error("an argument still holds a manifest placeholder (__X__)")
@@ -574,13 +767,21 @@ export function parseArgs(argv: string[]): FailoverRepairArgs {
 		readRps: 10,
 		chunkPauseMs: 1000,
 		attempts: 5,
+		select: "errors",
+		concurrency: 1,
+		progressEvery: 1000,
 	}
 	const spaces: string[] = []
 	for (let i = 0; i < argv.length; i++) {
-		const flag = argv[i] as string
+		let flag = argv[i] as string
 		if (flag === "--apply" || flag === "--dry-run") continue
+		let inline: string | undefined
+		if (flag.startsWith("--select=")) {
+			inline = flag.slice("--select=".length)
+			flag = "--select"
+		}
 		if (!VALUE_FLAGS.includes(flag)) throw new Error(`unknown argument ${flag.slice(0, 40)}`)
-		const raw = argv[++i]
+		const raw = inline ?? argv[++i]
 		if (raw === undefined || raw.startsWith("--")) throw new Error(`${flag} needs a value`)
 		if (raw === "-") continue
 		if (flag === "--offsets") {
@@ -596,8 +797,21 @@ export function parseArgs(argv: string[]): FailoverRepairArgs {
 		else if (flag === "--chunk") out.chunk = Math.max(1, uintArg(raw, flag))
 		else if (flag === "--read-rps") out.readRps = uintArg(raw, flag)
 		else if (flag === "--chunk-pause-ms") out.chunkPauseMs = uintArg(raw, flag)
+		else if (flag === "--select") {
+			if (raw !== "errors" && raw !== "scan") throw new Error("--select must be errors or scan")
+			out.select = raw
+		} else if (flag === "--type") out.type = hexArg(raw, flag)
+		else if (flag === "--expect-max") out.expectMax = uintArg(raw, flag)
+		else if (flag === "--concurrency") out.concurrency = Math.max(1, uintArg(raw, flag))
+		else if (flag === "--progress-every") out.progressEvery = Math.max(1, uintArg(raw, flag))
 		else if (flag === "--attempts") out.attempts = Math.max(1, uintArg(raw, flag))
 	}
 	if (spaces.length > 0) out.spaces = spaces
+	if (out.select === "scan") {
+		if (spaces.length !== 1) throw new Error("--select=scan needs exactly one --space")
+		if (out.expect !== undefined) throw new Error("--expect is for --select=errors; use --expect-max with scan")
+		if (out.apply && out.expectMax === undefined) throw new Error("--select=scan --apply needs --expect-max")
+	} else if (out.type !== undefined || out.expectMax !== undefined)
+		throw new Error("--type and --expect-max need --select=scan")
 	return out
 }

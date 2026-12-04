@@ -13,6 +13,7 @@ import {
 	parseArgs,
 	repairKey,
 	runFailoverRepair,
+	scanSpace,
 	selectFailoverAdds,
 } from "../failoverRepair.js"
 import type {RunResult} from "../geodb.js"
@@ -459,5 +460,140 @@ describe("runFailoverRepair: apply", () => {
 		const r = await runFailoverRepair(deps(w, line(1), {apply: true}), {...ARGS, apply: true})
 		expect(r.classes["active-other-body"]).toBe(1)
 		expect(w.applied).toEqual([])
+	})
+})
+
+// --- scan selection ---------------------------------------------------------------------------------------------------
+
+const SCAN = parseArgs(["--select=scan", "--space", SPACE, "--read-rps", "0", "--concurrency", "3"])
+
+/** Scan deps over a world: Postgres pages by id, geo-db cards from `active`. */
+function scanDeps(w: World, opts: {apply?: boolean; pageSize?: number} = {}): FailoverRepairDeps {
+	const d = deps(w, "", opts)
+	d.pgPage = async (_space, after, type) =>
+		[...w.pg.values()]
+			.filter((r) => r.id > after && (!type || r.type === type))
+			.sort((a, b) => (a.id < b.id ? -1 : 1))
+			.slice(0, opts.pageSize ?? 1000)
+	return d
+}
+
+describe("parseArgs: scan", () => {
+	it("parses select, type and expect-max, and requires one space", () => {
+		const a = parseArgs(["--select=scan", "--space", dashed(SPACE), "--type", TOPICS, "--expect-max", "30000"])
+		expect(a).toMatchObject({select: "scan", spaces: [SPACE], type: TOPICS, expectMax: 30000})
+		expect(parseArgs(["--select", "scan", "--space", SPACE]).select).toBe("scan")
+		expect(() => parseArgs(["--select=scan"])).toThrow(/exactly one --space/)
+		expect(() => parseArgs(["--select=scan", "--space", SPACE, "--expect", "5"])).toThrow(/--expect-max/)
+		expect(() => parseArgs(["--select=scan", "--space", SPACE, "--apply"])).toThrow(/--expect-max/)
+		expect(() => parseArgs(["--select=other"])).toThrow(/errors or scan/)
+		expect(() => parseArgs(["--type", TOPICS])).toThrow(/--select=scan/)
+	})
+})
+
+describe("scanSpace", () => {
+	it("pages Postgres by id and selects every relation the card does not show active on its cell", async () => {
+		const w = world([1, 2, 3, 4, 5])
+		w.active.set(sid(2), row(2)) // active-same: not selected
+		w.active.set(sid(3), row(3, {value: target(99)})) // present, other target: selected, classified active-other-body
+		w.active.set(sid(5), row(5, {statement: sid(55)})) // target held under another id
+		const d = scanDeps(w, {pageSize: 2})
+		const s = await scanSpace(d, {
+			space: SPACE,
+			geo: GEO,
+			readRps: 0,
+			concurrency: 2,
+			progressEvery: 1,
+			pageSize: 2,
+		})
+		expect(s.entities).toBe(5)
+		expect(s.relations).toBe(5)
+		expect(s.activeSame).toBe(1)
+		expect(s.adds.map((a) => a.sid).sort()).toEqual([sid(1), sid(3), sid(4), sid(5)].sort())
+		expect(s.adds.every((a) => a.offset === "scan")).toBe(true)
+	})
+
+	it("reports progress every N entities", async () => {
+		const w = world([1, 2, 3, 4])
+		const lines: string[] = []
+		const d = scanDeps(w)
+		d.log = (_l, msg) => lines.push(msg)
+		await scanSpace(d, {space: SPACE, geo: GEO, readRps: 0, concurrency: 1, progressEvery: 2})
+		expect(lines.filter((m) => m === "failover-repair scan progress").length).toBe(2)
+	})
+
+	it("restricts to one type", async () => {
+		const w = world([1, 2])
+		w.pg.set(sid(2), pgOf(2, {type: "11111111000040008000000000000009"}))
+		const s = await scanSpace(scanDeps(w), {
+			space: SPACE,
+			geo: GEO,
+			type: TOPICS,
+			readRps: 0,
+			concurrency: 1,
+			progressEvery: 10,
+		})
+		expect(s.relations).toBe(1)
+	})
+})
+
+describe("runFailoverRepair: scan", () => {
+	it("dry run summarises scanned entities, relations and classes, and applies nothing", async () => {
+		const w = world([1, 2, 3, 4])
+		w.active.set(sid(2), row(2))
+		w.pg.delete(sid(4)) // gone from Postgres: never scanned
+		const r = await runFailoverRepair(scanDeps(w), SCAN)
+		expect(r.outcome).toBe("dry-run")
+		expect(r.scan).toEqual({entities: 3, relations: 3, activeSame: 1})
+		expect(r.selected).toBe(2)
+		expect(r.classes.closed).toBe(2)
+		expect(r.classes["active-same"]).toBe(1)
+		expect(r.planned.map((p) => p.sid).sort()).toEqual([sid(1), sid(3)].sort())
+		expect(w.applied).toEqual([])
+	})
+
+	it("refuses above --expect-max and writes nothing", async () => {
+		const w = world([1, 2, 3])
+		const r = await runFailoverRepair(scanDeps(w, {apply: true}), {...SCAN, apply: true, expectMax: 2})
+		expect(r.outcome).toBe("refused")
+		expect(r.reason).toMatch(/above --expect-max 2/)
+		expect(w.applied).toEqual([])
+	})
+
+	it("refuses an unmapped space", async () => {
+		const d = scanDeps(world([1]))
+		d.geoSpaceOf = () => undefined
+		expect((await runFailoverRepair(d, SCAN)).outcome).toBe("refused")
+	})
+
+	it("applies the planned set_active through the existing path, and a rerun selects nothing", async () => {
+		const w = world([1, 2, 3])
+		const a = {...SCAN, apply: true, expectMax: 10, chunk: 2}
+		const r = await runFailoverRepair(scanDeps(w, {apply: true}), a)
+		expect(r.outcome).toBe("applied")
+		expect(r.sent).toBe(3)
+		const again = await runFailoverRepair(scanDeps(w, {apply: true}), a)
+		expect(again.outcome).toBe("nothing")
+		expect(again.scan?.activeSame).toBe(3)
+	})
+
+	it("falls back to the Postgres body for an id geo-db no longer retains", async () => {
+		const w = world([1, 2])
+		w.closed.delete(sid(2))
+		const r = await runFailoverRepair(scanDeps(w, {apply: true}), {...SCAN, apply: true, expectMax: 10})
+		expect(r.sent).toBe(2)
+		expect(r.absent).toBe(1)
+		expect(w.active.has(sid(2))).toBe(true)
+	})
+
+	it("fails with a reason when a card read fails mid-scan", async () => {
+		const w = world([1, 2])
+		const d = scanDeps(w)
+		d.card = async () => {
+			throw new Error("geo-db card read of x failed")
+		}
+		const r = await runFailoverRepair(d, SCAN)
+		expect(r.outcome).toBe("failed")
+		expect(r.reason).toMatch(/scan failed/)
 	})
 })

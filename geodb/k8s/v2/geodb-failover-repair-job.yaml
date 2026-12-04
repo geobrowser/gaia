@@ -15,12 +15,17 @@
 #     --from-file=geodb-feeder/dist/failoverRepair.js --from-file=geodb-feeder/dist/failover-repair-main.js
 #
 # The state volume is ReadWriteOnce, so the Job runs on the node the feeder pod holds it on (`nodeName`, read at apply
-# time). Placeholders are filled at apply time and the Job refuses an argument still holding one:
+# time). Placeholders are filled at apply time and the Job refuses an argument still holding one. ARGS is a comma-
+# separated list of quoted arguments:
+#   GEODB_TAG=$(awk '/^ *- name: serve$/{s=1} s && /image: registry.digitalocean.com\/geo\/geodb:/{sub(/.*geodb:/,""); print; exit}' geodb.yaml)
 #   FEEDER_TAG=$(kubectl -n gaia get deploy geodb-feeder -o jsonpath='{.spec.template.spec.containers[0].image}' | sed 's|.*:||')
 #   NODE=$(kubectl -n gaia get pods -l app=geodb-feeder -o jsonpath='{.items[0].spec.nodeName}')
-#   GEODB_TAG=$(kubectl -n gaia get pod geodb-0 -o jsonpath='{.spec.containers[?(@.name=="serve")].image}' | sed 's|.*:||')
-#   sed -e "s|geodb-feeder:FEEDER_TAG|geodb-feeder:$FEEDER_TAG|" -e "s|geodb:GEODB_TAG|geodb:$GEODB_TAG|" \
-#       -e "s|__NODE__|$NODE|" -e "s|__MODE__|--dry-run|" geodb-failover-repair-job.yaml | kubectl apply -f -
+#   # errors.jsonl window (the 1357):
+#   ARGS='"--offsets","103060-103085","--partition","0","--expect","1357","--chunk","25","--read-rps","10","--chunk-pause-ms","1000","--dry-run"'
+#   # or scan one Space (every PG relation not active in geo-db); --apply needs --expect-max:
+#   ARGS='"--select=scan","--space","<gaia space id>","--read-rps","30","--concurrency","6","--expect-max","30000","--dry-run"'
+#   sed -e "s|geodb-feeder:latest|geodb-feeder:$FEEDER_TAG|" -e "s|geodb:GEODB_TAG|geodb:$GEODB_TAG|" \
+#       -e "s|__NODE__|$NODE|" -e "s|\"__ARGS__\"|$ARGS|" geodb-failover-repair-job.yaml | kubectl apply -f -
 # Delete the Job before applying it again: a Job's pod template is immutable.
 apiVersion: batch/v1
 kind: Job
@@ -33,7 +38,7 @@ spec:
   # A failure stops here and is read from the logs; a rerun is a deliberate, fresh apply.
   backoffLimit: 0
   # Bounds how long the Job holds the feeder's volume on this node (a feeder restart elsewhere waits for it).
-  activeDeadlineSeconds: 1800
+  activeDeadlineSeconds: 14400
   ttlSecondsAfterFinished: 86400
   template:
     metadata:
@@ -122,10 +127,10 @@ spec:
                 - ALL
       containers:
         - name: failover-repair
-          image: registry.digitalocean.com/geo/geodb-feeder:FEEDER_TAG
+          image: registry.digitalocean.com/geo/geodb-feeder:latest
           imagePullPolicy: IfNotPresent
           command: ["node", "dist/failover-repair-main.js"]
-          args: ["--offsets", "103060-103085", "--partition", "0", "--expect", "1357", "--chunk", "25", "--read-rps", "10", "--chunk-pause-ms", "1000", "__MODE__"]
+          args: ["__ARGS__"]
           env:
             - name: DATA_DIR
               value: /data
