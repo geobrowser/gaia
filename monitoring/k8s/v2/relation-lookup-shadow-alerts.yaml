@@ -1,0 +1,77 @@
+# Alerts for the relation-lookup shadow (GEODB_RELATION_LOOKUP_SHADOW, api/src/geodb/relationLookupShadow.ts).
+#
+# Counters exported once the shadow is mounted (flag off exports nothing, so these rules stay silent when off):
+#   gaia_api_relation_lookup_shadow_total{result}              match | mismatch | unsupported | failed (one per sampled lookup)
+#   gaia_api_relation_lookup_shadow_failed_total{reason}       timeout | client_failed | cooling_down | revision_skew | other
+#   gaia_api_relation_lookup_shadow_relations_total{outcome}   match | mismatch | failed (one per relation id compared)
+#   gaia_api_relation_lookup_shadow_mismatch_total{field}      from_entity | missing_in_geodb | extra_in_geodb
+#   gaia_api_relation_lookup_shadow_unsupported_total{reason}  client | too_many | busy
+#   gaia_api_relation_lookup_shadow_skipped_total{reason}      sample | rate
+#
+# Both ratios use compared lookups (match + mismatch + failed) as the denominator; unsupported (client capability
+# or busy load-shedding) is excluded so shedding does not dilute or inflate the ratio. The floor of 20 compared
+# lookups keeps a handful of requests from firing, and the 30m hold absorbs a single api or geodb roll.
+# Thresholds (5% failed over 1h, 5% mismatch over 6h) are independent of the 12-04 gateway scorecard bars.
+#
+#   RelationLookupShadowFailedRateHigh    more than 5% of compared relation-lookup shadow reads failed over 1h (>= 20 compared, for 30m)
+#   RelationLookupShadowMismatchRateHigh  more than 5% of compared relation-lookup shadow reads mismatched over 6h (>= 20 compared, for 30m)
+#
+# Tests: monitoring/k8s/v2/tests/run.sh.
+#
+# Applied by .github/workflows/deploy-monitoring-rules.yml on merge to main.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: relation-lookup-shadow
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: relation-lookup.shadow
+      rules:
+        - alert: RelationLookupShadowFailedRateHigh
+          expr: |
+            sum(increase(gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", result="failed"}[1h]))
+              / sum(increase(gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[1h]))
+              > 0.05
+            and
+            sum(increase(gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[1h])) >= 20
+          for: 30m
+          labels:
+            severity: warning
+            service: api
+            namespace: gaia
+          annotations:
+            summary: More than 5% of compared relation-lookup shadow reads failed (1h, at least 20 compared)
+            description: >-
+              geo-db relation-lookup shadow reads failed in more than 5% of compared lookups over the last hour,
+              sustained for 30m, with at least 20 compared (unsupported lookups are excluded). The shadow is
+              fire-and-forget and never changes a response, but failing comparisons blind GEODB_VERSIONS_SERVE's
+              match ledger. Break it down with
+              sum by (reason) (increase(gaia_api_relation_lookup_shadow_failed_total{namespace="gaia", job="api"}[1h]))
+              and sum by (result) (increase(gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api"}[1h])).
+              RUNBOOK section 6.
+
+        - alert: RelationLookupShadowMismatchRateHigh
+          expr: |
+            sum(increase(gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", result="mismatch"}[6h]))
+              / sum(increase(gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[6h]))
+              > 0.05
+            and
+            sum(increase(gaia_api_relation_lookup_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[6h])) >= 20
+          for: 30m
+          labels:
+            severity: warning
+            service: api
+            namespace: gaia
+          annotations:
+            summary: More than 5% of compared relation-lookup shadow reads mismatched Postgres (6h, at least 20 compared)
+            description: >-
+              geo-db relation-lookup shadow reads differed from Postgres in more than 5% of compared lookups over
+              the last 6h, sustained for 30m, with at least 20 compared (unsupported lookups are excluded). Break
+              it down by mismatch field with
+              sum by (field) (increase(gaia_api_relation_lookup_shadow_mismatch_total{namespace="gaia", job="api"}[6h]))
+              and per-relation outcome with
+              sum by (outcome) (increase(gaia_api_relation_lookup_shadow_relations_total{namespace="gaia", job="api"}[6h])).
+              RUNBOOK section 6.
