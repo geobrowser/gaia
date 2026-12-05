@@ -131,6 +131,7 @@ import {createCliGeoDbSearchClient, readGeoDbSearchConfig} from "./src/geodb/sea
 import {cacheSearchClient, readSearchCacheConfig} from "./src/geodb/searchCache"
 import {createSearchRelationShadow, readSearchRelationShadowConfig} from "./src/geodb/searchRelationShadow"
 import {readServeGateConfig} from "./src/geodb/serveGate"
+import {createFastShadowDerivedReader} from "./src/geodb/shadowDerivedReader"
 import {createSpacesOf, spaceTypeQuery} from "./src/geodb/spaceInfo"
 import {
 	createPostgresTypeCountsSource,
@@ -830,11 +831,24 @@ if (configRevisionShadowConfig.enabled) {
 		log,
 	}).start()
 }
+// Shared warm derived reader for lightweight shadow reads ONLY (metaShadow, gateway metas shadow, feedRunsShadow,
+// entityShadowFeederLag, and search shadow tieKeys). Isolated from heavy batch shadows (scoresShadow, typeCountsShadow,
+// etc.) so metas shadow never queues behind batch passes, and isolated from all serve paths.
+let fastShadowDerivedReaderInstance: ReturnType<typeof createFastShadowDerivedReader> | null = null
+const sharedFastShadowDerivedReader = () => {
+	fastShadowDerivedReaderInstance ??= createFastShadowDerivedReader(geoDbCardConfig)
+	return fastShadowDerivedReaderInstance
+}
 // GEODB_FEED_RUNS_SHADOW (off by default) compares the data_through of geo-db's mirrored newest succeeded feed_signal_runs row
 // (cursors collection 10) with Postgres' max over the succeeded runs (gaia_api_feed_runs_shadow_total). Background only.
 const feedRunsShadowConfig = readFeedRunsShadowConfig(process.env)
 if (feedRunsShadowConfig.enabled) {
-	createFeedRunsShadow({config: feedRunsShadowConfig, db, reader: createDerivedReader(geoDbCardConfig), log}).start()
+	createFeedRunsShadow({
+		config: feedRunsShadowConfig,
+		db,
+		reader: sharedFastShadowDerivedReader(),
+		log,
+	}).start()
 }
 // GEODB_META_SHADOW (default ON; 0 / off / false disables) samples the `meta` indexer-cursor rows from Postgres on a timer and compares
 // them with geo-db's `cursors` collection, counting into gaia_api_gateway_shadow_total{field="metas"}. Background only; one SELECT over a
@@ -845,7 +859,7 @@ if (metaShadowConfig.enabled) {
 	createMetaShadow({
 		config: metaShadowConfig,
 		db,
-		reader: createDerivedReader(geoDbCardConfig),
+		reader: sharedFastShadowDerivedReader(),
 		log,
 		compareV2: metasShadowCompareV2,
 	}).start()
@@ -1139,7 +1153,7 @@ const entityShadowFeederLag =
 		gatewayShadowFields.has(SPACES_FIELD) ||
 		gatewayShadowFields.has(SPACE_FIELD))
 		? createAppliedBlockLagSeconds({
-				reader: createDerivedReader(geoDbCardConfig),
+				reader: sharedFastShadowDerivedReader(),
 				oldestUnappliedSeconds: (afterBlock) => readPgOldestUnappliedSeconds(db, afterBlock),
 				cacheMs: DEFAULT_FEEDER_LAG_CACHE_MS,
 			})
@@ -1330,7 +1344,7 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 									METAS_FIELD,
 									createMetasShadow({
 										log,
-										reader: createDerivedReader(geoDbCardConfig),
+										reader: sharedFastShadowDerivedReader(),
 										compareV2: metasShadowCompareV2,
 									}),
 								] as const,
@@ -1360,8 +1374,8 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							readCards: sharedGeoDb.geoDb.readCards?.bind(sharedGeoDb.geoDb),
 							tieKeys: createTieKeys({
 								gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
-								// Warm and kept connected: tie_keys arrives about once a minute per pod, so an idle-recycled worker was cold on ~40% of calls.
-								reader: createDerivedReader(geoDbCardConfig, {keepWarmMs: 30_000}),
+								// Shares the warm fast shadow reader (real wire keepalives instead of local-only revision pings).
+								reader: sharedFastShadowDerivedReader(),
 								// Shadow only (the serve's createTieKeys above passes none): SHADOW_TIE_KEYS_GLOBAL_SCORE_CACHE_{TTL_MS,MAX_ENTRIES}.
 								globalScoreCache: readGlobalScoreCache(process.env),
 							}),
