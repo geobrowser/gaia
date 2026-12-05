@@ -1,6 +1,7 @@
 name: pg-only-edits detector tests
 
 on:
+  merge_group:
   push:
     branches: [main]
     paths:

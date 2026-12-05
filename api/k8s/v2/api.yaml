@@ -311,8 +311,13 @@ spec:
             # the per-pod GATEWAY_SHADOW_READS_PER_SECOND bucket. Unlisted fields keep the 5% above.
             # search/searchConnection: organic GraphQL search is ~0.2/s fleet-wide, each shadow is 2 every-Space legs, so 0.5 adds
             # ~0.2 reads/s cluster-wide (budget 1/s); the synthetic probe already forces sample 1 and is unaffected.
+            # 12-04 pool relief (shadow volume only; serving stays Postgres): geodb-0's 8-worker pool queued behind shadow reads, which
+            # pushed every Friday field's p99 over 2x in burst windows. entity 0.05 -> 0.02 (~15k -> ~6k compared per 6h),
+            # entitiesConnection 0.25 -> 0.15 (~6.9k -> ~4.1k), spaces 0.25 -> 0.2 (~5.1k -> ~4.0k); the non-Friday
+            # relationsConnection 1 -> 0.2, entitiesOrderedByProperty 0.2 -> 0.05, ...Connection 1 -> 0.4. space, entities, relations,
+            # metas, search, searchConnection unchanged (at or below the ~3000 per 6h floor, or no pool reads).
             - name: GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD
-              value: "metas=0.15,entitiesConnection=0.25,space=0.1,spaces=0.25,relations=0.6,relationsConnection=1,entitiesOrderedByProperty=0.2,entitiesOrderedByPropertyConnection=1,search=1,searchConnection=1"
+              value: "metas=0.15,entitiesConnection=0.15,space=0.1,spaces=0.2,relations=0.6,relationsConnection=0.2,entitiesOrderedByProperty=0.1,entitiesOrderedByPropertyConnection=1,search=1,searchConnection=1,entity=0.02"
             # 12-02 (second raise): the 48 h forecast (W-ZAZJ) put these fields under 10k compared at the old rates, so each now
             # samples enough for >= 10k on the lower of two rate estimates. Added load is ~0.9 shadows/s cluster-wide (~5% of
             # geo-db's ~200 req/s). entitiesOrderedByProperty is the largest contributor (~3.2k eligible/h): 0.2 (4x its
@@ -509,11 +514,11 @@ spec:
             # dropped ~6.3% of list comparisons (6.3k/24h). Worst case at 16 is 16 comparisons x ~4 parallel reads = 64
             # of the geo-db client's 256 queue slots (4 workers x 64), shared with served reads.
             - name: GEODB_GOVERNANCE_SHADOW_MAX_IN_FLIGHT
-              value: "16"
+              value: "4"
             # A proposal compared inside this window with unchanged inputs is skipped, not counted (0 = off). Cuts the
             # repeat list comparisons behind `busy` and the geo-db read queue pressure behind `failed`.
             - name: GEODB_GOVERNANCE_SHADOW_DEDUPE_MS
-              value: "30000"
+              value: "600000"
             # Background sampler that feeds both governance shadows (status and queries) a Postgres proposal's detail
             # without waiting for traffic: 1 proposal per 120 s per pod. Shadow only; never changes a response. "0" turns it off.
             - name: GEODB_GOVERNANCE_SHADOW_SAMPLER
@@ -533,11 +538,19 @@ spec:
             # Comparisons running at once per pod (code default 8, set here so it is visible); one past it is dropped
             # (counted unsupported{cap}). Each list comparison is several parallel reads of the geo-db client's shared queue.
             - name: GEODB_GOVERNANCE_QUERIES_SHADOW_MAX_IN_FLIGHT
-              value: "2"
+              value: "1"
             # List comparisons one pod starts per second (token bucket, same as the status shadow's list limit);
             # the rest are counted unsupported{cap}. Default 4, 0 = off.
             - name: GEODB_GOVERNANCE_QUERIES_SHADOW_LIST_PER_S
-              value: "4"
+              value: "1"
+            # 12-04 pool relief: compare the first 2 proposals of a list (code default 5), and run the active-check sampler every 5 min
+            # (default 30 s) with one target per kind. governance_queries_shadow was 587k geodb-0 reads / ~6.0k read-seconds per 6 h.
+            - name: GEODB_GOVERNANCE_QUERIES_SHADOW_LIST_MAX
+              value: "2"
+            - name: GEODB_GOVERNANCE_ACTIVE_SAMPLER_INTERVAL_MS
+              value: "300000"
+            - name: GEODB_GOVERNANCE_ACTIVE_SAMPLER_SAMPLE
+              value: "1"
             # Applies the feeder's settings-escalation records (PROPOSAL_SETTINGS_UPDATED) to the proposal version before the
             # governance shadow compares it; without it a Slow proposal whose settings changed after creation counts as a
             # mismatch and a Fast one as unsupported{escalation_pending}. Shadow only; never changes a response. "0" turns it off.
@@ -547,6 +560,9 @@ spec:
             # records (gaia_api_keyed_records_shadow_total). ON; 20 rows per table every 60 s; never touches a request.
             - name: GEODB_KEYED_RECORDS_SHADOW
               value: "1"
+            # 12-04 pool relief: one pass every 15 min (default 60 s); 20 rows per table per pass unchanged. 410k reads / ~2.5k read-seconds per 6 h.
+            - name: GEODB_KEYED_RECORDS_SHADOW_INTERVAL_MS
+              value: "900000"
             - name: GATEWAY_PROBE
               value: "0"
             # Compares the served /profile response with geo-db's front page card in the background (never changes the
@@ -702,6 +718,11 @@ spec:
             # Postgres. Needs the geodb-feeder's for_you_config, interest_config and entity_ranking_config backfills run first.
             - name: GEODB_CONFIG_REVISION_SHADOW
               value: "1"
+            # 12-04 pool relief: every 5 min (default 30 s); with the feed-config tables at 30 min below, config_shadow was 155k reads / ~2.3k read-seconds per 6 h.
+            - name: GEODB_CONFIG_REVISION_SHADOW_INTERVAL_MS
+              value: "300000"
+            - name: GEODB_ENTITY_FEED_CONFIG_SHADOW_INTERVAL_MS
+              value: "1800000"
             # The feed signal runs watermark twin: geo-db's mirrored newest succeeded feed_signal_runs row (cursors collection 10,
             # GEODB_FEED_RUNS_MIRROR in the feed-signals-sync CronJob) against Postgres' max(data_through) over the succeeded runs
             # (_INTERVAL_MS, default 5 min): gaia_api_feed_runs_shadow_total{result}. ON; `absent` until the feed-signals-sync mirror has run.
@@ -716,6 +737,10 @@ spec:
             # Fri 12-04 16:00Z, 1% over the 10k bar (W-AG3). 2 min gives ~600/h. Same cost per pass: one SELECT over a two-row table.
             - name: GEODB_META_SHADOW_INTERVAL_MS
               value: "120000"
+            # Metas shadow compare v2 (code default 0 / OFF; ON here, shadow only): when 1, enables field-scoped mismatch parts (meta_block_behind,
+            # meta_cursor_diff, meta_rows_extra, meta_total_count, meta_order) and scan-only serve-parity comparison.
+            - name: GEODB_METAS_SHADOW_COMPARE_V2
+              value: "1"
             # The search / searchConnection / relation shadows on a timer (_INTERVAL_MS, default 5 min; _SAMPLE, default 3): a few
             # real entity names and relation ids from Postgres go through the probe gateway, so the existing shadows count them in
             # gaia_api_gateway_shadow_total (no client traffic ever fed these three). About 9 operations per pod per pass. Code

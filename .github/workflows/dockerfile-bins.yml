@@ -8,6 +8,7 @@ name: Dockerfile ships every binary
 # Happened on 2026-09-17 with ranking-indexer's feed_composition_sample.
 
 on:
+  merge_group:
   push:
     branches: [main]
     paths:

@@ -1,6 +1,7 @@
 name: Search Indexer E2E Tests
 
 on:
+  merge_group:
   push:
     branches: [main]
     paths:

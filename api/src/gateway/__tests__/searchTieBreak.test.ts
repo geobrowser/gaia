@@ -5,13 +5,16 @@ import {NAME_PROPERTY} from "../entityShadow"
 import {__resetSearchCallMetricsForTests, renderSearchCallMetrics} from "../searchCallMetrics"
 import {
 	capBm25Text,
+	classifyTieKeysFailure,
 	exactLegApplies,
 	MAX_BM25_WORDS,
 	MAX_EXACT_LEG_WORDS,
 	newRankTrace,
 	rankAsServed,
 	readNamesDeadlineMs,
+	readShadowTieKeysDeadlineMs,
 	TIE_KEYS_DEADLINE_MS,
+	TIE_KEYS_SHADOW_DEADLINE_MS,
 } from "../searchShadow"
 
 const id = (n: number) => `${String(n).padStart(8, "0")}00004000800000000000${String(n).padStart(4, "0")}`
@@ -824,14 +827,48 @@ describe("rankAsServed tie-keys deadline", () => {
 		expect(out).toContain('gaia_api_search_tie_keys_timeout_total{path="shadow"} 0')
 	})
 
-	it("defaults to the 400 ms deadline on both paths", async () => {
+	it("serve defaults to the 400 ms deadline; the shadow waits longer (SHADOW_TIE_KEYS_DEADLINE_MS, default 2000)", async () => {
 		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
 		const tieKeys = async () => {
 			await new Promise((r) => setTimeout(r, TIE_KEYS_DEADLINE_MS + 150))
-			return new Map<string, {score: number; id: string}>()
+			return new Map([
+				[A, {score: 0.1, id: "a"}],
+				[B, {score: 0.9, id: "b"}],
+				[C, {score: 0.5, id: "c"}],
+			])
 		}
 		expect(await rankAsServed(search, args, {tieKeys})).toEqual([A, B, C])
-		expect(await rankAsServed(search, args, {tieKeys, tieKeysPath: "shadow"})).toEqual([A, B, C])
+		expect(await rankAsServed(search, args, {tieKeys, tieKeysPath: "shadow"})).toEqual([B, C, A])
+	})
+
+	it("reads SHADOW_TIE_KEYS_DEADLINE_MS, falling back to 2000 when unset, invalid or past 10 s", () => {
+		expect(TIE_KEYS_SHADOW_DEADLINE_MS).toBe(2000)
+		expect(readShadowTieKeysDeadlineMs({})).toBe(2000)
+		expect(readShadowTieKeysDeadlineMs({SHADOW_TIE_KEYS_DEADLINE_MS: "800"})).toBe(800)
+		for (const bad of ["0", "-5", "abc", "1.5", "10001", ""])
+			expect(readShadowTieKeysDeadlineMs({SHADOW_TIE_KEYS_DEADLINE_MS: bad})).toBe(2000)
+	})
+
+	it("counts a tie_keys rejection by reason, and not a read the deadline already gave up on", async () => {
+		__resetSearchCallMetricsForTests()
+		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])
+		const failing = (message: string) => async () => {
+			throw new Error(message)
+		}
+		await rankAsServed(search, args, {tieKeys: failing("derived read refused: code=x"), tieKeysPath: "shadow"})
+		await rankAsServed(search, args, {
+			tieKeys: failing("geodb-client derived pipe exited (1): "),
+			tieKeysPath: "shadow",
+		})
+		await rankAsServed(search, args, {tieKeys: failing("boom")})
+		const out = renderSearchCallMetrics()
+		expect(out).toContain('gaia_api_search_tie_keys_failed_total{path="shadow",reason="refused"} 1')
+		expect(out).toContain('gaia_api_search_tie_keys_failed_total{path="shadow",reason="worker_lost"} 1')
+		expect(out).toMatch(/tie_keys_failed_total\{path="serve",reason="other"\} [1-9]/)
+		expect(classifyTieKeysFailure(new Error("geodb-client derived pipe is backing off after a failed start"))).toBe(
+			"backing_off",
+		)
+		expect(classifyTieKeysFailure(new Error("derived read took longer than 500 ms"))).toBe("read_timeout")
 	})
 
 	it("the default bound is exactly TIE_KEYS_DEADLINE_MS: keys at the bound minus 1 ms rerank, at the bound plus 1 ms they are dropped", async () => {
@@ -855,7 +892,7 @@ describe("rankAsServed tie-keys deadline", () => {
 				await vi.advanceTimersByTimeAsync(TIE_KEYS_DEADLINE_MS + 5)
 				return run
 			}
-			for (const path of [undefined, "shadow"] as const) {
+			for (const path of [undefined] as const) {
 				expect(await lateBy(TIE_KEYS_DEADLINE_MS - 1, path)).toEqual([B, C, A])
 				expect(renderSearchCallMetrics()).not.toMatch(/tie_keys_timeout_total\{path="\w+"\} [1-9]/)
 				expect(await lateBy(TIE_KEYS_DEADLINE_MS + 1, path)).toEqual([A, B, C])
@@ -947,6 +984,27 @@ describe("rankAsServed names deadline", () => {
 		])
 	}
 	const neverNames = () => new Promise<Map<string, string>>(() => {})
+
+	it("starts the Names read beside the tie keys, so a slow pair costs the slower wait, not the sum", async () => {
+		const started: string[] = []
+		const slowKeys: typeof tieKeys = async (ids, ...rest) => {
+			started.push("tieKeys")
+			await new Promise((r) => setTimeout(r, 100))
+			return tieKeys(ids, ...rest)
+		}
+		const names = async () => {
+			started.push("names")
+			await new Promise((r) => setTimeout(r, 100))
+			return new Map([
+				[A, "Acme Corp"],
+				[B, "Amazon Web Services"],
+			])
+		}
+		const t0 = Date.now()
+		expect(await rankAsServed(search(), q, {tieKeys: slowKeys, names})).toEqual([B, A])
+		expect([...started].sort()).toEqual(["names", "tieKeys"])
+		expect(Date.now() - t0).toBeLessThan(180)
+	})
 
 	it("a names reader that never resolves does not hold the ranking, and the order is the failed-read order", async () => {
 		__resetSearchCallMetricsForTests()

@@ -212,6 +212,10 @@ export const NESTED_ENTITY_FIELDS: ObjectSpec["fields"] = {
 	backlinksList: "nested_entity",
 	spaceIds: "nested_entity",
 	typeIds: "nested_entity",
+	createdAt: "nested_entity",
+	updatedAt: "nested_entity",
+	spacesByTopicIdConnection: "nested_entity",
+	spacesInConnection: "nested_entity",
 }
 
 export const RELATION_OBJECTS: Record<string, ObjectSpec> = {

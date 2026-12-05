@@ -4,6 +4,7 @@ name: geodb-ingress stays narrow
 # when a manifest that uses geo-db lacks the pod label geodb-client, so any manifest change can trip it.
 
 on:
+  merge_group:
   push:
     branches: [main]
     paths:

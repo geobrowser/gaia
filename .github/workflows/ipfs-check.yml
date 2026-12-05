@@ -1,6 +1,7 @@
 name: IPFS Check
 
 on:
+  merge_group:
   push:
     branches: [main]
     paths:

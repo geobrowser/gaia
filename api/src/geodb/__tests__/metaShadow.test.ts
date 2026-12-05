@@ -1,6 +1,8 @@
+import {parse} from "graphql"
 import {afterEach, beforeEach, describe, expect, it, vi} from "vitest"
 import type {Database} from "../../forYou/queries"
-import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../../gateway/metrics"
+import {createMetasShadow, readMetasShadowCompareV2Enabled} from "../../gateway/metasShadow"
+import {__resetGatewayMetricsForTests, activateGatewayMetrics, renderGatewayMetrics} from "../../gateway/metrics"
 import {GeoDbError} from "../client"
 import type {DerivedReader} from "../derived"
 import {DERIVED_BACKING_OFF_MESSAGE} from "../failReason"
@@ -503,5 +505,206 @@ describe("createMetaShadow 2-minute timer", () => {
 		} finally {
 			stop()
 		}
+	})
+})
+
+describe("metas shadow compare v2 flag (GEODB_METAS_SHADOW_COMPARE_V2)", () => {
+	const ids = ["hermes_ipfs_cache", "hermes_pipeline"] as const
+	const pgBody = async () => ({
+		data: {
+			metas: {
+				nodes: [
+					{id: ids[0], cursor: "c-2", blockNumber: "90"},
+					{id: ids[1], cursor: "c-1", blockNumber: "100"},
+				],
+			},
+		},
+	})
+	const scanRow = (id: string, value: string) => ({score: 0, keyHex: hex(id), valueHex: hex(value)})
+	const makeReader = (scanRows: ReturnType<typeof scanRow>[]) => ({
+		close: vi.fn(async () => {}),
+		get: vi.fn(async (_c: number, key: string) => {
+			const r = scanRows.find((x) => x.keyHex === key)
+			return r ? {group: "0".repeat(32), score: 0, value: Buffer.from(r.valueHex, "hex")} : null
+		}),
+		scan: vi.fn(async () => ({rows: scanRows, more: false})),
+	})
+	const goodRows = () => [scanRow(ids[0], "90:c-2"), scanRow(ids[1], "100:c-1")]
+	const mismatchPart = (field: string, part: string): number | null => {
+		const m = new RegExp(`gaia_api_gateway_shadow_mismatch_total\\{field="${field}",part="${part}"\\} (\\d+)`).exec(
+			renderGatewayMetrics(),
+		)
+		return m ? Number(m[1]) : null
+	}
+
+	it("defaults OFF when GEODB_METAS_SHADOW_COMPARE_V2 is unset or 0/off/false, and turns ON for 1/on/true", () => {
+		expect(readMetasShadowCompareV2Enabled({})).toBe(false)
+		for (const off of ["0", "off", "false", " FALSE ", ""])
+			expect(readMetasShadowCompareV2Enabled({GEODB_METAS_SHADOW_COMPARE_V2: off})).toBe(false)
+		for (const on of ["1", "on", "true", " ON "])
+			expect(readMetasShadowCompareV2Enabled({GEODB_METAS_SHADOW_COMPARE_V2: on})).toBe(true)
+	})
+
+	it("flag OFF (default): /health/metrics output for metas and all other fields is byte-identical to baseline", async () => {
+		activateGatewayMetrics("entity")
+		const baseline = createMetaShadow({
+			config: {enabled: true, intervalMs: 1000},
+			db: {} as Database,
+			reader: makeReader(goodRows()),
+			log,
+			readBody: pgBody,
+		})
+		await baseline.runOnce()
+		const before = renderGatewayMetrics()
+
+		__resetGatewayMetricsForTests()
+		activateGatewayMetrics("entity")
+		const explicitOff = createMetaShadow({
+			config: {enabled: true, intervalMs: 1000},
+			db: {} as Database,
+			reader: makeReader(goodRows()),
+			log,
+			readBody: pgBody,
+			compareV2: readMetasShadowCompareV2Enabled({GEODB_METAS_SHADOW_COMPARE_V2: "0"}),
+		})
+		await explicitOff.runOnce()
+		const after = renderGatewayMetrics()
+
+		// Ignore latency sums (wall-clock jitter), assert every non-latency line is 100% byte-identical.
+		const stripLatency = (s: string) =>
+			s
+				.split("\n")
+				.filter((l) => !l.includes("_seconds_sum{") && !l.includes("_seconds_bucket{"))
+				.join("\n")
+		expect(stripLatency(after)).toBe(stripLatency(before))
+		expect(after).not.toContain('part="meta_block_behind"')
+		expect(after).not.toContain('part="meta_cursor_diff"')
+		expect(after).not.toContain('part="meta_rows_extra"')
+		expect(after).not.toContain('part="meta_total_count"')
+		expect(after).not.toContain('part="meta_order"')
+		expect(series("metas", "match")).toBe(2)
+
+		// Even after a mismatch with flag OFF, no new meta_* mismatch part series appear.
+		const lagging = createMetaShadow({
+			config: {enabled: true, intervalMs: 1000},
+			db: {} as Database,
+			reader: makeReader([scanRow(ids[0], "90:c-2"), scanRow(ids[1], "99:c-1")]),
+			log,
+			readBody: pgBody,
+			compareV2: false,
+		})
+		await lagging.runOnce()
+		const afterMismatch = renderGatewayMetrics()
+		expect(afterMismatch).not.toContain('part="meta_block_behind"')
+		expect(afterMismatch).not.toContain('part="meta_rows_extra"')
+	})
+
+	it("flag ON: emits gaia_api_gateway_shadow_mismatch_total{field=metas,part=...} for each closed part and never leaks parts to other fields", async () => {
+		activateGatewayMetrics("entity")
+		const r = makeReader([
+			scanRow(ids[0], "90:c-2"),
+			scanRow(ids[1], "99:c-1"),
+			scanRow("geodb-feeder-applied", "200:{}"),
+		])
+		await createMetaShadow({
+			config: {enabled: true, intervalMs: 1000},
+			db: {} as Database,
+			reader: r,
+			log,
+			readBody: pgBody,
+			compareV2: true,
+		}).runOnce()
+
+		expect(mismatchPart("metas", "meta_block_behind")).toBe(1)
+		expect(mismatchPart("metas", "meta_rows_extra")).toBe(1)
+		expect(mismatchPart("metas", "meta_total_count")).toBe(1)
+		expect(mismatchPart("metas", "meta_cursor_diff")).toBe(0)
+		expect(mismatchPart("metas", "meta_order")).toBe(0)
+		expect(mismatchPart("metas", "other")).toBe(0)
+		expect(mismatchPart("entity", "meta_block_behind")).toBeNull()
+		expect(mismatchPart("entity", "meta_rows_extra")).toBeNull()
+	})
+
+	it("flag ON (scan-only serve-parity mode): calls scan(10, 0, 64) once, makes 0 get calls, and observes geodb_seconds once per pass", async () => {
+		const r = makeReader(goodRows())
+		await createMetaShadow({
+			config: {enabled: true, intervalMs: 1000},
+			db: {} as Database,
+			reader: r,
+			log,
+			readBody: pgBody,
+			compareV2: true,
+		}).runOnce()
+
+		expect(r.get).toHaveBeenCalledTimes(0)
+		expect(r.scan).toHaveBeenCalledTimes(1)
+		expect(r.scan).toHaveBeenCalledWith(10, "0", 64)
+		expect(series("metas", "match")).toBe(1)
+		const geodbCount = /gaia_api_gateway_shadow_geodb_seconds_count\{field="metas",scope="one"\} (\d+)/.exec(
+			renderGatewayMetrics(),
+		)
+		expect(geodbCount?.[1]).toBe("1")
+	})
+
+	it("flag ON: request-path createMetasShadow uses scan when available and records mismatch parts on mismatch", async () => {
+		const q = `{ metas { nodes { id cursor blockNumber } totalCount } }`
+		const r = makeReader([scanRow(ids[0], "90:c-2"), scanRow(ids[1], "99:c-1")])
+		const reqLog = {info: vi.fn(), warn: vi.fn()}
+		const shadow = createMetasShadow({log: reqLog, reader: r, compareV2: true})
+		await shadow({
+			classification: {operationName: null, operationType: "query", rootFields: ["metas"]},
+			params: {query: q, operationName: null, variables: {}},
+			document: parse(q),
+			response: new Response(
+				JSON.stringify({
+					data: {
+						metas: {
+							nodes: [
+								{id: ids[0], cursor: "c-2", blockNumber: "90"},
+								{id: ids[1], cursor: "c-1", blockNumber: "100"},
+							],
+							totalCount: 2,
+						},
+					},
+				}),
+			),
+		})
+		expect(r.scan).toHaveBeenCalledWith(10, "0", 64)
+		expect(r.get).toHaveBeenCalledTimes(0)
+		expect(series("metas", "mismatch")).toBe(1)
+		expect(mismatchPart("metas", "meta_block_behind")).toBe(1)
+	})
+
+	it("no PII / values in mismatch warn logs under v2", async () => {
+		const r = makeReader([
+			scanRow(ids[0], "89:SECRET_CURSOR_A"),
+			scanRow(ids[1], "100:SECRET_CURSOR_XYZ"),
+			scanRow("SECRET_WRITER_ID", "200:SECRET_EXTRA"),
+		])
+		await createMetaShadow({
+			config: {enabled: true, intervalMs: 1000},
+			db: {} as Database,
+			reader: r,
+			log,
+			readBody: async () => ({
+				data: {
+					metas: {
+						nodes: [
+							{id: ids[0], cursor: "SECRET_CURSOR_A", blockNumber: "90"},
+							{id: ids[1], cursor: "SECRET_CURSOR_PG", blockNumber: "100"},
+						],
+					},
+				},
+			}),
+			compareV2: true,
+		}).runOnce()
+
+		const serialized = JSON.stringify(log.warn.mock.calls)
+		expect(serialized).not.toContain("SECRET_CURSOR_XYZ")
+		expect(serialized).not.toContain("SECRET_CURSOR_PG")
+		expect(serialized).not.toContain("SECRET_WRITER_ID")
+		expect(serialized).toContain("meta_block_behind")
+		expect(serialized).toContain("meta_cursor_diff")
+		expect(serialized).toContain("meta_rows_extra")
 	})
 })

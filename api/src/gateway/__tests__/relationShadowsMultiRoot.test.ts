@@ -194,8 +194,7 @@ describe("relationsDistinctCount over several roots", () => {
 		aggregatesKey: "aggregates",
 		spaceId: SPACE,
 		typeId,
-		relationTypeId: TYPE_A,
-		targets: [T1],
+		branches: [{relationTypeId: TYPE_A, targets: [T1]}],
 		excludeId,
 	})
 	const PLAN: RelationsDistinctPlan = {roots: [root("a", TYPE_A), root("b", TYPE_B)]}

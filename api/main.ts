@@ -30,7 +30,7 @@ import {createEntityShadow, createHoldersGate, ENTITY_FIELD} from "./src/gateway
 import type {FieldResolver} from "./src/gateway/gateway"
 import {createGateway, createShadowTracker, fieldModeOf, type GatewayDeps} from "./src/gateway/gateway"
 import {createMetasResolver} from "./src/gateway/metasServe"
-import {createMetasShadow, METAS_FIELD} from "./src/gateway/metasShadow"
+import {createMetasShadow, METAS_FIELD, readMetasShadowCompareV2Enabled} from "./src/gateway/metasShadow"
 import {createPointReadShadows, POINT_READ_FIELDS, RELATION_FIELD} from "./src/gateway/pointReadShadows"
 import {createGatewayProbe, readGatewayProbeConfig} from "./src/gateway/probe"
 import {
@@ -59,7 +59,7 @@ import {
 } from "./src/gateway/relationsServe"
 import {createSearchResolver} from "./src/gateway/searchServe"
 import {createSearchShadows, SEARCH_FIELDS} from "./src/gateway/searchShadow"
-import {createTieKeys} from "./src/gateway/searchTieKeys"
+import {createTieKeys, readGlobalScoreCache} from "./src/gateway/searchTieKeys"
 import {createServeBreakers, readServeBreakerConfig} from "./src/gateway/serveBreaker"
 import {createSpaceResolver, SPACE_ROOT, SPACES_ROOT} from "./src/gateway/spaceServe"
 import {createSpaceShadow, createSpacesShadow, SPACE_FIELD, SPACES_FIELD} from "./src/gateway/spacesShadow"
@@ -840,8 +840,15 @@ if (feedRunsShadowConfig.enabled) {
 // them with geo-db's `cursors` collection, counting into gaia_api_gateway_shadow_total{field="metas"}. Background only; one SELECT over a
 // two-row table plus at most a few derived gets every GEODB_META_SHADOW_INTERVAL_MS (default 5 min). Reads stay on Postgres.
 const metaShadowConfig = readMetaShadowConfig(process.env)
+const metasShadowCompareV2 = readMetasShadowCompareV2Enabled(process.env)
 if (metaShadowConfig.enabled) {
-	createMetaShadow({config: metaShadowConfig, db, reader: createDerivedReader(geoDbCardConfig), log}).start()
+	createMetaShadow({
+		config: metaShadowConfig,
+		db,
+		reader: createDerivedReader(geoDbCardConfig),
+		log,
+		compareV2: metasShadowCompareV2,
+	}).start()
 }
 // GEODB_PRIVATE_READERS_SHADOW (off by default) samples one user on a timer and compares the twins of user_topic_weights (readWeights,
 // readOwnWeights) and feed_user_seen (readSeen), computed from geo-db's restricted collections 28 / 29, with Postgres
@@ -1321,7 +1328,11 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 						? [
 								[
 									METAS_FIELD,
-									createMetasShadow({log, reader: createDerivedReader(geoDbCardConfig)}),
+									createMetasShadow({
+										log,
+										reader: createDerivedReader(geoDbCardConfig),
+										compareV2: metasShadowCompareV2,
+									}),
 								] as const,
 							]
 						: []),
@@ -1351,6 +1362,8 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 								gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
 								// Warm and kept connected: tie_keys arrives about once a minute per pod, so an idle-recycled worker was cold on ~40% of calls.
 								reader: createDerivedReader(geoDbCardConfig, {keepWarmMs: 30_000}),
+								// Shadow only (the serve's createTieKeys above passes none): SHADOW_TIE_KEYS_GLOBAL_SCORE_CACHE_{TTL_MS,MAX_ENTRIES}.
+								globalScoreCache: readGlobalScoreCache(process.env),
 							}),
 							...(geoDbCardConfig.everySpaceTimeoutMs
 								? {everySpaceTimeoutMs: geoDbCardConfig.everySpaceTimeoutMs}
@@ -1380,7 +1393,7 @@ if ((gatewayProbeConfig.enabled || searchRelationShadowConfig.enabled) && gatewa
 	const probeGateway = createGateway({
 		...gatewayDeps,
 		trackShadow: shadowTracker.track,
-		config: {...gatewayConfig, shadowSampleRate: 1},
+		config: {...gatewayConfig, shadowSampleRate: 1, shadowFieldSampleRate: undefined},
 		resolvers: undefined,
 		observers: undefined,
 		random: () => 0,

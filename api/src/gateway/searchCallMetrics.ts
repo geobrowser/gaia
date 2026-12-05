@@ -68,10 +68,25 @@ export function recordTieKeysTimeout(path: TieKeysPath): void {
 	tieKeysTimeouts.set(path, (tieKeysTimeouts.get(path) ?? 0) + 1)
 }
 
+/** Why a tie_keys read rejected by itself (not by the deadline): the reader's refusal, a lost or backing-off worker, its own read timeout, or anything else (the id map). */
+export const TIE_KEYS_FAIL_REASONS = ["refused", "worker_lost", "backing_off", "read_timeout", "other"] as const
+export type TieKeysFailReason = (typeof TIE_KEYS_FAIL_REASONS)[number]
+const tieKeysFailures = new Map<string, number>()
+export function recordTieKeysFailure(path: TieKeysPath, reason: TieKeysFailReason): void {
+	const key = `${path}|${reason}`
+	tieKeysFailures.set(key, (tieKeysFailures.get(key) ?? 0) + 1)
+}
+
 const namesTimeouts = new Map<TieKeysPath, number>()
 /** A Name read (the non-exact rerank's coverage input) that outlived its deadline, on the serve path or the shadow's: coverage came from the matched texts. */
 export function recordNamesTimeout(path: TieKeysPath): void {
 	namesTimeouts.set(path, (namesTimeouts.get(path) ?? 0) + 1)
+}
+
+const globalScoreCache = new Map<CardExcludeHitResult, number>()
+/** One global-score lookup of the shadow's tie-key read: served from the in-process cache (`hit`) or read from geo-db (`miss`). */
+export function recordGlobalScoreCache(result: CardExcludeHitResult, n = 1): void {
+	if (n > 0) globalScoreCache.set(result, (globalScoreCache.get(result) ?? 0) + n)
 }
 
 export function recordTypeaheadFallback(outcome: FallbackOutcome): void {
@@ -165,6 +180,16 @@ export function renderSearchCallMetrics(): string {
 		),
 	)
 	lines.push(
+		"# HELP gaia_api_search_tie_keys_failed_total Ranked searches whose tie_keys read rejected before its deadline, by path and reason: refused (geo-db refusal), worker_lost (derived pipe exited or failed), backing_off (pipe backing off after a failed start), read_timeout (one derived read passed the pipe's own timeout), other (id map or unknown). The ranking kept geo-db's order.",
+		"# TYPE gaia_api_search_tie_keys_failed_total counter",
+		...TIE_KEYS_PATHS.flatMap((path) =>
+			TIE_KEYS_FAIL_REASONS.map(
+				(reason) =>
+					`gaia_api_search_tie_keys_failed_total{path="${path}",reason="${reason}"} ${tieKeysFailures.get(`${path}|${reason}`) ?? 0}`,
+			),
+		),
+	)
+	lines.push(
 		"# HELP gaia_api_search_names_timeout_total Ranked searches whose Name read (coverage of the non-exact rerank) passed its deadline, by path, serve or shadow. Either way coverage came from the matched texts, as after a failed read.",
 		"# TYPE gaia_api_search_names_timeout_total counter",
 		...TIE_KEYS_PATHS.map(
@@ -183,6 +208,12 @@ export function renderSearchCallMetrics(): string {
 	)
 	for (const r of CARD_EXCLUDE_HIT_RESULTS)
 		lines.push(`gaia_api_search_card_exclude_hit_ids_60s_total{result="${r}"} ${cardExcludeHitIds60.get(r) ?? 0}`)
+	lines.push(
+		"# HELP gaia_api_search_global_score_cache_total Shadow-only global-score lookups of the tie-key read, by result: hit (in-process cache) or miss (read from geo-db).",
+		"# TYPE gaia_api_search_global_score_cache_total counter",
+	)
+	for (const r of CARD_EXCLUDE_HIT_RESULTS)
+		lines.push(`gaia_api_search_global_score_cache_total{result="${r}"} ${globalScoreCache.get(r) ?? 0}`)
 	return `${lines.join("\n")}\n`
 }
 
@@ -193,6 +224,7 @@ export function __resetSearchCallMetricsForTests(): void {
 	tieKeysTimeouts.clear()
 	namesTimeouts.clear()
 	cardExcludeHitIds.clear()
+	globalScoreCache.clear()
 	cardExcludeSeen.clear()
 	cardExcludeHitIds60.clear()
 	cardExcludeSeen60.clear()

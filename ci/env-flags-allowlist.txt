@@ -7,7 +7,7 @@ DELIVERY_WORKER_CLAIM_SOURCE  serve flags default off by design (unset = Postgre
 GEODB_ACCOUNT_WEIGHTS_SHADOW_MAX_IN_FLIGHT  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_ACCOUNT_WEIGHTS_SHADOW_POLL_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_ACCOUNT_WEIGHTS_SHADOW_SAMPLE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
-GEODB_CONFIG_REVISION_SHADOW_INTERVAL_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
+GEODB_CARD_DEDICATED_SLOTS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value (0 = off)
 GEODB_CURSOR_COLLECTION  path or id with a code default that is the intended value
 GEODB_DERIVED_RETRIES  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_DERIVED_SESSION_REFRESH_S  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
@@ -18,7 +18,6 @@ GEODB_EDIT_META_SHADOW_SAMPLE_EVERY  tuning knob (interval, sample, cap, timeout
 GEODB_ENTITIES_BEST_ORDER_SHADOW_SAMPLE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_ENTITY_COLUMNS_SHADOW_INTERVAL_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_ENTITY_COLUMNS_SHADOW_SAMPLE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
-GEODB_ENTITY_FEED_CONFIG_SHADOW_INTERVAL_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_ENTITY_FEED_CONFIG_SHADOW_SAMPLE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_ENTITY_RANKING_CONFIG_SHADOW_INTERVAL_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_FEEDER_TEST_PG_URL  test-only variable, no workload reads it
@@ -30,9 +29,6 @@ GEODB_SEARCH_CACHE_TTL_MS  tuning knob (interval, sample, cap, timeout or budget
 GEODB_SEARCH_RELATION_SHADOW_INTERVAL_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_SEARCH_RELATION_SHADOW_SAMPLE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_FOR_YOU_CONFIG_SHADOW_INTERVAL_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
-GEODB_GOVERNANCE_ACTIVE_SAMPLER_INTERVAL_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
-GEODB_GOVERNANCE_ACTIVE_SAMPLER_SAMPLE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
-GEODB_GOVERNANCE_QUERIES_SHADOW_LIST_MAX  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_GOVERNANCE_QUERIES_SHADOW_VOTER_MAX  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_GOVERNANCE_SHADOW_LIST_MAX  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_GOVERNANCE_SHADOW_REREAD_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
@@ -44,7 +40,6 @@ GEODB_ID_MAP_TWIN_TIMEOUT_MS  tuning knob (interval, sample, cap, timeout or bud
 GEODB_JOB_LEASE_NAMESPACE  path or id with a code default that is the intended value
 GEODB_JOB_LEASE_TTL_SECS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_JOB_LEASE_WAIT_SECS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
-GEODB_KEYED_RECORDS_SHADOW_INTERVAL_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_KEYED_RECORDS_SHADOW_SAMPLE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_MEMBERSHIP_COMPARE_INTERVAL_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_OUTBOX_MIRROR_BACKLOG_EXPIRE_ATTEMPTS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
@@ -80,6 +75,19 @@ GEODB_SHADOW_EXTRA_GRACE_SECS  tuning knob (interval, sample, cap, timeout or bu
 GEODB_SHADOW_INTERVAL_SECS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_SHADOW_LEASE_SECS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_SHADOW_MISS_GRACE_SECS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
+GEODB_SHADOW_SAMPLE_ENTITIES  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
+GEODB_SHADOW_SAMPLE_ENTITIES_CONNECTION  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
+GEODB_SHADOW_SAMPLE_ENTITIES_ORDERED_BY_PROPERTY  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
+GEODB_SHADOW_SAMPLE_ENTITIES_ORDERED_BY_PROPERTY_CONNECTION  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
+GEODB_SHADOW_SAMPLE_ENTITY  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
+GEODB_SHADOW_SAMPLE_METAS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
+GEODB_SHADOW_SAMPLE_RELATION  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
+GEODB_SHADOW_SAMPLE_RELATIONS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
+GEODB_SHADOW_SAMPLE_RELATIONS_CONNECTION  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
+GEODB_SHADOW_SAMPLE_SEARCH  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
+GEODB_SHADOW_SAMPLE_SEARCH_CONNECTION  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
+GEODB_SHADOW_SAMPLE_SPACE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
+GEODB_SHADOW_SAMPLE_SPACES  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_SYSTEM_SPACE_MAP_PATH  path or id with a code default that is the intended value
 GEODB_TYPE_COUNTS_SHADOW_TOPICS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_USER_VOTES_TWIN_INTERVAL_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value

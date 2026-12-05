@@ -1,3 +1,5 @@
+import {createHash} from "node:crypto"
+
 /**
  * Configuration for the GraphQL gateway (stage 4 of the Postgres -> geo-db cutover).
  *
@@ -35,6 +37,12 @@ export type GatewayConfig = {
 	 * shadowSampleRate for that field. A field not listed, or an unset map, uses shadowSampleRate.
 	 */
 	shadowSampleRateByField?: ReadonlyMap<string, number>
+	/**
+	 * Optional per-field deterministic shadow sample-rate multiplier (`GEODB_SHADOW_SAMPLE_<FIELD>`, range [0, 1],
+	 * default 1.0). Applied deterministically per request id after the base sample rate; omitted or 1.0 leaves
+	 * behavior and existing Prometheus series unchanged.
+	 */
+	shadowFieldSampleRate?: ReadonlyMap<string, number>
 	/** How long a served field waits for geo-db before falling back to PostGraphile, in milliseconds. */
 	serveTimeoutMs: number
 	/**
@@ -53,11 +61,79 @@ export type GatewayConfig = {
 
 export const DEFAULT_FIELD_MODE: FieldMode = "off"
 export const DEFAULT_SHADOW_SAMPLE_RATE = 0.01
+export const DEFAULT_FIELD_SHADOW_SAMPLE_RATE = 1
 export const DEFAULT_SERVE_TIMEOUT_MS = 250
 export const DEFAULT_SHADOW_MAX_IN_FLIGHT = 32
 export const DEFAULT_SHADOW_SHED_QUEUE = 4
 const MAX_SHADOW_MAX_IN_FLIGHT = 10_000
 const MAX_SERVE_TIMEOUT_MS = 5_000
+
+/** Per-field deterministic shadow sample-rate env vars (range [0, 1], default 1.0). */
+export const SHADOW_SAMPLE_ENV_BY_FIELD: Readonly<Record<string, string>> = {
+	entity: "GEODB_SHADOW_SAMPLE_ENTITY",
+	entities: "GEODB_SHADOW_SAMPLE_ENTITIES",
+	relation: "GEODB_SHADOW_SAMPLE_RELATION",
+	relations: "GEODB_SHADOW_SAMPLE_RELATIONS",
+	relationsConnection: "GEODB_SHADOW_SAMPLE_RELATIONS_CONNECTION",
+	entitiesConnection: "GEODB_SHADOW_SAMPLE_ENTITIES_CONNECTION",
+	entitiesOrderedByProperty: "GEODB_SHADOW_SAMPLE_ENTITIES_ORDERED_BY_PROPERTY",
+	entitiesOrderedByPropertyConnection: "GEODB_SHADOW_SAMPLE_ENTITIES_ORDERED_BY_PROPERTY_CONNECTION",
+	spaces: "GEODB_SHADOW_SAMPLE_SPACES",
+	space: "GEODB_SHADOW_SAMPLE_SPACE",
+	metas: "GEODB_SHADOW_SAMPLE_METAS",
+	search: "GEODB_SHADOW_SAMPLE_SEARCH",
+	searchConnection: "GEODB_SHADOW_SAMPLE_SEARCH_CONNECTION",
+}
+
+/** Env var name for a root field's deterministic shadow sample-rate knob (`GEODB_SHADOW_SAMPLE_<UPPER_SNAKE>`). */
+export function shadowSampleEnvName(field: string): string {
+	const known = SHADOW_SAMPLE_ENV_BY_FIELD[field]
+	if (known !== undefined) return known
+	const upperSnake = field.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toUpperCase()
+	return ["GEODB", "SHADOW", "SAMPLE", upperSnake].join("_")
+}
+
+/**
+ * Parses `GEODB_SHADOW_SAMPLE_<FIELD>` env vars into a per-field map of fractions in [0, 1].
+ * Unset or empty entries are omitted (defaulting to 1.0); invalid values warn and fall back to 1.0.
+ */
+export function parseFieldShadowSampleRates(env: Record<string, string | undefined>): Map<string, number> {
+	const rates = new Map<string, number>()
+	for (const [field, envName] of Object.entries(SHADOW_SAMPLE_ENV_BY_FIELD)) {
+		const raw = env[envName]
+		if (raw === undefined || raw.trim() === "") continue
+		const value = Number(raw.trim())
+		if (!Number.isFinite(value) || value < 0 || value > 1) {
+			console.warn(`${envName}: ignoring invalid sample rate "${raw.trim()}" (expected number in [0, 1])`)
+			continue
+		}
+		rates.set(field, value)
+	}
+	return rates
+}
+
+/** Stable deterministic hash bucket in [0, 1) for `(field, requestId)`. */
+export function deterministicSampleBucket(field: string, requestId: string): number {
+	const digest = createHash("sha256").update(field).update("\0").update(requestId).digest()
+	return digest.readUInt32BE(0) / 0x1_0000_0000
+}
+
+/**
+ * Decides whether a shadow-eligible operation for `field` is sampled in under `rate` (in [0, 1]).
+ * Rate >= 1 always samples in (no hash, no RNG); rate <= 0 always samples out. For fractional rates,
+ * uses a stable deterministic hash of `(field, requestId)` when a request/trace id is available.
+ */
+export function shouldSampleFieldShadow(
+	field: string,
+	rate: number,
+	requestId: string | null,
+	random: () => number = Math.random,
+): boolean {
+	if (rate >= 1) return true
+	if (rate <= 0) return false
+	const draw = requestId !== null && requestId.length > 0 ? deterministicSampleBucket(field, requestId) : random()
+	return draw < rate
+}
 
 /** A whole number of milliseconds in [1, 5000]; anything else is the default. */
 export function parseServeTimeoutMs(raw: string | undefined): number {
@@ -148,6 +224,7 @@ export function readGatewayConfig(env: Record<string, string | undefined>): Gate
 		fieldModes: parseFieldModes(env.GRAPHQL_GATEWAY_FIELDS),
 		shadowSampleRate: parseSampleRate(env.GRAPHQL_GATEWAY_SHADOW_SAMPLE),
 		shadowSampleRateByField: parseSampleRateByField(env.GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD),
+		shadowFieldSampleRate: parseFieldShadowSampleRates(env),
 		serveTimeoutMs: parseServeTimeoutMs(env.GRAPHQL_GATEWAY_SERVE_TIMEOUT_MS),
 		shadowMaxInFlight: parseShadowMaxInFlight(env.GRAPHQL_GATEWAY_SHADOW_MAX_IN_FLIGHT),
 		shadowShedQueue: parseShadowShedQueue(env.GRAPHQL_GATEWAY_SHADOW_SHED_QUEUE),

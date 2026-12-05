@@ -1,6 +1,7 @@
 name: API Cache Integration Tests
 
 on:
+  merge_group:
   push:
     branches: [main]
     paths:

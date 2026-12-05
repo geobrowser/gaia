@@ -1,6 +1,7 @@
 name: Membership Acceptor Check
 
 on:
+  merge_group:
   pull_request:
     branches: [main]
     paths:

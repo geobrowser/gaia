@@ -1,6 +1,7 @@
 name: Proposal Executor Check
 
 on:
+  merge_group:
   pull_request:
     branches: [main]
     paths:

@@ -307,6 +307,25 @@ describe("config", () => {
 		expect(readGeoDbCardConfig({GEODB_POOL_SIZE: "8"}).poolSize).toBe(8)
 		expect(readGeoDbCardConfig({GEODB_POOL_SIZE: "9999"}).poolSize).toBe(64)
 	})
+
+	it("defaults GEODB_CARD_DEDICATED_SLOTS to 0 and clamps invalid or oversized values to [0, poolSize - 1]", () => {
+		expect(readGeoDbCardConfig({}).cardDedicatedSlots).toBe(0)
+		expect(readGeoDbCardConfig({GEODB_CARD_DEDICATED_SLOTS: "0"}).cardDedicatedSlots).toBe(0)
+		expect(readGeoDbCardConfig({GEODB_CARD_DEDICATED_SLOTS: "-1"}).cardDedicatedSlots).toBe(0)
+		expect(readGeoDbCardConfig({GEODB_CARD_DEDICATED_SLOTS: "abc"}).cardDedicatedSlots).toBe(0)
+		expect(readGeoDbCardConfig({GEODB_CARD_DEDICATED_SLOTS: "NaN"}).cardDedicatedSlots).toBe(0)
+		expect(readGeoDbCardConfig({GEODB_CARD_DEDICATED_SLOTS: "Infinity"}).cardDedicatedSlots).toBe(0)
+		expect(readGeoDbCardConfig({GEODB_CARD_DEDICATED_SLOTS: "1"}).cardDedicatedSlots).toBe(1)
+		expect(readGeoDbCardConfig({GEODB_CARD_DEDICATED_SLOTS: "2.9"}).cardDedicatedSlots).toBe(2)
+		// Default poolSize is 4, so values >= 4 clamp to poolSize - 1 = 3.
+		expect(readGeoDbCardConfig({GEODB_CARD_DEDICATED_SLOTS: "4"}).cardDedicatedSlots).toBe(3)
+		expect(readGeoDbCardConfig({GEODB_CARD_DEDICATED_SLOTS: "99"}).cardDedicatedSlots).toBe(3)
+		// With explicit poolSize=1, no slot can be dedicated (clamps to 0).
+		expect(readGeoDbCardConfig({GEODB_POOL_SIZE: "1", GEODB_CARD_DEDICATED_SLOTS: "1"}).cardDedicatedSlots).toBe(0)
+		// With explicit poolSize=6, dedicated=2 is accepted and dedicated=6 clamps to 5.
+		expect(readGeoDbCardConfig({GEODB_POOL_SIZE: "6", GEODB_CARD_DEDICATED_SLOTS: "2"}).cardDedicatedSlots).toBe(2)
+		expect(readGeoDbCardConfig({GEODB_POOL_SIZE: "6", GEODB_CARD_DEDICATED_SLOTS: "6"}).cardDedicatedSlots).toBe(5)
+	})
 })
 
 describe("the type scan flag and reader", () => {

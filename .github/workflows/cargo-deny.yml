@@ -6,6 +6,7 @@ name: Cargo Deny (supply-chain)
 # an unchanged dependency is caught even without a commit.
 
 on:
+  merge_group:
   push:
     branches: [main]
     paths:

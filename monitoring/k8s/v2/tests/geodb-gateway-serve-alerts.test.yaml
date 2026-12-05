@@ -522,6 +522,33 @@ tests:
                 RUNBOOK section 13.
       - {eval_time: 26m, alertname: GatewayOnWithoutResolver, exp_alerts: []}
 
+  # GatewayReadSourceReloadFailing: increase over 10m above 0, sustained 10m.
+  # malformed: counter climbs once a minute from minute 5 to 25 -> fires from 15m, resolves after the increase leaves the window.
+  # missing: flat at 3 (an old failure, no new ones) -> silent.
+  - name: read-source reload failures fire per reason only while the counter climbs
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_read_source_reload_failed_total{namespace="gaia", job="api", reason="malformed", pod="api-0"}'
+        values: '0x5 1+1x20 21x30'
+      - series: 'gaia_api_gateway_read_source_reload_failed_total{namespace="gaia", job="api", reason="missing", pod="api-0"}'
+        values: '3x60'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: GatewayReadSourceReloadFailing, exp_alerts: []}
+      - eval_time: 20m
+        alertname: GatewayReadSourceReloadFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, service: api, namespace: gaia, reason: malformed}
+            exp_annotations:
+              summary: The api cannot reload the read-source ConfigMap (malformed) and is keeping its last known modes
+              description: >-
+                Reloads of the geodb-read-source ConfigMap file keep failing with reason malformed.
+                The api silently keeps the last known good read-source modes, so a flip or a revert made in the
+                ConfigMap is not taking effect. Check the api logs for the reload warning and fix the ConfigMap
+                content or mount. The series appears only after the first failure; this alert needs a second failure.
+                Check with sum by (reason) (increase(gaia_api_gateway_read_source_reload_failed_total{reason="malformed"}[10m])).
+                RUNBOOK section 13.
+      - {eval_time: 50m, alertname: GatewayReadSourceReloadFailing, exp_alerts: []}
+
   # GatewayShadowComparedStalled: >= 200 shadow requests in 1h and nothing compared in that hour, sustained 15m.
   # search: 10 requests/min all shed (refused_busy), compared flat -> 200 requests reached after 20m, fires after the 15m hold (silent at 10m).
   # entity: 10 requests/min, 2 compared/min -> healthy. space: 1 request/min (60 in 1h) with nothing compared -> low traffic, silent.
@@ -543,6 +570,11 @@ tests:
         values: '0+1x180'
       - series: 'gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api", field="metas", pod="api-0"}'
         values: '500x180'
+      # relation: 10 requests/min all deterministically sampled out (per-field rate 0) -> 0 sampled-in -> must stay silent.
+      - series: 'gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api", field="relation", pod="api-0"}'
+        values: '0+10x180'
+      - series: 'gaia_api_gateway_shadow_sampled_out_total{namespace="gaia", job="api", field="relation", pod="api-0"}'
+        values: '0+10x180'
     alert_rule_test:
       - {eval_time: 10m, alertname: GatewayShadowComparedStalled, exp_alerts: []}
       - eval_time: 90m
