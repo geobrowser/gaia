@@ -696,6 +696,35 @@ spec:
               without figures (e.g. no thread for the deadline). Inspect serve logs and capacity metrics
               for the named reason.
 
+        - alert: GeoDbQueryPoolRetriesHigh
+          # Every-Space point reads first try a small sub-run pool (Service.point_pool_sources, 528 vs
+          # 5,096 cap) and retry once at the full price on ResourceExhausted (geodb_query_pool_retries_total).
+          # Normal point reads touch far fewer chains than the small pool, so retries should stay near 0.
+          # Warns if retries exceed 5% of finished live+pinned reads over 30m (min 100 reads) for 15m.
+          # Stays silent on pins that do not yet emit geodb_query_pool_retries_total.
+          expr: |
+            (
+              sum(increase(geodb_query_pool_retries_total{namespace="gaia", job="geodb"}[30m]))
+              /
+              sum(increase(geodb_requests_finished_total{namespace="gaia", job="geodb", class=~"live|pinned", session=""}[30m]))
+            ) > 0.05
+            and
+            sum(increase(geodb_requests_finished_total{namespace="gaia", job="geodb", class=~"live|pinned", session=""}[30m])) >= 100
+          for: 15m
+          labels:
+            severity: warning
+            service: geodb
+            namespace: gaia
+          annotations:
+            summary: geo-db every-Space point reads are retrying at full price (>5% of live/pinned reads over 30m)
+            description: >-
+              More than 5% of finished live and pinned reads over the last 30m (at least 100 reads)
+              exhausted the small sub-run pool (Service.point_pool_sources) and retried at full price
+              (geodb_query_pool_retries_total), held for 15m. Check geodb_query_pool_retries_total against
+              geodb_requests_finished_total{class=~"live|pinned",session=""}, inspect slow-request logs
+              and Space count / live chain growth, and consider raising point_pool_sources (or setting it
+              to 0 to restore full-price first-try admission; see RUNBOOK section 6).
+
     # Pod health from kube-state-metrics. serve's own series vanish when the pod is down, so every other rule here goes
     # quiet exactly when this matters. sts/geodb is scaled to 0 on purpose for a migrate window; a spec of 0 replicas
     # keeps GeoDbServeNotReady silent without any silence being needed.

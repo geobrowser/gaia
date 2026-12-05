@@ -2649,6 +2649,21 @@ What not to do:
 - Do not restart the vote-indexer to clear the lag unless cause 1 is shown: the restart re-copies the whole table and adds load.
 - Do not flip `GEODB_DERIVED_MIRROR` or any serve, claim-source or read flag to silence the alert.
 
+#### GeoDbQueryPoolRetriesHigh (geodb-serve-alerts.yaml)
+
+Expression: `sum(increase(geodb_query_pool_retries_total{namespace="gaia", job="geodb"}[30m])) / sum(increase(geodb_requests_finished_total{namespace="gaia", job="geodb", class=~"live|pinned", session=""}[30m])) > 0.05` with at least 100 finished `live|pinned` reads over 30m, held for 15m (`severity: warning`, `service: geodb`, no paging).
+
+Every-Space entity point reads first try a small sub-run source pool (`Service.point_pool_sources`, default 528 sources against the 5,096 cap) to avoid carving a 40.7 MB claim for a few chains. When that small pool returns `ResourceExhausted`, serve resets the request and admits it once more at the full price, incrementing `geodb_query_pool_retries_total`. A sustained retry ratio above 5% means the small pool is too tight for the live chain count and point reads are paying double admission overhead.
+
+Read-only checks:
+1. Check retry volume and ratio in Prometheus:
+   - `sum(increase(geodb_query_pool_retries_total{namespace="gaia", job="geodb"}[30m]))`
+   - `sum(increase(geodb_requests_finished_total{namespace="gaia", job="geodb", class=~"live|pinned", session=""}[30m]))`
+2. Check whether retries correlate with Space/chain growth, query-region pressure, or latency tail:
+   - `geodb_spaces_in_use`, `geodb_requests_parked_by_cause_total{namespace="gaia", job="geodb", session=""}`, and `geodb_query_region_free_bytes`.
+   - `$K logs geodb-0 --tail=200` for slow-request lines on `execute_query`.
+3. Mitigation (only after confirming sustained retries): raise `point_pool_sources` in serve configuration (or set `point_pool_sources = 0` to restore full-price first-try admission).
+
 ### Gateway serve and shadow alerts (monitoring/k8s/v2/geodb-gateway-serve-alerts.yaml)
 
 All 9 rules are `severity: warning`, `service: api`, `namespace: gaia`. The serve rules (`GatewayServeFallbackHigh`, `GatewayServeLatencyHigh`, `GatewayReadSourceAutoReverted`, `GatewayOnWithoutResolver`) stay silent while every field is `"off"` or `"shadow"`. Reverts use ConfigMap `geodb-read-source` (`read-source.json`) with a fresh `lastFlipAt` timestamp — no pod restart (§13.2 / §13.4).

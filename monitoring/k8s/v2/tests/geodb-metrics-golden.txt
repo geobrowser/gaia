@@ -13,6 +13,7 @@
 # geodb_search_stage_duration_us{quantile,stage}, _sum{stage}, _count{stage} (geo-db 0ccc3c4f0d, ISS-863-418) added by hand from geo-db tests/server/metrics_names.txt (on final; shows data after the next serve roll).
 # geodb_requests_parked_by_cause_total{cause,class} and {cause,class,session} (geo-db 64875f66dd) added by hand from geo-db tests/server/metrics_names.txt (on final; shows data after the next serve roll).
 # geodb_worker_queue_wait_seconds_total{op} added by hand from geo-db tests/server/metrics_names.txt (on final).
+# geodb_query_pool_retries_total added by hand from geo-db service_published (point-read small-pool retries; stays silent on older pins).
 # Used only by lint-series.sh (label values for each series: geodb-label-values.txt). To refresh: copy the file again and update the commit above.
 geodb_aura_sync_wait_ns_total
 geodb_claim_bytes_held{class,session}
@@ -47,6 +48,7 @@ geodb_handshakes_refused_total
 geodb_host_pool_priced_peak
 geodb_host_pool_records_max
 geodb_host_pool_refused_total
+geodb_query_pool_retries_total
 geodb_query_region_bytes
 geodb_query_region_free_bytes
 geodb_query_region_other_held_bytes
