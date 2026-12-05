@@ -13,7 +13,6 @@ GEODB_DERIVED_RETRIES  tuning knob (interval, sample, cap, timeout or budget), c
 GEODB_DERIVED_SESSION_REFRESH_S  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_EDIT_META_SHADOW  serve flags default off by design (unset = Postgres/current source)
 GEODB_EDIT_META_SHADOW_MAX_IN_FLIGHT  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
-GEODB_EDIT_META_SHADOW_MAX_PER_MINUTE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_EDIT_META_SHADOW_SAMPLE_EVERY  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_ENTITIES_BEST_ORDER_SHADOW_SAMPLE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_ENTITY_COLUMNS_SHADOW_INTERVAL_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
@@ -94,7 +93,6 @@ GEODB_USER_VOTES_TWIN_INTERVAL_MS  tuning knob (interval, sample, cap, timeout o
 GEODB_USER_VOTES_TWIN_MAX_IN_FLIGHT  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_USER_VOTES_TWIN_SAMPLE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_VERSIONS_SHADOW_MAX_IN_FLIGHT  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
-GEODB_VERSIONS_SHADOW_MAX_PER_MINUTE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 REPLAY_PAIR_SOURCE  selector with a safe default (postgres), set only on the replay pod by hand
 SEARCH_INDEXER_GEODB_SERVE  serve flags default off by design (unset = Postgres/current source)
 GEODB_SEARCH_SERVE_EVERY_SPACE default off: unscoped search declines to Postgres until every-Space lexical latency is under the serve timeout
