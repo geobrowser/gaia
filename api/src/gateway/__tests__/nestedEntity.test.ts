@@ -35,6 +35,10 @@ const nestedSelection: Record<string, string> = {
 	relations: "relations(first: 50) { nodes { typeId toEntityId } }",
 	backlinks: "backlinks(first: 10) { nodes { fromEntityId } }",
 	backlinksList: "backlinksList(first: 10) { fromEntityId }",
+	createdAt: "createdAt",
+	updatedAt: "updatedAt",
+	spacesByTopicIdConnection: "spacesByTopicIdConnection(first: 1) { totalCount }",
+	spacesInConnection: "spacesInConnection { nodes { id } }",
 }
 
 // What PostGraphile answers for each member, and how geo-db's card of the nested entity must differ for a mismatch.
@@ -49,6 +53,10 @@ const nestedAnswer: Record<string, unknown> = {
 	relations: {nodes: [{typeId: REL_TYPE, toEntityId: REL_TARGET}]},
 	backlinks: {nodes: []},
 	backlinksList: [],
+	createdAt: "1700000000",
+	updatedAt: "1700000001",
+	spacesByTopicIdConnection: {totalCount: 1},
+	spacesInConnection: {nodes: [{id: SPACE}]},
 }
 
 const hex = (id: string) => conformingId("entity", id)
@@ -154,7 +162,17 @@ const uncompared = () => series("gaia_api_gateway_shadow_uncompared_total")
 
 beforeEach(() => __resetGatewayMetricsForTests())
 
-const COMPARED = Object.keys(NESTED_ENTITY_FIELDS).filter((m) => !m.startsWith("backlinks") && m !== "__typename")
+const UNCOMPARED_NESTED = [
+	"backlinks",
+	"backlinksList",
+	"createdAt",
+	"updatedAt",
+	"spacesByTopicIdConnection",
+	"spacesInConnection",
+] as const
+const COMPARED = Object.keys(NESTED_ENTITY_FIELDS).filter(
+	(m) => !(UNCOMPARED_NESTED as readonly string[]).includes(m) && m !== "__typename",
+)
 
 describe("nested entity fields", () => {
 	it("covers every member of NESTED_ENTITY_FIELDS", () => {
@@ -203,7 +221,7 @@ describe("nested entity fields", () => {
 		})
 	})
 
-	describe.each(["backlinks", "backlinksList"])("%s", (member) => {
+	describe.each(UNCOMPARED_NESTED)("%s", (member) => {
 		it("stays uncompared as nested_entity even with the flag on, and the other fields are still judged", async () => {
 			const w = setup()
 			await run(w.shadow, ["description", member], answerFor(["description", member]))
@@ -279,6 +297,101 @@ describe("nested entity reads", () => {
 			params: {query: q, operationName: "Card", variables: {id: ROOT, spaceId: SPACE}},
 			document: parse(q),
 			response: Response.json(answerFor(["valuesList"])),
+		})
+		expect(results()).toEqual({mismatch: 1})
+	})
+
+	it("light entity shadow compares relations(filter: {typeId}) selecting createdAt and space connections on toEntity", async () => {
+		const subtopicsQuery = `query Subtopics($id: UUID!) {
+		  entity(id: $id) {
+		    subtopics: relations(filter: { typeId: { is: "${REL_TYPE}" } }, first: 500) {
+		      nodes {
+		        toEntity {
+		          id
+		          name
+		          createdAt
+		          valuesList(filter: { propertyId: { is: "${PROP}" } }) { propertyId text }
+		          relationsList(filter: { typeId: { in: ["${REL_TYPE}"] } }) { typeId toEntity { valuesList(filter: { propertyId: { is: "${PROP}" } }) { propertyId text } } }
+		          spacesByTopicIdConnection(first: 1) { totalCount }
+		          spacesInConnection { nodes { id } }
+		          types: relationsList(filter: { typeId: { is: "${REL_TYPE}" }, toEntityId: { is: "${TYPE_A}" } }) { toEntityId }
+		        }
+		      }
+		    }
+		  }
+		}`
+		const body = {
+			data: {
+				entity: {
+					subtopics: {
+						nodes: [
+							{
+								toEntity: {
+									id: NESTED.replaceAll("-", ""),
+									name: "Subtopic",
+									createdAt: "1700000000",
+									valuesList: [{propertyId: PROP, text: "Ada"}],
+									relationsList: [],
+									spacesByTopicIdConnection: {totalCount: 1},
+									spacesInConnection: {nodes: [{id: SPACE}]},
+									types: [],
+								},
+							},
+						],
+					},
+				},
+			},
+		}
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const rowsFor = (entityId: string) => {
+			if (entityId === hex(ROOT)) {
+				return rowsFromGeoDbOutput(
+					`${hex(REL_TYPE)}\t${NESTED_GEO}\ts2\t${ROOT_HEX}\tSubtopics\tSubtopic\t1\n`,
+					entityId,
+					{names: true},
+				)
+			}
+			if (entityId === NESTED_GEO) {
+				return rowsFromGeoDbOutput(`${hex(PROP)}\tAda\ts3\t${NESTED_GEO}\t1\n`, entityId)
+			}
+			return []
+		}
+		const readCard = vi.fn(async ({entityId}: {geoSpaceId: string; entityId: string}) => rowsFor(entityId))
+		const readCardSpaces = vi.fn(async ({entityId}: {geoSpaceIds: string[]; entityId: string}) =>
+			rowsFor(entityId).map((r) => ({...r, space: GEO_SPACE})),
+		)
+		const shadow = createEntityShadow({
+			geoDb: {readCard, readCardSpaces},
+			geoSpaceOf: async (space) => spaceMap(space),
+			log,
+			multiSpace: true,
+			relationsTypeFilter: true,
+			allGeoSpaces: async () => [GEO_SPACE],
+		})
+		await shadow({
+			classification: {operationName: "Subtopics", operationType: "query", rootFields: ["entity"]},
+			params: {query: subtopicsQuery, operationName: "Subtopics", variables: {id: ROOT}},
+			document: parse(subtopicsQuery),
+			response: Response.json(body),
+		})
+		expect(results()).toEqual({match: 1})
+		expect(uncompared()).toMatchObject({nested_entity: 1})
+
+		// Missing subtopic relation in geo-db must mismatch.
+		__resetGatewayMetricsForTests()
+		const missingShadow = createEntityShadow({
+			geoDb: {readCard: vi.fn(async () => []), readCardSpaces: vi.fn(async () => [])},
+			geoSpaceOf: async (space) => spaceMap(space),
+			log,
+			multiSpace: true,
+			relationsTypeFilter: true,
+			allGeoSpaces: async () => [GEO_SPACE],
+		})
+		await missingShadow({
+			classification: {operationName: "Subtopics", operationType: "query", rootFields: ["entity"]},
+			params: {query: subtopicsQuery, operationName: "Subtopics", variables: {id: ROOT}},
+			document: parse(subtopicsQuery),
+			response: Response.json(body),
 		})
 		expect(results()).toEqual({mismatch: 1})
 	})

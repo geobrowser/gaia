@@ -59,7 +59,7 @@ import {
 } from "./src/gateway/relationsServe"
 import {createSearchResolver} from "./src/gateway/searchServe"
 import {createSearchShadows, SEARCH_FIELDS} from "./src/gateway/searchShadow"
-import {createTieKeys} from "./src/gateway/searchTieKeys"
+import {createTieKeys, readGlobalScoreCache} from "./src/gateway/searchTieKeys"
 import {createServeBreakers, readServeBreakerConfig} from "./src/gateway/serveBreaker"
 import {createSpaceResolver, SPACE_ROOT, SPACES_ROOT} from "./src/gateway/spaceServe"
 import {createSpaceShadow, createSpacesShadow, SPACE_FIELD, SPACES_FIELD} from "./src/gateway/spacesShadow"
@@ -1362,6 +1362,8 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 								gaiaIdsOf: createGaiaIdMap(idMapQuery(db)),
 								// Warm and kept connected: tie_keys arrives about once a minute per pod, so an idle-recycled worker was cold on ~40% of calls.
 								reader: createDerivedReader(geoDbCardConfig, {keepWarmMs: 30_000}),
+								// Shadow only (the serve's createTieKeys above passes none): SHADOW_TIE_KEYS_GLOBAL_SCORE_CACHE_{TTL_MS,MAX_ENTRIES}.
+								globalScoreCache: readGlobalScoreCache(process.env),
 							}),
 							...(geoDbCardConfig.everySpaceTimeoutMs
 								? {everySpaceTimeoutMs: geoDbCardConfig.everySpaceTimeoutMs}

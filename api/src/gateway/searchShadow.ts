@@ -523,6 +523,11 @@ export async function orderLikePostgres(
 	tieKeys?: TieKeys,
 	names?: NameReader,
 	trace?: RankTrace,
+	/**
+	 * Called once, before the tie-key read, with the order before the rerank and the end of the rerank window: the
+	 * hits past that end keep their place, so the final answer's head is drawn from `order.slice(0, max(head, end))`.
+	 */
+	prefetch?: (order: string[], windowEnd: number) => void,
 ): Promise<string[]> {
 	const want = foldName(text)
 	const wantRaw = foldApostrophes(text)
@@ -560,6 +565,10 @@ export async function orderLikePostgres(
 		const reranked = exactRun.length > 0 && !exactNaN
 		if (trace) trace.restReranked = restReranked
 		if (reranked || restReranked) {
+			prefetch?.(
+				rows.map((r) => r.hit.entity),
+				Math.max(reranked ? exactRun.length : 0, restReranked ? restEnd : 0),
+			)
 			// The Names read does not depend on the tie keys, so it starts beside them: the two waits overlap instead of
 			// adding (each is a read on the shared geo-db pool, and a slow pool made the sum the tail of a search). When the
 			// tie keys fail, geo-db's order is kept and the Names read, already sent, is dropped.
@@ -748,6 +757,8 @@ export async function rankAsServed(
 			return namesDeadlineMs > 0 ? withNamesDeadline(read, namesDeadlineMs, hooks.tieKeysPath ?? "serve") : read
 		})
 	let bm25: string[]
+	// The exclusion read started beside the tie keys: the ids it covers and which of them survive.
+	let earlyKeep: {ids: Set<string>; read: Promise<{ok: true; survivors: Set<string>} | {ok: false}>} | undefined
 	if (search.searchLexicalScored) {
 		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())
 		// bm25 asks first, so it takes its slot before the exact-name leg looks for one. The leg runs beside bm25:
@@ -796,7 +807,37 @@ export async function rankAsServed(
 				if (Number.isFinite(hit.score)) hooks.bm25Scores.set(hit.entity, hit.score)
 			}
 		}
-		bm25 = await orderLikePostgres(merged, text, first, tieKeys, names, hooks.trace)
+		// The card read for the exclusion needs only the Types of the final head, a prefix of the pre-rerank order widened
+		// to the rerank window, so it starts beside the tie-key and Names reads instead of after them. Not when a short
+		// answer takes the one-read typeahead path below, which reads other ids.
+		const tokenForFallback = finalToken(text)
+		const foldedRead =
+			hooks.exclude &&
+			tokenForFallback !== null &&
+			!args.everySpace &&
+			merged.length < first + EXCLUDE_READ_MARGIN
+		bm25 = await orderLikePostgres(
+			merged,
+			text,
+			first,
+			tieKeys,
+			names,
+			hooks.trace,
+			hooks.exclude && !foldedRead
+				? (order, windowEnd) => {
+						const ids = args.filtered
+							? order
+							: order.slice(0, Math.max(windowEnd, first + EXCLUDE_READ_MARGIN))
+						earlyKeep = {
+							ids: new Set(ids),
+							read: keep(ids, ids.length).then(
+								(survivors) => ({ok: true as const, survivors: new Set(survivors)}),
+								() => ({ok: false as const}),
+							),
+						}
+					}
+				: undefined,
+		)
 	} else
 		bm25 = await timedSearchCall("bm25", () =>
 			search.searchLexical({...base, text: capBm25Text(text), mode: "bm25"}),
@@ -836,7 +877,19 @@ export async function rankAsServed(
 		recordTypeaheadFallback(fromBm25 < first ? "fired" : "not_needed")
 		return survivors.slice(0, first)
 	}
-	const firstKeep = keep(bm25, first)
+	const firstKeep = (async (): Promise<string[]> => {
+		// Exclusion is per entity, so the survivors of the head are the same however the ids were read. Use the early
+		// read when it covers the head the late one would read; otherwise (or if it failed) read as before.
+		const early = earlyKeep && (await earlyKeep.read)
+		if (early?.ok && earlyKeep) {
+			const head = args.filtered ? bm25 : bm25.slice(0, first + EXCLUDE_READ_MARGIN)
+			if (head.every((id) => earlyKeep?.ids.has(id))) {
+				const kept = head.filter((id) => early.survivors.has(id))
+				if (args.filtered || kept.length >= first || head.length === bm25.length) return kept.slice(0, first)
+			}
+		}
+		return keep(bm25, first)
+	})()
 	let speculative: Promise<{ok: true; value: string[]} | {ok: false; error: unknown}> | undefined
 	let speculativeShed: ShadowShed | undefined
 	if (hooks.exclude && token !== null && bm25.length < first + EXCLUDE_READ_MARGIN) {

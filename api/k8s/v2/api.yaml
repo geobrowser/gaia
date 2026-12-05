@@ -737,10 +737,10 @@ spec:
             # Fri 12-04 16:00Z, 1% over the 10k bar (W-AG3). 2 min gives ~600/h. Same cost per pass: one SELECT over a two-row table.
             - name: GEODB_META_SHADOW_INTERVAL_MS
               value: "120000"
-            # Metas shadow compare v2 (default 0 / OFF): when 1, enables field-scoped mismatch parts (meta_block_behind,
+            # Metas shadow compare v2 (code default 0 / OFF; ON here, shadow only): when 1, enables field-scoped mismatch parts (meta_block_behind,
             # meta_cursor_diff, meta_rows_extra, meta_total_count, meta_order) and scan-only serve-parity comparison.
             - name: GEODB_METAS_SHADOW_COMPARE_V2
-              value: "0"
+              value: "1"
             # The search / searchConnection / relation shadows on a timer (_INTERVAL_MS, default 5 min; _SAMPLE, default 3): a few
             # real entity names and relation ids from Postgres go through the probe gateway, so the existing shadows count them in
             # gaia_api_gateway_shadow_total (no client traffic ever fed these three). About 9 operations per pod per pass. Code

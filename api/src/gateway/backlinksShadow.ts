@@ -213,12 +213,21 @@ export function analyzeBacklinks(
 
 		let spaceKey: string | null = null
 		let from: FieldNode | null = null
+		let hasSpaceObject = false
 		for (const field of fieldsOf(list.selectionSet ?? refuse("selection"), fragments)) {
 			const name = field.name.value
 			if (name === "__typename") continue
 			if (name === "spaceId" && plainKeys(field) && spaceKey === null) spaceKey = responseKeyOf(field)
 			else if (name === "fromEntity" && !field.arguments?.length && !field.directives?.length && from === null)
 				from = field
+			else if (
+				name === "space" &&
+				field.selectionSet &&
+				!field.arguments?.length &&
+				!field.directives?.length &&
+				!hasSpaceObject
+			)
+				hasSpaceObject = true
 			else return refuse("selection")
 		}
 		if (!from) return refuse("selection")
@@ -228,7 +237,7 @@ export function analyzeBacklinks(
 		const idField = fromFields.find((f) => f.name.value === "id" && plainKeys(f))
 		if (!idField) return refuse("selection")
 		const uncompared: UncomparedReason[] = []
-		if (fromFields.some((f) => f !== idField)) uncompared.push("nested_entity")
+		if (hasSpaceObject || fromFields.some((f) => f !== idField)) uncompared.push("nested_entity")
 		return {
 			ok: true,
 			plan: {
