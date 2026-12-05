@@ -12,7 +12,9 @@ import {
 	TIE_KEYS_REJECTION_REASONS,
 	type TieKeysRejectionReason,
 	TOP1_MISS_QUERY_CLASSES,
+	TOP1_MISS_VERDICTS,
 	type Top1MissQueryClass,
+	top1MissVerdict,
 } from "../searchShadow"
 
 const SPACE = "11111111-1111-4111-8111-111111111111"
@@ -233,5 +235,182 @@ describe("top1 miss log line emits queryClass and tokenCount without changing Pr
 		expect(okLines).toHaveLength(1)
 		expect(okLines[0]?.[1]).toMatchObject({tieKeys: "ok"})
 		expect(okLines[0]?.[1]).not.toHaveProperty("tieKeysReason")
+	})
+})
+
+describe("top1 miss log line emits BM25 tie fields and near/different verdict", () => {
+	// Put `other` ids lexicographically before `pg` ids so equal-BM25 ties keep `other` ahead of `pg[0]`.
+	const other = ids(10)
+	const pg = ids(30).slice(20)
+	const body = {data: {search: pg.map((id) => ({id}))}}
+
+	beforeEach(() => {
+		__resetGatewayMetricsForTests()
+		__resetSearchMetricsForTests()
+	})
+
+	async function runScoredMiss(
+		geoHits: Array<{entity: string; score: number; texts: string[]}>,
+		query = "ethereum",
+		fallback: string[] = [],
+	) {
+		__resetGatewayMetricsForTests()
+		__resetSearchMetricsForTests()
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const shadows = createSearchShadows({
+			search: {
+				searchLexical: vi.fn(async () => fallback),
+				searchLexicalScored: vi.fn(async (a: {optional?: boolean}) => (a.optional ? [] : geoHits)),
+			},
+			allGeoSpaces: async () => [GEO_SPACE],
+			geoSpaceOf: async (space) => (space === SPACE.replaceAll("-", "") ? GEO_SPACE : null),
+			log,
+		})
+		await shadows.get("search")?.({
+			classification: {operationName: null, operationType: "query", rootFields: ["search"]},
+			params: {query: SEARCH, operationName: null, variables: {q: query, spaceId: SPACE}},
+			document: parse(SEARCH),
+			response: Response.json(body),
+		})
+		return log.warn.mock.calls.filter((c) => String(c[0]).includes("top1 miss"))
+	}
+
+	it("exposes TOP1_MISS_VERDICTS and classifies 0-based rank 1..2 as near and others as different", () => {
+		expect(TOP1_MISS_VERDICTS).toEqual(["near", "different"])
+		expect(top1MissVerdict(1)).toBe("near")
+		expect(top1MissVerdict(2)).toBe("near")
+		expect(top1MissVerdict(3)).toBe("different")
+		expect(top1MissVerdict(19)).toBe("different")
+		expect(top1MissVerdict(-1)).toBe("different")
+	})
+
+	it("sets postgresTop1AbsentTied=true when pg top1 is absent and geodb last hit ties geodb top1 BM25", async () => {
+		const tied = other.slice(0, 5).map((id) => ({entity: geo(id), score: 4.25, texts: ["ethereum note"]}))
+		const lines = await runScoredMiss(tied)
+		expect(lines).toHaveLength(1)
+		expect(lines[0]?.[1]).toMatchObject({
+			geodbTop1Bm25: 4.25,
+			geodbLastBm25: 4.25,
+			postgresTop1AbsentTied: true,
+			top1Verdict: "different",
+			geodbRankOfPostgresTop1: -1,
+		})
+	})
+
+	it("sets postgresTop1AbsentTied=false when pg top1 is absent but last hit has lower BM25", async () => {
+		const untied = [
+			{entity: geo(other[0] as string), score: 8.5, texts: ["ethereum guide"]},
+			{entity: geo(other[1] as string), score: 8.5, texts: ["ethereum docs"]},
+			{entity: geo(other[2] as string), score: 3.125, texts: ["ethereum ref"]},
+		]
+		const lines = await runScoredMiss(untied)
+		expect(lines).toHaveLength(1)
+		expect(lines[0]?.[1]).toMatchObject({
+			geodbTop1Bm25: 8.5,
+			geodbLastBm25: 3.125,
+			postgresTop1AbsentTied: false,
+			top1Verdict: "different",
+			geodbRankOfPostgresTop1: -1,
+		})
+	})
+
+	it("sets postgresTop1AbsentTied=false when pg top1 is present (near vs different), even when all BM25 scores tie", async () => {
+		// pg[0] at 0-based rank 1 (1-based rank 2 -> near)
+		const near2Hits = [other[0], pg[0]].map((id) => ({
+			entity: geo(id as string),
+			score: 5.0,
+			texts: ["ethereum item"],
+		}))
+		const near2Lines = await runScoredMiss(near2Hits)
+		expect(near2Lines).toHaveLength(1)
+		expect(near2Lines[0]?.[1]).toMatchObject({
+			geodbTop1Bm25: 5.0,
+			geodbLastBm25: 5.0,
+			postgresTop1AbsentTied: false,
+			top1Verdict: "near",
+			geodbRankOfPostgresTop1: 1,
+		})
+
+		// pg[0] at 0-based rank 2 (1-based rank 3 -> near)
+		const near3Hits = [other[0], other[1], pg[0]].map((id) => ({
+			entity: geo(id as string),
+			score: 5.0,
+			texts: ["ethereum item"],
+		}))
+		const near3Lines = await runScoredMiss(near3Hits)
+		expect(near3Lines).toHaveLength(1)
+		expect(near3Lines[0]?.[1]).toMatchObject({
+			geodbTop1Bm25: 5.0,
+			geodbLastBm25: 5.0,
+			postgresTop1AbsentTied: false,
+			top1Verdict: "near",
+			geodbRankOfPostgresTop1: 2,
+		})
+
+		// pg[0] at 0-based rank 3 (1-based rank 4 -> different)
+		const farHits = [other[0], other[1], other[2], pg[0]].map((id) => ({
+			entity: geo(id as string),
+			score: 5.0,
+			texts: ["ethereum item"],
+		}))
+		const farLines = await runScoredMiss(farHits)
+		expect(farLines).toHaveLength(1)
+		expect(farLines[0]?.[1]).toMatchObject({
+			geodbTop1Bm25: 5.0,
+			geodbLastBm25: 5.0,
+			postgresTop1AbsentTied: false,
+			top1Verdict: "different",
+			geodbRankOfPostgresTop1: 3,
+		})
+	})
+
+	it("handles single-hit, unscored, NaN-score, and typeahead-fallback tails safely", async () => {
+		// Single hit: not a tie group
+		const singleLines = await runScoredMiss([
+			{entity: geo(other[0] as string), score: 6.0, texts: ["ethereum one"]},
+		])
+		expect(singleLines).toHaveLength(1)
+		expect(singleLines[0]?.[1]).toMatchObject({
+			geodbTop1Bm25: 6.0,
+			geodbLastBm25: 6.0,
+			postgresTop1AbsentTied: false,
+			top1Verdict: "different",
+		})
+
+		// NaN scores -> null
+		const nanLines = await runScoredMiss([
+			{entity: geo(other[0] as string), score: Number.NaN, texts: ["ethereum a"]},
+			{entity: geo(other[1] as string), score: Number.NaN, texts: ["ethereum b"]},
+		])
+		expect(nanLines).toHaveLength(1)
+		expect(nanLines[0]?.[1]).toMatchObject({
+			geodbTop1Bm25: null,
+			geodbLastBm25: null,
+			postgresTop1AbsentTied: false,
+			top1Verdict: "different",
+		})
+
+		// Typeahead fallback appends unscored tail -> geodbLastBm25 is null, postgresTop1AbsentTied is false
+		const fallbackLines = await runScoredMiss(
+			[{entity: geo(other[0] as string), score: 7.0, texts: ["ethereum a"]}],
+			"ethereum",
+			[geo(other[1] as string)],
+		)
+		expect(fallbackLines).toHaveLength(1)
+		expect(fallbackLines[0]?.[1]).toMatchObject({
+			geodbTop1Bm25: 7.0,
+			geodbLastBm25: null,
+			postgresTop1AbsentTied: false,
+			top1Verdict: "different",
+		})
+	})
+
+	it("keeps Prometheus metric series free of BM25/tie/verdict log fields", async () => {
+		const tied = other.slice(0, 3).map((id) => ({entity: geo(id), score: 4.25, texts: ["ethereum note"]}))
+		await runScoredMiss(tied)
+		const rendered = `${renderSearchMetrics()}\n${renderGatewayMetrics()}`
+		for (const forbidden of ["geodbTop1Bm25", "geodbLastBm25", "postgresTop1AbsentTied", "top1Verdict"]) {
+			expect(rendered).not.toContain(forbidden)
+		}
 	})
 })

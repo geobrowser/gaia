@@ -278,6 +278,14 @@ export const TOP1_MISS_QUERY_CLASSES = [
 ] as const
 export type Top1MissQueryClass = (typeof TOP1_MISS_QUERY_CLASSES)[number]
 
+/** Fair top1 miss verdict on the sampled `top1 miss` log line: `near` (geo-db rank 2–3) vs `different`. */
+export const TOP1_MISS_VERDICTS = ["near", "different"] as const
+export type Top1MissVerdict = (typeof TOP1_MISS_VERDICTS)[number]
+
+/** Classifies a top1 miss's 0-based geo-db rank of PostGraphile's top1 (`-1` when absent) as `near` (rank 2–3) or `different`. */
+export const top1MissVerdict = (geodbRankOfPostgresTop1: number): Top1MissVerdict =>
+	geodbRankOfPostgresTop1 === 1 || geodbRankOfPostgresTop1 === 2 ? "near" : "different"
+
 const UUID_IN_QUERY = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i
 const HEX32_UUID = /^[0-9a-f]{32}$/i
 const NUMERIC_ID_GROUPED = /^[\d\s._:/-]+$/
@@ -715,6 +723,8 @@ export async function rankAsServed(
 		names?: NameReader
 		/** Filled with what this ranking did (see RankTrace); serve leaves it out. */
 		trace?: RankTrace
+		/** Filled with each scored hit's finite BM25 score (geo-db entity id -> score); serve leaves it out. */
+		bm25Scores?: Map<string, number>
 	} = {},
 ): Promise<string[] | null> {
 	const {geoSpaceIds, text, first} = args
@@ -792,6 +802,11 @@ export async function rankAsServed(
 		if (hooks.trace && exactLegApplies(text))
 			hooks.trace.exactLeg = legSkipped ? "skipped" : legFailed ? "failed" : "ran"
 		const merged = mergeExact(scored, exact, text)
+		if (hooks.bm25Scores && scored.some((h) => Number.isFinite(h.score))) {
+			for (const hit of merged) {
+				if (Number.isFinite(hit.score)) hooks.bm25Scores.set(hit.entity, hit.score)
+			}
+		}
 		// The card read for the exclusion needs only the Types of the final head, a prefix of the pre-rerank order widened
 		// to the rerank window, so it starts beside the tie-key and Names reads instead of after them. Not when a short
 		// answer takes the one-read typeahead path below, which reads other ids.
@@ -1397,6 +1412,7 @@ function createSearchShadow(
 			}
 			let geodb: string[]
 			const rankTrace = newRankTrace()
+			const bm25Scores = new Map<string, number>()
 			let searched: string[] = []
 			let spaces = 1
 			let served = false
@@ -1470,6 +1486,7 @@ function createSearchShadow(
 								},
 								{
 									trace: rankTrace,
+									bm25Scores,
 									...(deps.tieKeys ? {tieKeys: deps.tieKeys, tieKeysPath: "shadow"} : {}),
 									...(deps.readCards
 										? {
@@ -1652,16 +1669,31 @@ function createSearchShadow(
 			// text, no names, no Space ids.
 			if (verdict.outcome === "compared" && verdict.top1Same === false && sampleTop1Miss()) {
 				const {queryClass, tokenCount} = classifyTop1MissQuery(plan.query)
+				const geodbRankOfPostgresTop1 = geodb.indexOf(postgres[0] as string)
+				const rawTop1Bm25 = bm25Scores.get(geodb[0] as string)
+				const rawLastBm25 = bm25Scores.get(geodb[geodb.length - 1] as string)
+				const geodbTop1Bm25 = rawTop1Bm25 !== undefined && Number.isFinite(rawTop1Bm25) ? rawTop1Bm25 : null
+				const geodbLastBm25 = rawLastBm25 !== undefined && Number.isFinite(rawLastBm25) ? rawLastBm25 : null
+				const postgresTop1AbsentTied =
+					geodbRankOfPostgresTop1 < 0 &&
+					geodb.length >= 2 &&
+					geodbTop1Bm25 !== null &&
+					geodbLastBm25 !== null &&
+					geodbTop1Bm25 === geodbLastBm25
 				deps.log.warn(`${label} top1 miss (sampled about 1 a minute)`, {
 					class: verdict.class ?? "none",
 					queryClass,
 					tokenCount,
+					top1Verdict: top1MissVerdict(geodbRankOfPostgresTop1),
+					geodbTop1Bm25,
+					geodbLastBm25,
+					postgresTop1AbsentTied,
 					scope: plan.spaceId ? "one" : "every",
 					postgresCount: postgres.length,
 					geodbCount: geodb.length,
 					postgresTop1: postgres[0],
 					geodbTop1: geodb[0],
-					geodbRankOfPostgresTop1: geodb.indexOf(postgres[0] as string),
+					geodbRankOfPostgresTop1,
 					postgresRankOfGeodbTop1: postgres.indexOf(geodb[0] as string),
 					// What the ranking did for this request, so a miss from a skipped rerank reads differently from a healthy one.
 					...rankTrace,
