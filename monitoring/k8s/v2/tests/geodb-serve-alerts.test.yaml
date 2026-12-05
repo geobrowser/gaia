@@ -1398,3 +1398,70 @@ tests:
         values: '0+5x40'
     alert_rule_test:
       - {eval_time: 25m, alertname: GeoDbResourceExhaustedByReason, exp_alerts: []}
+
+  - name: query pool retries above 5% of live+pinned reads over 30m fires after 15m
+    interval: 1m
+    input_series:
+      - series: 'geodb_query_pool_retries_total{namespace="gaia", job="geodb"}'
+        values: '0+10x60'
+      - series: 'geodb_requests_finished_total{namespace="gaia", job="geodb", class="live"}'
+        values: '0+60x60'
+      - series: 'geodb_requests_finished_total{namespace="gaia", job="geodb", class="pinned"}'
+        values: '0+40x60'
+      # Per-session rows carry session!="": excluded by session="" so denominator stays 100/m.
+      - series: 'geodb_requests_finished_total{namespace="gaia", job="geodb", class="live", session="s1"}'
+        values: '0+60x60'
+    alert_rule_test:
+      # Ratio is 10/100 = 10% > 5% from 1m, denominator >= 100 from 2m; "for: 15m" met at 17m.
+      - {eval_time: 10m, alertname: GeoDbQueryPoolRetriesHigh, exp_alerts: []}
+      - eval_time: 20m
+        alertname: GeoDbQueryPoolRetriesHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb, namespace: gaia}
+            exp_annotations:
+              summary: geo-db every-Space point reads are retrying at full price (>5% of live/pinned reads over 30m)
+              description: >-
+                More than 5% of finished live and pinned reads over the last 30m (at least 100 reads)
+                exhausted the small sub-run pool (Service.point_pool_sources) and retried at full price
+                (geodb_query_pool_retries_total), held for 15m. Check geodb_query_pool_retries_total against
+                geodb_requests_finished_total{class=~"live|pinned",session=""}, inspect slow-request logs
+                and Space count / live chain growth, and consider raising point_pool_sources (or setting it
+                to 0 to restore full-price first-try admission; see RUNBOOK section 6).
+
+  - name: query pool retries below 5% threshold stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_query_pool_retries_total{namespace="gaia", job="geodb"}'
+        values: '0+2x60'
+      - series: 'geodb_requests_finished_total{namespace="gaia", job="geodb", class="live"}'
+        values: '0+100x60'
+    alert_rule_test:
+      - {eval_time: 45m, alertname: GeoDbQueryPoolRetriesHigh, exp_alerts: []}
+
+  - name: query pool retries at zero stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_query_pool_retries_total{namespace="gaia", job="geodb"}'
+        values: '0x60'
+      - series: 'geodb_requests_finished_total{namespace="gaia", job="geodb", class="live"}'
+        values: '0+100x60'
+    alert_rule_test:
+      - {eval_time: 45m, alertname: GeoDbQueryPoolRetriesHigh, exp_alerts: []}
+
+  - name: query pool retries below minimum read floor (<100 reads in 30m) stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_query_pool_retries_total{namespace="gaia", job="geodb"}'
+        values: '0+1x60'
+      - series: 'geodb_requests_finished_total{namespace="gaia", job="geodb", class="live"}'
+        values: '0+2x60'
+    alert_rule_test:
+      - {eval_time: 45m, alertname: GeoDbQueryPoolRetriesHigh, exp_alerts: []}
+
+  - name: absent query pool retries series (older serve pin) stays silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_requests_finished_total{namespace="gaia", job="geodb", class="live"}'
+        values: '0+100x60'
+    alert_rule_test:
+      - {eval_time: 45m, alertname: GeoDbQueryPoolRetriesHigh, exp_alerts: []}
