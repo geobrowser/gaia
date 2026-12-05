@@ -384,17 +384,29 @@ describe("a reader kept warm", () => {
 		reader.close()
 	})
 
-	it("is not recycled by a quiet minute, because its pings keep the connection active", async () => {
+	it("is recycled by a quiet minute despite its pings, because `revision` is answered locally and keeps no socket open", async () => {
 		let t = 1_000_000
-		const {reader, starts} = fake(ANSWER, 2000, () => t, 20)
+		// Each process answers its first wire line, then reports the serve's closed socket, as the serve does after 60 s idle.
+		const {reader, starts} = fake(
+			String.raw`
+			if (line === "revision") frame("+", "negotiated 15\tbuild 15")
+			else {
+				globalThis.wire = (globalThis.wire ?? 0) + 1
+				if (wire > 1) frame("-", "code=TransportClosed closed")
+				else frame("+", "none")
+			}`,
+			2000,
+			() => t,
+			20,
+		)
 		expect(await reader.get(1, KEYHEX)).toBeNull()
-		expect(starts()).toBe(1)
 		for (let i = 0; i < 3; i++) {
 			t += 40_000
 			await new Promise((r) => setTimeout(r, 80))
 		}
+		// The pings did not refresh the worker, so it was retired (not kept as live) and this get runs on a fresh one.
 		expect(await reader.get(1, KEYHEX)).toBeNull()
-		expect(starts()).toBe(1)
+		expect(starts()).toBeGreaterThan(1)
 		reader.close()
 	})
 

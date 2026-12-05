@@ -678,7 +678,8 @@ export function createDerivedReader(
 				}
 				// A node's refusal ends that request's stream and leaves the connection authenticated: keep the child.
 				current = null
-				activeAt = now()
+				// `revision` is answered inside the client without touching the serve, so it is no sign the connection lives.
+				if (answered.line !== "revision") activeAt = now()
 				if (timer) clearTimeout(timer)
 				timer = null
 				if (answered.line !== "revision") answered.reject(refused)
@@ -686,7 +687,9 @@ export function createDerivedReader(
 				continue
 			}
 			current = null
-			activeAt = now()
+			// Only a real wire frame (get, scan, scores, counts) proves the serve's socket is open: the client answers
+			// `revision` locally, and the serve closes a connection idle for 60 s, so a ping must not count as activity.
+			if (answered.line !== "revision") activeAt = now()
 			if (answered.line !== "revision") backoff.succeed()
 			if (timer) clearTimeout(timer)
 			timer = null
