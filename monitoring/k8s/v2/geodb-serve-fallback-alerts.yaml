@@ -39,7 +39,7 @@ spec:
               sum by (family) (increase(gaia_api_geodb_serve_total{namespace="gaia", job="api"}[15m]))
               + sum by (family) (increase(gaia_api_geodb_serve_fallback_total{namespace="gaia", job="api"}[15m]))
             ) >= 20
-          for: 5m
+          for: 8m
           labels:
             severity: warning
             service: api
