@@ -207,7 +207,7 @@ fn every_site_is_registered_at_zero() {
 /// its own site. A new unguarded call has to be added here by hand, which is the point.
 #[test]
 fn every_binary_routes_its_write_through_the_gate() {
-    let bins: [(&str, &str, &[&str]); 12] = [
+    let bins: [(&str, &str, &[&str]); 13] = [
         (
             include_str!("bin/account_exclusions_sync.rs"),
             "replace_account_exclusions",
@@ -222,6 +222,11 @@ fn every_binary_routes_its_write_through_the_gate() {
             include_str!("bin/agenda_listings_refresh.rs"),
             "refresh_agenda_listings",
             &["AgendaListingsRefresh"],
+        ),
+        (
+            include_str!("bin/agenda_listings_refresh.rs"),
+            "featured_topic_claims::refresh",
+            &["FeaturedTopicClaimsRefresh"],
         ),
         (
             include_str!("bin/feed_composition_sample.rs"),
@@ -282,4 +287,11 @@ fn every_binary_routes_its_write_through_the_gate() {
             );
         }
     }
+    // The agenda binary makes two writes (the agenda refresh, then the Featured topic claims
+    // cache, GEO-3941). `contains` above passes on the first gate alone, so count the gates.
+    let agenda = include_str!("bin/agenda_listings_refresh.rs");
+    assert!(
+        agenda.matches("pg_bin_writes::run(").count() >= 2,
+        "the agenda binary's two writes need a gate each"
+    );
 }
