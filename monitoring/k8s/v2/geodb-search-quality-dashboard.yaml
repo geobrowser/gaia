@@ -5,6 +5,7 @@
 #   - Uncompared, unsupported, and skipped reasons
 #   - Tie-key timeouts by path (serve vs shadow)
 #   - Shadow failed reasons (search-level and gateway-level)
+#   - Rank 4-20 misses: top-ten overlap and top-twenty recall shares, result-count shares by source, type-filter result by origin
 # All series come from api/src/gateway/searchMetrics.ts, searchCallMetrics.ts, and metrics.ts.
 # Read-only: no alert or rule is added. Loaded by the Grafana sidecar via grafana_dashboard: "1".
 # Checked by tests/dashboard-check.sh (run.sh).
@@ -779,6 +780,229 @@ data:
               }
             },
             "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "mean",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          }
+        },
+        {
+          "type": "row",
+          "title": "Rank 4-20 misses: top-ten overlap, result counts, type filter",
+          "id": 16,
+          "gridPos": {
+            "h": 1,
+            "w": 24,
+            "x": 0,
+            "y": 40
+          },
+          "collapsed": false,
+          "panels": []
+        },
+        {
+          "type": "bargauge",
+          "title": "Top-ten overlap share (range)",
+          "description": "Share of compared searches over $__range by how much of PostGraphile's top ten sits inside geo-db's top ten (kind top10). Buckets: 0, 1-49, 50-99, 100 (percent). Origin probe vs organic.",
+          "id": 17,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 41
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum by (origin, bucket) (increase(gaia_api_gateway_shadow_search_overlap_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\", kind=\"top10\"}[$__range])) / on(origin) group_left sum by (origin) (increase(gaia_api_gateway_shadow_search_overlap_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\", kind=\"top10\"}[$__range]))",
+              "refId": "A",
+              "legendFormat": "{{origin}}: {{bucket}}%",
+              "instant": true
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "min": 0,
+              "max": 1
+            },
+            "overrides": []
+          },
+          "options": {
+            "orientation": "horizontal",
+            "displayMode": "gradient",
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "values": false
+            }
+          }
+        },
+        {
+          "type": "bargauge",
+          "title": "Top-twenty recall share (range)",
+          "description": "Same shares for kind recall_top20: how much of PostGraphile's top ten sits inside geo-db's top twenty. A gap between this and top10 means the right results are present but ranked 11-20.",
+          "id": 18,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 41
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum by (origin, bucket) (increase(gaia_api_gateway_shadow_search_overlap_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\", kind=\"recall_top20\"}[$__range])) / on(origin) group_left sum by (origin) (increase(gaia_api_gateway_shadow_search_overlap_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\", kind=\"recall_top20\"}[$__range]))",
+              "refId": "A",
+              "legendFormat": "{{origin}}: {{bucket}}%",
+              "instant": true
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "min": 0,
+              "max": 1
+            },
+            "overrides": []
+          },
+          "options": {
+            "orientation": "horizontal",
+            "displayMode": "gradient",
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "values": false
+            }
+          }
+        },
+        {
+          "type": "bargauge",
+          "title": "Result count share by source (range, organic)",
+          "description": "Share of organic completed comparisons over $__range by result count bucket (0, 1-4, 5-9, 10-19, 20+), PostGraphile vs geo-db side by side. A geo-db skew toward small buckets means the candidate set is narrower.",
+          "id": 19,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 49
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum by (source, bucket) (increase(gaia_api_gateway_shadow_search_results_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\", origin=\"organic\"}[$__range])) / on(source) group_left sum by (source) (increase(gaia_api_gateway_shadow_search_results_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\", origin=\"organic\"}[$__range]))",
+              "refId": "A",
+              "legendFormat": "{{source}}: {{bucket}}",
+              "instant": true
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "min": 0,
+              "max": 1
+            },
+            "overrides": []
+          },
+          "options": {
+            "orientation": "horizontal",
+            "displayMode": "gradient",
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "values": false
+            }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Type filter result by origin (1h)",
+          "description": "1h increase of gaia_api_gateway_shadow_search_type_filter_total by origin (probe|organic) and result: applied, unavailable (not attempted) or error (a card read failed; the comparison is skipped). error is red.",
+          "id": 20,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 49
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "sum by (origin, result) (increase(gaia_api_gateway_shadow_search_type_filter_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\"}[1h]))",
+              "refId": "A",
+              "legendFormat": "{{origin}}: {{result}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never"
+              }
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byRegexp",
+                  "options": ".*: error"
+                },
+                "properties": [
+                  {
+                    "id": "color",
+                    "value": {
+                      "mode": "fixed",
+                      "fixedColor": "red"
+                    }
+                  },
+                  {
+                    "id": "custom.lineWidth",
+                    "value": 3
+                  }
+                ]
+              }
+            ]
           },
           "options": {
             "legend": {
