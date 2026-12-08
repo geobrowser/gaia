@@ -120,6 +120,29 @@ spec:
               (dead_session, refusal, exit, timeout, broken vs recycled) and compare against
               gaia_api_geodb_worker_starts_total.
 
+        # api/src/kg/responseBudgetPlugin.ts refuses a GraphQL response whose estimated size reaches
+        # GRAPHQL_RESPONSE_BYTE_CEILING (40 MB in api/k8s/v2/api.yaml) and counts it here. A refusal is a client
+        # getting an error instead of data, and until this alert it was found by a user complaint. Normal traffic
+        # is zero: the 7-day increase read from Prometheus on 2026-12-08 was 0, so any rise is new. The early
+        # warning is gaia_api_graphql_response_budget_exceeded_total (reached the log threshold, not refused).
+        # increase() absorbs a pod restart's counter reset, so a restart alone does not fire.
+        - alert: ApiGraphqlResponseBudgetRefused
+          expr: |
+            sum(increase(gaia_api_graphql_response_budget_refused_total{namespace="gaia", job="api"}[10m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+            service: api
+            namespace: gaia
+          annotations:
+            summary: API is refusing GraphQL responses over the byte ceiling
+            description: >-
+              The API refused GraphQL responses in the last 10 minutes because they
+              reached GRAPHQL_RESPONSE_BYTE_CEILING (40000000 bytes in api/k8s/v2/api.yaml), and it has held for
+              5 minutes. Clients got an error instead of data. Find the caller in the api logs (the refusal logs
+              the query and size) and compare gaia_api_graphql_response_budget_exceeded_total. Tuning is the env
+              value, not code; this alert changes nothing.
+
         # Restores the old cluster's pairing: saturation alone is normal and
         # self-correcting, saturation WITH a latency tail is not. Firing on the
         # replica count by itself produced false alarms on a healthy API.
