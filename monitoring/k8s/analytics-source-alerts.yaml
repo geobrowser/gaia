@@ -42,3 +42,25 @@ spec:
               access blocked" means Meta locked the developer account, which has
               to be confirmed at developers.facebook.com. Once it succeeds, the
               next run back-fills the last 7 days.
+        # The dashboard refresh (every 5 min, Forbid, ~45 min per run) heals after a
+        # failed Job: over 7d to 2026-12-08 its last-success age peaked at 1.65h
+        # despite 6 failed Jobs, which stock KubeJobFailed kept firing for up to 18h
+        # until the Job objects were pruned. 4h means several runs in a row failed.
+        - alert: AnalyticsDashboardRefreshStale
+          expr: |
+            time() - kube_cronjob_status_last_successful_time{
+              namespace="geo-analytics", cronjob="geo-analytics-dashboard-refresh"
+            } > 4 * 3600
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: Analytics dashboard refresh has not succeeded for {{ $value | humanizeDuration }}
+            description: |
+              CronJob geo-analytics/geo-analytics-dashboard-refresh has not
+              succeeded in over 4h (normal: under 2h), so the analytics dashboard
+              tables are stale. Read the newest Job's pod logs. On 2026-12-08 the
+              failures were ClickHouse "fetch failed" / HeadersTimeoutError during
+              input materialization; check ClickHouse load and the 5400s Job
+              deadline. A single failed Job heals on the next run and is only
+              the stock KubeJobFailed.
