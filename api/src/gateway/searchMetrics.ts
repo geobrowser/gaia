@@ -171,12 +171,26 @@ const POST_MIN_CHARS = 60
  * not an exact-name match for the query but geo-db's first result is, PostGraphile is the worse answer: ok_exact.
  * Otherwise degraded, classed. Names are undefined when they could not be read.
  */
-export function classifyDegraded(input: {query: string; postgresName?: string; geodbName?: string}): {
+export function classifyDegraded(input: {
+	query: string
+	postgresName?: string
+	geodbName?: string
+	/**
+	 * `Proposal <uuid>`: judge ok_exact when geo-db's first result is named like the query (`GEODB_SEARCH_PROPOSAL_UUID_EXACT`).
+	 * Postgres matches such a query on fragments of the uuid (a first result like `00378-4012-01`), so its first result is
+	 * not the answer; geo-db's exact name is. Off, the class stays degraded.
+	 */
+	proposalUuidExact?: boolean
+}): {
 	verdict: "ok_exact" | "degraded"
 	class: SearchClass
 } {
 	const want = foldName(input.query)
-	if (PROPOSAL_UUID.test(want)) return {verdict: "degraded", class: "proposal_uuid"}
+	if (PROPOSAL_UUID.test(want)) {
+		const geoExact =
+			input.proposalUuidExact === true && input.geodbName !== undefined && foldName(input.geodbName) === want
+		return {verdict: geoExact ? "ok_exact" : "degraded", class: "proposal_uuid"}
+	}
 	if (input.postgresName === undefined) return {verdict: "degraded", class: "other"}
 	const pg = foldName(input.postgresName)
 	if (want !== "" && pg === want) return {verdict: "degraded", class: "exact_name_missing"}
@@ -245,6 +259,12 @@ export function compareRanked(
 	}
 }
 
+let proposalUuidExact = false
+/** Turns the `Proposal <uuid>` exact-name refinement on or off (api/main.ts, `GEODB_SEARCH_PROPOSAL_UUID_EXACT=on`). */
+export function setProposalUuidExact(on: boolean): void {
+	proposalUuidExact = on
+}
+
 export function recordSearchComparison(
 	field: string,
 	postgres: readonly string[],
@@ -256,7 +276,10 @@ export function recordSearchComparison(
 ): ReturnType<typeof compareRanked> & {class?: SearchClass} {
 	const verdict: ReturnType<typeof compareRanked> & {class?: SearchClass} = compareRanked(postgres, geodb)
 	if (verdict.verdict === "degraded") {
-		const refined = classifyDegraded(names ?? {query: ""})
+		const refined = classifyDegraded({
+			...(names ?? {query: ""}),
+			proposalUuidExact,
+		})
 		verdict.verdict = refined.verdict
 		verdict.class = refined.class
 	} else if (verdict.verdict === "ok") verdict.class = "none"

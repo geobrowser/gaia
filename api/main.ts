@@ -57,6 +57,7 @@ import {
 	readRelationsIdKeysetEnabled,
 	readRelationsRealIdServeEnabled,
 } from "./src/gateway/relationsServe"
+import {setProposalUuidExact} from "./src/gateway/searchMetrics"
 import {createSearchResolver} from "./src/gateway/searchServe"
 import {createSearchShadows, SEARCH_FIELDS} from "./src/gateway/searchShadow"
 import {createTieKeys, readGlobalScoreCache} from "./src/gateway/searchTieKeys"
@@ -178,6 +179,9 @@ import {createVersionedRouter} from "./src/versioned"
 import {setRelationLookupObserver, setRelationLookupServer} from "./src/versioned/proposal-diff"
 import {entityHasLiveStatements} from "./src/versioned/queries"
 import {createVersionedV2Router} from "./src/versioned/v2"
+
+// Off unless GEODB_SEARCH_PROPOSAL_UUID_EXACT=on: a `Proposal <uuid>` search whose geo-db first result is named like the query judges ok_exact.
+setProposalUuidExact(process.env.GEODB_SEARCH_PROPOSAL_UUID_EXACT?.trim().toLowerCase() === "on")
 
 type AppEnv = {
 	Variables: {
