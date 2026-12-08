@@ -139,6 +139,15 @@ they read `one`. Anything that did not group by `scope` must `sum by (field, le)
 query in this repo and the work-queue scorecard already does); a selector without a `sum` now returns two series.
 Per-scope p99: `histogram_quantile(0.99, sum by (le, scope) (rate(gaia_api_gateway_shadow_geodb_seconds_bucket{field="entity"}[1h])))`.
 
+## Shadow stage, read-budget and feeder-lag series
+
+The `geodb-gateway-shadow` dashboard has a row for `gaia_api_gateway_shadow_stage_seconds{field,stage,scope,shape}`
+(p50/p99 and mean; `shape` is `card` or `full` on `space` and `spaces` only, so sum without it elsewhere),
+`gaia_api_gateway_shadow_would_be_read_budget_total{field,site}` (shadow reads geo-db refused for size; created on the
+first refusal, so absent until one happens) and `gaia_api_gateway_shadow_feeder_lag_would_uncompare_total{field}` /
+`gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total{field}` (mismatches an observe-only feeder-lag guard
+would forgive) next to the mismatch rate. No alert reads them.
+
 ## Consumer position series
 
 `geodb_consumer_position_writes_total{consumer}`, `geodb_consumer_position_write_errors_total{consumer}` and
