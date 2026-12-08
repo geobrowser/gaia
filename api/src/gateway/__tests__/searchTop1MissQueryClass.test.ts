@@ -120,7 +120,14 @@ describe("top1 miss log line emits queryClass and tokenCount without changing Pr
 		return log.warn.mock.calls.filter((c) => String(c[0]).includes("top1 miss"))
 	}
 
-	it("emits queryClass and tokenCount for every class and never logs raw query text", async () => {
+	it("carries the query text (as the degraded line does) and the pg/geo-db overlap count", async () => {
+		const lines = await runMiss("climate change")
+		expect(lines).toHaveLength(1)
+		// pg ids 0-9; swapped holds pg[5], pg[1], pg[0], pg[2], pg[3]: all five are in both sets.
+		expect(lines[0]?.[1]).toMatchObject({query: "climate change", candidateOverlap: 5})
+	})
+
+	it("emits queryClass and tokenCount for every class", async () => {
 		const cases: Array<{query: string; queryClass: Top1MissQueryClass; tokenCount: number}> = [
 			{query: "493480-689-72", queryClass: "numeric_id", tokenCount: 1},
 			{query: "Proposal 123e4567-e89b-12d3-a456-426614174000", queryClass: "uuid", tokenCount: 2},
@@ -138,7 +145,7 @@ describe("top1 miss log line emits queryClass and tokenCount without changing Pr
 				queryClass: c.queryClass,
 				tokenCount: c.tokenCount,
 			})
-			expect(JSON.stringify(lines[0]), c.query).not.toContain(c.query)
+			expect(lines[0]?.[1], c.query).toMatchObject({query: c.query})
 		}
 	})
 

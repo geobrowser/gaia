@@ -196,12 +196,14 @@ describe("top1-miss replay log", () => {
 	// geo-db ranks PostGraphile's top1 third and puts its own top1 (pg[5]) at PostGraphile's rank 5.
 	const swapped = [pg[5], pg[1], pg[0], pg[2], pg[3]].map((id) => geo(id as string))
 
-	it("logs ids, ranks, scope and class for a top1 miss, never query text, names or Space ids", async () => {
+	it("logs ids, ranks, scope and class for a top1 miss, plus the query as the degraded line logs it, never names or Space ids", async () => {
 		const {shadows, log} = setup(swapped)
 		await run(shadows, "search", SEARCH, body, {q: "ada", spaceId: SPACE})
 		const lines = missLines(log)
 		expect(lines).toHaveLength(1)
 		expect(lines[0]?.[1]).toEqual({
+			query: "ada",
+			candidateOverlap: 5,
 			class: "none",
 			queryClass: "short_prefix",
 			tokenCount: 1,
@@ -223,7 +225,7 @@ describe("top1-miss replay log", () => {
 			restReranked: false,
 		})
 		const text = JSON.stringify(lines[0])
-		for (const secret of ["ada", SPACE, SPACE.replaceAll("-", ""), GEO_SPACE]) expect(text).not.toContain(secret)
+		for (const secret of [SPACE, SPACE.replaceAll("-", ""), GEO_SPACE]) expect(text).not.toContain(secret)
 	})
 
 	it("carries the ranking trace: a rejected tie-key read and a skipped exact leg show on the miss line", async () => {

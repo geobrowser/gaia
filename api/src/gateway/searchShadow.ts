@@ -1665,8 +1665,9 @@ function createSearchShadow(
 					geodbTop1: geodb[0],
 				})
 			// A top1 miss, sampled about once a minute, for offline replay: shape class, bounded query class, token count,
-			// scope, sizes, the two top1 ids and each one's rank on the other side. Ids, enums and numbers only: no query
-			// text, no names, no Space ids.
+			// scope, sizes, the two top1 ids and each one's rank on the other side. The query text is carried exactly as the
+			// sampled degraded line carries it (plan.query, no further truncation or redaction there either), so a rank 4-20
+			// miss can be replayed offline; the line stays at most one a minute. No names, no Space ids.
 			if (verdict.outcome === "compared" && verdict.top1Same === false && sampleTop1Miss()) {
 				const {queryClass, tokenCount} = classifyTop1MissQuery(plan.query)
 				const geodbRankOfPostgresTop1 = geodb.indexOf(postgres[0] as string)
@@ -1680,7 +1681,10 @@ function createSearchShadow(
 					geodbTop1Bm25 !== null &&
 					geodbLastBm25 !== null &&
 					geodbTop1Bm25 === geodbLastBm25
+				const geodbSet = new Set(geodb)
 				deps.log.warn(`${label} top1 miss (sampled about 1 a minute)`, {
+					query: plan.query,
+					candidateOverlap: postgres.filter((id) => geodbSet.has(id)).length,
 					class: verdict.class ?? "none",
 					queryClass,
 					tokenCount,
