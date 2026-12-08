@@ -105,7 +105,7 @@ tests:
         values: '2x30'
       - series: 'api:gateway_5xx_ratio:rate5m'
         values: '0.001x30'
-      - series: 'gaia_api_graphql_query_cost_count{namespace="gaia", job="api", pod="api-0"}'
+      - series: 'gaia_api_graphql_query_cost_count{namespace="gaia", job="api", pod="api-7d9f8c6b5-p0000"}'
         values: '0+10x30'
     alert_rule_test:
       - {eval_time: 15m, alertname: ApiGatewayMetricsMissing, exp_alerts: []}
@@ -117,7 +117,7 @@ tests:
     input_series:
       - series: 'up{namespace="envoy-gateway-system", job="monitoring/envoy-gateway-proxy-metrics", pod="envoy-0"}'
         values: '1x30'
-      - series: 'gaia_api_graphql_query_cost_count{namespace="gaia", job="api", pod="api-0"}'
+      - series: 'gaia_api_graphql_query_cost_count{namespace="gaia", job="api", pod="api-7d9f8c6b5-p0000"}'
         values: '0+10x30'
     alert_rule_test:
       - {eval_time: 5m, alertname: ApiGatewayMetricsMissing, exp_alerts: []}
@@ -146,7 +146,7 @@ tests:
         values: '1x30'
       - series: 'api:gateway_p99_latency_seconds:5m'
         values: '2x30'
-      - series: 'gaia_api_graphql_query_cost_count{namespace="gaia", job="api", pod="api-0"}'
+      - series: 'gaia_api_graphql_query_cost_count{namespace="gaia", job="api", pod="api-7d9f8c6b5-p0000"}'
         values: '0+10x30'
     alert_rule_test:
       - eval_time: 15m
@@ -201,7 +201,7 @@ tests:
     input_series:
       - series: 'up{namespace="envoy-gateway-system", job="monitoring/envoy-gateway-proxy-metrics", pod="envoy-0"}'
         values: '1x30'
-      - series: 'gaia_api_graphql_query_cost_count{namespace="gaia", job="api", pod="api-0"}'
+      - series: 'gaia_api_graphql_query_cost_count{namespace="gaia", job="api", pod="api-7d9f8c6b5-p0000"}'
         values: '100x30'
     alert_rule_test:
       - {eval_time: 15m, alertname: ApiGatewayMetricsMissing, exp_alerts: []}
@@ -217,7 +217,7 @@ tests:
         values: '_x16 2x15'
       - series: 'api:gateway_5xx_ratio:rate5m'
         values: '_x16 0.001x15'
-      - series: 'gaia_api_graphql_query_cost_count{namespace="gaia", job="api", pod="api-0"}'
+      - series: 'gaia_api_graphql_query_cost_count{namespace="gaia", job="api", pod="api-7d9f8c6b5-p0000"}'
         values: '0+10x30'
     alert_rule_test:
       - eval_time: 15m
@@ -349,7 +349,7 @@ tests:
   - name: a flapping api pod fires, one roll does not
     interval: 1m
     input_series:
-      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-flap"}'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-flap1"}'
         values: '1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0'
       - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-roll"}'
         values: '0 0 0 1x27'
@@ -360,18 +360,18 @@ tests:
           - exp_labels:
               severity: warning
               service: api
-              pod: api-flap
+              pod: api-7d9f8c6b5-flap1
             exp_annotations:
               summary: An API pod's readiness is flapping
               description: >-
-                Pod api-flap changed its ready condition four or more times in 30 minutes. Check its
+                Pod api-7d9f8c6b5-flap1 changed its ready condition four or more times in 30 minutes. Check its
                 /health/readiness reasons and gaia_api_geodb_worker_start_failed_total.
 
   # Three ready flips in 30m is under the `>= 4` line: silent. (The flapping case above has 29 flips.)
   - name: three readiness flips in 30m stay silent
     interval: 1m
     input_series:
-      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-three"}'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-three"}'
         values: '1x5 0x5 1x5 0x20'
     alert_rule_test:
       - {eval_time: 20m, alertname: ApiReadinessFlapping, exp_alerts: []}
@@ -381,7 +381,7 @@ tests:
   - name: four readiness flips in 30m fire
     interval: 1m
     input_series:
-      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-four"}'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-four1"}'
         values: '1x5 0x5 1x5 0x5 1x20'
     alert_rule_test:
       - eval_time: 32m
@@ -390,11 +390,11 @@ tests:
           - exp_labels:
               severity: warning
               service: api
-              pod: api-four
+              pod: api-7d9f8c6b5-four1
             exp_annotations:
               summary: An API pod's readiness is flapping
               description: >-
-                Pod api-four changed its ready condition four or more times in 30 minutes. Check its
+                Pod api-7d9f8c6b5-four1 changed its ready condition four or more times in 30 minutes. Check its
                 /health/readiness reasons and gaia_api_geodb_worker_start_failed_total.
 
   # ApiEventLoopLagHigh: per-pod p99 > 0.25s for 10m. Only the stalled pod fires (after 10m);
@@ -467,29 +467,29 @@ tests:
   - name: api readiness degraded fires when half the pods are not ready
     interval: 1m
     input_series:
-      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-0"}'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-p0000"}'
         values: '1x20'
-      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-1"}'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-p0001"}'
         values: '1x20'
-      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-2"}'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-p0002"}'
         values: '1x20'
-      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-3"}'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-p0003"}'
         values: '0x20'
-      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-4"}'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-p0004"}'
         values: '0x20'
-      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-5"}'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-p0005"}'
         values: '0x20'
-      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-0"}'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-7d9f8c6b5-p0000"}'
         values: '1x20'
-      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-1"}'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-7d9f8c6b5-p0001"}'
         values: '1x20'
-      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-2"}'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-7d9f8c6b5-p0002"}'
         values: '1x20'
-      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-3"}'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-7d9f8c6b5-p0003"}'
         values: '1x20'
-      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-4"}'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-7d9f8c6b5-p0004"}'
         values: '1x20'
-      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-5"}'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-7d9f8c6b5-p0005"}'
         values: '1x20'
     alert_rule_test:
       - {eval_time: 3m, alertname: ApiReadinessDegraded, exp_alerts: []}
@@ -507,29 +507,29 @@ tests:
   - name: api readiness with one pod not ready stays silent
     interval: 1m
     input_series:
-      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-0"}'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-p0000"}'
         values: '1x20'
-      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-1"}'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-p0001"}'
         values: '1x20'
-      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-2"}'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-p0002"}'
         values: '1x20'
-      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-3"}'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-p0003"}'
         values: '1x20'
-      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-4"}'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-p0004"}'
         values: '1x20'
-      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-5"}'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-p0005"}'
         values: '0x20'
-      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-0"}'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-7d9f8c6b5-p0000"}'
         values: '1x20'
-      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-1"}'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-7d9f8c6b5-p0001"}'
         values: '1x20'
-      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-2"}'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-7d9f8c6b5-p0002"}'
         values: '1x20'
-      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-3"}'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-7d9f8c6b5-p0003"}'
         values: '1x20'
-      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-4"}'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-7d9f8c6b5-p0004"}'
         values: '1x20'
-      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-5"}'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-7d9f8c6b5-p0005"}'
         values: '1x20'
     alert_rule_test:
       - {eval_time: 15m, alertname: ApiReadinessDegraded, exp_alerts: []}
@@ -539,7 +539,7 @@ tests:
   - name: api restarting repeatedly fires when the counter climbs by four
     interval: 1m
     input_series:
-      - series: 'kube_pod_container_status_restarts_total{namespace="gaia", container="api", pod="api-0"}'
+      - series: 'kube_pod_container_status_restarts_total{namespace="gaia", container="api", pod="api-7d9f8c6b5-p0000"}'
         values: '0x5 1 2 3 4x60'
     alert_rule_test:
       - {eval_time: 5m, alertname: ApiRestartingRepeatedly, exp_alerts: []}
@@ -570,7 +570,7 @@ tests:
   - name: api restarting twice in the hour stays silent
     interval: 1m
     input_series:
-      - series: 'kube_pod_container_status_restarts_total{namespace="gaia", container="api", pod="api-0"}'
+      - series: 'kube_pod_container_status_restarts_total{namespace="gaia", container="api", pod="api-7d9f8c6b5-p0000"}'
         values: '0x5 1 2x60'
     alert_rule_test:
       - {eval_time: 20m, alertname: ApiRestartingRepeatedly, exp_alerts: []}
@@ -709,7 +709,7 @@ tests:
   - name: response budget refusals rising fire after the hold
     interval: 1m
     input_series:
-      - series: 'gaia_api_graphql_response_budget_refused_total{namespace="gaia", job="api", pod="api-0"}'
+      - series: 'gaia_api_graphql_response_budget_refused_total{namespace="gaia", job="api", pod="api-7d9f8c6b5-p0000"}'
         values: '0+1x10 10x30'
     alert_rule_test:
       - {eval_time: 3m, alertname: ApiGraphqlResponseBudgetRefused, exp_alerts: []}
@@ -733,9 +733,9 @@ tests:
   - name: response budget flat or reset stays silent
     interval: 1m
     input_series:
-      - series: 'gaia_api_graphql_response_budget_refused_total{namespace="gaia", job="api", pod="api-0"}'
+      - series: 'gaia_api_graphql_response_budget_refused_total{namespace="gaia", job="api", pod="api-7d9f8c6b5-p0000"}'
         values: '0x40'
-      - series: 'gaia_api_graphql_response_budget_refused_total{namespace="gaia", job="api", pod="api-1"}'
+      - series: 'gaia_api_graphql_response_budget_refused_total{namespace="gaia", job="api", pod="api-7d9f8c6b5-p0001"}'
         values: '5x10 0x30'
     alert_rule_test:
       - {eval_time: 30m, alertname: ApiGraphqlResponseBudgetRefused, exp_alerts: []}
@@ -744,9 +744,9 @@ tests:
   - name: response budget near ceiling baseline and reset stay silent
     interval: 1m
     input_series:
-      - series: 'gaia_api_graphql_response_budget_exceeded_total{namespace="gaia", job="api", pod="api-0"}'
+      - series: 'gaia_api_graphql_response_budget_exceeded_total{namespace="gaia", job="api", pod="api-7d9f8c6b5-p0000"}'
         values: '0+0.0667x180'
-      - series: 'gaia_api_graphql_response_budget_exceeded_total{namespace="gaia", job="api", pod="api-1"}'
+      - series: 'gaia_api_graphql_response_budget_exceeded_total{namespace="gaia", job="api", pod="api-7d9f8c6b5-p0001"}'
         values: '500x60 0x120'
     alert_rule_test:
       - {eval_time: 90m, alertname: ApiGraphqlResponseBudgetNearCeiling, exp_alerts: []}
@@ -756,7 +756,7 @@ tests:
   - name: response budget near ceiling at 10x baseline fires
     interval: 1m
     input_series:
-      - series: 'gaia_api_graphql_response_budget_exceeded_total{namespace="gaia", job="api", pod="api-0"}'
+      - series: 'gaia_api_graphql_response_budget_exceeded_total{namespace="gaia", job="api", pod="api-7d9f8c6b5-p0000"}'
         values: '0+0.6667x180'
     alert_rule_test:
       - {eval_time: 45m, alertname: ApiGraphqlResponseBudgetNearCeiling, exp_alerts: []}
@@ -777,3 +777,89 @@ tests:
                 Find the caller in the api logs (the warning logs the query and size) and compare
                 gaia_api_graphql_response_budget_refused_total. Tuning is the env values, not code; this alert
                 changes nothing.
+
+  # api-cache is the Valkey Deployment (api/k8s/v2/valkey.yaml); its pods are api-cache-<rs>-<5>, so a loose
+  # `pod=~"api-.*"` counts them as api pods. 5 ready api pods plus 2 not-ready api-cache pods: the loose ratio is
+  # 5/7 = 0.71 and fires; the api-only ratio is 5/5 = 1 and stays silent.
+  - name: not-ready api-cache pods do not count against the api readiness ratio
+    interval: 1m
+    input_series:
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-aaaa1"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-aaaa2"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-aaaa3"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-aaaa4"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-aaaa5"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-cache-7c88d8db4c-d8plc"}'
+        values: '0x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-cache-7c88d8db4c-x9k2m"}'
+        values: '0x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-7d9f8c6b5-aaaa1"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-7d9f8c6b5-aaaa2"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-7d9f8c6b5-aaaa3"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-7d9f8c6b5-aaaa4"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-7d9f8c6b5-aaaa5"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-cache-7c88d8db4c-d8plc"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-cache-7c88d8db4c-x9k2m"}'
+        values: '1x20'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: ApiReadinessDegraded, exp_alerts: []}
+
+  # A real api pod not ready still counts: 3 of 5 api pods ready (0.6) fires even with a ready api-cache pod present.
+  - name: api readiness degraded still fires with a healthy api-cache pod present
+    interval: 1m
+    input_series:
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-aaaa1"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-aaaa2"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-aaaa3"}'
+        values: '1x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-aaaa4"}'
+        values: '0x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-7d9f8c6b5-aaaa5"}'
+        values: '0x20'
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-cache-7c88d8db4c-d8plc"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-7d9f8c6b5-aaaa1"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-7d9f8c6b5-aaaa2"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-7d9f8c6b5-aaaa3"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-7d9f8c6b5-aaaa4"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-7d9f8c6b5-aaaa5"}'
+        values: '1x20'
+      - series: 'kube_pod_status_phase{namespace="gaia", phase="Running", pod="api-cache-7c88d8db4c-d8plc"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ApiReadinessDegraded
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+            exp_annotations:
+              summary: API readiness ratio is degraded
+              description: Fewer than 75% of running API pods are ready for 5 minutes.
+
+  # Only api-cache flaps (a Valkey restart loop): ApiReadinessFlapping is about api pods, so it stays silent.
+  - name: a flapping api-cache pod does not fire api readiness flapping
+    interval: 1m
+    input_series:
+      - series: 'kube_pod_status_ready{namespace="gaia", condition="true", pod="api-cache-7c88d8db4c-d8plc"}'
+        values: '1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: ApiReadinessFlapping, exp_alerts: []}
+      - {eval_time: 28m, alertname: ApiReadinessFlapping, exp_alerts: []}
