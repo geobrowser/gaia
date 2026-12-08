@@ -8,6 +8,7 @@ GEODB_ACCOUNT_WEIGHTS_SHADOW_MAX_IN_FLIGHT  tuning knob (interval, sample, cap, 
 GEODB_ACCOUNT_WEIGHTS_SHADOW_POLL_MS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_ACCOUNT_WEIGHTS_SHADOW_SAMPLE  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_CARD_DEDICATED_SLOTS  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value (0 = off)
+GEODB_CONSUMER_POSITION  serve flags default off by design (unset = Postgres/current source)
 GEODB_CURSOR_COLLECTION  path or id with a code default that is the intended value
 GEODB_DERIVED_RETRIES  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
 GEODB_DERIVED_SESSION_REFRESH_S  tuning knob (interval, sample, cap, timeout or budget), code default is the intended value
