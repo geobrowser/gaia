@@ -53,6 +53,7 @@ async function query<T = {topicClaims?: Row[]; topicClaimsBatch?: Row[]}>(source
 
 const undash = (id: string) => id.replaceAll("-", "")
 const id = (n: number) => `39390000-0000-4000-8000-${n.toString(16).padStart(12, "0")}`
+const relId = (n: number) => `39390fff-0000-4000-8000-${n.toString(16).padStart(12, "0")}`
 const dashed = (hex: string) =>
 	`${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 
@@ -116,11 +117,17 @@ describe("topicClaims", () => {
 			"UPDATE entities SET created_at = (extract(epoch FROM now())::bigint - 86400)::text WHERE id = $1",
 			[AGENDA],
 		)
-		const rel = (from: string, type: string, to: string, position: string | null = null) =>
+		const rel = (
+			from: string,
+			type: string,
+			to: string,
+			position: string | null = null,
+			relationId: string | null = null,
+		) =>
 			pool.query(
 				`INSERT INTO relations (id, entity_id, type_id, from_entity_id, to_entity_id, space_id, is_system, position)
-				 VALUES (gen_random_uuid(), gen_random_uuid(), $1, $2, $3, $4, false, $5)`,
-				[type, from, to, SPACE, position],
+				 VALUES (COALESCE($6::uuid, gen_random_uuid()), gen_random_uuid(), $1, $2, $3, $4, false, $5)`,
+				[type, from, to, SPACE, position, relationId],
 			)
 		const name = (entity: string, text: string) =>
 			pool.query(
@@ -134,10 +141,12 @@ describe("topicClaims", () => {
 				[type, from, to, SPACE],
 			)
 
-		// Own Claims relations, inserted in reverse with positions that put them back in order.
+		// Own Claims relations, inserted in reverse, with relation ids in claim order and positions in
+		// the opposite order: the page lists them by relation id, not position.
 		for (const [i, claim] of [...CLAIMS.entries()].reverse()) {
 			await name(claim, `Claim ${i}`)
-			for (const topic of TOPICS) await rel(topic, TOPIC_CLAIMS, claim, `a${i.toString().padStart(3, "0")}`)
+			for (const [t, topic] of TOPICS.entries())
+				await rel(topic, TOPIC_CLAIMS, claim, `a${(99 - i).toString().padStart(3, "0")}`, relId(t * 100 + i))
 		}
 
 		// One Debate agenda in SPACE listing every fixture claim; each claim is typed Claim and tagged

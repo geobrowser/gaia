@@ -353,14 +353,15 @@ LANGUAGE sql STABLE AS $$
 $$;
 --> statement-breakpoint
 
--- The topic's own Claims relations (source F): written in S, each target once, in the order Geo
--- shows relations; the page links each in the relation's target space, else S. The title is the
--- target's highest-ranked non-empty Name (geogenesis RelationDtoLive: SPACE_RANK, earlier value on a
--- tie), else its global name.
+-- The topic's own Claims relations (source F): written in S, each target once, in relation id order
+-- (geogenesis readEntityRelations walks the topic's relations as the entity read returns them, the
+-- API's primary-key order, and keeps a target's first; `position` plays no part); the page links each
+-- in the relation's target space, else S. The title is the target's highest-ranked non-empty Name
+-- (geogenesis RelationDtoLive: SPACE_RANK, earlier value on a tie), else its global name.
 CREATE OR REPLACE FUNCTION trending.topic_order_direct(topic uuid, space uuid)
 RETURNS TABLE (ord integer, entity_id uuid, title text, to_space_id uuid)
 LANGUAGE sql STABLE AS $$
-  SELECT row_number() OVER (ORDER BY d.pos NULLS LAST, d.id)::integer, d.to_entity_id,
+  SELECT row_number() OVER (ORDER BY d.id)::integer, d.to_entity_id,
          COALESCE((SELECT v.text FROM public.values v
                    WHERE v.entity_id = d.to_entity_id
                      AND v.property_id = 'a126ca530c8e48d5b88882c734c38935'::uuid     -- Name
@@ -370,12 +371,11 @@ LANGUAGE sql STABLE AS $$
                   public.entities_name(t)),
          d.to_space_id
   FROM (
-    SELECT DISTINCT ON (r.to_entity_id) r.id, r.to_entity_id, r.to_space_id,
-           trending.position_order(r.position) AS pos
+    SELECT DISTINCT ON (r.to_entity_id) r.id, r.to_entity_id, r.to_space_id
     FROM public.relations r
     WHERE r.from_entity_id = topic AND r.space_id = space
       AND r.type_id = '73c9e41ee86e4e4ca3f857850518e104'::uuid                       -- Topic Claims
-    ORDER BY r.to_entity_id, trending.position_order(r.position) NULLS LAST, r.id
+    ORDER BY r.to_entity_id, r.id
   ) d
   JOIN public.entities t ON t.id = d.to_entity_id
 $$;
@@ -393,7 +393,7 @@ CREATE OR REPLACE FUNCTION trending.topic_order_agenda_claims()
 RETURNS TABLE (entity_id uuid, name text, listed_at numeric)
 LANGUAGE sql STABLE AS $$
   WITH since AS (
-    SELECT extract(epoch FROM now())::bigint - 21 * 86400 AS s
+    SELECT floor(extract(epoch FROM now()))::bigint - 21 * 86400 AS s           -- Math.floor(Date.now() / 1000)
   ),
   agendas AS (
     SELECT e.id, CASE WHEN e.created_at ~ '^[0-9]+$' THEN e.created_at::numeric END AS created

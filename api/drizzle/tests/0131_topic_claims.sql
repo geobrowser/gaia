@@ -4,7 +4,8 @@
 --
 -- Each topic below is its own fixture for one rule, in space S1 unless it says otherwise:
 --   TSRC    sources in order Best > Top > debates > linked > own Claims relations, first source wins,
---           a JS-blank title is skipped without claiming the id (a later source takes it).
+--           a JS-blank title is skipped without claiming the id (a later source takes it); own Claims
+--           relations go in relation id order, not position, and a target's first relation by id is kept.
 --   TFALL   a Best or Top row whose Name in S is JS-blank takes the entity's global name, as the card does.
 --   TTAG    Best/Top/debate rows need their Topics relation written in S (another space's is not
 --           enough); own Claims relations are not tag-checked.
@@ -99,6 +100,9 @@ RETURNS void LANGUAGE sql AS $$
   INSERT INTO relations (id, entity_id, type_id, from_entity_id, to_entity_id, space_id, is_system, position, to_space_id)
   VALUES (COALESCE(rel_id, gen_random_uuid()), gen_random_uuid(), type_id, pg_temp.i(from_k), pg_temp.i(to_k),
           pg_temp.i(space_k), false, pos, pg_temp.i(to_space_k)) $$;
+-- A relation id that sorts by `n`, for fixtures where relation id order matters.
+CREATE OR REPLACE FUNCTION pg_temp.rid(n integer) RETURNS uuid LANGUAGE sql AS $$
+  SELECT ('b3939fff-0000-4000-8000-' || lpad(to_hex(n), 12, '0'))::uuid $$;
 CREATE OR REPLACE FUNCTION pg_temp.typed(k text, type_k text, space_k text) RETURNS void LANGUAGE sql AS $$
   SELECT pg_temp.rel(k, '8f151ba4de204e3c9cb499ddf96f48f1'::uuid, type_k, space_k) $$;
 CREATE OR REPLACE FUNCTION pg_temp.tag(k text, topic_k text, space_k text) RETURNS void LANGUAGE sql AS $$
@@ -180,11 +184,13 @@ SELECT pg_temp.ent('L1'); SELECT pg_temp.typed('L1', 'CLAIM', 'S1'); SELECT pg_t
 SELECT pg_temp.tag('L1', 'TSRC', 'S1');
 SELECT pg_temp.ent('F1'); SELECT pg_temp.name('F1', 'S2', 'Own claim');
 SELECT pg_temp.ent('TSRC');
-SELECT pg_temp.rel('TSRC', '73c9e41ee86e4e4ca3f857850518e104'::uuid, 'ABL', 'S1', 'a1');
-SELECT pg_temp.rel('TSRC', '73c9e41ee86e4e4ca3f857850518e104'::uuid, 'F1', 'S1', 'a0', NULL, 'S2');
+-- By id: ABL, F1 (into S2), F1 again (no target space). By position: F1 again, F1, ABL.
+SELECT pg_temp.rel('TSRC', '73c9e41ee86e4e4ca3f857850518e104'::uuid, 'ABL', 'S1', 'a1', pg_temp.rid(1));
+SELECT pg_temp.rel('TSRC', '73c9e41ee86e4e4ca3f857850518e104'::uuid, 'F1', 'S1', 'a0', pg_temp.rid(2), 'S2');
+SELECT pg_temp.rel('TSRC', '73c9e41ee86e4e4ca3f857850518e104'::uuid, 'F1', 'S1', 'A', pg_temp.rid(3));
 
-SELECT assert(pg_temp.order_of('TSRC') = ARRAY['A1','A2','TP1','DC1','L1','F1','ABL'],
-              'sources: Best, Top, debates, linked, own Claims (by position); a JS-blank title is skipped and a later source takes the id');
+SELECT assert(pg_temp.order_of('TSRC') = ARRAY['A1','A2','TP1','DC1','L1','ABL','F1'],
+              'sources: Best, Top, debates, linked, own Claims (by relation id); a JS-blank title is skipped and a later source takes the id');
 SELECT assert((SELECT array_agg(t.source ORDER BY t.position) FROM public.topic_claims(pg_temp.i('TSRC'), pg_temp.i('S1')) t)
               = ARRAY['best','best','top','debate','linked','relation','relation'],
               'sources: the first source wins (A2 is Best and Top: best)');
@@ -194,7 +200,7 @@ SELECT assert((pg_temp.row_of('TSRC', 'ABL')).name = 'Blank in S1' AND (pg_temp.
 SELECT assert((pg_temp.row_of('TSRC', 'F1')).claim_space_id = pg_temp.i('S2')
               AND (pg_temp.row_of('TSRC', 'ABL')).claim_space_id = pg_temp.i('S1')
               AND (pg_temp.row_of('TSRC', 'L1')).claim_space_id = pg_temp.i('S1'),
-              'claim space: an own Claims relation''s target space, else S');
+              'claim space: an own Claims relation''s target space (its first relation by id), else S');
 SELECT assert((SELECT bool_and(t.claim_group = 'fill' AND t.ranked_weight IS NULL AND t.vote_count = 0
                                AND t.topic_id = pg_temp.i('TSRC') AND t.space_id = pg_temp.i('S1'))
                FROM public.topic_claims(pg_temp.i('TSRC'), pg_temp.i('S1')) t),
@@ -397,11 +403,11 @@ SELECT assert((SELECT array_agg(x.k ORDER BY translate(x.name, 'ABCDEFGHIJKLMNOP
               'agenda name tie-break: equal names fall back to the id');
 
 -- ---------------------------------------------------------------------------
--- TCAP: 41 own Claims relations K01..K41 in position order; K41 has 5 votes. TBIG: 45 agenda claims.
+-- TCAP: 41 own Claims relations K01..K41 in relation id order; K41 has 5 votes. TBIG: 45 agenda claims.
 -- ---------------------------------------------------------------------------
 SELECT pg_temp.ent('TCAP');
 SELECT pg_temp.ent(k), pg_temp.name(k, 'S2', 'Own ' || k),
-       pg_temp.rel('TCAP', '73c9e41ee86e4e4ca3f857850518e104'::uuid, k, 'S1', 'a' || lpad(n::text, 2, '0'))
+       pg_temp.rel('TCAP', '73c9e41ee86e4e4ca3f857850518e104'::uuid, k, 'S1', 'a' || lpad(n::text, 2, '0'), pg_temp.rid(100 + n))
 FROM (SELECT 'K' || lpad(n::text, 2, '0') AS k, n FROM generate_series(1, 41) n) c;
 SELECT pg_temp.votes('K41', 5);
 SELECT assert(cardinality(pg_temp.order_of('TCAP')) = 40 AND NOT ('K41' = ANY(pg_temp.order_of('TCAP'))),
@@ -420,14 +426,15 @@ SELECT assert((SELECT count(*) FILTER (WHERE t.source = 'agenda') = 5 AND count(
 
 -- ---------------------------------------------------------------------------
 -- TVOTE: agenda claims GA (no votes), GB (1 agree in S1 + 1 disagree in S2); fill claims (own Claims
--- relations, in this position order) FA (no votes), FB (3), FC (2 curation votes and 4 "neither").
+-- relations, in this relation id order) FA (no votes), FB (3), FC (2 curation votes and 4 "neither").
 -- ---------------------------------------------------------------------------
 SELECT pg_temp.ent(k), pg_temp.typed(k, 'CLAIM', 'S2'), pg_temp.name(k, 'S2', 'Vote ' || k), pg_temp.tag(k, 'TVOTE', 'S1')
 FROM unnest(ARRAY['GA','GB']) k;
 SELECT pg_temp.agenda('AGV', 'S1', pg_temp.ago(1), 'BLKV', ARRAY['GA','GB']);
 SELECT pg_temp.ent('TVOTE');
-SELECT pg_temp.ent(k), pg_temp.name(k, 'S2', 'Vote ' || k), pg_temp.rel('TVOTE', '73c9e41ee86e4e4ca3f857850518e104'::uuid, k, 'S1', p)
-FROM (VALUES ('FA', 'a0'), ('FB', 'a1'), ('FC', 'a2')) AS v(k, p);
+SELECT pg_temp.ent(k), pg_temp.name(k, 'S2', 'Vote ' || k),
+       pg_temp.rel('TVOTE', '73c9e41ee86e4e4ca3f857850518e104'::uuid, k, 'S1', p, pg_temp.rid(200 + n))
+FROM (VALUES ('FA', 'a0', 1), ('FB', 'a1', 2), ('FC', 'a2', 3)) AS v(k, p, n);
 SELECT pg_temp.votes('GB', 1, 'S1', 0::smallint); SELECT pg_temp.votes('GB', 1, 'S2', 1::smallint);
 SELECT pg_temp.votes('FB', 3);
 SELECT pg_temp.votes('FC', 2, 'S1', 0::smallint, 0::smallint); SELECT pg_temp.votes('FC', 4, 'S1', 2::smallint);
