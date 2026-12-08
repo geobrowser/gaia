@@ -18,6 +18,7 @@
 # check-runbook-refs.sh checks that every RUNBOOK section an alert cites is a real heading in geodb/RUNBOOK.md.
 # lint-for-window.sh flags alerts whose `for` is under half their longest range window (baseline: for-window-baseline.txt).
 # alertmanager-routes.sh runs amtool config routes test on alertmanager.config in monitoring/values.yaml (who gets told).
+# pod-selector-lint.sh checks every pod=~ regex in the alerts matches its own workload's pods and no sibling's (api-.* vs api-cache).
 # Needs promtool (brew install prometheus), amtool (alertmanager release tarball) and yq. Run from anywhere.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -53,6 +54,7 @@ run_dir "${here}/../../tests"
 "${here}/annotation-labels-lint.sh" || status=1
 "${here}/feeder-stalled-lint.sh" || status=1
 "${here}/runbook-alerts-lint.sh" || status=1
+"${here}/pod-selector-lint.sh" || status=1
 "${here}/alertmanager-routes.sh" || status=1
 "${here}/check-alert-labels.sh" || status=1
 "${here}/lint-for-window.sh" || status=1
