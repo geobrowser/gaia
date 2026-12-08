@@ -55,7 +55,8 @@ jobs:
             "https://github.com/prometheus/alertmanager/releases/download/v${ALERTMANAGER_VERSION}/alertmanager-${ALERTMANAGER_VERSION}.linux-amd64.tar.gz"
           echo "${ALERTMANAGER_SHA256}  ${RUNNER_TEMP}/alertmanager.tar.gz" | sha256sum -c -
           tar -xzf "${RUNNER_TEMP}/alertmanager.tar.gz" -C "${bin}" --strip-components=1 \
-            "alertmanager-${ALERTMANAGER_VERSION}.linux-amd64/amtool"
+            "alertmanager-${ALERTMANAGER_VERSION}.linux-amd64/amtool" \
+            "alertmanager-${ALERTMANAGER_VERSION}.linux-amd64/alertmanager"
           curl -fsSL -o "${bin}/yq" \
             "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64"
           echo "${YQ_SHA256}  ${bin}/yq" | sha256sum -c -
@@ -65,6 +66,7 @@ jobs:
         run: |
           promtool --version | head -1
           amtool --version | head -1
+          alertmanager --version | head -1
           yq --version
       - name: Run rule tests and series lint
         run: bash monitoring/k8s/v2/tests/run.sh
