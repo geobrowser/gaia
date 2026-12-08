@@ -132,7 +132,12 @@ describe("featuredTopicClaims", () => {
 			for (const [c, claim] of (CLAIMS[t] ?? []).entries()) {
 				await name(claim, `Claim ${t}.${c}`)
 				// Relation ids in claim order: the topic's own Claims relations are read in id order.
-				await rel(topic, TOPIC_CLAIMS, claim, `39419999-0000-4000-8000-${(t * 100 + c).toString(16).padStart(12, "0")}`)
+				await rel(
+					topic,
+					TOPIC_CLAIMS,
+					claim,
+					`39419999-0000-4000-8000-${(t * 100 + c).toString(16).padStart(12, "0")}`,
+				)
 			}
 		}
 		// Only 5 uncached slots are computed per read, so fill the cache as the hourly job does.
