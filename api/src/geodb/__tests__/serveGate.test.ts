@@ -10,11 +10,11 @@ import {
 	createMatchLedger,
 	failureReason,
 	readServeGateConfig,
-	SERVE_FALLBACK_REASONS,
-	SERVE_READS,
 	recordServed,
 	recordServeFallback,
 	renderServeGateMetrics,
+	SERVE_FALLBACK_REASONS,
+	SERVE_READS,
 	ServeTimeout,
 	withServeTimeout,
 } from "../serveGate"
