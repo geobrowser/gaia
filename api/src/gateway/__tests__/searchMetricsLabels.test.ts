@@ -4,6 +4,7 @@ import {
 	__resetSearchMetricsForTests,
 	activateSearchMetrics,
 	OVERLAP_BUCKETS,
+	observeTypeFilterRead,
 	RESULT_COUNT_BUCKETS,
 	recordSearchBackpressure,
 	recordSearchComparison,
@@ -23,7 +24,10 @@ import {
 	TOP1_RANK_BUCKETS,
 	TOP1_RESULTS,
 	TOP1_TIE_KEY_STATES,
+	TYPE_FILTER_HITS_BUCKETS,
 	TYPE_FILTER_RESULTS,
+	TYPE_FILTER_SCOPES,
+	TYPE_FILTER_SECONDS_BUCKETS,
 	top1RankBucket,
 } from "../searchMetrics"
 
@@ -104,7 +108,11 @@ describe("search shadow metric labels are bounded", () => {
 						for (const reason of SEARCH_FAILURE_REASONS) recordSearchFailure(field, reason, origin)
 					}
 		for (const field of ["search", "searchConnection"]) {
-			for (const origin of SEARCH_ORIGINS) for (const r of TYPE_FILTER_RESULTS) recordTypeFilter(field, r, origin)
+			for (const origin of SEARCH_ORIGINS)
+				for (const r of TYPE_FILTER_RESULTS) {
+					for (const scope of TYPE_FILTER_SCOPES) recordTypeFilter(field, r, origin, scope)
+					observeTypeFilterRead(field, origin, "every", r, 0.2, 60)
+				}
 			recordTop1Name(field, QUERY, QUERY)
 			recordSearchBackpressure("queue_full")
 			recordSearchBackpressure("queue_timeout")
@@ -154,8 +162,32 @@ describe("search shadow metric labels are bounded", () => {
 				source: ["postgres", "geodb"],
 				bucket: RESULT_COUNT_BUCKETS,
 			},
-			gaia_api_gateway_shadow_search_type_filter_total: {origin: SEARCH_ORIGINS, result: TYPE_FILTER_RESULTS},
+			gaia_api_gateway_shadow_search_type_filter_total: {
+				origin: SEARCH_ORIGINS,
+				scope: TYPE_FILTER_SCOPES,
+				result: TYPE_FILTER_RESULTS,
+			},
+			gaia_api_gateway_shadow_search_type_filter_seconds_bucket: {
+				origin: SEARCH_ORIGINS,
+				scope: TYPE_FILTER_SCOPES,
+				result: TYPE_FILTER_RESULTS,
+				le: TYPE_FILTER_SECONDS_BUCKETS.map(String).concat("+Inf"),
+			},
+			gaia_api_gateway_shadow_search_type_filter_hits_bucket: {
+				origin: SEARCH_ORIGINS,
+				scope: TYPE_FILTER_SCOPES,
+				result: TYPE_FILTER_RESULTS,
+				le: TYPE_FILTER_HITS_BUCKETS.map(String).concat("+Inf"),
+			},
 			gaia_api_gateway_shadow_search_failed_total: {origin: SEARCH_ORIGINS, reason: SEARCH_FAILURE_REASONS},
+			...Object.fromEntries(
+				["seconds", "hits"].flatMap((m) =>
+					["count", "sum"].map((k) => [
+						`gaia_api_gateway_shadow_search_type_filter_${m}_${k}`,
+						{origin: SEARCH_ORIGINS, scope: TYPE_FILTER_SCOPES, result: TYPE_FILTER_RESULTS},
+					]),
+				),
+			),
 			gaia_api_search_shadow_backpressure_total: {reason: ["queue_full", "queue_timeout"]},
 		}
 		expect([...all.keys()].sort()).toEqual(Object.keys(allowed).sort())
@@ -234,7 +266,49 @@ describe("search shadow metric labels are bounded", () => {
 		activateSearchMetrics("search")
 		recordSearchComparison("not_a_mounted_field", ["a"], ["a"])
 		recordSearchFailure("not_a_mounted_field", "timeout")
-		recordTypeFilter("not_a_mounted_field", "applied")
+		recordTypeFilter("not_a_mounted_field", "applied", "organic", "every")
+		observeTypeFilterRead("not_a_mounted_field", "organic", "every", "applied", 1, 1)
 		expect(renderSearchMetrics()).not.toContain("not_a_mounted_field")
+	})
+
+	it("the type filter series carry a scope, and a read is observed into the seconds and hits histograms", () => {
+		activateSearchMetrics("search")
+		recordTypeFilter("search", "error", "organic", "every")
+		observeTypeFilterRead("search", "organic", "every", "error", 1.5, 60)
+		observeTypeFilterRead("search", "organic", "space", "applied", 0.04, 3)
+		observeTypeFilterRead("search", "organic", "space", "applied", 99, 5000)
+		const text = renderSearchMetrics()
+		const line = (name: string, ...labels: string[]) =>
+			text.split("\n").find((l) => l.startsWith(`${name}{`) && labels.every((x) => l.includes(x)))
+		expect(
+			line(
+				"gaia_api_gateway_shadow_search_type_filter_total",
+				'origin="organic"',
+				'scope="every"',
+				'result="error"',
+			),
+		).toMatch(/ 1$/)
+		expect(
+			line(
+				"gaia_api_gateway_shadow_search_type_filter_total",
+				'origin="organic"',
+				'scope="listed"',
+				'result="error"',
+			),
+		).toMatch(/ 0$/)
+		const sec = "gaia_api_gateway_shadow_search_type_filter_seconds"
+		expect(line(`${sec}_bucket`, 'origin="organic"', 'scope="every"', 'result="error"', 'le="1"')).toMatch(/ 0$/)
+		expect(line(`${sec}_bucket`, 'origin="organic"', 'scope="every"', 'result="error"', 'le="1.5"')).toMatch(/ 1$/)
+		expect(line(`${sec}_count`, 'origin="organic"', 'scope="every"', 'result="error"')).toMatch(/ 1$/)
+		expect(line(`${sec}_sum`, 'origin="organic"', 'scope="every"', 'result="error"')).toMatch(/ 1\.5$/)
+		expect(line(`${sec}_bucket`, 'origin="organic"', 'scope="space"', 'result="applied"', 'le="+Inf"')).toMatch(
+			/ 2$/,
+		)
+		const hits = "gaia_api_gateway_shadow_search_type_filter_hits"
+		expect(line(`${hits}_bucket`, 'origin="organic"', 'scope="every"', 'result="error"', 'le="60"')).toMatch(/ 1$/)
+		expect(line(`${hits}_bucket`, 'origin="organic"', 'scope="every"', 'result="error"', 'le="40"')).toMatch(/ 0$/)
+		expect(line(`${hits}_sum`, 'origin="organic"', 'scope="space"', 'result="applied"')).toMatch(/ 5003$/)
+		// A series nobody observed exists at zero.
+		expect(line(`${hits}_count`, 'origin="probe"', 'scope="listed"', 'result="applied"')).toMatch(/ 0$/)
 	})
 })

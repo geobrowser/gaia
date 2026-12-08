@@ -80,6 +80,16 @@ export const GEODB_LIMIT = 20
 /** What the type exclusion did to a search: applied (hits read and filtered), unavailable (no card reader, or more Spaces than a line chunks), error (a card read failed). */
 export const TYPE_FILTER_RESULTS = ["applied", "unavailable", "error"] as const
 export type TypeFilterResult = (typeof TYPE_FILTER_RESULTS)[number]
+/**
+ * Which Spaces a type-exclusion card read covered: `every` (more Spaces than one line holds, read as the every_space scope,
+ * the only one that takes GEODB_EVERY_SPACE_TIMEOUT_MS), `listed` (two or more Spaces, read as a list), `space` (one Space).
+ */
+export const TYPE_FILTER_SCOPES = ["every", "listed", "space"] as const
+export type TypeFilterScope = (typeof TYPE_FILTER_SCOPES)[number]
+/** Upper edges, in seconds, of the type-exclusion card read's duration histogram: dense around the 1.5 s every-Space timeout. */
+export const TYPE_FILTER_SECONDS_BUCKETS = [0.05, 0.1, 0.25, 0.5, 1, 1.5, 2, 3, 5] as const
+/** Upper edges of the histogram of how many ids a type-exclusion card read asked for (the overfetch is 60). */
+export const TYPE_FILTER_HITS_BUCKETS = [1, 5, 10, 20, 40, 60, 100] as const
 /** Hits geo-db is asked for when the type exclusion is on: enough that dropping excluded types still leaves GEODB_LIMIT. */
 export const GEODB_OVERFETCH = 60
 
@@ -131,8 +141,47 @@ export function recordSearchBackpressure(reason: "queue_full" | "queue_timeout")
 	bump(`backpressure\t${reason}`)
 }
 
-export function recordTypeFilter(field: string, result: TypeFilterResult, origin: SearchOrigin = "organic"): void {
-	bump(`typefilter\t${field}\t${origin}\t${result}`)
+export function recordTypeFilter(
+	field: string,
+	result: TypeFilterResult,
+	origin: SearchOrigin,
+	scope: TypeFilterScope,
+): void {
+	bump(`typefilter\t${field}\t${origin}\t${scope}\t${result}`)
+}
+
+const typeFilterSeconds = new Map<string, {counts: number[]; sum: number}>()
+const typeFilterHits = new Map<string, {counts: number[]; sum: number}>()
+
+function observeInto(
+	into: Map<string, {counts: number[]; sum: number}>,
+	key: string,
+	edges: readonly number[],
+	value: number,
+): void {
+	const entry = into.get(key) ?? {counts: new Array<number>(edges.length + 1).fill(0), sum: 0}
+	const index = edges.findIndex((edge) => value <= edge)
+	const slot = index === -1 ? edges.length : index
+	entry.counts[slot] = (entry.counts[slot] ?? 0) + 1
+	entry.sum += value
+	into.set(key, entry)
+}
+
+/**
+ * One type-exclusion card read: how long it took and how many ids it asked for, by scope and outcome. Counted per read, so a
+ * serve-path search that reads twice counts twice here and once in the `_total` counter. Observe-only.
+ */
+export function observeTypeFilterRead(
+	field: string,
+	origin: SearchOrigin,
+	scope: TypeFilterScope,
+	result: TypeFilterResult,
+	seconds: number,
+	ids: number,
+): void {
+	const key = `${field}\t${origin}\t${scope}\t${result}`
+	observeInto(typeFilterSeconds, key, TYPE_FILTER_SECONDS_BUCKETS, seconds)
+	observeInto(typeFilterHits, key, TYPE_FILTER_HITS_BUCKETS, ids)
 }
 
 /** `rank` is 1-based, or undefined when PostGraphile's first result is not in geo-db's list. */
@@ -439,15 +488,48 @@ export function renderSearchMetrics(): string {
 						`gaia_api_gateway_shadow_search_results_total{field="${f}",origin="${g}",source="${s}",bucket="${b}"${build}} ${get(`results\t${f}\t${g}\t${s}\t${b}`)}`,
 					)
 	lines.push(
-		"# HELP gaia_api_gateway_shadow_search_type_filter_total Search shadows' type exclusion by origin (probe|organic) (Postgres's default excluded types and Claim) by result: applied, unavailable (not attempted) or error (a card read failed; the comparison is skipped, not counted failed).",
+		"# HELP gaia_api_gateway_shadow_search_type_filter_total Search shadows' type exclusion by origin (probe|organic), scope (every|listed|space: the Spaces its card read covered) and result: applied, unavailable (not attempted) or error (a card read failed; the comparison is skipped, not counted failed).",
 		"# TYPE gaia_api_gateway_shadow_search_type_filter_total counter",
 	)
 	for (const f of fields)
 		for (const g of SEARCH_ORIGINS)
-			for (const r of TYPE_FILTER_RESULTS)
-				lines.push(
-					`gaia_api_gateway_shadow_search_type_filter_total{field="${f}",origin="${g}",result="${r}"${build}} ${get(`typefilter\t${f}\t${g}\t${r}`)}`,
-				)
+			for (const c of TYPE_FILTER_SCOPES)
+				for (const r of TYPE_FILTER_RESULTS)
+					lines.push(
+						`gaia_api_gateway_shadow_search_type_filter_total{field="${f}",origin="${g}",scope="${c}",result="${r}"${build}} ${get(`typefilter\t${f}\t${g}\t${c}\t${r}`)}`,
+					)
+	for (const [name, help, store, edges] of [
+		[
+			"gaia_api_gateway_shadow_search_type_filter_seconds",
+			"Seconds one type-exclusion card read took, by origin, scope and result (error: the read failed, usually at the every-Space timeout). Per read, not per search.",
+			typeFilterSeconds,
+			TYPE_FILTER_SECONDS_BUCKETS,
+		],
+		[
+			"gaia_api_gateway_shadow_search_type_filter_hits",
+			"Ids one type-exclusion card read asked for, by origin, scope and result. Per read, not per search.",
+			typeFilterHits,
+			TYPE_FILTER_HITS_BUCKETS,
+		],
+	] as const) {
+		lines.push(`# HELP ${name} ${help}`, `# TYPE ${name} histogram`)
+		for (const f of fields)
+			for (const g of SEARCH_ORIGINS)
+				for (const c of TYPE_FILTER_SCOPES)
+					for (const r of TYPE_FILTER_RESULTS) {
+						const entry = store.get(`${f}\t${g}\t${c}\t${r}`)
+						const labels = `field="${f}",origin="${g}",scope="${c}",result="${r}"`
+						let cumulative = 0
+						edges.forEach((edge, i) => {
+							cumulative += entry?.counts[i] ?? 0
+							lines.push(`${name}_bucket{${labels},le="${edge}"${build}} ${cumulative}`)
+						})
+						cumulative += entry?.counts[edges.length] ?? 0
+						lines.push(`${name}_bucket{${labels},le="+Inf"${build}} ${cumulative}`)
+						lines.push(`${name}_sum{${labels}${build}} ${entry?.sum ?? 0}`)
+						lines.push(`${name}_count{${labels}${build}} ${cumulative}`)
+					}
+	}
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_failed_total Search shadows whose geo-db read failed, by root field and reason (the GeoDbError reason: timeout, overloaded, client_failed, unmapped_space, ...; error when not a GeoDbError).",
 		"# TYPE gaia_api_gateway_shadow_search_failed_total counter",
@@ -470,6 +552,8 @@ export function renderSearchMetrics(): string {
 export function __resetSearchMetricsForTests(): void {
 	fields.clear()
 	counts.clear()
+	typeFilterSeconds.clear()
+	typeFilterHits.clear()
 	degradedSeen = 0
 	top1MissWindowStart = undefined
 	geodbEmptySeen = 0

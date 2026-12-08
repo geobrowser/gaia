@@ -5,7 +5,7 @@
 #   - Uncompared, unsupported, and skipped reasons
 #   - Tie-key timeouts by path (serve vs shadow)
 #   - Shadow failed reasons (search-level and gateway-level)
-#   - Rank 4-20 misses: top-ten overlap and top-twenty recall shares, result-count shares by source, type-filter result by origin
+#   - Rank 4-20 misses: top-ten overlap and top-twenty recall shares, result-count shares by source, type-filter result by origin, and the type-filter card read by scope (duration, ids read, error share)
 # All series come from api/src/gateway/searchMetrics.ts, searchCallMetrics.ts, and metrics.ts.
 # Read-only: no alert or rule is added. Loaded by the Grafana sidecar via grafana_dashboard: "1".
 # Checked by tests/dashboard-check.sh (run.sh).
@@ -1017,7 +1017,190 @@ data:
               "mode": "multi"
             }
           }
-        }
+        },
+          {
+            "type": "timeseries",
+            "title": "Type filter card read p50 / p90 / p99 seconds by scope (organic)",
+            "description": "Per-read duration of the type-exclusion card read, organic only. The every-Space read times out at GEODB_EVERY_SPACE_TIMEOUT_MS (1500 ms), so a p90 at or above 1.5 s in scope every is the timeout wall. Observe-only.",
+            "id": 21,
+            "gridPos": {
+              "h": 8,
+              "w": 8,
+              "x": 0,
+              "y": 57
+            },
+            "datasource": {
+              "type": "prometheus",
+              "uid": "$datasource"
+            },
+            "targets": [
+              {
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "$datasource"
+                },
+                "expr": "histogram_quantile(0.5, sum by (le, scope) (rate(gaia_api_gateway_shadow_search_type_filter_seconds_bucket{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\", origin=\"organic\"}[$__rate_interval])))",
+                "refId": "A",
+                "legendFormat": "p50 {{scope}}"
+              },
+              {
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "$datasource"
+                },
+                "expr": "histogram_quantile(0.9, sum by (le, scope) (rate(gaia_api_gateway_shadow_search_type_filter_seconds_bucket{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\", origin=\"organic\"}[$__rate_interval])))",
+                "refId": "B",
+                "legendFormat": "p90 {{scope}}"
+              },
+              {
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "$datasource"
+                },
+                "expr": "histogram_quantile(0.99, sum by (le, scope) (rate(gaia_api_gateway_shadow_search_type_filter_seconds_bucket{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\", origin=\"organic\"}[$__rate_interval])))",
+                "refId": "C",
+                "legendFormat": "p99 {{scope}}"
+              }
+            ],
+            "fieldConfig": {
+              "defaults": {
+                "unit": "s",
+                "custom": {
+                  "drawStyle": "line",
+                  "lineWidth": 1,
+                  "fillOpacity": 10,
+                  "showPoints": "never"
+                }
+              },
+              "overrides": []
+            },
+            "options": {
+              "legend": {
+                "displayMode": "table",
+                "placement": "bottom",
+                "calcs": [
+                  "mean",
+                  "max"
+                ]
+              },
+              "tooltip": {
+                "mode": "multi"
+              }
+            }
+          },
+          {
+            "type": "timeseries",
+            "title": "Type filter error share by scope (organic, 1h)",
+            "description": "Share of organic type-exclusion attempts (applied + error) whose card read failed, by scope (every | listed | space). Says which scope the ~19-38% organic error rate belongs to.",
+            "id": 22,
+            "gridPos": {
+              "h": 8,
+              "w": 8,
+              "x": 8,
+              "y": 57
+            },
+            "datasource": {
+              "type": "prometheus",
+              "uid": "$datasource"
+            },
+            "targets": [
+              {
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "$datasource"
+                },
+                "expr": "sum by (scope) (increase(gaia_api_gateway_shadow_search_type_filter_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\", origin=\"organic\", result=\"error\"}[1h])) / clamp_min(sum by (scope) (increase(gaia_api_gateway_shadow_search_type_filter_total{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\", origin=\"organic\", result=~\"applied|error\"}[1h])), 1)",
+                "refId": "A",
+                "legendFormat": "{{scope}}"
+              }
+            ],
+            "fieldConfig": {
+              "defaults": {
+                "unit": "percentunit",
+                "custom": {
+                  "drawStyle": "line",
+                  "lineWidth": 1,
+                  "fillOpacity": 10,
+                  "showPoints": "never"
+                }
+              },
+              "overrides": []
+            },
+            "options": {
+              "legend": {
+                "displayMode": "table",
+                "placement": "bottom",
+                "calcs": [
+                  "mean",
+                  "max"
+                ]
+              },
+              "tooltip": {
+                "mode": "multi"
+              }
+            }
+          },
+          {
+            "type": "timeseries",
+            "title": "Type filter ids read p50 / p90 by scope (organic)",
+            "description": "How many ids one type-exclusion card read asked for (overfetch is 60), by scope. Read with the duration panel to tell a slow read from a big one.",
+            "id": 23,
+            "gridPos": {
+              "h": 8,
+              "w": 8,
+              "x": 16,
+              "y": 57
+            },
+            "datasource": {
+              "type": "prometheus",
+              "uid": "$datasource"
+            },
+            "targets": [
+              {
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "$datasource"
+                },
+                "expr": "histogram_quantile(0.5, sum by (le, scope) (rate(gaia_api_gateway_shadow_search_type_filter_hits_bucket{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\", origin=\"organic\"}[$__rate_interval])))",
+                "refId": "A",
+                "legendFormat": "p50 {{scope}}"
+              },
+              {
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "$datasource"
+                },
+                "expr": "histogram_quantile(0.9, sum by (le, scope) (rate(gaia_api_gateway_shadow_search_type_filter_hits_bucket{namespace=\"gaia\", job=\"api\", field=~\"search|searchConnection\", origin=\"organic\"}[$__rate_interval])))",
+                "refId": "B",
+                "legendFormat": "p90 {{scope}}"
+              }
+            ],
+            "fieldConfig": {
+              "defaults": {
+                "unit": "short",
+                "custom": {
+                  "drawStyle": "line",
+                  "lineWidth": 1,
+                  "fillOpacity": 10,
+                  "showPoints": "never"
+                }
+              },
+              "overrides": []
+            },
+            "options": {
+              "legend": {
+                "displayMode": "table",
+                "placement": "bottom",
+                "calcs": [
+                  "mean",
+                  "max"
+                ]
+              },
+              "tooltip": {
+                "mode": "multi"
+              }
+            }
+          }
       ]
     }
 kind: ConfigMap

@@ -1514,7 +1514,7 @@ describe("type exclusion", () => {
 		const {shadows, searchLexical, log} = setupFilter(readCards)
 		await compare(shadows)
 		expect(searchLexical).toHaveBeenCalledWith(expect.objectContaining({limit: 60}))
-		expect(typeMetric()["field=search,origin=organic,result=applied"]).toBe(1)
+		expect(typeMetric()["field=search,origin=organic,scope=space,result=applied"]).toBe(1)
 		expect(log.info).toHaveBeenCalledWith(expect.stringContaining("compared"), expect.objectContaining({geodb: 11}))
 	})
 
@@ -1522,7 +1522,7 @@ describe("type exclusion", () => {
 		const readCards = vi.fn(async () => [typeRow(geo(ids(1)[0] as string), CLAIM)])
 		const {shadows} = setupFilter(readCards)
 		await run(shadows, "search", SEARCH, {data: {search: ids(10).map((id) => ({id}))}}, undefined, true)
-		expect(typeMetric()).toEqual({"field=search,origin=probe,result=applied": 1})
+		expect(typeMetric()).toEqual({"field=search,origin=probe,scope=space,result=applied": 1})
 	})
 
 	it("counts a failed card read as its own result, not failed, and skips the comparison", async () => {
@@ -1530,7 +1530,7 @@ describe("type exclusion", () => {
 			throw new GeoDbError("timeout", "slow")
 		})
 		await compare(shadows)
-		expect(typeMetric()["field=search,origin=organic,result=error"]).toBe(1)
+		expect(typeMetric()["field=search,origin=organic,scope=space,result=error"]).toBe(1)
 		expect(metric("gaia_api_gateway_shadow_total")).toEqual({})
 		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({})
 		expect(log.warn).toHaveBeenCalledWith(
@@ -1568,7 +1568,11 @@ describe("type exclusion", () => {
 		await compare(shadows)
 		expect(typeReads()[1]).toMatchObject({geoSpaceIds: [GEO_SPACE]})
 		expect(typeReads()[1]).not.toHaveProperty("timeoutMs")
-		expect(typeMetric()["field=search,origin=organic,result=applied"]).toBe(2)
+		expect(typeMetric()["field=search,origin=organic,scope=every,result=applied"]).toBe(1)
+		expect(typeMetric()["field=search,origin=organic,scope=space,result=applied"]).toBe(1)
+		expect(metric("gaia_api_gateway_shadow_search_type_filter_seconds_count")).toMatchObject({
+			"field=search,origin=organic,scope=every,result=applied": 1,
+		})
 	})
 
 	it("counts a refused Space list as unavailable, and a missing reader as unavailable (compares unfiltered)", async () => {
@@ -1576,11 +1580,11 @@ describe("type exclusion", () => {
 			throw new GeoDbError("bad_request", "too many spaces")
 		})
 		await compare(refused.shadows)
-		expect(typeMetric()["field=search,origin=organic,result=unavailable"]).toBe(1)
+		expect(typeMetric()["field=search,origin=organic,scope=space,result=unavailable"]).toBe(1)
 		const none = setupFilter(undefined)
 		await compare(none.shadows)
 		expect(none.searchLexical).toHaveBeenCalledWith(expect.objectContaining({limit: 20}))
-		expect(typeMetric()["field=search,origin=organic,result=unavailable"]).toBe(2)
+		expect(typeMetric()["field=search,origin=organic,scope=space,result=unavailable"]).toBe(2)
 		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({
 			"field=search,origin=organic,outcome=compared": 1,
 		})
@@ -1641,7 +1645,7 @@ describe("search shadow ranks like the serve by default", () => {
 		await compare(shadows)
 		expect(searchLexical).toHaveBeenCalledTimes(1)
 		expect(metric("gaia_api_gateway_shadow_search_type_filter_total")).toEqual({
-			"field=search,origin=organic,result=applied": 1,
+			"field=search,origin=organic,scope=space,result=applied": 1,
 		})
 		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({
 			"field=search,origin=organic,outcome=compared": 1,
@@ -1659,7 +1663,7 @@ describe("search shadow ranks like the serve by default", () => {
 		)
 		await compare(shadows)
 		expect(metric("gaia_api_gateway_shadow_search_type_filter_total")).toEqual({
-			"field=search,origin=organic,result=error": 1,
+			"field=search,origin=organic,scope=space,result=error": 1,
 		})
 		expect(metric("gaia_api_gateway_shadow_total")).toEqual({})
 		expect(metric("gaia_api_gateway_shadow_search_total")).toEqual({})
