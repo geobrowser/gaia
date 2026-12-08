@@ -5,6 +5,7 @@
 -- Each topic below is its own fixture for one rule, in space S1 unless it says otherwise:
 --   TSRC    sources in order Best > Top > debates > linked > own Claims relations, first source wins,
 --           a JS-blank title is skipped without claiming the id (a later source takes it).
+--   TFALL   a Best or Top row whose Name in S is JS-blank takes the entity's global name, as the card does.
 --   TTAG    Best/Top/debate rows need their Topics relation written in S (another space's is not
 --           enough); own Claims relations are not tag-checked.
 --   TTYPE   Best keeps only rows typed Claim in S (by card Types); typed elsewhere = linked only.
@@ -65,7 +66,8 @@ FROM unnest(ARRAY[
   'TCAP','TBIG','AGB','BLKB',
   'TVOTE','AGV','BLKV','GA','GB','FA','FB','FC',
   'TTOP','TOPA','TOPB','TOPC','TOPD','TOPE','TOPF','TOPG',
-  'U1','U2','U3'
+  'U1','U2','U3',
+  'TFALL','FBEST','FTOP','TOPH','TOPI','TOPJ','TOPK'
 ]) WITH ORDINALITY AS u(k, n);
 -- Generated keys: TWIN W01..W30, TRESCAN decoys Q01..Q30, TCAP K01..K41, TBIG B01..B45, TNAMES N01..N19.
 INSERT INTO ids
@@ -74,6 +76,8 @@ FROM (VALUES ('W', 1, 30), ('Q', 2, 30), ('K', 3, 41), ('B', 4, 45), ('N', 5, 19
 CROSS JOIN LATERAL generate_series(1, g.c) AS n;
 INSERT INTO ids VALUES
   ('ROOT',    'a19c345ab9866679b001d7d2138d88a1'),   -- ranked first in SPACE_RANK
+  ('CRYPTO',  'c9f267dcb0d270718c2a3c45a64afd32'),   -- ranked third, and its id sorts after S1's
+  ('SYSENT',  '2ff7ea098b9e50bc9be78a0cafa268d0'),   -- the System entity (feed filter)
   ('CLAIM',   '96f859efa1ca4b229372c86ad58b694b'),
   ('DEBATE',  'fd51f93520634617be397b672b23364c'),
   ('EPISODE', '972d201ad78045689e01543f67b26bee'),
@@ -154,18 +158,19 @@ LANGUAGE sql AS $$
 
 INSERT INTO spaces (id, type, address)
 SELECT id, CASE WHEN k = 'SP' THEN 'Personal' ELSE 'DAO' END::"spaceTypes", 'addr-' || k
-FROM ids WHERE k IN ('S1','S2','SP','ROOT');
-SELECT pg_temp.ent(k) FROM ids WHERE k IN ('CLAIM','DEBATE','EPISODE','AGENDA','DATABLK');
+FROM ids WHERE k IN ('S1','S2','SP','ROOT','CRYPTO');
+SELECT pg_temp.ent(k) FROM ids WHERE k IN ('CLAIM','DEBATE','EPISODE','AGENDA','DATABLK','SYSENT');
 
 -- ---------------------------------------------------------------------------
--- TSRC: A1, A2 Best (A2 also Top); ABL Best but named U+3000 in S1 (JS-blank), named in ROOT, and
--- one of the topic's own Claims relations; TP1 Top only (Score 5); DB1 a debate arguing DC1; L1 named
+-- TSRC: A1, A2 Best (A2 also Top); ABL Best but named U+3000 in S1 (JS-blank), named in CRYPTO, and
+-- one of the topic's own Claims relations (its global name, entities_name's unordered first Name, is
+-- the S1 one: inserted first and in the lower space, so heap and index order agree); TP1 Top only (Score 5); DB1 a debate arguing DC1; L1 named
 -- only in S2 (so neither Best nor Top), linked; F1 an own Claims relation only.
 -- ---------------------------------------------------------------------------
 SELECT pg_temp.claim('A1', 'TSRC'); SELECT pg_temp.etr('TSRC', 'CLAIM', 'A1', 10);
 SELECT pg_temp.claim('A2', 'TSRC'); SELECT pg_temp.etr('TSRC', 'CLAIM', 'A2', 9); SELECT pg_temp.score('A2', 'S1', 7);
 SELECT pg_temp.claim('ABL', 'TSRC', 'S1', U&'\3000'); SELECT pg_temp.etr('TSRC', 'CLAIM', 'ABL', 8);
-SELECT pg_temp.name('ABL', 'ROOT', 'Blank in S1');
+SELECT pg_temp.name('ABL', 'CRYPTO', 'Blank in S1');
 SELECT pg_temp.claim('TP1', 'TSRC'); SELECT pg_temp.score('TP1', 'S1', 5);
 SELECT pg_temp.ent('DB1'); SELECT pg_temp.typed('DB1', 'DEBATE', 'S1'); SELECT pg_temp.name('DB1', 'S1', 'Debate one');
 SELECT pg_temp.tag('DB1', 'TSRC', 'S1'); SELECT pg_temp.etr('TSRC', 'DEBATE', 'DB1', 10);
@@ -194,6 +199,20 @@ SELECT assert((SELECT bool_and(t.claim_group = 'fill' AND t.ranked_weight IS NUL
                                AND t.topic_id = pg_temp.i('TSRC') AND t.space_id = pg_temp.i('S1'))
                FROM public.topic_claims(pg_temp.i('TSRC'), pg_temp.i('S1')) t),
               'rows: fill group with no agenda, rankedWeight null, the pair asked');
+
+-- ---------------------------------------------------------------------------
+-- TFALL: FBEST is Best, named U+3000 in S1; FTOP is Top only (Score 1), named '  ' in S1. Each was
+-- first named in ROOT, whose id sorts before S1's, so their global name is the ROOT one in heap and
+-- index order alike. The card shows that name instead of dropping the row.
+-- ---------------------------------------------------------------------------
+SELECT pg_temp.ent('FBEST'); SELECT pg_temp.name('FBEST', 'ROOT', 'Fallback best'); SELECT pg_temp.name('FBEST', 'S1', U&'\3000');
+SELECT pg_temp.typed('FBEST', 'CLAIM', 'S1'); SELECT pg_temp.tag('FBEST', 'TFALL', 'S1'); SELECT pg_temp.etr('TFALL', 'CLAIM', 'FBEST', 5);
+SELECT pg_temp.ent('FTOP'); SELECT pg_temp.name('FTOP', 'ROOT', 'Fallback top'); SELECT pg_temp.name('FTOP', 'S1', '  ');
+SELECT pg_temp.typed('FTOP', 'CLAIM', 'S1'); SELECT pg_temp.tag('FTOP', 'TFALL', 'S1'); SELECT pg_temp.score('FTOP', 'S1', 1);
+SELECT assert((SELECT array_agg(pg_temp.k(t.entity_id) || ':' || t.source || ':' || t.name ORDER BY t.position)
+               FROM public.topic_claims(pg_temp.i('TFALL'), pg_temp.i('S1')) t)
+              = ARRAY['FBEST:best:Fallback best', 'FTOP:top:Fallback top'],
+              'row title: a JS-blank Name in S falls back to the global name (Best and Top)');
 
 -- ---------------------------------------------------------------------------
 -- TTAG: XOTHER and the debate DOTHER are tagged only in S2 (Best, Top would serve them in S1);
@@ -423,7 +442,9 @@ SELECT assert((pg_temp.row_of('TVOTE', 'GB')).vote_count = 2 AND (pg_temp.row_of
 -- TTOP: Top's narrowed read against entities_ordered_by_property under the page's filter. TOPA..TOPG
 -- are typed Claim in S1 and tagged in S1 (TOPG in S2: Top doesn't tag-check, the merge does):
 --   TOPA Score 3, TOPB Score 3 (id tie), TOPC no Score, TOPD Score 9 in S2 only (counts as 0),
---   TOPE a Data block too (excluded), TOPF Name '' in S1 (excluded), TOPG Score 1.
+--   TOPE a Data block too (excluded), TOPF Name '' in S1 (excluded), TOPG Score 1, TOPH Score -2
+--   (below the missing ones: missing counts as 0, not last), TOPI a System entity (excluded), TOPJ
+--   Scores 2 and 4 in S1 (the larger counts), TOPK Score 9 in S1 but typed Claim only in S2 (excluded).
 -- Plus W01 (TWIN's) is not tagged with TTOP.
 -- ---------------------------------------------------------------------------
 SELECT pg_temp.claim(k, 'TTOP') FROM unnest(ARRAY['TOPA','TOPB','TOPC','TOPD','TOPE']) k;
@@ -432,9 +453,14 @@ SELECT pg_temp.typed('TOPE', 'DATABLK', 'S2');
 SELECT pg_temp.ent('TOPF'); SELECT pg_temp.typed('TOPF', 'CLAIM', 'S1'); SELECT pg_temp.name('TOPF', 'S1', ''); SELECT pg_temp.tag('TOPF', 'TTOP', 'S1');
 SELECT pg_temp.ent('TOPG'); SELECT pg_temp.typed('TOPG', 'CLAIM', 'S1'); SELECT pg_temp.name('TOPG', 'S1', 'Top G'); SELECT pg_temp.tag('TOPG', 'TTOP', 'S2');
 SELECT pg_temp.score('TOPG', 'S1', 1);
+SELECT pg_temp.claim(k, 'TTOP') FROM unnest(ARRAY['TOPH','TOPI','TOPJ']) k;
+SELECT pg_temp.score('TOPH', 'S1', -2); SELECT pg_temp.score('TOPJ', 'S1', 2); SELECT pg_temp.score('TOPJ', 'S1', 4);
+SELECT pg_temp.rel('TOPI', '88b3d6ad288c529ca2120e1c24819185'::uuid, 'SYSENT', 'S2');
+SELECT pg_temp.ent('TOPK'); SELECT pg_temp.typed('TOPK', 'CLAIM', 'S2'); SELECT pg_temp.name('TOPK', 'S1', 'Top K');
+SELECT pg_temp.tag('TOPK', 'TTOP', 'S1'); SELECT pg_temp.score('TOPK', 'S1', 9);
 SELECT assert((SELECT array_agg(pg_temp.k(t.entity_id) ORDER BY t.ord) FROM trending.topic_order_top(pg_temp.i('TTOP'), pg_temp.i('S1')) t)
-              = ARRAY['TOPA','TOPB','TOPG','TOPC','TOPD'],
-              'Top: Score in S descending (missing or elsewhere = 0), then id; feed filter applied');
+              = ARRAY['TOPJ','TOPA','TOPB','TOPG','TOPC','TOPD','TOPH'],
+              'Top: largest Score in S descending (missing or elsewhere = 0, negatives below), then id; feed filter and type in S applied');
 SELECT assert((SELECT array_agg(t.entity_id ORDER BY t.ord) FROM trending.topic_order_top(pg_temp.i(tk), pg_temp.i('S1')) t)
               = (SELECT array_agg(x.id ORDER BY x.n) FROM (
                    SELECT f.id, f.ordinality AS n
@@ -451,7 +477,7 @@ SELECT assert((SELECT array_agg(t.entity_id ORDER BY t.ord) FROM trending.topic_
                                    AND v.text IS NOT NULL AND v.text IS DISTINCT FROM '')
                    ORDER BY f.ordinality LIMIT 22) x),
               'Top equals entities_ordered_by_property under the feed filter: ' || tk)
-FROM unnest(ARRAY['TTOP','TSRC','TWIN']) tk;
+FROM unnest(ARRAY['TTOP','TSRC','TWIN','TFALL']) tk;
 SELECT assert((pg_temp.row_of('TTOP', 'TOPG')) IS NULL OR (pg_temp.row_of('TTOP', 'TOPG')).source <> 'top',
               'Top rows are tag-checked by the merge');
 

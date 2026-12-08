@@ -117,17 +117,22 @@ LANGUAGE sql STABLE AS $$
 $$;
 --> statement-breakpoint
 
--- A feed row's title: its Name in the row's space, JS-trimmed. Every Best and Top row has one
--- (both reads require a Name in S), so the card's fallbacks to other names never apply.
+-- A feed row's title (geogenesis buildExploreFeedRows): its Name in the row's space, JS-trimmed;
+-- when that trims to nothing, the entity's global name, JS-trimmed; else 'Untitled'. Every Best and
+-- Top row has a Name in S, but Best only requires it to be non-blank by Postgres trim() and Top only
+-- non-empty, so a Name in S of ' ' or U+3000 reaches the card, which then shows the global name.
 CREATE OR REPLACE FUNCTION trending.topic_order_row_title(entity uuid, space uuid)
 RETURNS text
 LANGUAGE sql STABLE AS $$
-  SELECT trending.topic_order_js_trim(
-    (SELECT v.text FROM public.values v
-     WHERE v.entity_id = entity AND v.space_id = space
-       AND v.property_id = 'a126ca530c8e48d5b88882c734c38935'::uuid                -- Name
-     ORDER BY v.id
-     LIMIT 1))
+  SELECT COALESCE(
+    NULLIF(trending.topic_order_js_trim(
+      (SELECT v.text FROM public.values v
+       WHERE v.entity_id = entity AND v.space_id = space
+         AND v.property_id = 'a126ca530c8e48d5b88882c734c38935'::uuid              -- Name
+       ORDER BY v.id
+       LIMIT 1)), ''),
+    (SELECT trending.topic_order_js_trim(public.entities_name(e)) FROM public.entities e WHERE e.id = entity),
+    'Untitled')
 $$;
 --> statement-breakpoint
 
