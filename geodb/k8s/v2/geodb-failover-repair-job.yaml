@@ -1,0 +1,186 @@
+# geodb-failover-repair: a one-shot Job for the 2026-12-04 Postgres-failover dead letters: 1357 relation adds geo-db
+# refused `ConflictingStatementBody` at partition 0, offsets 103060-103085 (23 edits, 3 Spaces). It reads those lines
+# from the feeder's own record (/data/feeder/errors.jsonl, mounted READ ONLY), classifies each statement id against
+# Postgres (read through the api's GraphQL, never the database) and geo-db's card (the api's reader key), and with
+# --apply re-activates the closed ids through `geodb-client apply` in keyed chunks. It writes nothing on the volume:
+# no journal, no cursor, no done file; a rerun re-reads geo-db and finds the repaired ids active. The rule is in
+# geodb-feeder/src/failoverRepair.ts.
+#
+# NOT in deploy-v2: it runs by hand, and the feeder stays up (the Job never writes the volume or Kafka).
+#
+# No new image. The two built files are mounted from ConfigMap geodb-failover-repair into the running feeder image's
+# /app/dist, where their imports (./geodb.js, ./ids.js, ./translate.js, ./log.js) resolve to the image's own modules:
+#   (cd geodb-feeder && npm ci && npm run build)
+#   kubectl -n gaia create configmap geodb-failover-repair \
+#     --from-file=geodb-feeder/dist/failoverRepair.js --from-file=geodb-feeder/dist/failover-repair-main.js
+#
+# The state volume is ReadWriteOnce, so the Job runs on the node the feeder pod holds it on (`nodeName`, read at apply
+# time). Placeholders are filled at apply time and the Job refuses an argument still holding one. ARGS is a comma-
+# separated list of quoted arguments:
+#   GEODB_TAG=$(awk '/^ *- name: serve$/{s=1} s && /image: registry.digitalocean.com\/geo\/geodb:/{sub(/.*geodb:/,""); print; exit}' geodb.yaml)
+#   FEEDER_TAG=$(kubectl -n gaia get deploy geodb-feeder -o jsonpath='{.spec.template.spec.containers[0].image}' | sed 's|.*:||')
+#   NODE=$(kubectl -n gaia get pods -l app=geodb-feeder -o jsonpath='{.items[0].spec.nodeName}')
+#   # errors.jsonl window (the 1357):
+#   ARGS='"--offsets","103060-103085","--partition","0","--expect","1357","--chunk","25","--read-rps","10","--chunk-pause-ms","1000","--dry-run"'
+#   # or scan one Space (every PG relation not active in geo-db); --apply needs --expect-max:
+#   ARGS='"--select=scan","--space","<gaia space id>","--read-rps","30","--concurrency","6","--expect-max","30000","--dry-run"'
+#   sed -e "s|geodb-feeder:latest|geodb-feeder:$FEEDER_TAG|" -e "s|geodb:GEODB_TAG|geodb:$GEODB_TAG|" \
+#       -e "s|__NODE__|$NODE|" -e "s|\"__ARGS__\"|$ARGS|" geodb-failover-repair-job.yaml | kubectl apply -f -
+# Delete the Job before applying it again: a Job's pod template is immutable.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: geodb-failover-repair
+  namespace: gaia
+  labels:
+    app: geodb-failover-repair
+spec:
+  # A failure stops here and is read from the logs; a rerun is a deliberate, fresh apply.
+  backoffLimit: 0
+  # Bounds how long the Job holds the feeder's volume on this node (a feeder restart elsewhere waits for it).
+  activeDeadlineSeconds: 14400
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        geodb-client: "true"
+        app: geodb-failover-repair
+    spec:
+      # The feeder's node: a ReadWriteOnce volume attaches to one node at a time.
+      nodeName: __NODE__
+      serviceAccountName: geodb
+      enableServiceLinks: false
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001
+        # The volume is the feeder's (already group 1001) and mounted read only: never walk it to change ownership.
+        fsGroupChangePolicy: OnRootMismatch
+      imagePullSecrets:
+        - name: geo
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: geodb-feeder-state
+            readOnly: true
+        - name: work
+          emptyDir: {}
+        - name: repair-code
+          configMap:
+            name: geodb-failover-repair
+        - name: geodb-bin
+          emptyDir: {}
+        - name: space-map
+          configMap:
+            name: geodb-space-map
+            optional: true
+        # Used only under --apply; a dry run constructs no writer.
+        - name: writer-key
+          secret:
+            secretName: geodb-writer-key
+            defaultMode: 0440
+            items:
+              - key: key
+                path: writer.key
+        # Card reads use the api's read-only key: the same grant the card route reads with.
+        - name: reader-key
+          secret:
+            secretName: geodb-reader-key
+            defaultMode: 0440
+            items:
+              - key: key
+                path: reader.key
+      initContainers:
+        # Same as the feeder's: the pinned geodb-client and a binding to serve's node id.
+        - name: geodb-setup
+          image: registry.digitalocean.com/geo/geodb:GEODB_TAG
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              cp /usr/local/bin/geodb-client /geodb/geodb-client
+              node=$(cat /etc/geodb/space-map/node-id 2>/dev/null) || node=
+              ip=$(getent hosts geodb.gaia.svc.cluster.local | cut -d' ' -f1)
+              if [ -z "$node" ] || [ -z "$ip" ]; then
+                echo "geodb-setup: serve has not published node-id yet, or no geodb Service"
+                exit 1
+              fi
+              printf 'version = 1\nlisten = tcp:%s:7447\nnode = %s\n' "$ip" "$node" > /geodb/binding.txt
+          volumeMounts:
+            - name: geodb-bin
+              mountPath: /geodb
+            - name: space-map
+              mountPath: /etc/geodb/space-map
+              readOnly: true
+          resources:
+            requests:
+              memory: "16Mi"
+              cpu: "10m"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+      containers:
+        - name: failover-repair
+          image: registry.digitalocean.com/geo/geodb-feeder:latest
+          imagePullPolicy: IfNotPresent
+          command: ["node", "dist/failover-repair-main.js"]
+          args: ["__ARGS__"]
+          env:
+            - name: DATA_DIR
+              value: /data
+            # GeoDb.apply writes each Edit to a temp file here (under --apply only); never on the state volume.
+            - name: RUN_DIR
+              value: /work/run
+            - name: API_GRAPHQL_URL
+              value: http://api.gaia.svc.cluster.local:3000/graphql
+            - name: GEODB_CLIENT_BIN
+              value: /geodb/geodb-client
+            - name: GEODB_KEY_PATH
+              value: /etc/geodb/writer-key/writer.key
+            - name: GEODB_READER_KEY_PATH
+              value: /etc/geodb/reader-key/reader.key
+            - name: GEODB_BINDING_PATH
+              value: /geodb/binding.txt
+          volumeMounts:
+            - name: state
+              mountPath: /data
+              readOnly: true
+            - name: work
+              mountPath: /work
+            - name: repair-code
+              mountPath: /app/dist/failoverRepair.js
+              subPath: failoverRepair.js
+              readOnly: true
+            - name: repair-code
+              mountPath: /app/dist/failover-repair-main.js
+              subPath: failover-repair-main.js
+              readOnly: true
+            - name: geodb-bin
+              mountPath: /geodb
+              readOnly: true
+            - name: space-map
+              mountPath: /etc/geodb/space-map
+              readOnly: true
+            - name: writer-key
+              mountPath: /etc/geodb/writer-key
+              readOnly: true
+            - name: reader-key
+              mountPath: /etc/geodb/reader-key
+              readOnly: true
+          resources:
+            requests:
+              memory: "512Mi"
+              cpu: "200m"
+            limits:
+              memory: "3Gi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
