@@ -37,18 +37,20 @@ pub enum TargetGuard {
     /// The live consumer: the edit carrying the pair wins.
     Live,
     /// The hourly backfill: link only a rank that is still unlinked, whose
-    /// pair is still in the graph, and that the live path hasn't touched for
-    /// [`BACKFILL_SETTLE`], so a live link written after the backfill listed
-    /// the rank is never overwritten, and a live unlink isn't undone from a
-    /// `relations` table the kg-indexer hasn't caught up on yet.
+    /// pair is still in the graph, that isn't the pair the live path unlinked
+    /// it from (kept on the row by `unlink_rankings_by_relation`), and that
+    /// the live path hasn't touched for [`BACKFILL_SETTLE`]. So a live link
+    /// written after the backfill listed the rank is never overwritten, and a
+    /// live unlink is never undone from a `relations` table the kg-indexer
+    /// hasn't caught up on, however far behind it is.
     Backfill,
 }
 
 /// How long a rank must be untouched by the live path (`rankings.updated_at`)
 /// before the backfill may link it. The kg-indexer writes `relations` from the
-/// same edits on its own schedule: right after a live unlink (a deleted "Ranked
-/// for" relation), `relations` can still hold the deleted pair, and relinking
-/// from it would count a withdrawn ballot with nothing left to unlink it.
+/// same edits on its own schedule. A withdrawn pair is refused exactly (its
+/// relation ids stay on the unlinked row); this delay is a second guard, e.g.
+/// for a pair the live path is about to link.
 pub const BACKFILL_SETTLE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 /// What [`Storage::set_ranking_target`] did.
@@ -255,6 +257,8 @@ impl Storage {
                    AND (r.block_id IS NULL OR r.ranking_property_relation_id IS NOT NULL) \
                    AND NOT EXISTS (SELECT 1 FROM ranks.ranking_blocks b WHERE b.id = r.block_id) \
                    AND (NOT $9 OR (r.block_id IS NULL \
+                        AND (r.block_relation_id, r.ranking_property_relation_id) \
+                            IS DISTINCT FROM ($4::uuid, $5::uuid) \
                         AND r.updated_at < now() - make_interval(secs => $10) \
                         AND EXISTS (SELECT 1 FROM relations x WHERE x.id = $4 \
                                     AND x.from_entity_id = $1 AND x.space_id = $2) \

@@ -1034,6 +1034,11 @@ impl Storage {
     /// in that block. A delete from any other space is ignored, as the
     /// kg-indexer ignores it (it deletes relations by `(id, space_id)`).
     ///
+    /// A Ranking Block ballot's relation id is cleared, as before. A key
+    /// ballot keeps both relation ids of the withdrawn pair with `block_id`
+    /// NULL, so the hourly backfill never relinks that exact pair from a
+    /// `relations` table the kg-indexer hasn't caught up on (GEO-3945).
+    ///
     /// The old blocks are queued in `ranks.pending_recomputes` in the same
     /// statement, so a retry after a failed recompute still finds them (see
     /// [`Self::pending_recompute_blocks`]). Returns them too. GEO-3591.
@@ -1053,8 +1058,10 @@ impl Storage {
                  FOR UPDATE \
              ), unlinked AS ( \
                  UPDATE ranks.rankings r \
-                 SET block_id = NULL, block_relation_id = NULL, \
-                     ranking_property_relation_id = NULL, updated_at = now() \
+                 SET block_id = NULL, \
+                     block_relation_id = CASE WHEN r.ranking_property_relation_id IS NULL \
+                                              THEN NULL ELSE r.block_relation_id END, \
+                     updated_at = now() \
                  FROM old WHERE r.id = old.id AND r.space_id = old.space_id \
                  RETURNING old.block_id \
              ) \
