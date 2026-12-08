@@ -590,9 +590,9 @@ BEGIN
   PERFORM assert(raised = 'cap', 'batch: more than 50 pairs raise 22023');
 END $$;
 SELECT assert((SELECT count(DISTINCT (t.topic_id, t.space_id)) FROM trending.topic_claim_rows(
-                 ARRAY(SELECT CASE WHEN n % 2 = 0 THEN pg_temp.i('TSRC') ELSE gen_random_uuid() END FROM generate_series(1, 60) n),
+                 ARRAY(SELECT CASE WHEN n = 60 THEN pg_temp.i('TSRC') ELSE gen_random_uuid() END FROM generate_series(1, 60) n),
                  array_fill(pg_temp.i('S1'), ARRAY[60]), 5) t) = 1,
-              'the private helper takes 60 pairs');
+              'the private helper takes 60 pairs (the only real one is the 60th)');
 
 TRUNCATE entities, values, relations, relation_versions, spaces, user_votes, entity_ranking_scores,
          entity_type_ranking, entity_topic_ranking, entity_feed_blocklist CASCADE;
