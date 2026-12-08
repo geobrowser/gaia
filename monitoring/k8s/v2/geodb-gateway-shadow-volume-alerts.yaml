@@ -10,6 +10,12 @@
 # (GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD in api/k8s/v2/api.yaml); keep it in this one place. Fields that sample at 1
 # (search, searchConnection, entitiesOrderedByPropertyConnection) or were left alone are not listed.
 #
+# Quiet for 12h after an api roll: a new pod's counters start at zero, so until the oldest api pod is 12h old the
+# window holds less than 12h of data and a healthy rate can sit under 2,500 (6 per minute needs about 7h to reach
+# it, longer than the 6h `for`). So the earliest it can fire after a roll is 12h + the 6h `for`. The guard is the age of the oldest api pod (kube_pod_start_time from
+# kube-state-metrics; api-capacity-alerts.yaml already selects kube_pod_status_ready from the same source). That is
+# smaller than a rate() rewrite, which would also need a new threshold and `for` window.
+#
 #   kubectl apply -f monitoring/k8s/v2/geodb-gateway-shadow-volume-alerts.yaml
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
@@ -25,6 +31,7 @@ spec:
         - alert: GatewayShadowComparedVolumeBelowFloor
           expr: |
             sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch", field=~"relations|entity|entities|spaces|space|relation|relationsConnection|entitiesOrderedByProperty"}[12h])) < 2500
+            and on() (time() - min(kube_pod_start_time{namespace="gaia", pod=~"api-.*"}) > 12 * 3600)
           for: 6h
           labels:
             severity: warning
@@ -38,4 +45,4 @@ spec:
               compared. Break it down with
               sum by (result) (increase(gaia_api_gateway_shadow_total{field="{{ $labels.field }}"}[12h])):
               refused_busy or failed means samples are being skipped or timing out; otherwise the sample rate is
-              too low for the traffic. Raising a rate is the lead's call (it loads geo-db). RUNBOOK section 7.
+              too low for the traffic. Raising a rate is the lead's call (it loads geo-db). Held back until the api pods are 12h old (after a roll). RUNBOOK section 7.
