@@ -156,6 +156,21 @@ alertmanager:
           - severity = warning
         target_matchers:
           - severity = info
+      # One cause, fifteen pages. When the geo-db feeder is down every one of its Kafka groups
+      # (geodb-feeder-*-v1-testnet) goes members==0 and the governance/edits ones go "stuck", so
+      # KafkaConsumerGroupEmpty / KafkaConsumerStuck page critical once per group while
+      # GeoDbFeederDown (warning, service geodb-feeder) already names the cause. No `equal`: the
+      # source (namespace gaia, no consumergroup label) and the targets (kafka-exporter, namespace
+      # monitoring) share no label that identifies the feeder, so the target is scoped by
+      # consumergroup instead. Groups of other consumers (kg-indexer, search-indexer, geo-chat) are
+      # untouched and still page. GeoDbFeederDown has for: 10m, so the first ~10m of a feeder
+      # outage still pages (KafkaConsumerGroupEmpty fires after 2m); that is deliberate, it is the
+      # fast signal and the inhibit only removes the repeats once the cause alert is firing.
+      - source_matchers:
+          - alertname = GeoDbFeederDown
+        target_matchers:
+          - alertname =~ "KafkaConsumerGroupEmpty|KafkaConsumerStuck"
+          - consumergroup =~ "geodb-feeder-.*"
 
 # Node exporter - runs on every node
 nodeExporter:

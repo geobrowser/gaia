@@ -99,7 +99,7 @@ See `values.yaml` for configuration options:
 - Prometheus retention (10 days, capped at 16GB)
 - Resource limits
 - Prometheus persistent storage (20Gi PVC)
-- Alertmanager routes: `monitoring/k8s/v2/tests/alertmanager-routes.sh` (part of `run.sh`, needs `amtool`) checks with `amtool config routes test` that warning alerts reach `slack`, `*-staging` namespaces and `staging.*` topics reach `slack-staging`, and Watchdog goes to `null`
+- Alertmanager routes: `monitoring/k8s/v2/tests/alertmanager-routes.sh` (part of `run.sh`, needs `amtool`, and `alertmanager` for the inhibit checks) checks with `amtool config routes test` that warning alerts reach `slack`, `*-staging` namespaces and `staging.*` topics reach `slack-staging`, and Watchdog goes to `null`
 
 ## What Gets Monitored
 
