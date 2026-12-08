@@ -143,6 +143,32 @@ spec:
               the query and size) and compare gaia_api_graphql_response_budget_exceeded_total. Tuning is the env
               value, not code; this alert changes nothing.
 
+        # Early warning for ApiGraphqlResponseBudgetRefused: gaia_api_graphql_response_budget_exceeded_total counts
+        # responses that reached GRAPHQL_RESPONSE_BYTE_LOG_THRESHOLD (10 MB), a quarter of the 40 MB refusal ceiling. It
+        # is not zero in normal traffic. Read from Prometheus on 2026-12-08 over the previous 7 days, the fleet-wide
+        # 1h increase (5m steps) had p50 4.0, p90 7.0, p99 10.0 and a maximum of 14.1. The threshold is 30 an hour:
+        # more than twice that maximum, about 7x the median, so the last 7 days would never have fired it. A rise
+        # to that level means big responses are becoming common, ahead of any refusal. The 30m hold keeps one
+        # burst from alerting. increase() absorbs a pod restart's counter reset.
+        - alert: ApiGraphqlResponseBudgetNearCeiling
+          expr: |
+            sum(increase(gaia_api_graphql_response_budget_exceeded_total{namespace="gaia", job="api"}[1h])) > 30
+          for: 30m
+          labels:
+            severity: info
+            service: api
+            namespace: gaia
+          annotations:
+            summary: API logged {{ $value | humanize }} oversized GraphQL responses in the last hour
+            description: >-
+              {{ $value | humanize }} GraphQL responses in the last hour reached
+              GRAPHQL_RESPONSE_BYTE_LOG_THRESHOLD (10 MB), against a 7-day normal of about 4 an hour (maximum 14),
+              and it has held for 30 minutes. Responses are growing toward the 40 MB
+              GRAPHQL_RESPONSE_BYTE_CEILING, where ApiGraphqlResponseBudgetRefused fires and clients get errors.
+              Find the caller in the api logs (the warning logs the query and size) and compare
+              gaia_api_graphql_response_budget_refused_total. Tuning is the env values, not code; this alert
+              changes nothing.
+
         # Restores the old cluster's pairing: saturation alone is normal and
         # self-correcting, saturation WITH a latency tail is not. Firing on the
         # replica count by itself produced false alarms on a healthy API.
