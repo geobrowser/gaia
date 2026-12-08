@@ -28,6 +28,12 @@ const SEARCH_METRIC_FAMILIES = [
 	"gaia_api_gateway_shadow_search_judged_total",
 	"gaia_api_gateway_shadow_search_results_total",
 	"gaia_api_gateway_shadow_search_type_filter_total",
+	"gaia_api_gateway_shadow_search_type_filter_seconds_bucket",
+	"gaia_api_gateway_shadow_search_type_filter_seconds_sum",
+	"gaia_api_gateway_shadow_search_type_filter_seconds_count",
+	"gaia_api_gateway_shadow_search_type_filter_hits_bucket",
+	"gaia_api_gateway_shadow_search_type_filter_hits_sum",
+	"gaia_api_gateway_shadow_search_type_filter_hits_count",
 	"gaia_api_gateway_shadow_search_failed_total",
 ] as const
 
@@ -66,7 +72,7 @@ describe("geodb_build label on the shadow counters", () => {
 		activateSearchMetrics("search")
 		recordSearchComparison("search", ["a"], ["a"], {query: "alpha", postgresName: "Alpha", geodbName: "Alpha"})
 		recordTop1Name("search", "Alpha", "Alpha")
-		recordTypeFilter("search", "applied")
+		recordTypeFilter("search", "applied", "organic", "every")
 		recordSearchFailure("search", "timeout")
 
 		const gatewayLines = renderGatewayMetrics().split("\n")

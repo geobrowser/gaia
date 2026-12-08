@@ -58,6 +58,7 @@ import {isValidUuid, normalizeUuid} from "../utils/uuid"
 import {
 	asRecord,
 	type EntityShadowDeps,
+	MAX_EVERY_SPACES,
 	NAME_PROPERTY,
 	parseOperation,
 	scopeOfSpaces,
@@ -92,6 +93,7 @@ import {
 	compareRanked,
 	GEODB_LIMIT,
 	GEODB_OVERFETCH,
+	observeTypeFilterRead,
 	recordSearchBackpressure,
 	recordSearchComparison,
 	recordSearchFailure,
@@ -102,6 +104,8 @@ import {
 	sampleDegraded,
 	sampleGeodbEmpty,
 	sampleTop1Miss,
+	type TypeFilterResult,
+	type TypeFilterScope,
 } from "./searchMetrics"
 
 /** A final token this short (characters) is likely a partial word the user is still typing. */
@@ -1038,6 +1042,15 @@ export function parseSearchFilter(filter: unknown): SearchTypeFilter | null {
 	return {typeIds: [...new Set(ids)], all: only === "contains"}
 }
 
+/** The scope label of a type-exclusion card read over these Spaces, matching how `withoutExcludedTypes` reads them. */
+export function typeFilterScopeOf(geoSpaceIds: string[]): TypeFilterScope {
+	return geoSpaceIds.length > MAX_EVERY_SPACES ? "every" : geoSpaceIds.length === 1 ? "space" : "listed"
+}
+
+/** How a failed type-exclusion read is counted: `unavailable` when geo-db refused it (bad_request), else `error`. */
+const typeFilterFailure = (error: unknown): TypeFilterResult =>
+	error instanceof GeoDbError && error.reason === "bad_request" ? "unavailable" : "error"
+
 /** Ids read past `limit` in the first card read of an unfiltered exclude. */
 const EXCLUDE_READ_MARGIN = 10
 
@@ -1054,6 +1067,8 @@ export async function withoutExcludedTypes(
 	limit: number,
 	everySpaceTimeoutMs?: number,
 	typeFilter?: SearchTypeFilter | null,
+	/** Told once per call how long the reads took and how many ids they asked for; `error` is set when one threw. Observe-only. */
+	observe?: (read: {scope: TypeFilterScope; seconds: number; ids: number; error?: unknown}) => void,
 ): Promise<string[]> {
 	// Nothing to read: readCards refuses an empty id list (bad_request), which would abort an empty answer's comparison.
 	if (hits.length === 0) return []
@@ -1063,7 +1078,9 @@ export async function withoutExcludedTypes(
 	const mentioned = new Set(typeFilter?.typeIds ?? [])
 	const excluded = new Set<string>()
 	const held = new Map<string, Set<string>>()
+	let idsRead = 0
 	const read = async (ids: string[]): Promise<void> => {
+		idsRead += ids.length
 		const answer = await readCards({
 			geoSpaceIds: scope,
 			entityIds: ids,
@@ -1090,10 +1107,22 @@ export async function withoutExcludedTypes(
 	// first (a card read costs about 100 ms at 10 ids and 300+ at 100) and the rest only if too few survive. The answer
 	// is the same as one read of everything: the survivors are taken in hit order either way.
 	const head = typeFilter ? hits.length : Math.min(hits.length, limit + EXCLUDE_READ_MARGIN)
-	await read(hits.slice(0, head))
-	if (head < hits.length && hits.slice(0, head).filter((id) => !excluded.has(id)).length < limit) {
-		await read(hits.slice(head))
+	const started = performance.now()
+	try {
+		await read(hits.slice(0, head))
+		if (head < hits.length && hits.slice(0, head).filter((id) => !excluded.has(id)).length < limit) {
+			await read(hits.slice(head))
+		}
+	} catch (error) {
+		observe?.({
+			scope: typeFilterScopeOf(geoSpaceIds),
+			seconds: (performance.now() - started) / 1000,
+			ids: idsRead,
+			error,
+		})
+		throw error
 	}
+	observe?.({scope: typeFilterScopeOf(geoSpaceIds), seconds: (performance.now() - started) / 1000, ids: idsRead})
 	return hits.filter((id) => !excluded.has(id) && matches(id)).slice(0, limit)
 }
 
@@ -1478,6 +1507,15 @@ function createSearchShadow(
 				try {
 					if (mode === "serve") {
 						const readCardsNow = deps.readCards
+						const observeRead: Parameters<typeof withoutExcludedTypes>[6] = (r) =>
+							observeTypeFilterRead(
+								field,
+								origin,
+								r.scope,
+								r.error === undefined ? "applied" : typeFilterFailure(r.error),
+								r.seconds,
+								r.ids,
+							)
 						const exclude =
 							typeFilter && readCardsNow
 								? async (hits: string[], limit: number) => {
@@ -1489,6 +1527,7 @@ function createSearchShadow(
 												limit,
 												deps.everySpaceTimeoutMs,
 												plan.typeFilter,
+												observeRead,
 											)
 										} catch (error) {
 											throw new TypeFilterFailed(error)
@@ -1554,8 +1593,9 @@ function createSearchShadow(
 							),
 						)
 						geodb = ranked ?? []
-						if (exclude) recordTypeFilter(field, "applied", origin)
-						else if (deps.excludeTypes === true) recordTypeFilter(field, "unavailable", origin)
+						if (exclude) recordTypeFilter(field, "applied", origin, typeFilterScopeOf(geoSpaceIds))
+						else if (deps.excludeTypes === true)
+							recordTypeFilter(field, "unavailable", origin, typeFilterScopeOf(geoSpaceIds))
 						served = true
 					} else
 						geodb = await timedRead(() =>
@@ -1579,7 +1619,7 @@ function createSearchShadow(
 				if (error instanceof TypeFilterFailed) {
 					const cause = error.cause
 					const unavailable = cause instanceof GeoDbError && cause.reason === "bad_request"
-					recordTypeFilter(field, unavailable ? "unavailable" : "error", origin)
+					recordTypeFilter(field, unavailable ? "unavailable" : "error", origin, typeFilterScopeOf(searched))
 					recordGatewayShadowSkipped(field, "type_filter_failed")
 					deps.log.warn(`${label} type filter read failed`, {
 						reason: cause instanceof GeoDbError ? cause.reason : "error",
@@ -1635,12 +1675,21 @@ function createSearchShadow(
 							GEODB_LIMIT,
 							deps.everySpaceTimeoutMs,
 							plan.typeFilter,
+							(r) =>
+								observeTypeFilterRead(
+									field,
+									origin,
+									r.scope,
+									r.error === undefined ? "applied" : typeFilterFailure(r.error),
+									r.seconds,
+									r.ids,
+								),
 						),
 					)
-					recordTypeFilter(field, "applied", origin)
+					recordTypeFilter(field, "applied", origin, typeFilterScopeOf(searched))
 				} catch (error) {
 					const unavailable = error instanceof GeoDbError && error.reason === "bad_request"
-					recordTypeFilter(field, unavailable ? "unavailable" : "error", origin)
+					recordTypeFilter(field, unavailable ? "unavailable" : "error", origin, typeFilterScopeOf(searched))
 					recordGatewayShadowSkipped(field, "type_filter_failed")
 					deps.log.warn(`${label} type filter read failed`, {
 						reason: error instanceof GeoDbError ? error.reason : "error",
@@ -1648,7 +1697,8 @@ function createSearchShadow(
 					})
 					return
 				}
-			} else if (deps.excludeTypes === true) recordTypeFilter(field, "unavailable", origin)
+			} else if (deps.excludeTypes === true)
+				recordTypeFilter(field, "unavailable", origin, typeFilterScopeOf(searched))
 			const compareStart = performance.now()
 			// A degraded verdict is refined by the first results' names (class, and ok_exact); an unreadable name leaves it degraded, class other.
 			let names: {query: string; postgresName?: string; geodbName?: string} | undefined

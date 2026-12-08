@@ -3,7 +3,7 @@ import {conformingId, type GeoCardRow} from "../../geodb/card"
 import {cardsDocument, type GeoDbCardClient} from "../../geodb/client"
 import {type EntityShadowDeps, NAME_PROPERTY, readNames, TYPES_PROPERTY} from "../entityShadow"
 import {checkNestedEntities} from "../nestedEntity"
-import {withoutExcludedTypes} from "../searchShadow"
+import {typeFilterScopeOf, withoutExcludedTypes} from "../searchShadow"
 
 // The shadow reads that only inspect one property must say which, so geo-db does not read_blob every unrelated detached
 // text of every entity across every Space; the nested read names the Spaces PostGraphile listed when it listed them.
@@ -42,6 +42,39 @@ describe("withoutExcludedTypes", () => {
 		const readCards = vi.fn(async (_args: Args): Promise<GeoCardRow[]> => [])
 		await withoutExcludedTypes(readCards, [GEO_SPACE], [HEX], 5)
 		expect(readCards.mock.calls[0]?.[0].property).toBe(TYPES_PROPERTY)
+	})
+})
+
+describe("withoutExcludedTypes observation", () => {
+	it("reports the scope, the ids read and the time of a read, and the error of a failed one", async () => {
+		const seen: {scope: string; seconds: number; ids: number; error?: unknown}[] = []
+		const readCards = vi.fn(async (_args: Args): Promise<GeoCardRow[]> => [])
+		await withoutExcludedTypes(readCards, [GEO_SPACE], [HEX, HEX], 5, undefined, null, (r) => seen.push(r))
+		expect(seen).toHaveLength(1)
+		expect(seen[0]).toMatchObject({scope: "space", ids: 2})
+		expect(seen[0]?.seconds).toBeGreaterThanOrEqual(0)
+		expect(seen[0]?.error).toBeUndefined()
+		const boom = new Error("boom")
+		const failing = vi.fn(async (_args: Args): Promise<GeoCardRow[]> => {
+			throw boom
+		})
+		await expect(
+			withoutExcludedTypes(failing, [GEO_SPACE, GEO_SPACE_B], [HEX], 5, undefined, null, (r) => seen.push(r)),
+		).rejects.toBe(boom)
+		expect(seen[1]).toMatchObject({scope: "listed", ids: 1, error: boom})
+	})
+
+	it("an empty hit list reads nothing and observes nothing", async () => {
+		const observe = vi.fn()
+		await withoutExcludedTypes(vi.fn(), [GEO_SPACE], [], 5, undefined, null, observe)
+		expect(observe).not.toHaveBeenCalled()
+	})
+
+	it("names the scope by how many Spaces the read covers", () => {
+		expect(typeFilterScopeOf([GEO_SPACE])).toBe("space")
+		expect(typeFilterScopeOf([GEO_SPACE, GEO_SPACE_B])).toBe("listed")
+		expect(typeFilterScopeOf(Array.from({length: 1025}, (_, i) => String(i)))).toBe("every")
+		expect(typeFilterScopeOf(Array.from({length: 1024}, (_, i) => String(i)))).toBe("listed")
 	})
 })
 
