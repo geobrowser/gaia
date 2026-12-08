@@ -134,7 +134,7 @@ async fn call_every_write(s: &Storage) -> Vec<Result<(), crate::error::IndexerEr
             .await
             .map(|n| assert_eq!(n, (0, 0))),
         s.replace_ranking_scores(a, &[score]).await,
-        s.upsert_ranking_key(&key).await,
+        s.upsert_ranking_key(&key).await.map(|w| assert!(!w)),
         s.delete_ranking_key(a).await,
         s.note_ranking_key_absent(a).await.map(|n| assert_eq!(n, 0)),
         s.set_ranking_target(

@@ -511,12 +511,17 @@ pub async fn run_key_passes(
         }
         match storage.resolve_ranking_key(target, property).await {
             Ok(Some(row)) => {
-                if let Err(e) = storage.upsert_ranking_key(&row).await {
-                    tracing::error!(key = %key, error = %e, "failed to refresh key config");
-                    stats.failed += 1;
-                    continue;
-                }
-                if !skip.insert(key) {
+                let written = match storage.upsert_ranking_key(&row).await {
+                    Ok(w) => w,
+                    Err(e) => {
+                        tracing::error!(key = %key, error = %e, "failed to refresh key config");
+                        stats.failed += 1;
+                        continue;
+                    }
+                };
+                // A key this run already recomputed is skipped, unless its
+                // config just changed: that recompute used the old one.
+                if !skip.insert(key) && !written {
                     continue;
                 }
                 match recompute_block(key, meta, now, storage).await {

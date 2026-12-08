@@ -36,11 +36,20 @@ pub struct KgPair {
 pub enum TargetGuard {
     /// The live consumer: the edit carrying the pair wins.
     Live,
-    /// The hourly backfill: link only a rank that is still unlinked and whose
-    /// pair is still in the graph, so a live link written after the backfill
-    /// listed the rank is never overwritten.
+    /// The hourly backfill: link only a rank that is still unlinked, whose
+    /// pair is still in the graph, and that the live path hasn't touched for
+    /// [`BACKFILL_SETTLE`], so a live link written after the backfill listed
+    /// the rank is never overwritten, and a live unlink isn't undone from a
+    /// `relations` table the kg-indexer hasn't caught up on yet.
     Backfill,
 }
+
+/// How long a rank must be untouched by the live path (`rankings.updated_at`)
+/// before the backfill may link it. The kg-indexer writes `relations` from the
+/// same edits on its own schedule: right after a live unlink (a deleted "Ranked
+/// for" relation), `relations` can still hold the deleted pair, and relinking
+/// from it would count a withdrawn ballot with nothing left to unlink it.
+pub const BACKFILL_SETTLE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 /// What [`Storage::set_ranking_target`] did.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -97,12 +106,13 @@ impl Storage {
 
     /// Insert or refresh a key's resolved config, and reset its absent count.
     /// Leaves `target_home_space_id` / `canonical_space_ids` to the recompute.
-    /// A row whose config is unchanged is not rewritten.
-    pub async fn upsert_ranking_key(&self, k: &RankingKey) -> Result<(), IndexerError> {
+    /// A row whose config is unchanged is not rewritten. Returns whether a row
+    /// was written (new, changed config, or absent count reset).
+    pub async fn upsert_ranking_key(&self, k: &RankingKey) -> Result<bool, IndexerError> {
         if self.skip_pg_write(PgWriteSite::UpsertRankingKey) {
-            return Ok(());
+            return Ok(false);
         }
-        sqlx::query(
+        let written = sqlx::query(
             r#"
             INSERT INTO ranks.ranking_keys
                 (id, target_entity_id, ranking_property_id, config_type_id, config_home_space_id,
@@ -149,8 +159,9 @@ impl Storage {
         .bind(&k.item_direction)
         .bind(k.half_life_hours)
         .execute(&self.pool)
-        .await?;
-        Ok(())
+        .await?
+        .rows_affected();
+        Ok(written > 0)
     }
 
     /// Delete a key that is no longer rankable, with its score rows (the geo-db
@@ -223,8 +234,9 @@ impl Storage {
     /// away from (retargeting) is queued in `ranks.pending_recomputes`.
     ///
     /// Scoped to the rank's own space: a pair authored elsewhere matches
-    /// nothing. Never moves a Ranking Block ballot (the SDK forbids a block
-    /// link and a pair on one Rank; this is defense in depth). No replay guard
+    /// nothing. Never moves a Ranking Block ballot, registered or not: only an
+    /// unlinked rank or a key ballot (`ranking_property_relation_id` set, which
+    /// `set_ranking_block` always clears) moves. No replay guard
     /// on `updated_at_block` (N7): items and block links have none either, and
     /// the consumer re-applies edits in order.
     pub async fn set_ranking_target(
@@ -240,8 +252,10 @@ impl Storage {
             "WITH old AS ( \
                  SELECT r.id, r.space_id, r.block_id FROM ranks.rankings r \
                  WHERE r.id = $1 AND r.space_id = $2 \
+                   AND (r.block_id IS NULL OR r.ranking_property_relation_id IS NOT NULL) \
                    AND NOT EXISTS (SELECT 1 FROM ranks.ranking_blocks b WHERE b.id = r.block_id) \
                    AND (NOT $9 OR (r.block_id IS NULL \
+                        AND r.updated_at < now() - make_interval(secs => $10) \
                         AND EXISTS (SELECT 1 FROM relations x WHERE x.id = $4 \
                                     AND x.from_entity_id = $1 AND x.space_id = $2) \
                         AND EXISTS (SELECT 1 FROM relations x WHERE x.id = $5 \
@@ -270,6 +284,7 @@ impl Storage {
         .bind(w.updated_at_block)
         .bind(w.update_index)
         .bind(backfill)
+        .bind(BACKFILL_SETTLE.as_secs_f64())
         .fetch_one(&self.pool)
         .await?;
         Ok(TargetLinked {
@@ -571,18 +586,25 @@ impl Storage {
     }
 
     /// Keys holding a ballot from `member_space_id`: a membership change can
-    /// change who is eligible on them. Whether the changed space is canonical
-    /// is left to the recompute.
+    /// change who is eligible on them, but only on a members-based key whose
+    /// stored canonical spaces include `space_id`. All of Geo keys never
+    /// depend on membership. A canonical set that changed since the key's
+    /// last recompute is picked up by the hourly sweep, as a new Featured tag is.
     pub async fn keys_with_rankings_from(
         &self,
+        space_id: Uuid,
         member_space_id: Uuid,
     ) -> Result<Vec<Uuid>, IndexerError> {
         Ok(sqlx::query_scalar(
             "SELECT DISTINCT r.block_id FROM ranks.rankings r \
              JOIN ranks.ranking_keys k ON k.id = r.block_id \
-             WHERE r.space_id = $1 ORDER BY 1",
+             WHERE r.space_id = $1 AND $2 = ANY(k.canonical_space_ids) \
+               AND k.restriction_id <> $3 \
+             ORDER BY 1",
         )
         .bind(member_space_id)
+        .bind(space_id)
+        .bind(pid(sdk::core::ids::RANK_RESTRICTION_ALL_OF_GEO_ID))
         .fetch_all(&self.pool)
         .await?)
     }

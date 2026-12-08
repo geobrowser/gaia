@@ -130,12 +130,11 @@ pub async fn apply_membership_event(
     let mut blocks = storage
         .blocks_with_rankings_from(change.space_id, change.member_space_id)
         .await?;
-    // Ranking-property keys holding a ballot from this voter (GEO-3945): the
-    // changed space may be one of a key's canonical spaces; the recompute
-    // decides.
+    // Members-based ranking-property keys (GEO-3945) holding a ballot from
+    // this voter whose canonical spaces include the changed space.
     blocks.extend(
         storage
-            .keys_with_rankings_from(change.member_space_id)
+            .keys_with_rankings_from(change.space_id, change.member_space_id)
             .await?,
     );
     let now = Utc::now();

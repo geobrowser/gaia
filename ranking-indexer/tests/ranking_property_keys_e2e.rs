@@ -347,6 +347,7 @@ const V1: u128 = 0x301;
 const V2: u128 = 0x302;
 const R1: u128 = 0x401;
 const R2: u128 = 0x402;
+const R3: u128 = 0x403;
 const A: u128 = 0x1_0001;
 const B: u128 = 0x1_0002;
 const C: u128 = 0x1_0003;
@@ -558,6 +559,20 @@ async fn a_new_member_of_a_canonical_space_is_counted_without_an_edit() {
         role: MembershipRole::Member as i32,
         meta: None,
     });
+    // Only a change in one of the key's canonical spaces recomputes it.
+    let other = u(w.id(0x999));
+    assert!(w
+        .s
+        .keys_with_rankings_from(other, u(w.id(V2)))
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        w.s.keys_with_rankings_from(u(w.id(HOME)), u(w.id(V2)))
+            .await
+            .unwrap(),
+        vec![w.key(T1)]
+    );
     apply_membership_event(&granted, &w.s).await.unwrap();
     let rows = w.rows(T1).await;
     assert_eq!((rows[0].3, rows[0].4), (2, Some(2.0)));
@@ -837,6 +852,16 @@ async fn the_backfill_links_pairs_gaia_never_saw() {
         55,
     )
     .await;
+    // Touched by the live path moments ago: left to a later sweep, since
+    // `relations` may still hold a pair the live path already unlinked.
+    let stats = w.sweep().await;
+    assert_eq!((stats.linked, stats.failed), (0, 0));
+    assert_eq!(w.link(R1, V1).await.0, None);
+    w.exec(
+        "UPDATE ranks.rankings SET updated_at = now() - interval '1 hour' \
+         WHERE id BETWEEN $1 AND $2",
+    )
+    .await;
     let stats = w.sweep().await;
     assert_eq!((stats.linked, stats.failed), (1, 0));
     let (block, for_rel, prop_rel, at, blk) = w.link(R1, V1).await;
@@ -988,6 +1013,27 @@ async fn ranking_block_ballots_are_untouched_by_pairs() {
         w.rows(T1).await.is_empty(),
         "the key was rescored without it"
     );
+
+    // R3: linked to a block that isn't registered yet (its Ranking Block type
+    // not indexed), with a pair in the same edit: it stays on that block.
+    const PENDING_BLOCK: u128 = 0x810;
+    let mut ballot = key_ballot(&w, R3, Some(T1), 0x3_0000, &[C], true);
+    let link = EditBuilder::new(gid(w.id(0x811)))
+        .create_relation(|b| {
+            b.id(gid(w.id(0x812)))
+                .relation_type(sid(RANK_BLOCK_RELATION_TYPE_ID))
+                .from(gid(w.id(R3)))
+                .to(gid(w.id(PENDING_BLOCK)))
+        })
+        .build();
+    ballot.ops.extend(link.ops);
+    w.apply(V1, &ballot, 13, 0).await;
+    let (b, rel, prop_rel, ..) = w.link(R3, V1).await;
+    assert_eq!(
+        (b, rel, prop_rel),
+        (Some(u(w.id(PENDING_BLOCK))), Some(u(w.id(0x812))), None)
+    );
+    assert!(w.rows(T1).await.is_empty());
     w.clean().await;
 }
 
@@ -1127,10 +1173,23 @@ async fn the_sweep_applies_config_changes() {
     )
     .await;
     assert_eq!(w.rows(T1).await.len(), 3);
+    w.member(HOME, V1).await;
+    assert!(
+        w.s.keys_with_rankings_from(u(w.id(HOME)), u(w.id(V1)))
+            .await
+            .unwrap()
+            .is_empty(),
+        "an All of Geo key never depends on membership"
+    );
     // Invalid on the listing, 2 on the property.
     w.text(LISTING, HOME, MAX_ROWS_PROPERTY_ID, "lots").await;
     w.text(PROP, HOME, MAX_ROWS_PROPERTY_ID, "2").await;
-    w.sweep().await;
+    // Already recomputed earlier in this backfill run (the queued pass), with
+    // the old config: the changed config still gets its own recompute.
+    let mut handled: HashSet<Uuid> = [w.key(T1)].into();
+    run_key_passes(&w.s, Utc::now(), false, &mut handled)
+        .await
+        .unwrap();
     assert_eq!(w.rows(T1).await.len(), 2);
     let max_rows: i32 = sqlx::query_scalar("SELECT max_rows FROM ranks.ranking_keys WHERE id = $1")
         .bind(w.key(T1))
