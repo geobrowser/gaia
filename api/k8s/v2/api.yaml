@@ -316,8 +316,14 @@ spec:
             # entitiesConnection 0.25 -> 0.15 (~6.9k -> ~4.1k), spaces 0.25 -> 0.2 (~5.1k -> ~4.0k); the non-Friday
             # relationsConnection 1 -> 0.2, entitiesOrderedByProperty 0.2 -> 0.05, ...Connection 1 -> 0.4. space, entities, relations,
             # metas, search, searchConnection unchanged (at or below the ~3000 per 6h floor, or no pool reads).
+            # 12-08 claim-queue relief (shadow volume only): 29 api pods offered ~44 every-Space shadow reads/s to 8 geo-db workers and
+            # 99.99% of 439k parks/6h were claim_queue_cap, so shadows timed out at the 1500 ms deadline while parked (relations 1340 of
+            # ~3800 timeouts/6h). Cut to the 10k-compared/48 h floor (~1.25k/6h, from the 6h shadow counts at the old rates, with margin):
+            # relations 0.6 -> 0.1 (~2.4k/6h), entity 0.02 -> 0.005 (~1.6k), entities 0.05 -> 0.015 (~1.4k), spaces 0.2 -> 0.05 (~1.6k),
+            # space 0.1 -> 0.04 (~1.8k), relation 0.05 -> 0.015 (~2.1k), relationsConnection 0.2 -> 0.1 (~1.6k), entitiesOrderedByProperty
+            # 0.1 -> 0.06 (~1.6k). entitiesConnection, entitiesOrderedByPropertyConnection, metas, search, searchConnection unchanged.
             - name: GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD
-              value: "metas=0.15,entitiesConnection=0.15,space=0.1,spaces=0.2,relations=0.6,relationsConnection=0.2,entitiesOrderedByProperty=0.1,entitiesOrderedByPropertyConnection=1,search=1,searchConnection=1,entity=0.02"
+              value: "metas=0.15,entitiesConnection=0.15,space=0.04,spaces=0.05,relations=0.1,relation=0.015,relationsConnection=0.1,entitiesOrderedByProperty=0.06,entitiesOrderedByPropertyConnection=1,search=1,searchConnection=1,entity=0.005,entities=0.015"
             # 12-02 (second raise): the 48 h forecast (W-ZAZJ) put these fields under 10k compared at the old rates, so each now
             # samples enough for >= 10k on the lower of two rate estimates. Added load is ~0.9 shadows/s cluster-wide (~5% of
             # geo-db's ~200 req/s). entitiesOrderedByProperty is the largest contributor (~3.2k eligible/h): 0.2 (4x its

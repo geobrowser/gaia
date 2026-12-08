@@ -53,11 +53,14 @@ describe("shipped sample for fields short of the compared bar", () => {
 		const want: Record<string, number> = {
 			metas: 0.15,
 			entitiesConnection: 0.15, // 12-04: pool relief (#2404), ~3.3-4k compared per 6h
-			space: 0.1,
-			spaces: 0.2, // 12-03 raised for the 10k bar (W-AG3: ~9.4k at 0.1); 12-04 0.25 -> 0.2 for pool relief
-			relations: 0.6,
-			relationsConnection: 0.2, // 12-04: ~15.7k compared per 6h at 1, so ~3.1k at 0.2
-			entitiesOrderedByProperty: 0.1, // 12-04: 1.5x its 0.065 need
+			space: 0.04, // 12-08 claim-queue relief, ~1.8k per 6h
+			spaces: 0.05, // 12-08 claim-queue relief, ~1.6k per 6h (>= 10k/48h)
+			relations: 0.1, // 12-08 claim-queue relief, ~2.4k per 6h
+			relation: 0.015, // ~2.1k per 6h
+			relationsConnection: 0.1, // 12-08: ~1.6k per 6h
+			entitiesOrderedByProperty: 0.06, // 12-08: ~1.6k per 6h
+			entity: 0.005, // ~1.6k per 6h
+			entities: 0.015, // ~1.4k per 6h
 			entitiesOrderedByPropertyConnection: 1,
 			search: 1,
 			searchConnection: 1,
