@@ -48,3 +48,48 @@ tests:
         values: '0x900'
     alert_rule_test:
       - {eval_time: 14h, alertname: MetaAdsImportStale, exp_alerts: []}
+
+  # Dashboard refresh normally succeeds every 45-100 min (7d max age 1.65h). Above 4h it has missed
+  # several runs in a row, so the dashboard is stale. Pending from 4h1m, fires once for: 5m has passed.
+  - name: AnalyticsDashboardRefreshStale fires when the last success is 5h old
+    interval: 1m
+    input_series:
+      - series: 'kube_cronjob_status_last_successful_time{namespace="geo-analytics", cronjob="geo-analytics-dashboard-refresh"}'
+        values: '0x400'
+    alert_rule_test:
+      - {eval_time: 4h5m, alertname: AnalyticsDashboardRefreshStale, exp_alerts: []}
+      - eval_time: 5h
+        alertname: AnalyticsDashboardRefreshStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: geo-analytics
+              cronjob: geo-analytics-dashboard-refresh
+            exp_annotations:
+              summary: Analytics dashboard refresh has not succeeded for 5h 0m 0s
+              description: |
+                CronJob geo-analytics/geo-analytics-dashboard-refresh has not
+                succeeded in over 4h (normal: under 2h), so the analytics dashboard
+                tables are stale. Read the newest Job's pod logs. On 2026-12-08 the
+                failures were ClickHouse "fetch failed" / HeadersTimeoutError during
+                input materialization; check ClickHouse load and the 5400s Job
+                deadline. A single failed Job heals on the next run and is only
+                the stock KubeJobFailed.
+
+  - name: AnalyticsDashboardRefreshStale stays quiet at 3h and 4h
+    interval: 1m
+    input_series:
+      - series: 'kube_cronjob_status_last_successful_time{namespace="geo-analytics", cronjob="geo-analytics-dashboard-refresh"}'
+        values: '0x400'
+    alert_rule_test:
+      - {eval_time: 3h, alertname: AnalyticsDashboardRefreshStale, exp_alerts: []}
+      - {eval_time: 4h, alertname: AnalyticsDashboardRefreshStale, exp_alerts: []}
+
+  - name: AnalyticsDashboardRefreshStale stays quiet while the refresh keeps succeeding
+    interval: 1m
+    input_series:
+      # last-success jumps to "now" every 90 min
+      - series: 'kube_cronjob_status_last_successful_time{namespace="geo-analytics", cronjob="geo-analytics-dashboard-refresh"}'
+        values: '0+0x0 5400+0x89 5400+5400x0 10800+0x89 10800+5400x0 16200+0x89'
+    alert_rule_test:
+      - {eval_time: 4h, alertname: AnalyticsDashboardRefreshStale, exp_alerts: []}
