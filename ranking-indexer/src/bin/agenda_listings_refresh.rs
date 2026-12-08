@@ -671,7 +671,8 @@ async fn run() -> Result<(), IndexerError> {
         // is logged and skipped; the SQL scores stay the source.
         shadow_scores(&pool).await;
     }
-    // Last, after the shadows and mirrors, so its 5-45 s never widens the window those compare over.
+    // Last, after the shadows and mirrors, so its minutes (about 3 s per slot on testnet) never widen
+    // the window those compare over.
     refresh_featured(&pool).await;
     Ok(())
 }

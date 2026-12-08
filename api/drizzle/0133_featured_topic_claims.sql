@@ -42,7 +42,9 @@
 -- CAPS. 20 slots per space (a space over it loses its own oldest), then 90 in all, cut round-robin by
 -- (section_position, space id), so every space keeps its newest slots before any space gets one more and
 -- another space's tagging never decides which of a space's slots survive. At most 900 rows, under the
--- 1000 a client can ask for. The caps apply after the spaceIds filter.
+-- 1000 a client can ask for. The caps apply after the spaceIds filter, but the refresh caches only the
+-- all-spaces cut, so once more than 90 slots exist a spaceIds read can find kept slots that are never
+-- cached: those return no rows (and count in the WARNING) on every read. Both clients pass no spaceIds.
 --
 -- THE CACHE. trending.featured_cache_slots / featured_cache_rows hold, per slot, the first 10 claim ids
 -- of topic_claim_rows(T, S, 10). trending.refresh_featured_topic_claims() recomputes them all; the
@@ -307,7 +309,7 @@ LANGUAGE sql STABLE AS $$
 $$;
 --> statement-breakpoint
 COMMENT ON FUNCTION public.featured_topic_claims(uuid[], integer) IS
-  E'The top claims of every Featured topic (GEO-3941), one row per claim, in order, in the row shape of currentDebateAgendas plus featuredAt. A slot is a Topic (typed Topic in a DAO space, named) tagged Featured in a DAO space; one per name per space. Per slot: agendaId is the newest Featured tag relation, sectionId and sectionTopicId the topic, sectionName its name in the space (else its global name), sectionPosition newest tag first, and entityId / itemPosition the first claimsLimit (1 to 10, default 10) claims of topicClaims for the topic in that space, cached hourly (a newly Featured topic appears at the next hourly refresh; an un-feature drops it at once). listedOn and lastListedOn are today in New York, listedAt its midnight; featuredAt is when the tag was made. Spaces come as asked, or with none asked newest featuredAt first. At most 20 slots per space and 90 in all. A claim in several slots is primary in the one with the oldest featuredAt (nulls last), then lowest spaceId, then lowest sectionTopicId, over a call with no spaceIds; deterministic at the time of the call. Like every list, it returns 100 rows unless first asks for more (up to 1000).';
+  E'The top claims of every Featured topic (GEO-3941), one row per claim, in order, in the row shape of currentDebateAgendas plus featuredAt. A slot is a Topic (typed Topic in a DAO space, named) tagged Featured in a DAO space; one per name per space. Per slot: agendaId is the newest Featured tag relation, sectionId and sectionTopicId the topic, sectionName its name in the space (else its global name), sectionPosition newest tag first, and entityId / itemPosition the first claimsLimit (1 to 10, default 10) claims of topicClaims for the topic in that space, cached hourly (a newly Featured topic appears at the next hourly refresh; an un-feature drops it at once). listedOn and lastListedOn are today in New York, listedAt its midnight; featuredAt is when the tag was made. Spaces come as asked, or with none asked newest featuredAt first. At most 20 slots per space and 90 in all, cut over all spaces: with spaceIds, only slots inside that all-spaces cut return claims. A claim in several slots is primary in the one with the oldest featuredAt (nulls last), then lowest spaceId, then lowest sectionTopicId, over a call with no spaceIds; deterministic at the time of the call. Like every list, it returns 100 rows unless first asks for more (up to 1000).';
 --> statement-breakpoint
 
 DO $$
