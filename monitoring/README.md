@@ -139,6 +139,15 @@ they read `one`. Anything that did not group by `scope` must `sum by (field, le)
 query in this repo and the work-queue scorecard already does); a selector without a `sum` now returns two series.
 Per-scope p99: `histogram_quantile(0.99, sum by (le, scope) (rate(gaia_api_gateway_shadow_geodb_seconds_bucket{field="entity"}[1h])))`.
 
+## Consumer position series
+
+`geodb_consumer_position_writes_total{consumer}`, `geodb_consumer_position_write_errors_total{consumer}` and
+`geodb_consumer_position_shadow_total{consumer,outcome}` come from the indexer's own metrics endpoint (today
+`job="ranking-indexer"`, `consumer="ranking"`), not from geo-db serve. `outcome` is `caught_up`, `behind`,
+`inconclusive`, `start` or `failed`; the write-error series does not exist until the first error. The
+`GeodbConsumerPositionWriteErrors` alert (`k8s/v2/geodb-consumer-position-alerts.yaml`) fires when errors
+increase and no write succeeds for 15m; the `geodb-gateway-shadow` dashboard has a "Consumer position shadow" row.
+
 ## Alerts that legitimately return no data
 
 Audited against live Prometheus on 2026-11-30. Every alert expr in `k8s/v2/*.yaml` references a series

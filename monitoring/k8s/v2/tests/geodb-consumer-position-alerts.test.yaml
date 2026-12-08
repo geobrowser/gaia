@@ -1,0 +1,79 @@
+rule_files:
+  - __RULES__
+evaluation_interval: 1m
+tests:
+  - name: GeodbConsumerPositionWriteErrors fires when errors increase and writes are flat
+    interval: 1m
+    input_series:
+      - series: 'geodb_consumer_position_write_errors_total{namespace="gaia", job="ranking-indexer", pod="ri-a", consumer="ranking"}'
+        values: '0+1x60'
+      - series: 'geodb_consumer_position_writes_total{namespace="gaia", job="ranking-indexer", pod="ri-a", consumer="ranking"}'
+        values: '0+0x60'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: GeodbConsumerPositionWriteErrors, exp_alerts: []}
+      - eval_time: 30m
+        alertname: GeodbConsumerPositionWriteErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: ranking-indexer
+              namespace: gaia
+              consumer: ranking
+            exp_annotations:
+              summary: Consumer position writes to geo-db are all failing for consumer ranking (15m)
+              description: >-
+                geodb_consumer_position_write_errors_total for consumer ranking kept increasing for
+                15m while geodb_consumer_position_writes_total did not. The indexer's own commits are unaffected,
+                but the geo-db position the stage-5 resume decision compares with the feeder is stale. Read the
+                indexer log for the event geodb_consumer_position.write_failed (the error is in the line), and
+                compare sum by (consumer, outcome) (increase(geodb_consumer_position_shadow_total[1h])). The
+                geo-db gateway shadow dashboard has a Consumer position shadow row. RUNBOOK section 6.
+
+  - name: GeodbConsumerPositionWriteErrors fires when the writes series is absent
+    interval: 1m
+    input_series:
+      - series: 'geodb_consumer_position_write_errors_total{namespace="gaia", job="ranking-indexer", pod="ri-a", consumer="ranking"}'
+        values: '0+1x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: GeodbConsumerPositionWriteErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: ranking-indexer
+              namespace: gaia
+              consumer: ranking
+            exp_annotations:
+              summary: Consumer position writes to geo-db are all failing for consumer ranking (15m)
+              description: >-
+                geodb_consumer_position_write_errors_total for consumer ranking kept increasing for
+                15m while geodb_consumer_position_writes_total did not. The indexer's own commits are unaffected,
+                but the geo-db position the stage-5 resume decision compares with the feeder is stale. Read the
+                indexer log for the event geodb_consumer_position.write_failed (the error is in the line), and
+                compare sum by (consumer, outcome) (increase(geodb_consumer_position_shadow_total[1h])). The
+                geo-db gateway shadow dashboard has a Consumer position shadow row. RUNBOOK section 6.
+
+  - name: GeodbConsumerPositionWriteErrors stays quiet on a healthy series, on writes with a few errors, and with no error series
+    interval: 1m
+    input_series:
+      # healthy: writes only, no error series at all
+      - series: 'geodb_consumer_position_writes_total{namespace="gaia", job="ranking-indexer", pod="ri-a", consumer="ranking"}'
+        values: '0+1x60'
+      # another consumer: writes keep succeeding while errors also increase
+      - series: 'geodb_consumer_position_writes_total{namespace="gaia", job="ranking-indexer", pod="ri-a", consumer="other"}'
+        values: '0+1x60'
+      - series: 'geodb_consumer_position_write_errors_total{namespace="gaia", job="ranking-indexer", pod="ri-a", consumer="other"}'
+        values: '0+1x60'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: GeodbConsumerPositionWriteErrors, exp_alerts: []}
+      - {eval_time: 60m, alertname: GeodbConsumerPositionWriteErrors, exp_alerts: []}
+
+  - name: GeodbConsumerPositionWriteErrors resolves once writes resume
+    interval: 1m
+    input_series:
+      - series: 'geodb_consumer_position_write_errors_total{namespace="gaia", job="ranking-indexer", pod="ri-a", consumer="ranking"}'
+        values: '0+1x30 30x30'
+      - series: 'geodb_consumer_position_writes_total{namespace="gaia", job="ranking-indexer", pod="ri-a", consumer="ranking"}'
+        values: '0x30 0+1x30'
+    alert_rule_test:
+      - {eval_time: 50m, alertname: GeodbConsumerPositionWriteErrors, exp_alerts: []}
