@@ -1,6 +1,4 @@
 # Series the docs quote that no source in this repo mentions. name  # reason. Shrink this; never grow it to make a stale name pass.
 # geo-db's own serve exports these; geodb-metrics-golden.txt is a hand-copied snapshot that lags geo-db.
 # To retire an entry: confirm the name in geo-db tests/server/metrics_names.txt, add it to the golden file, delete the line here.
-geodb_requests_reply_cut_total  # geo-db serve series, RUNBOOK section on client-visible failures; absent from the golden snapshot
-geodb_node_lock_hold_seconds_total  # geo-db serve series, RUNBOOK latency queries; absent from the golden snapshot
-geodb_worker_lane_queue_wait_seconds_total  # geo-db aabcb1d202; RUNBOOK itself says it needs an image newer than geodb:31494e0070
+geodb_worker_lane_queue_wait_seconds_total  # geo-db aabcb1d202; RUNBOOK itself says it needs an image newer than geodb:31494e0070; live geodb-0 image geodb:31494e0070 (12-08) does not export it
