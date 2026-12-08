@@ -12,7 +12,7 @@
 #   GatewayShadowFailing           more than 10% of a field's compared shadow reads failed or mismatched over 1h, at least 30 compared, sustained 30m
 #   GatewayShadowFailedShareHigh   more than 1% of a shadow-only field's compared shadow reads failed over 1h, at least 100 compared, sustained 30m (12-04 scorecard failed bar: < 1%)
 #   GatewayShadowComparedStalled   a field's shadow requests keep arriving (at least 200 in 1h) but no read was compared in that hour (match, mismatch, both_empty, postgres_empty), sustained 15m
-#   GatewayShadowTimeoutShareHigh  more than 50% of a field's failed shadow reads were timeouts over 15m, at least 10 failed, sustained 5m
+#   GatewayShadowTimeoutShareHigh  more than 50% of a field's failed shadow reads were timeouts over 15m and over 5m, at least 10 and 5 failed, sustained 8m
 #   GatewayShadowMismatchRateHigh  more than 0.1% of a shadow-only field's compared shadow reads mismatched over 6h, at least 1000 compared, sustained 30m (12-04 scorecard mismatch bar: < 0.1%, top part in annotation)
 #   GatewayShadowSlowerThanPostgres  geo-db shadow p99 over 2x the Postgres p99 for search or spaces, at least 100 compared in 1h
 #   GatewaySearchComparedLow       search compared share under 95% over 30m, at least 100 shadow reads, sustained 30m (the Friday compared bar)
@@ -196,16 +196,24 @@ spec:
               > 0.5
             and
             sum by (field) (increase(gaia_api_gateway_shadow_failed_total{namespace="gaia", job="api"}[15m])) >= 10
+            and
+            sum by (field) (increase(gaia_api_gateway_shadow_failed_total{namespace="gaia", job="api", reason="timeout"}[5m]))
+              / sum by (field) (increase(gaia_api_gateway_shadow_failed_total{namespace="gaia", job="api"}[5m]))
+              > 0.5
+            and
+            sum by (field) (increase(gaia_api_gateway_shadow_failed_total{namespace="gaia", job="api"}[5m])) >= 5
           for: 8m
           labels:
             severity: warning
             service: api
             namespace: gaia
           annotations:
-            summary: More than half of {{ $labels.field }} shadow failures are timeouts (15m, at least 10 failed)
+            summary: More than half of {{ $labels.field }} shadow failures are timeouts (15m and 5m, at least 10 and 5 failed)
             description: >-
-              More than 50% of the field's failed shadow reads in the last 15m were geo-db deadline
-              timeouts, with at least 10 failed. This also catches the timeout burst after an api roll.
+              More than 50% of the field's failed shadow reads were geo-db deadline timeouts in both the
+              last 15m (at least 10 failed) and the last 5m (at least 5 failed). The 5m leg stops one bad
+              minute from holding the alert up for the whole 15m window. This also catches the timeout burst
+              after an api roll.
               Break it down with
               sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="{{ $labels.field }}"}[15m])).
               RUNBOOK section 7.
