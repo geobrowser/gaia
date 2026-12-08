@@ -148,6 +148,14 @@ first refusal, so absent until one happens) and `gaia_api_gateway_shadow_feeder_
 `gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total{field}` (mismatches an observe-only feeder-lag guard
 would forgive) next to the mismatch rate. No alert reads them.
 
+## Search overlap, result-count and type-filter series
+
+The `geodb-search-quality` dashboard has a row for the rank 4-20 misses: `gaia_api_gateway_shadow_search_overlap_total{field,origin,kind,bucket}`
+(`kind` is `top10` or `recall_top20`; buckets `0`, `1-49`, `50-99`, `100` percent of PostGraphile's top ten found in geo-db's top ten or twenty),
+`gaia_api_gateway_shadow_search_results_total{field,origin,source,bucket}` (result-count buckets for `postgres` and `geodb`) and
+`gaia_api_gateway_shadow_search_type_filter_total{field,origin,result}` (`applied`, `unavailable`, `error`). The share panels
+divide by the per-origin or per-source total over the dashboard range. No alert reads them.
+
 ## Consumer position series
 
 `geodb_consumer_position_writes_total{consumer}`, `geodb_consumer_position_write_errors_total{consumer}` and
