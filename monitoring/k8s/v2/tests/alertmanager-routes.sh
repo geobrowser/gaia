@@ -46,6 +46,7 @@ amtool check-config "${work}/am.yaml" > /dev/null
 check "warning api alert in gaia" slack severity=warning service=api namespace=gaia alertname=GatewayShadowComparedVolumeBelowFloor
 check "critical api alert in gaia" slack severity=critical service=api namespace=gaia alertname=ApiHighErrorRate
 check "info alert in gaia" slack severity=info namespace=gaia alertname=Anything
+check "api response budget near ceiling (info)" slack severity=info service=api namespace=gaia alertname=ApiGraphqlResponseBudgetNearCeiling
 check "alert with no namespace" slack severity=warning alertname=Anything
 check "gaia-staging namespace" slack-staging severity=warning service=api namespace=gaia-staging alertname=GatewayShadowComparedVolumeBelowFloor
 check "staging Kafka topic" slack-staging severity=warning namespace=monitoring topic=staging.x alertname=KafkaConsumerLag

@@ -739,3 +739,41 @@ tests:
         values: '5x10 0x30'
     alert_rule_test:
       - {eval_time: 30m, alertname: ApiGraphqlResponseBudgetRefused, exp_alerts: []}
+
+  # The observed baseline (about 4 an hour) for 3h stays silent; a counter reset on a pod restart does too.
+  - name: response budget near ceiling baseline and reset stay silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_graphql_response_budget_exceeded_total{namespace="gaia", job="api", pod="api-0"}'
+        values: '0+0.0667x180'
+      - series: 'gaia_api_graphql_response_budget_exceeded_total{namespace="gaia", job="api", pod="api-1"}'
+        values: '500x60 0x120'
+    alert_rule_test:
+      - {eval_time: 90m, alertname: ApiGraphqlResponseBudgetNearCeiling, exp_alerts: []}
+      - {eval_time: 180m, alertname: ApiGraphqlResponseBudgetNearCeiling, exp_alerts: []}
+
+  # 10x the baseline (40 an hour: 2 per 3 minutes) for 3h fires once the 30m hold has passed, with the count in the summary.
+  - name: response budget near ceiling at 10x baseline fires
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_graphql_response_budget_exceeded_total{namespace="gaia", job="api", pod="api-0"}'
+        values: '0+0.6667x180'
+    alert_rule_test:
+      - {eval_time: 45m, alertname: ApiGraphqlResponseBudgetNearCeiling, exp_alerts: []}
+      - eval_time: 120m
+        alertname: ApiGraphqlResponseBudgetNearCeiling
+        exp_alerts:
+          - exp_labels:
+              severity: info
+              service: api
+              namespace: gaia
+            exp_annotations:
+              summary: API logged 40 oversized GraphQL responses in the last hour
+              description: >-
+                40 GraphQL responses in the last hour reached
+                GRAPHQL_RESPONSE_BYTE_LOG_THRESHOLD (10 MB), against a 7-day normal of about 4 an hour (maximum 14),
+                and it has held for 30 minutes. Responses are growing toward the 40 MB
+                GRAPHQL_RESPONSE_BYTE_CEILING, where ApiGraphqlResponseBudgetRefused fires and clients get errors.
+                Find the caller in the api logs (the warning logs the query and size) and compare
+                gaia_api_graphql_response_budget_refused_total. Tuning is the env values, not code; this alert
+                changes nothing.

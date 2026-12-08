@@ -9,3 +9,4 @@ GovernanceQueriesShadowShedGrowing info
 ApiGeoDbRowSkippedJump info
 GeoDbFeederDeleteRelationPredatesWindow info
 GatewaySearchTop1RatioLow info
+ApiGraphqlResponseBudgetNearCeiling info
