@@ -62,6 +62,15 @@ describe("createMetasResolver", () => {
 		})
 		expect(scan).toHaveBeenCalledWith(10, "0", 64)
 	})
+	it("does not serve the feeder applied-block or feed_signal_run rows that share group 0", async () => {
+		const extras = [row("geodb-feeder-applied", "9:{}"), row("feed_signal_run:succeeded", "7:x")]
+		const {resolve} = make({rows: [...extras, ...ROWS], more: false})
+		const out = await resolve(context(`{ metas { nodes { id } totalCount } }`))
+		expect(out).toEqual({
+			ok: true,
+			data: {metas: {nodes: [{id: "hermes_ipfs_cache"}, {id: "hermes_pipeline"}], totalCount: 2}},
+		})
+	})
 	it("keeps cursors containing colons intact", async () => {
 		const {resolve} = make({rows: [row("hermes_pipeline", "5:a:b"), ROWS[1] as (typeof ROWS)[0]], more: false})
 		const out = await resolve(context(`{ metas { nodes { id cursor } } }`))
