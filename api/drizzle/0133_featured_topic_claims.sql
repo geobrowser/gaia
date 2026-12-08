@@ -296,11 +296,13 @@ LANGUAGE sql STABLE AS $$
     WHERE s.cached AND c.position <= p.lim
     UNION ALL
     -- topic_claim_rows cuts at its fixed list size before the limit, so a limit gives a prefix of the
-    -- cached 10.
+    -- cached 10. Only called when a slot is live: it reads every recent agenda's claims even for no
+    -- pairs, which an all-cached read must not pay.
     SELECT l.topic_id, l.space_id, l.position, l.entity_id
     FROM live_pairs lp
     CROSS JOIN params p
     CROSS JOIN LATERAL trending.topic_claim_rows(lp.t, lp.sp, p.lim) l
+    WHERE cardinality(lp.t) > 0
   )
   SELECT s.space_id, s.rel_id, p.today, p.today::timestamp AT TIME ZONE trending.time_zone(), true,
          'block_item'::text, s.topic_id, s.name, s.topic_id, s.section_position, c.entity_id, c.position,

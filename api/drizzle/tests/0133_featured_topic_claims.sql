@@ -333,6 +333,25 @@ SELECT assert(NOT EXISTS (SELECT * FROM trending.featured_cache_rows EXCEPT SELE
               AND NOT EXISTS (SELECT * FROM first_cache EXCEPT SELECT * FROM trending.featured_cache_rows),
               'and writes the same rows');
 
+-- With every slot cached, a read runs no live compute at all: topic_claim_rows reads the agenda
+-- claims even for an empty pair list, so an unguarded call would cost that read on every request.
+-- The agenda read is swapped for one that raises, inside a subtransaction that is rolled back.
+DO $$
+DECLARE
+  computed boolean := false;
+BEGIN
+  BEGIN
+    CREATE OR REPLACE FUNCTION trending.topic_order_agenda_claims()
+    RETURNS TABLE (entity_id uuid, name text, listed_at numeric)
+    LANGUAGE plpgsql STABLE AS $f$ BEGIN RAISE EXCEPTION 'live compute ran'; END $f$;
+    PERFORM count(*) FROM public.featured_topic_claims(NULL);
+    RAISE EXCEPTION 'undo';
+  EXCEPTION WHEN raise_exception THEN
+    computed := SQLERRM = 'live compute ran';
+  END;
+  PERFORM assert(NOT computed, 'an all-cached read runs no live compute');
+END $$;
+
 -- The sentinel: plant an id in T2's cached first row. The read serves it, so it reads the cache.
 UPDATE trending.featured_cache_rows SET entity_id = pg_temp.i('SENT')
 WHERE topic_id = pg_temp.i('T2') AND space_id = pg_temp.i('S1') AND position = 1;
