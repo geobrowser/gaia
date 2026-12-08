@@ -1,0 +1,34 @@
+rule_files:
+  - __RULES__
+evaluation_interval: 1m
+tests:
+  # relations compared at 1.0/min (1,440/day, under the 5,000/day the 10k/48h bar needs) fires after the 6h hold.
+  # A cut field at 6.0/min (8,640/day) stays quiet, and so does a field outside the list at 1.0/min.
+  - name: GatewayShadowComparedVolumeBelowFloor fires for a starved cut field, not a healthy or unlisted one
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-0", field="relations", result="match"}'
+        values: '0+1x480'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-0", field="spaces", result="match"}'
+        values: '0+6x480'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-0", field="metas", result="match"}'
+        values: '0+1x480'
+    alert_rule_test:
+      - {eval_time: 5h, alertname: GatewayShadowComparedVolumeBelowFloor, exp_alerts: []}
+      - eval_time: 8h
+        alertname: GatewayShadowComparedVolumeBelowFloor
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              field: relations
+            exp_annotations:
+              summary: "relations shadow compared volume is below the 10k per 48h floor (480 in 12h)"
+              description: >-
+                Fewer than 2,500 match + mismatch shadow reads of relations were compared in the last
+                12h (the rate the 10k per 48h scorecard bar needs), for 6h. Its scorecard row will not reach 10k
+                compared. Break it down with
+                sum by (result) (increase(gaia_api_gateway_shadow_total{field="relations"}[12h])):
+                refused_busy or failed means samples are being skipped or timing out; otherwise the sample rate is
+                too low for the traffic. Raising a rate is the lead's call (it loads geo-db). RUNBOOK section 7.
