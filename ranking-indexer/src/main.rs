@@ -83,6 +83,9 @@ async fn main() -> Result<(), IndexerError> {
         ));
     }
 
+    // `GEODB_CONSUMER_POSITION`: None (the default) leaves the loop exactly as it was.
+    let position = ranking_indexer::position::from_env();
+
     let mut stream = consumer.stream();
     while let Some(result) = stream.next().await {
         let msg = match result {
@@ -119,6 +122,13 @@ async fn main() -> Result<(), IndexerError> {
                 if let Err(e) = consumer.commit_message(&topic, partition, offset) {
                     error!(error = %e, "Failed to commit offset");
                 }
+                ranking_indexer::position::after_commit(
+                    position.as_ref(),
+                    payload,
+                    partition,
+                    offset,
+                )
+                .await;
             }
             Some(TopicKind::Membership) => {
                 let event_type = get_event_type(msg.headers());

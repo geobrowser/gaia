@@ -12,6 +12,8 @@
 //!
 //! Off unless `GEODB_CONSUMER_POSITION` is `1` or `true`.
 
+use tracing::warn;
+
 use crate::meta_read::block_of;
 
 pub const FLAG: &str = "GEODB_CONSUMER_POSITION";
@@ -85,6 +87,167 @@ pub fn plan(feed: Option<&[u8]>, stored: Option<&[u8]>) -> Resume {
     }
 }
 
+/// The feeder's row, the feed a position is compared with.
+pub const FEED_KEY: &str = "geodb-feeder-applied";
+pub const SHADOW_TOTAL: &str = "geodb_consumer_position_shadow_total";
+
+impl Resume {
+    /// The `outcome` label of [`SHADOW_TOTAL`].
+    pub fn label(self) -> &'static str {
+        match self {
+            Resume::Inconclusive => "inconclusive",
+            Resume::Start { .. } => "start",
+            Resume::CaughtUp => "caught_up",
+            Resume::Behind { .. } => "behind",
+        }
+    }
+}
+
+/// Counts per [`Resume`] outcome, in process (the metric is the same series).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Counts {
+    pub inconclusive: u64,
+    pub start: u64,
+    pub caught_up: u64,
+    pub behind: u64,
+    /// A read that failed: no outcome.
+    pub failed: u64,
+}
+
+/// One consumer's position row: writes it as the consumer commits, and counts it against the feed.
+///
+/// Both halves are best effort. [`record`](Self::record) never returns an error and never panics on a
+/// dead geo-db: the consumer's own commit has already happened, and nothing here can undo or delay it
+/// beyond the client's request timeout.
+pub struct PositionTracker {
+    consumer: Consumer,
+    collection: u32,
+    writer: crate::CursorMirror,
+    reader: crate::derived_read::DerivedReader,
+    min_interval: std::time::Duration,
+    last_shadow: std::sync::Mutex<Option<std::time::Instant>>,
+    counts: std::sync::Mutex<Counts>,
+}
+
+/// Fewest seconds between two shadow reads in one process.
+pub const SHADOW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+impl PositionTracker {
+    pub fn new(consumer: Consumer, writer: crate::Config, reader: crate::Config) -> Self {
+        Self {
+            consumer,
+            collection: writer.collection,
+            writer: crate::CursorMirror::new(writer),
+            reader: crate::derived_read::DerivedReader::new(reader),
+            min_interval: SHADOW_INTERVAL,
+            last_shadow: std::sync::Mutex::new(None),
+            counts: std::sync::Mutex::new(Counts::default()),
+        }
+    }
+
+    /// Replaces the shadow sampling interval (tests).
+    pub fn with_min_interval(mut self, d: std::time::Duration) -> Self {
+        self.min_interval = d;
+        self
+    }
+
+    /// `None` unless [`FLAG`] is on and `GEODB_KEY_PATH` and `GEODB_BINDING_PATH` are set.
+    /// `GEODB_CURSOR_KEY_PATH`, when set, is the key the row is written with.
+    pub fn from_vars(consumer: Consumer, get: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let writer = crate::Config::from_vars_for(FLAG, |k| {
+            if k == "GEODB_KEY_PATH"
+                && let Some(p) = get("GEODB_CURSOR_KEY_PATH").filter(|p| !p.trim().is_empty())
+            {
+                return Some(p);
+            }
+            get(k)
+        })?;
+        let reader = crate::Config::from_vars_for(FLAG, &get)?;
+        metrics::describe_counter!(
+            SHADOW_TOTAL,
+            "consumer position rows compared with the applied-block feed, by consumer and outcome"
+        );
+        Some(Self::new(consumer, writer, reader))
+    }
+
+    pub fn from_env(consumer: Consumer) -> Option<Self> {
+        Self::from_vars(consumer, |k| std::env::var(k).ok())
+    }
+
+    pub fn counts(&self) -> Counts {
+        *self.counts.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Stores the position `block` (`detail` is free text after the colon), then, at most once per
+    /// interval, compares it with the feed. Never fails the caller.
+    pub async fn record(&self, block: u64, detail: &str) {
+        let key = self.consumer.key();
+        // `try_mirror` writes `<block>:<detail>`, the shape [`render`] makes.
+        if let Err(e) = self.writer.try_mirror(&key, detail, block).await {
+            if !matches!(e, crate::MirrorError::CoolingDown) {
+                warn!(event = "geodb_consumer_position.write_failed", key, error = %e,
+                    "consumer position write failed; the consumer's own commit is unaffected");
+            }
+            metrics::counter!("geodb_consumer_position_write_errors_total",
+                "consumer" => self.consumer.name())
+            .increment(1);
+        } else {
+            metrics::counter!("geodb_consumer_position_writes_total",
+                "consumer" => self.consumer.name())
+            .increment(1);
+        }
+        if self.due() {
+            let _ = self.shadow().await;
+        }
+    }
+
+    fn due(&self) -> bool {
+        let mut last = self.last_shadow.lock().unwrap_or_else(|p| p.into_inner());
+        if last.is_some_and(|t| t.elapsed() < self.min_interval) {
+            return false;
+        }
+        *last = Some(std::time::Instant::now());
+        true
+    }
+
+    /// Reads the feed row and this consumer's row now and counts [`plan`] of them. `None` when a
+    /// read failed (counted as `failed`).
+    pub async fn shadow(&self) -> Option<Resume> {
+        let keys = [
+            FEED_KEY.as_bytes().to_vec(),
+            self.consumer.key().into_bytes(),
+        ];
+        let name = self.consumer.name();
+        match self.reader.get_many(self.collection, &keys).await {
+            Ok(got) => {
+                let value = |i: usize| {
+                    got.get(i)
+                        .and_then(|g| g.as_ref())
+                        .map(|g| g.value.as_slice())
+                };
+                let outcome = plan(value(0), value(1));
+                metrics::counter!(SHADOW_TOTAL, "consumer" => name, "outcome" => outcome.label())
+                    .increment(1);
+                let mut c = self.counts.lock().unwrap_or_else(|p| p.into_inner());
+                match outcome {
+                    Resume::Inconclusive => c.inconclusive += 1,
+                    Resume::Start { .. } => c.start += 1,
+                    Resume::CaughtUp => c.caught_up += 1,
+                    Resume::Behind { .. } => c.behind += 1,
+                }
+                Some(outcome)
+            }
+            Err(e) => {
+                metrics::counter!(SHADOW_TOTAL, "consumer" => name, "outcome" => "failed")
+                    .increment(1);
+                self.counts.lock().unwrap_or_else(|p| p.into_inner()).failed += 1;
+                warn!(event = "geodb_consumer_position.shadow_failed", error = %e, "shadow read failed");
+                None
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,5 +294,158 @@ mod tests {
         // A replay moved the feed back below the consumer: not "caught up", not work to skip.
         assert_eq!(plan(Some(feed), Some(b"901:x")), Resume::Inconclusive);
         assert_eq!(plan(Some(feed), Some(b"garbage")), Resume::Inconclusive);
+    }
+
+    use std::time::Duration;
+
+    fn hx(s: &str) -> String {
+        s.bytes().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// A `get` answer frame for a row holding `value`.
+    fn row_frame(value: &str) -> String {
+        let body = format!("{}\t0\t{}", "0".repeat(32), hx(value));
+        format!("+{}\n{}", body.len(), body)
+    }
+
+    /// A fake client: logs each request line to `log`, answers puts `applied: 1`, the feed key with
+    /// `feed` and this consumer's key with `stored` (`none` when `None`).
+    fn script(log: &std::path::Path, feed: Option<&str>, stored: Option<&str>) -> String {
+        let frame = |v: Option<&str>| match v {
+            Some(v) => row_frame(v),
+            None => "+4\nnone".to_string(),
+        };
+        format!(
+            "echo ready; while IFS= read -r l; do printf '%s\\n' \"$l\" >> {log}; \
+             case \"$l\" in put*) printf '+10\\napplied: 1';; \
+             get*hex:{feed_key}) printf '{feed}';; \
+             get*) printf '{stored}';; esac; done",
+            log = log.display(),
+            feed_key = hx(FEED_KEY),
+            feed = frame(feed).replace('\n', "\\n").replace('\t', "\\t"),
+            stored = frame(stored).replace('\n', "\\n").replace('\t', "\\t"),
+        )
+    }
+
+    fn cfg(script: &str) -> crate::Config {
+        crate::Config {
+            program: "sh".into(),
+            args: vec!["-c".into(), script.into()],
+            collection: 10,
+            timeout: Duration::from_millis(1500),
+            cooldown: Duration::from_secs(60),
+        }
+    }
+
+    fn tracker(
+        tag: &str,
+        feed: Option<&str>,
+        stored: Option<&str>,
+    ) -> (PositionTracker, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("consumer-position-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("sent");
+        let _ = std::fs::remove_file(&log);
+        let s = script(&log, feed, stored);
+        let t = PositionTracker::new(Consumer::Ranking, cfg(&s), cfg(&s))
+            .with_min_interval(Duration::ZERO);
+        (t, log)
+    }
+
+    fn sent(log: &std::path::Path) -> String {
+        std::fs::read_to_string(log).unwrap_or_default()
+    }
+
+    #[test]
+    fn tracker_is_off_without_the_flag_or_paths() {
+        let vars = |flag: &'static str| {
+            move |k: &str| match k {
+                f if f == flag => Some("1".to_string()),
+                "GEODB_KEY_PATH" => Some("/k".into()),
+                "GEODB_BINDING_PATH" => Some("/b".into()),
+                _ => None,
+            }
+        };
+        assert!(PositionTracker::from_vars(Consumer::Ranking, |_| None).is_none());
+        assert!(
+            PositionTracker::from_vars(Consumer::Ranking, |k| (k == FLAG).then(|| "1".into()))
+                .is_none()
+        );
+        assert!(
+            PositionTracker::from_vars(Consumer::Ranking, vars("GEODB_CURSOR_MIRROR")).is_none()
+        );
+        assert!(PositionTracker::from_vars(Consumer::Ranking, vars(FLAG)).is_some());
+    }
+
+    #[tokio::test]
+    async fn record_writes_the_consumers_row_with_the_block() {
+        let (t, log) = tracker("write", Some("900:x"), None);
+        t.record(812, "p0@5").await;
+        let want = format!(
+            "put\t10\t0\t0\t{}\thex:{}\n",
+            Consumer::Ranking.key(),
+            hx(&render(812, "p0@5"))
+        );
+        assert!(sent(&log).contains(&want), "{}", sent(&log));
+    }
+
+    #[tokio::test]
+    async fn shadow_counts_each_outcome() {
+        let cases: [(&str, Option<&str>, Option<&str>, Resume); 5] = [
+            ("inc", None, Some("5:x"), Resume::Inconclusive),
+            ("start", Some("900:x"), None, Resume::Start { feed: 900 }),
+            ("caught", Some("900:x"), Some("900:y"), Resume::CaughtUp),
+            (
+                "behind",
+                Some("900:x"),
+                Some("850:y"),
+                Resume::Behind {
+                    after: 850,
+                    to: 900,
+                },
+            ),
+            ("ahead", Some("900:x"), Some("901:y"), Resume::Inconclusive),
+        ];
+        for (tag, feed, stored, want) in cases {
+            let (t, _log) = tracker(tag, feed, stored);
+            assert_eq!(t.shadow().await, Some(want), "{tag}");
+            let c = t.counts();
+            let n = c.inconclusive + c.start + c.caught_up + c.behind;
+            assert_eq!(n, 1, "{tag}: {c:?}");
+            assert_eq!(c.failed, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn record_reads_back_what_it_compares() {
+        let (t, log) = tracker("both", Some("900:x"), Some("850:y"));
+        t.record(850, "p0@5").await;
+        assert_eq!(t.counts().behind, 1);
+        // One write, then the two reads.
+        assert_eq!(sent(&log).lines().count(), 3, "{}", sent(&log));
+    }
+
+    #[tokio::test]
+    async fn a_dead_geodb_never_fails_the_caller() {
+        let t = PositionTracker::new(Consumer::Ranking, cfg("exit 1"), cfg("exit 1"))
+            .with_min_interval(Duration::ZERO);
+        t.record(1, "x").await;
+        t.record(2, "x").await;
+        assert_eq!(t.shadow().await, None);
+        let c = t.counts();
+        assert!(c.failed >= 1, "{c:?}");
+        assert_eq!(c.behind + c.start + c.caught_up + c.inconclusive, 0);
+    }
+
+    #[tokio::test]
+    async fn shadow_is_sampled_but_every_record_writes() {
+        let (t, log) = tracker("sample", Some("900:x"), Some("900:y"));
+        let t = t.with_min_interval(Duration::from_secs(3600));
+        t.record(900, "a").await;
+        t.record(900, "b").await;
+        let puts = sent(&log).lines().filter(|l| l.starts_with("put")).count();
+        assert_eq!(puts, 2);
+        assert_eq!(t.counts().caught_up, 1);
     }
 }
