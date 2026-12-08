@@ -22,10 +22,11 @@
 --           in updated order; their space is S even when their values live elsewhere.
 --   TENAME  linked claims with no non-empty Name in any space take none of the 40 slots (the page's
 --           read excludes empty names); a whitespace-only Name does take one.
---   TFNAME  an own Claims relation whose target is in the first 80 rows of the linked-claims window
---           (the page's store loaded it with values in S only) takes its Name in S, and is dropped when
---           that is empty; at row 81 it takes the highest-ranked name. FLATE (row 82): a JS-blank Best
---           title is skipped without claiming the id, and its own Claims relation takes it.
+--   TFNAME  store names: a linked claim takes its Name in S (empty drops it), but one that is an agenda
+--           claim or an own Claims target takes the name ranked across spaces (the page hydrated it with
+--           every space's values); own Claims targets always take the ranked name, in the linked window
+--           or not. FLATE: a JS-blank Best title is skipped without claiming the id, and its own Claims
+--           relation takes it.
 --   TAGENDA agenda pins: 21-day window, DAO spaces only, removed versions count, a relation written in
 --           another space doesn't, Topics must be in S, a malformed created_at is ignored without
 --           raising, a JS-blank name is not pinned; Best rank, then newest listing.
@@ -76,7 +77,8 @@ FROM unnest(ARRAY[
   'U1','U2','U3',
   'TFALL','FBEST','FTOP','TOPH','TOPI','TOPJ','TOPK',
   'TENAME','ENONE','EEMPTY','EBLANK',
-  'TFNAME','FBLK','FWIN','FEDGE','FLATE'
+  'TFNAME','FBLK','FWIN','FEDGE','FLATE',
+  'FAGE','FONLY','AGF','BLKF'
 ]) WITH ORDINALITY AS u(k, n);
 -- Generated keys: TWIN W01..W30, TRESCAN decoys Q01..Q30, TCAP K01..K41, TBIG B01..B45, TNAMES N01..N19,
 -- TENAME M01..M40, TFNAME P01..P78.
@@ -177,10 +179,10 @@ SELECT pg_temp.ent(k) FROM ids WHERE k IN ('CLAIM','DEBATE','EPISODE','AGENDA','
 -- ---------------------------------------------------------------------------
 -- TSRC: A1, A2 Best (A2 also Top); ABL Best but named U+3000 in S1 (JS-blank), named in CRYPTO, and
 -- one of the topic's own Claims relations (its global name, entities_name's unordered first Name, is
--- the S1 one: inserted first and in the lower space, so heap and index order agree). ABL is in the
--- linked-claims window, so the page's store names its relation target with the blank S1 name and it
--- shows nowhere (TFNAME's FLATE is the same claim outside the window). TP1 Top only (Score 5); DB1 a
--- debate arguing DC1; L1 named only in S2 (so neither Best nor Top), linked; F1 an own Claims relation only.
+-- the S1 one: inserted first and in the lower space, so heap and index order agree). Best skips its
+-- blank title; it is also a linked claim, and as an own Claims target the page holds all its values,
+-- so the linked row takes the CRYPTO name. TP1 Top only (Score 5); DB1 a debate arguing DC1; L1 named
+-- only in S2 (so neither Best nor Top), linked; F1 an own Claims relation only.
 -- ---------------------------------------------------------------------------
 SELECT pg_temp.claim('A1', 'TSRC'); SELECT pg_temp.etr('TSRC', 'CLAIM', 'A1', 10);
 SELECT pg_temp.claim('A2', 'TSRC'); SELECT pg_temp.etr('TSRC', 'CLAIM', 'A2', 9); SELECT pg_temp.score('A2', 'S1', 7);
@@ -200,10 +202,10 @@ SELECT pg_temp.rel('TSRC', '73c9e41ee86e4e4ca3f857850518e104'::uuid, 'ABL', 'S1'
 SELECT pg_temp.rel('TSRC', '73c9e41ee86e4e4ca3f857850518e104'::uuid, 'F1', 'S1', 'a0', pg_temp.rid(2), 'S2');
 SELECT pg_temp.rel('TSRC', '73c9e41ee86e4e4ca3f857850518e104'::uuid, 'F1', 'S1', 'A', pg_temp.rid(3));
 
-SELECT assert(pg_temp.order_of('TSRC') = ARRAY['A1','A2','TP1','DC1','L1','F1'],
+SELECT assert(pg_temp.order_of('TSRC') = ARRAY['A1','A2','TP1','DC1','ABL','L1','F1'],
               'sources: Best, Top, debates, linked, own Claims (by relation id); a JS-blank title is skipped');
 SELECT assert((SELECT array_agg(t.source ORDER BY t.position) FROM public.topic_claims(pg_temp.i('TSRC'), pg_temp.i('S1')) t)
-              = ARRAY['best','best','top','debate','linked','relation'],
+              = ARRAY['best','best','top','debate','linked','linked','relation'],
               'sources: the first source wins (A2 is Best and Top: best)');
 SELECT assert((pg_temp.row_of('TSRC', 'DC1')).name = 'The debated claim'
               AND (pg_temp.row_of('TSRC', 'A1')).name = 'Claim A1',
@@ -347,8 +349,8 @@ SELECT assert(pg_temp.order_of('TERANK') = ARRAY['EL2','EL1','EL3','EX'],
               'linked: Best-ranked first, then (failing a feed filter or unscored) in updated order');
 SELECT assert((SELECT array_agg(pg_temp.k(f.id) ORDER BY f.ordinality)
                FROM public.entities_ranked_for_feed(NULL, NULL, NULL, ARRAY[pg_temp.i('S1')], ARRAY[pg_temp.i('CLAIM')]) WITH ORDINALITY f
-               WHERE f.id IN (SELECT l.entity_id FROM trending.topic_order_linked(pg_temp.i('TERANK'), pg_temp.i('S1')) l))
-              = (SELECT array_agg(pg_temp.k(l.entity_id) ORDER BY l.ord) FROM trending.topic_order_linked(pg_temp.i('TERANK'), pg_temp.i('S1')) l
+               WHERE f.id IN (SELECT l.entity_id FROM trending.topic_order_linked(pg_temp.i('TERANK'), pg_temp.i('S1'), '{}') l))
+              = (SELECT array_agg(pg_temp.k(l.entity_id) ORDER BY l.ord) FROM trending.topic_order_linked(pg_temp.i('TERANK'), pg_temp.i('S1'), '{}') l
                  WHERE l.entity_id IN (SELECT f.id FROM public.entities_ranked_for_feed(NULL, NULL, NULL, ARRAY[pg_temp.i('S1')], ARRAY[pg_temp.i('CLAIM')]) f)
                    AND l.ord <= 2),
               'linked rank equals entities_ranked_for_feed''s own order on the page');
@@ -371,33 +373,41 @@ SELECT assert(pg_temp.order_of('TENAME') = ARRAY(SELECT 'M' || lpad(n::text, 2, 
               'linked: claims with no non-empty Name take no slot of the 40; a whitespace Name does');
 
 -- ---------------------------------------------------------------------------
--- TFNAME: the linked-claims window, newest first, is FBLK (row 1), P01..P78 (rows 2-79), FWIN (row 80),
--- FEDGE (row 81), FLATE (row 82); all tagged in S1, typed Claim only in S2 except FLATE. Each P is named '' in S1 and 'Named P..'
--- in S2, so the linked read skips it. FBLK, FWIN and FEDGE are the topic's own Claims relations (in that
--- relation id order), each named in ROOT first: FBLK '' in S1, FWIN and FEDGE 'S1 ...' in S1. The
--- page's store holds rows 1-80 with their S1 values, so FBLK's title is '' (dropped) and FWIN's is its
--- S1 name; FEDGE was never loaded and takes ROOT's, the highest-ranked. FLATE is TSRC's ABL outside
--- the window: a Best claim (typed Claim in S1) named U+3000 in S1 first, then 'Crypto FLATE' in
--- CRYPTO, and the fourth own Claims relation. Best and Top skip its blank title; the relation takes it.
+-- TFNAME: the linked-claims window, newest first, is FAGE, FONLY, FBLK, P01..P46, FWIN (row 50: past the 40
+-- the page shows, inside the 40 it prefetches), P47..P78, FEDGE, FLATE; all tagged in S1, typed Claim only
+-- in S2 except FLATE (so none but FLATE is Best or Top, and none is ranked: linked rows keep updated
+-- order). Each P is named '' in S1 and 'Named P..' in S2, so its linked row is dropped (the read loads S1
+-- values only). FONLY, FAGE, FBLK, FWIN and FEDGE are named in ROOT; FONLY and FAGE also 'S1 ..' in S1,
+-- FBLK '' in S1, FWIN and FEDGE 'S1 ..' in S1. FAGE is listed on a recent agenda in S1, and FBLK, FWIN,
+-- FEDGE, FLATE are the topic's own Claims relations, so the page hydrates them with every space's values:
+-- FAGE's and FBLK's linked rows take the ROOT name, FONLY's keeps its S1 name. FWIN and FEDGE take ROOT's
+-- like any own Claims target. FLATE is TSRC's ABL outside the window: a Best claim (typed Claim in S1)
+-- named U+3000 in S1 first, then 'Crypto FLATE' in CRYPTO. Best and Top skip its blank title; its own
+-- Claims relation takes it.
 -- ---------------------------------------------------------------------------
-SELECT pg_temp.ent('FBLK', '1790020000'), pg_temp.ent('FWIN', '1790018000'), pg_temp.ent('FEDGE', '1790017999');
+SELECT pg_temp.ent('FAGE', '1790020002'), pg_temp.ent('FONLY', '1790020001');
+SELECT pg_temp.ent('FBLK', '1790020000'), pg_temp.ent('FWIN', '1790018953'), pg_temp.ent('FEDGE', '1790017999');
 SELECT pg_temp.claim('FLATE', 'TFNAME', 'S1', U&'\3000', '1790017998'); SELECT pg_temp.etr('TFNAME', 'CLAIM', 'FLATE', 5);
 SELECT pg_temp.name('FLATE', 'CRYPTO', 'Crypto FLATE');
 SELECT pg_temp.ent(k, (1790019000 - n)::text) FROM unnest(ARRAY(SELECT 'P' || lpad(n::text, 2, '0') FROM generate_series(1, 78) n)) WITH ORDINALITY AS u(k, n);
 SELECT pg_temp.typed(k, 'CLAIM', 'S2'), pg_temp.tag(k, 'TFNAME', 'S1')
-FROM unnest(ARRAY(SELECT 'P' || lpad(n::text, 2, '0') FROM generate_series(1, 78) n) || ARRAY['FBLK','FWIN','FEDGE']) k;
+FROM unnest(ARRAY(SELECT 'P' || lpad(n::text, 2, '0') FROM generate_series(1, 78) n) || ARRAY['FAGE','FONLY','FBLK','FWIN','FEDGE']) k;
 SELECT pg_temp.name(k, 'S1', ''), pg_temp.name(k, 'S2', 'Named ' || k)
 FROM unnest(ARRAY(SELECT 'P' || lpad(n::text, 2, '0') FROM generate_series(1, 78) n)) k;
-SELECT pg_temp.name(k, 'ROOT', 'Root ' || k) FROM unnest(ARRAY['FBLK','FWIN','FEDGE']) k;
-SELECT pg_temp.name('FBLK', 'S1', ''), pg_temp.name('FWIN', 'S1', 'S1 FWIN'), pg_temp.name('FEDGE', 'S1', 'S1 FEDGE');
+SELECT pg_temp.name(k, 'ROOT', 'Root ' || k) FROM unnest(ARRAY['FAGE','FONLY','FBLK','FWIN','FEDGE']) k;
+SELECT pg_temp.name('FAGE', 'S1', 'S1 FAGE'), pg_temp.name('FONLY', 'S1', 'S1 FONLY'), pg_temp.name('FBLK', 'S1', ''),
+       pg_temp.name('FWIN', 'S1', 'S1 FWIN'), pg_temp.name('FEDGE', 'S1', 'S1 FEDGE');
+SELECT pg_temp.agenda('AGF', 'S1', pg_temp.ago(1), 'BLKF', ARRAY['FAGE']);
 SELECT pg_temp.rel('TFNAME', '73c9e41ee86e4e4ca3f857850518e104'::uuid, k, 'S1', NULL, pg_temp.rid(9000 + n::integer))
 FROM unnest(ARRAY['FBLK','FWIN','FEDGE','FLATE']) WITH ORDINALITY AS u(k, n);
-SELECT assert(pg_temp.order_of('TFNAME') = ARRAY['FWIN','FEDGE','FLATE'],
-              'own Claims: a target the linked read loaded with an empty Name in S is dropped, as the store names it');
-SELECT assert((pg_temp.row_of('TFNAME', 'FWIN')).name = 'S1 FWIN' AND (pg_temp.row_of('TFNAME', 'FWIN')).source = 'relation',
-              'own Claims: a target at row 80 of the linked window takes its Name in S');
+SELECT assert(pg_temp.order_of('TFNAME') = ARRAY['FAGE','FONLY','FBLK','FWIN','FEDGE','FLATE'],
+              'store names: agenda first; linked rows in updated order; an own Claims target with an empty Name in S is kept');
+SELECT assert((SELECT array_agg(t.source || ':' || t.name ORDER BY t.position)
+               FROM public.topic_claims(pg_temp.i('TFNAME'), pg_temp.i('S1'), 4) t)
+              = ARRAY['linked:Root FAGE','linked:S1 FONLY','linked:Root FBLK','relation:Root FWIN'],
+              'store names: hydrated linked rows (agenda claim, own Claims target) take the ranked name, others the Name in S');
 SELECT assert((pg_temp.row_of('TFNAME', 'FEDGE')).name = 'Root FEDGE',
-              'own Claims: a target at row 81 of the linked window takes the highest-ranked Name');
+              'own Claims: a target outside the linked window takes the highest-ranked Name');
 SELECT assert((pg_temp.row_of('TFNAME', 'FLATE')).name = 'Crypto FLATE' AND (pg_temp.row_of('TFNAME', 'FLATE')).source = 'relation'
               AND (pg_temp.row_of('TFNAME', 'FLATE')).claim_space_id = pg_temp.i('S1'),
               'sources: a JS-blank Best title is skipped without claiming the id; a later source takes it');

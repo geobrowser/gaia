@@ -311,8 +311,7 @@ $$;
 -- The linked-claims read's window (geogenesis useTopicLinkedEntities): entities typed Claim (in any
 -- space) with a Topics relation to T written in S and a non-empty Name in some space (the read's
 -- `name: {isNull: false, isNot: ""}`, which entityComputedTextFilterPlugin turns into the EXISTS
--- below), most recently updated first, then id; the first `rows_wanted`. The page reads 40 and
--- prefetches the next 40 into its store, so source E uses 40 and source F's titles use 80.
+-- below), most recently updated first, then id; the first `rows_wanted` (source E reads 40).
 CREATE OR REPLACE FUNCTION trending.topic_order_linked_window(topic uuid, space uuid, rows_wanted integer)
 RETURNS TABLE (entity_id uuid, n bigint)
 LANGUAGE sql STABLE AS $$
@@ -335,16 +334,19 @@ LANGUAGE sql STABLE AS $$
 $$;
 --> statement-breakpoint
 
--- The name the page's store gives an entity it loaded through the linked-claims read, which reads
--- values in S only: its Name in S (a non-empty one first, then by id; a lone empty one stays empty),
--- else the API's name (entities_name).
-CREATE OR REPLACE FUNCTION trending.topic_order_name_in_space(entity uuid, space uuid)
+-- The name the page's store gives an entity (store.getEntity, unscoped: Entities.name over the Name
+-- values it holds, pickBySpaceRank): a non-empty one first, then the highest-ranked space, then the
+-- lower space id (getTopRankedSpaceId), then the value id; a lone or all-empty Name stays empty; no
+-- Name value at all gives the API's name (entities_name). `space` is the one space whose values the
+-- store holds, or NULL when it holds every space's.
+CREATE OR REPLACE FUNCTION trending.topic_order_store_name(entity uuid, space uuid)
 RETURNS text
 LANGUAGE sql STABLE AS $$
   SELECT COALESCE((SELECT v.text FROM public.values v
-                   WHERE v.entity_id = entity AND v.space_id = space
+                   WHERE v.entity_id = entity AND (space IS NULL OR v.space_id = space)
                      AND v.property_id = 'a126ca530c8e48d5b88882c734c38935'::uuid     -- Name
-                   ORDER BY (v.text IS NULL OR v.text = ''), v.id
+                   ORDER BY (v.text IS NULL OR v.text = ''), trending.topic_order_space_rank(v.space_id),
+                            v.space_id, v.id
                    LIMIT 1),
                   (SELECT public.entities_name(e) FROM public.entities e WHERE e.id = entity))
 $$;
@@ -352,12 +354,16 @@ $$;
 
 -- Linked claims (source E): the first 40 of the linked-claims window, re-sorted by Best
 -- (claims-best-order): the ids entities_ranked_for_feed([S], [Claim]) returns, in its order, then
--- the rest in updated order. The title is topic_order_name_in_space (an empty Name in S drops the
--- row); the space the page links them in is always S (resolveEntitySpaceId: they have a value in S,
--- or their spaces include S through the Topics relation).
+-- the rest in updated order. The space the page links them in is always S (resolveEntitySpaceId: they
+-- have a value in S, or their spaces include S through the Topics relation).
+-- The title is the store's name (topic_order_store_name). The linked read loads values in S only, so
+-- that is the Name in S (an empty one drops the row), except for `hydrated` ids: the page's first
+-- render, before the linked read lands, lists agenda claims and the topic's own Claims targets as
+-- seeds without a claim kind, and its claim hydration (useQueryEntities by id, no space) loads every
+-- space's values for them, so they take the name ranked across all spaces.
 -- entities_ranked_for_feed is called without ORDINALITY so it inlines and ranks only the page; its
 -- own order (ranking_score DESC, entity_id DESC) is applied here.
-CREATE OR REPLACE FUNCTION trending.topic_order_linked(topic uuid, space uuid)
+CREATE OR REPLACE FUNCTION trending.topic_order_linked(topic uuid, space uuid, hydrated uuid[])
 RETURNS TABLE (ord integer, entity_id uuid, title text)
 LANGUAGE sql STABLE AS $$
   WITH page AS (
@@ -371,7 +377,7 @@ LANGUAGE sql STABLE AS $$
     WHERE f.id IN (SELECT p.id FROM page p)
   )
   SELECT row_number() OVER (ORDER BY rk.r NULLS LAST, p.n)::integer, p.id,
-         trending.topic_order_name_in_space(p.id, space)
+         trending.topic_order_store_name(p.id, CASE WHEN p.id = ANY(hydrated) THEN NULL ELSE space END)
   FROM page p
   LEFT JOIN ranked rk ON rk.id = p.id
 $$;
@@ -381,24 +387,22 @@ $$;
 -- (geogenesis readEntityRelations walks the topic's relations as the entity read returns them, the
 -- API's primary-key order, and keeps a target's first; `position` plays no part); the page links each
 -- in the relation's target space, else S. The title is the target's highest-ranked non-empty Name
--- (geogenesis RelationDtoLive: SPACE_RANK, earlier value on a tie), else its global name. But the
--- page reads these relations from its store, which renames a target it has loaded itself
--- (resolveRelationNames): a target in the first 80 rows of the linked-claims window (the 40 the page
--- shows and the 40 it prefetches, both read with values in S only) takes topic_order_name_in_space,
--- so an empty Name in S drops it here too.
+-- (geogenesis RelationDtoLive: SPACE_RANK, earlier value on a tie), else its global name. The page's
+-- store renames a target it has loaded (resolveRelationNames, same rule), and the linked read loads
+-- some with values in S only; but every target the page shows is a seed without a claim kind, which
+-- its claim hydration (useQueryEntities by id, no space) loads with every space's values, so the
+-- ranked name is the one it settles on whether or not the linked read saw the target.
 CREATE OR REPLACE FUNCTION trending.topic_order_direct(topic uuid, space uuid)
 RETURNS TABLE (ord integer, entity_id uuid, title text, to_space_id uuid)
 LANGUAGE sql STABLE AS $$
   SELECT row_number() OVER (ORDER BY d.id)::integer, d.to_entity_id,
-         CASE WHEN d.to_entity_id IN (SELECT w.entity_id FROM trending.topic_order_linked_window(topic, space, 80) w)
-           THEN trending.topic_order_name_in_space(d.to_entity_id, space)
-           ELSE COALESCE((SELECT v.text FROM public.values v
-                          WHERE v.entity_id = d.to_entity_id
-                            AND v.property_id = 'a126ca530c8e48d5b88882c734c38935'::uuid -- Name
-                            AND v.text <> ''
-                          ORDER BY trending.topic_order_space_rank(v.space_id), v.id
-                          LIMIT 1),
-                         public.entities_name(t)) END,
+         COALESCE((SELECT v.text FROM public.values v
+                   WHERE v.entity_id = d.to_entity_id
+                     AND v.property_id = 'a126ca530c8e48d5b88882c734c38935'::uuid      -- Name
+                     AND v.text <> ''
+                   ORDER BY trending.topic_order_space_rank(v.space_id), v.id
+                   LIMIT 1),
+                  public.entities_name(t)),
          d.to_space_id
   FROM (
     SELECT DISTINCT ON (r.to_entity_id) r.id, r.to_entity_id, r.to_space_id
@@ -514,6 +518,17 @@ BEGIN
       FROM trending.topic_order_best(pair.t, pair.s, 'fd51f93520634617be397b672b23364c'::uuid) d
       LEFT JOIN LATERAL trending.topic_order_debate_claim(d.entity_id, pair.s) dc ON true
     ),
+    direct AS (
+      SELECT f.ord, f.entity_id, f.title, f.to_space_id FROM trending.topic_order_direct(pair.t, pair.s) f
+    ),
+    agenda AS (
+      SELECT a.entity_id, a.name, a.listed_at
+      FROM unnest(agenda_ids, agenda_names, agenda_listed) AS a(entity_id, name, listed_at)
+      WHERE EXISTS (SELECT 1 FROM public.relations r
+                    WHERE r.from_entity_id = a.entity_id
+                      AND r.type_id = '806d52bc27e94c9193c057978b093351'::uuid       -- Topics
+                      AND r.to_entity_id = pair.t AND r.space_id = pair.s)
+    ),
     -- Best, Top and debate rows count only with a Topics relation to T written in S.
     tagged AS (
       SELECT DISTINCT r.from_entity_id AS id
@@ -539,10 +554,11 @@ BEGIN
       FROM debates d WHERE d.claim_id IS NOT NULL AND d.debate_id IN (SELECT id FROM tagged)
       UNION ALL
       SELECT 4, l.ord, l.entity_id, l.title, pair.s, 'linked'
-      FROM trending.topic_order_linked(pair.t, pair.s) l
+      FROM trending.topic_order_linked(pair.t, pair.s,
+                                       ARRAY(SELECT x.entity_id FROM agenda x UNION SELECT x.entity_id FROM direct x)) l
       UNION ALL
       SELECT 5, f.ord, f.entity_id, f.title, COALESCE(f.to_space_id, pair.s), 'relation'
-      FROM trending.topic_order_direct(pair.t, pair.s) f
+      FROM direct f
     ),
     -- First source wins; a blank title is skipped without claiming the id.
     seeds AS (
@@ -559,14 +575,6 @@ BEGIN
     -- T11 fills this group (and removes its ids from the others); it keeps its own order.
     ranked AS (
       SELECT NULL::uuid AS entity_id, NULL::numeric AS weight WHERE false
-    ),
-    agenda AS (
-      SELECT a.entity_id, a.name, a.listed_at
-      FROM unnest(agenda_ids, agenda_names, agenda_listed) AS a(entity_id, name, listed_at)
-      WHERE EXISTS (SELECT 1 FROM public.relations r
-                    WHERE r.from_entity_id = a.entity_id
-                      AND r.type_id = '806d52bc27e94c9193c057978b093351'::uuid       -- Topics
-                      AND r.to_entity_id = pair.t AND r.space_id = pair.s)
     ),
     -- Agenda claims first: Best rank (absent last), newest listing, then the name compared as
     -- ASCII-lowercased code points, then as code points (COLLATE "C" on UTF-8 is code-point order),
