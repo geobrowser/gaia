@@ -1,0 +1,36 @@
+# Alert on geo-db parking live reads at the claim queue. W-ZCGQ (2026-12-08) traced the gateway's shadow
+# "failed: timeout" share to reads that wait for a claim slot (park cause claim_queue_cap) until the 1500 ms
+# gateway deadline expires: 99.99% of 439k parks in 6h were claim_queue_cap. The only earlier alert,
+# GatewayShadowTimeoutShareHigh, is gateway-side and fires after the damage.
+#
+# Threshold: the live claim_queue_cap park rate (10m) over the 48h to 2026-12-08 21:30Z had a median of 1.2/s,
+# p75 5.4/s, p90 12.4/s and a peak of 87/s, in bursts of minutes. Above 10/s for 30m fired 2 times in 48h
+# (above 1/s for 10m: 54 times). Tune from that series, not by guessing.
+#
+#   kubectl apply -f monitoring/k8s/v2/geodb-claim-queue-alerts.yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: geodb-claim-queue
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: geodb.claim-queue
+      rules:
+        - alert: GeodbLiveClaimQueueParking
+          expr: |
+            sum(rate(geodb_requests_parked_by_cause_total{namespace="gaia", job="geodb", class="live", cause="claim_queue_cap"}[10m])) > 10
+          for: 30m
+          labels:
+            severity: warning
+            service: geodb
+            namespace: gaia
+          annotations:
+            summary: geo-db is parking live reads at the claim queue ({{ $value | humanize }} per second)
+            description: >-
+              Live reads are waiting for a claim slot (cause claim_queue_cap), so gateway shadow reads time out
+              before geo-db starts them. See the GeodbLiveClaimQueueParking row in geodb/RUNBOOK.md for the cause
+              split, the shadow share and the W-ZCGQ method. Raising claim_queue_cap cannot help (it is clamped to
+              the worker count); lower the shadow burst or add a lane.
