@@ -363,6 +363,7 @@ mod tests {
             score,
             position,
             ballots: 1,
+            weight: None,
         }
     }
 

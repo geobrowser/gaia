@@ -35,6 +35,16 @@
 //! `k8s/*/backfill-cronjob.yaml`) surfaces failures as a failed Job instead
 //! of a silently-green one.
 //!
+//! Also runs the ranking-property key passes (GEO-3945,
+//! `ranking_property::run_key_passes`): links ranks published with a "Ranked
+//! for" / "Ranking property" pair that gaia never linked, recovers an
+//! unregistered Rank's key from its pair, and resolves and recomputes every key
+//! (deleting one only after two sweeps in a row find it not rankable).
+//!
+//! `--verify-blocks [ids...]` (GEO-3945, read-only) scores each Ranking Block
+//! with main's frozen code and the current code on the same inputs and exits 1
+//! on any difference. Run it from the new image before deploying.
+//!
 //! Usage: `DATABASE_URL=... cargo run -p ranking-indexer --bin backfill_blocks`
 //! Add `DRY_RUN=true` to list candidates without writing anything.
 //!
@@ -117,6 +127,10 @@ async fn main() -> Result<(), IndexerError> {
         return Ok(());
     }
 
+    if let Some(pos) = env::args().position(|a| a == "--verify-blocks") {
+        return verify_blocks(&storage, env::args().skip(pos + 1).collect()).await;
+    }
+
     let block_candidates = storage.find_unregistered_ranking_blocks().await?;
     let stale_blocks = storage.find_stale_ranking_type_blocks().await?;
     let rank_candidates = storage.find_unregistered_ranks().await?;
@@ -164,6 +178,13 @@ async fn main() -> Result<(), IndexerError> {
         for id in &all_blocks {
             info!(block_id = %id, "would recompute (--recompute-all)");
         }
+        ranking_indexer::ranking_property::run_key_passes(
+            &storage,
+            Utc::now(),
+            true,
+            &mut HashSet::new(),
+        )
+        .await?;
         return Ok(());
     }
 
@@ -191,7 +212,8 @@ async fn main() -> Result<(), IndexerError> {
         && queued.is_empty()
         && all_blocks.is_empty()
     {
-        if fill_failed {
+        let key_failed = key_passes(&storage, Utc::now(), &mut HashSet::new()).await;
+        if fill_failed || key_failed > 0 {
             std::process::exit(1);
         }
         return Ok(());
@@ -284,11 +306,29 @@ async fn main() -> Result<(), IndexerError> {
     let mut affected_blocks: HashSet<uuid::Uuid> = HashSet::new();
     for (rank_id, space_id) in rank_candidates {
         match storage.get_rank_config_from_kg(rank_id, space_id).await {
-            Ok(Some(rank)) => {
+            Ok(Some(mut rank)) => {
+                // No RANK_BLOCK link: a ranking-property ballot links to its
+                // key through its latest pair (GEO-3945).
+                let property_relation = match ranking_indexer::ranking_property::attach_kg_pair(
+                    &storage, &mut rank,
+                )
+                .await
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        error!(rank_id = %rank_id, error = %e, "failed to read the rank's pair from kg");
+                        failed += 1;
+                        continue;
+                    }
+                };
                 let block_id = rank.block_id;
                 // Never over a tombstone: an edit may have deleted the Rank
                 // since it was listed above (GEO-3591).
-                match storage.recover_ranking(&rank).await {
+                let recovered = match property_relation {
+                    Some(p) => storage.recover_key_ranking(&rank, p).await,
+                    None => storage.recover_ranking(&rank).await,
+                };
+                match recovered {
                     Ok(true) => {}
                     Ok(false) => {
                         info!(rank_id = %rank_id, space_id = %space_id, "deleted or registered meanwhile — skipping");
@@ -396,6 +436,8 @@ async fn main() -> Result<(), IndexerError> {
         );
     }
 
+    failed += key_passes(&storage, now, &mut handled_blocks).await;
+
     info!(
         recovered_blocks,
         still_unregistered_blocks,
@@ -409,6 +451,71 @@ async fn main() -> Result<(), IndexerError> {
         "backfill complete"
     );
     if failed > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// The ranking-property key passes (GEO-3945): link unlinked ranks from their
+/// pair, then resolve and recompute every key, deleting one only after two
+/// sweeps in a row find it not rankable. Returns the failures.
+async fn key_passes(
+    storage: &Storage,
+    now: chrono::DateTime<Utc>,
+    handled: &mut HashSet<uuid::Uuid>,
+) -> usize {
+    match ranking_indexer::ranking_property::run_key_passes(storage, now, false, handled).await {
+        Ok(stats) => {
+            info!(
+                linked = stats.linked,
+                recomputed = stats.recomputed,
+                absent_kept = stats.absent_kept,
+                deleted = stats.deleted,
+                failed = stats.failed,
+                "ranking-property key passes complete"
+            );
+            stats.failed
+        }
+        Err(e) => {
+            error!(error = %e, "ranking-property key passes failed");
+            1
+        }
+    }
+}
+
+/// `--verify-blocks [ids...]` (GEO-3945, read-only): score each Ranking Block
+/// (every registered one when no id is given) with main's frozen code and the
+/// current code on the same inputs and print any difference. Exits 1 on a
+/// mismatch. Differences from the stored scores are printed as information.
+async fn verify_blocks(storage: &Storage, ids: Vec<String>) -> Result<(), IndexerError> {
+    let ids: Vec<uuid::Uuid> = if ids.is_empty() {
+        storage.find_all_ranking_blocks().await?
+    } else {
+        ids.iter()
+            .map(|s| {
+                uuid::Uuid::parse_str(s)
+                    .map_err(|e| IndexerError::Config(format!("--verify-blocks: bad id {s}: {e}")))
+            })
+            .collect::<Result<_, _>>()?
+    };
+    let now = Utc::now();
+    let (mut mismatched, mut checked) = (0usize, 0usize);
+    for id in &ids {
+        let v = ranking_indexer::verify_blocks::verify_block(storage, *id, now).await?;
+        if !v.registered {
+            warn!(block_id = %id, "not a registered Ranking Block; skipped");
+            continue;
+        }
+        checked += 1;
+        if v.mismatches > 0 {
+            mismatched += 1;
+            error!(block_id = %id, rows = v.rows, mismatches = v.mismatches, "main and the new code score this block differently");
+        } else {
+            info!(block_id = %id, rows = v.rows, stored_diffs = v.stored_diffs, "identical to main");
+        }
+    }
+    info!(checked, mismatched, "verify-blocks complete");
+    if mismatched > 0 {
         std::process::exit(1);
     }
     Ok(())

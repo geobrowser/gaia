@@ -19,6 +19,10 @@ use crate::models::{BlockMeta, Ranking, RankingBlock, RankingItem};
 use crate::publish::{provenance_ids, RankPositionRow};
 use crate::scoring::{BlockScoring, ScoreRow, ScoringMode};
 
+/// Ranking-property keys (GEO-3945).
+mod keys;
+pub use keys::{CanonicalSpaces, KgPair, TargetGuard, TargetLinkWrite, TargetLinked};
+
 /// Resolve one submission-window bound from separately queried legacy/datetime
 /// columns: the datetime property (GEO-2253) wins per-bound; the legacy date
 /// property is the fallback. Mirrors `detect::window_bound`'s precedence so
@@ -145,6 +149,7 @@ impl Storage {
                 score,
                 position,
                 ballots,
+                weight: None,
             })
             .collect();
             out.push((block, rows));
@@ -983,6 +988,9 @@ impl Storage {
     /// the rank's space — a same-id rank perspectived into another space is left
     /// untouched. `relation_id` is the `RANK_BLOCK` relation's id, kept so a
     /// later delete of it unlinks the rank ([`Self::unlink_rankings_by_relation`]).
+    /// It also clears `ranking_property_relation_id` (always NULL on a block
+    /// ballot), so a key ballot moved onto a block can't later be unlinked by a
+    /// delete of its old "Ranking property" relation (GEO-3945).
     pub async fn set_ranking_block(
         &self,
         ranking_id: Uuid,
@@ -1002,7 +1010,8 @@ impl Storage {
                  WHERE id = $1 AND space_id = $3 FOR UPDATE \
              ), moved AS ( \
                  UPDATE ranks.rankings r \
-                 SET block_id = $2, block_relation_id = $4, updated_at = now() \
+                 SET block_id = $2, block_relation_id = $4, ranking_property_relation_id = NULL, \
+                     updated_at = now() \
                  FROM old WHERE r.id = old.id AND r.space_id = old.space_id \
                  RETURNING old.block_id \
              ) \
@@ -1019,10 +1028,16 @@ impl Storage {
         Ok(moved_from)
     }
 
-    /// Unlink every rank in `space_id` whose `RANK_BLOCK` relation is among
-    /// `relation_ids` (deleted by an edit in that space), so it stops counting
+    /// Unlink every rank in `space_id` whose `RANK_BLOCK` relation (or, for a
+    /// ranking-property ballot, its "Ranked for" or "Ranking property" relation,
+    /// GEO-3945) is among `relation_ids` (deleted by an edit in that space), so it stops counting
     /// in that block. A delete from any other space is ignored, as the
     /// kg-indexer ignores it (it deletes relations by `(id, space_id)`).
+    ///
+    /// A Ranking Block ballot's relation id is cleared, as before. A key
+    /// ballot keeps both relation ids of the withdrawn pair with `block_id`
+    /// NULL, so the hourly backfill never relinks that exact pair from a
+    /// `relations` table the kg-indexer hasn't caught up on (GEO-3945).
     ///
     /// The old blocks are queued in `ranks.pending_recomputes` in the same
     /// statement, so a retry after a failed recompute still finds them (see
@@ -1038,11 +1053,15 @@ impl Storage {
         let blocks: Vec<Uuid> = sqlx::query_scalar(
             "WITH old AS ( \
                  SELECT id, space_id, block_id FROM ranks.rankings \
-                 WHERE block_relation_id = ANY($1) AND space_id = $2 AND block_id IS NOT NULL \
+                 WHERE (block_relation_id = ANY($1) OR ranking_property_relation_id = ANY($1)) \
+                   AND space_id = $2 AND block_id IS NOT NULL \
                  FOR UPDATE \
              ), unlinked AS ( \
                  UPDATE ranks.rankings r \
-                 SET block_id = NULL, block_relation_id = NULL, updated_at = now() \
+                 SET block_id = NULL, \
+                     block_relation_id = CASE WHEN r.ranking_property_relation_id IS NULL \
+                                              THEN NULL ELSE r.block_relation_id END, \
+                     updated_at = now() \
                  FROM old WHERE r.id = old.id AND r.space_id = old.space_id \
                  RETURNING old.block_id \
              ) \
@@ -1543,9 +1562,11 @@ impl Storage {
             let scores: Vec<f64> = rows.iter().map(|r| r.score).collect();
             let positions: Vec<i32> = rows.iter().map(|r| r.position).collect();
             let ballots: Vec<i32> = rows.iter().map(|r| r.ballots).collect();
+            // NULL on every Ranking Block row; set on ranking-property key rows (GEO-3945).
+            let weights: Vec<Option<f64>> = rows.iter().map(|r| r.weight).collect();
             sqlx::query(
-                "INSERT INTO ranks.ranking_scores (block_id, entity_id, space_id, score, position, ballots) \
-                 SELECT $1, * FROM UNNEST($2::uuid[], $3::uuid[], $4::float8[], $5::int4[], $6::int4[])",
+                "INSERT INTO ranks.ranking_scores (block_id, entity_id, space_id, score, position, ballots, weight) \
+                 SELECT $1, * FROM UNNEST($2::uuid[], $3::uuid[], $4::float8[], $5::int4[], $6::int4[], $7::float8[])",
             )
             .bind(block_id)
             .bind(&entity_ids)
@@ -1553,6 +1574,7 @@ impl Storage {
             .bind(&scores)
             .bind(&positions)
             .bind(&ballots)
+            .bind(&weights)
             .execute(&mut *tx)
             .await?;
         }

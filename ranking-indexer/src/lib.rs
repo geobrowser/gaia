@@ -47,10 +47,12 @@ pub mod private_snapshot;
 pub mod publish;
 pub mod ranking_config;
 pub mod ranking_places_compute;
+pub mod ranking_property;
 pub mod ranks_reads_shadow;
 pub mod recompute;
 pub mod refresh_state;
 pub mod scoring;
+pub mod scoring_reference;
 pub mod sql_helpers;
 pub mod stance_graph;
 pub mod stance_map;
@@ -67,6 +69,7 @@ pub mod user_interest;
 pub mod user_interest_shadow;
 pub mod user_topic_signals_mirror;
 pub mod user_topic_signals_reconcile;
+pub mod verify_blocks;
 pub mod wallet_hash;
 
 #[cfg(test)]

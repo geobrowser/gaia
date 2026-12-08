@@ -127,9 +127,16 @@ pub async fn apply_membership_event(
         }
     }
 
-    let blocks = storage
+    let mut blocks = storage
         .blocks_with_rankings_from(change.space_id, change.member_space_id)
         .await?;
+    // Members-based ranking-property keys (GEO-3945) holding a ballot from
+    // this voter whose canonical spaces include the changed space.
+    blocks.extend(
+        storage
+            .keys_with_rankings_from(change.space_id, change.member_space_id)
+            .await?,
+    );
     let now = Utc::now();
     for block_id in &blocks {
         recompute_block(*block_id, meta, now, storage).await?;
