@@ -125,7 +125,7 @@ jobs:
 
       # The suites panic on a missing URL while CI is set, but that guard lives
       # inside each test file and a new e2e file can forget it. This step does
-      # not trust it: it re-runs the three e2e binaries (already compiled, so
+      # not trust it: it re-runs the four e2e binaries (already compiled, so
       # cheap) with output shown and fails unless at least 13 cases ran and no
       # case printed a "skipping" line. A case that returns early reports `ok`,
       # so the pass count alone cannot tell a skip from a run.
@@ -135,6 +135,7 @@ jobs:
           min=13
           cargo test -p ranking-indexer \
             --test e2e --test topic_interest_e2e --test user_interest_shadow_e2e \
+            --test ranking_property_keys_e2e \
             -- --nocapture 2>&1 | tee e2e-output.log
           if grep -qi 'skipping' e2e-output.log; then
             echo "::error::an e2e case printed a skip message, so it did not execute"
