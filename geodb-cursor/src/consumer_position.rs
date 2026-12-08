@@ -90,6 +90,10 @@ pub fn plan(feed: Option<&[u8]>, stored: Option<&[u8]>) -> Resume {
 /// The feeder's row, the feed a position is compared with.
 pub const FEED_KEY: &str = "geodb-feeder-applied";
 pub const SHADOW_TOTAL: &str = "geodb_consumer_position_shadow_total";
+/// Successful position writes, by consumer.
+pub const WRITES_TOTAL: &str = "geodb_consumer_position_writes_total";
+/// Failed position writes, by consumer.
+pub const WRITE_ERRORS_TOTAL: &str = "geodb_consumer_position_write_errors_total";
 
 impl Resume {
     /// The `outcome` label of [`SHADOW_TOTAL`].
@@ -134,6 +138,11 @@ pub const SHADOW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(
 
 impl PositionTracker {
     pub fn new(consumer: Consumer, writer: crate::Config, reader: crate::Config) -> Self {
+        // Register both write counters at 0 so the series exist from start-up: a counter created by
+        // its first increment makes `increase()` read 0 for the step it appears at 1, which is the
+        // first error the alert exists to catch.
+        metrics::counter!(WRITES_TOTAL, "consumer" => consumer.name()).absolute(0);
+        metrics::counter!(WRITE_ERRORS_TOTAL, "consumer" => consumer.name()).absolute(0);
         Self {
             consumer,
             collection: writer.collection,
@@ -167,6 +176,14 @@ impl PositionTracker {
             SHADOW_TOTAL,
             "consumer position rows compared with the applied-block feed, by consumer and outcome"
         );
+        metrics::describe_counter!(
+            WRITES_TOTAL,
+            "consumer position writes that succeeded, by consumer"
+        );
+        metrics::describe_counter!(
+            WRITE_ERRORS_TOTAL,
+            "consumer position writes that failed, by consumer"
+        );
         Some(Self::new(consumer, writer, reader))
     }
 
@@ -188,11 +205,11 @@ impl PositionTracker {
                 warn!(event = "geodb_consumer_position.write_failed", key, error = %e,
                     "consumer position write failed; the consumer's own commit is unaffected");
             }
-            metrics::counter!("geodb_consumer_position_write_errors_total",
+            metrics::counter!(WRITE_ERRORS_TOTAL,
                 "consumer" => self.consumer.name())
             .increment(1);
         } else {
-            metrics::counter!("geodb_consumer_position_writes_total",
+            metrics::counter!(WRITES_TOTAL,
                 "consumer" => self.consumer.name())
             .increment(1);
         }
@@ -447,5 +464,46 @@ mod tests {
         let puts = sent(&log).lines().filter(|l| l.starts_with("put")).count();
         assert_eq!(puts, 2);
         assert_eq!(t.counts().caught_up, 1);
+    }
+
+    fn render_with(f: impl FnOnce()) -> String {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, f);
+        handle.render()
+    }
+
+    #[test]
+    fn write_counters_exist_at_zero_before_any_record() {
+        let rendered = render_with(|| {
+            let _ = PositionTracker::new(Consumer::Ranking, cfg("exit 1"), cfg("exit 1"));
+        });
+        for name in [WRITES_TOTAL, WRITE_ERRORS_TOTAL] {
+            let line = format!("{name}{{consumer=\"ranking\"}} 0");
+            assert!(rendered.contains(&line), "missing `{line}` in:\n{rendered}");
+        }
+    }
+
+    #[test]
+    fn one_failed_write_moves_errors_to_one_and_leaves_writes_at_zero() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let rendered = render_with(|| {
+            rt.block_on(async {
+                let t = PositionTracker::new(Consumer::Ranking, cfg("exit 1"), cfg("exit 1"))
+                    .with_min_interval(Duration::from_secs(3600));
+                t.record(1, "x").await;
+            });
+        });
+        assert!(
+            rendered.contains(&format!("{WRITE_ERRORS_TOTAL}{{consumer=\"ranking\"}} 1")),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("{WRITES_TOTAL}{{consumer=\"ranking\"}} 0")),
+            "{rendered}"
+        );
     }
 }

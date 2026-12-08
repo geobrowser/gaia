@@ -2355,6 +2355,7 @@ name = "geodb-cursor"
 version = "0.1.0"
 dependencies = [
  "metrics",
+ "metrics-exporter-prometheus",
  "thiserror 2.0.18",
  "tokio",
  "tracing",

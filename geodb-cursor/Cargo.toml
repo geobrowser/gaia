@@ -12,3 +12,4 @@ tracing = "0.1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io-util", "time", "sync"] }
+metrics-exporter-prometheus = { version = "0.17", default-features = false }
