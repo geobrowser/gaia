@@ -1,0 +1,41 @@
+# Alert when a cut-rate shadow field is on course to miss the Friday scorecard's 10k compared / 48h bar.
+# #2422 cut the shadow sample rate for eight fields to about 1.4-2.4k compared per 6h each (W-ZCGT forecast), only
+# just above the 10k / 48h bar (about 1.25k per 6h = 5,000 per day). The pin test checks the configured rate, not
+# the volume that arrives, so a quiet day or a rise in skipped-as-busy samples could pull a field under the bar and
+# make its scorecard row unusable without anything saying so. The dashboard (geodb-gateway-scorecard-dashboard.yaml)
+# charts the volume; this alerts on it.
+#
+# Window: the 10k / 48h bar is 5,000 per day. A 12h window with a 2,500 threshold is the same rate, and lets the
+# 6h `for` be half the window (lint-for-window.sh). The field list below is the eight fields #2422 cut
+# (GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD in api/k8s/v2/api.yaml); keep it in this one place. Fields that sample at 1
+# (search, searchConnection, entitiesOrderedByPropertyConnection) or were left alone are not listed.
+#
+#   kubectl apply -f monitoring/k8s/v2/geodb-gateway-shadow-volume-alerts.yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: geodb-gateway-shadow-volume
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: geodb.gateway-shadow-volume
+      rules:
+        - alert: GatewayShadowComparedVolumeBelowFloor
+          expr: |
+            sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch", field=~"relations|entity|entities|spaces|space|relation|relationsConnection|entitiesOrderedByProperty"}[12h])) < 2500
+          for: 6h
+          labels:
+            severity: warning
+            service: api
+            namespace: gaia
+          annotations:
+            summary: "{{ $labels.field }} shadow compared volume is below the 10k per 48h floor ({{ $value | humanize }} in 12h)"
+            description: >-
+              Fewer than 2,500 match + mismatch shadow reads of {{ $labels.field }} were compared in the last
+              12h (the rate the 10k per 48h scorecard bar needs), for 6h. Its scorecard row will not reach 10k
+              compared. Break it down with
+              sum by (result) (increase(gaia_api_gateway_shadow_total{field="{{ $labels.field }}"}[12h])):
+              refused_busy or failed means samples are being skipped or timing out; otherwise the sample rate is
+              too low for the traffic. Raising a rate is the lead's call (it loads geo-db). RUNBOOK section 7.
