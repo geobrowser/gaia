@@ -2865,7 +2865,7 @@ When gateway read latency spikes or `GeoDbParkWaitSustained`, `GeoDbWorkerQueueG
 | `every_space=1`, `blob_pieces=`, `blob_hold_memo_*` | For `read_blob`: whether the read scanned every Space, piece count, and `BlobHoldMemo` hit/miss/invalidation counters. |
 | `derived_kind=`, `derived_collection=`, `derived_topic=`, `derived_rows=` | For `derived_scan` / derived reads: `page` or `count`, collection id, 32-hex topic/group id, and row count. |
 
-**What the slow line does *not* carry:** it does not print a **park cause** (`session_cap`, `claim_queue_cap`, `claim_short`, `no_free_context`) and it does not carry **worker queue wait**. Read both from Prometheus below.
+**Park cause and worker queue wait on the slow line:** on serve images that carry the slow-log field the line prints `park_cause=` (see step 5 of "geodb p99 spike triage"); `worker_queue_wait_us=` prints only on images that carry it. On older images neither is present, so read both from Prometheus below. Both were present on `geodb:31494e0070` for W-ZCGQ at 21:15Z 12-08 (park cause yes; per-lane queue wait `aabcb1d202` not live then).
 
 #### 3. Park counters and deployed admission caps (`job="geodb"`)
 
@@ -2890,7 +2890,7 @@ Always include `session=""` on per-class `geodb_requests_*` selectors. Per-sessi
   ```promql
   sum by (class, cause) (increase(geodb_requests_parked_by_cause_total{namespace="gaia", job="geodb", session=""}[24h]))
   ```
-  `cause` is `session_cap`, `claim_queue_cap`, `claim_short`, or `no_free_context` (value-frame parks are in no cause, so causes sum to `<= geodb_requests_parked_total`). If `cause="session_cap"` dominates `class="live"` parks after the roll, tune `live_requests_in_flight` in `geodb-serve-config` (or client pooling in `api`) rather than changing engine code.
+  `cause` is `session_cap`, `claim_queue_cap`, `claim_short`, `no_free_context`, or `value_sink` (a value frame waiting on its write sink; `ParkCause` on geo-db `final`, which counts every park under exactly one cause). `value_sink` is not on the live image yet: `geodb:31494e0070` emitted four causes per class on 12-08 (checked with the query above), so there `value_sink` parks are in no cause and the causes sum to `<= geodb_requests_parked_total`. If `cause="session_cap"` dominates `class="live"` parks after the roll, tune `live_requests_in_flight` in `geodb-serve-config` (or client pooling in `api`) rather than changing engine code.
 
 #### 4. Worker queue wait and busy time by `op`
 
@@ -2954,6 +2954,66 @@ A 24 h Prometheus and 26 h `geodb-0` slow-log investigation established the foll
 - **Ruled out — search head-of-line blocking as the dominant cause of point-read wait:** 24 h `geodb_worker_queue_wait_seconds_total` vs. `geodb_worker_busy_seconds_total` showed `lexical_search` at 815 s wait / 25,206 s busy (0.03 s wait per busy s) vs. `execute_query` at 5,412 s wait / 48,509 s busy (0.11 s wait per busy s — 3.6× higher per unit of work), `derived_read` at 3,592 s / 636 s (5.6×), and `control` at 12,167 s / 805 s (15.1×, handshake lane). Search rarely queued behind itself or others; point reads lost time in the **lane queue**, not behind search head-of-line blocking.
 - **Also ruled out:** feeder applies, commit rounds, compaction/flush bursts (`r ≈ 0` or negative), page-cache misses (`r = 0.00`), `every_pin` misses (`0`), gateway client pool wait (`stage="wait"` p99 ~1 ms), and a single session hitting its in-flight cap in slow logs (busiest session had 23 slow lines across 4,283 sessions; the 8 parked slow lines came from 8 different sessions).
 
+### Reading a shadow timeout: parked or slow?
+
+Use this when shadow reads fail with `reason="timeout"` (`GatewayShadowTimeoutShareHigh`, `GeodbLiveClaimQueueParking`, or a scorecard field with a timeout share). The gateway abandons a shadow read at its own deadline, so a timeout says only that geo-db did not answer in time. It does not say geo-db was executing the whole time. Work the four steps in order; stop at the first that explains the timeouts. Method from W-ZCGQ (12-08 21:15Z); every query below was run read-only against Prometheus through the apiserver proxy on 12-08 and returned a series, except where marked.
+
+**Step 1. Which deadline, which fields (gateway side).**
+
+```promql
+sum by (field, reason) (increase(gaia_api_gateway_shadow_failed_total{namespace="gaia", job="api"}[6h]))
+sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api"}[6h]))
+```
+
+If `reason="timeout"` is nearly all of the failures, go on. The deadline is the api's, not geo-db's: shadow reads use `GEODB_EVERY_SPACE_TIMEOUT_MS` and `GEODB_SHADOW_POINT_READ_TIMEOUT_MS` (both 1500 ms in the live api env on 12-08; `GEODB_SEARCH_TIMEOUT_MS` 6000 for search shadow; the unset pool default `GEODB_TIMEOUT_MS` is 500 ms, `api/src/geodb/config.ts`). Re-read the live env before quoting these. The 6 h ratio is indicative only, since `shadow_total` may not count the same way as the scorecard's compared reads.
+
+**Step 2. Did the requests park? (geo-db park counters.)**
+
+```promql
+sum by (class, cause) (increase(geodb_requests_parked_by_cause_total{namespace="gaia", job="geodb", session=""}[6h]))
+increase(geodb_requests_parked_total{namespace="gaia", job="geodb", session=""}[6h])
+sum by (class) (rate(geodb_requests_park_wait_us_sum{namespace="gaia", job="geodb", session=""}[5m])) / sum by (class) (rate(geodb_requests_park_wait_us_count{namespace="gaia", job="geodb", session=""}[5m]))
+geodb_requests_park_wait_us_max{namespace="gaia", job="geodb", session=""}
+```
+
+If one cause dominates live parks (on 12-08, `claim_queue_cap` was 99.99% of ~439k parks in 6 h), the timeouts are most likely requests that waited in the park, not slow execution.
+
+**Step 3. Is the pool saturated, or idle between bursts? (worker queue wait and busy time.)**
+
+```promql
+sum by (op) (rate(geodb_worker_queue_wait_seconds_total{namespace="gaia", job="geodb"}[5m]))
+geodb_workers_busy_max{namespace="gaia", job="geodb"}
+```
+
+Compare busy workers with `geodb_workers_pool_size`. On 12-08 the pool averaged about 2.3 busy of 8 and hit 8 only in bursts: each burst parks hundreds of reads at once. `geodb_worker_lane_queue_wait_seconds_total{lane=...}` (per-lane wait, `aabcb1d202`) returned no series on `geodb:31494e0070`; it needs a newer image.
+
+**Step 4. Split the slow-log lines by park state.**
+
+```sh
+$K logs geodb-0 --timestamps --since=1h | grep 'slow=1'
+```
+
+Group lines by `park_cause=` present or absent, and by `outcome=` (`ok`, `cut:Cancelled`). Compare `duration_us` with `park_wait_us` (and `worker_queue_wait_us` if printed): `exec_ms = (duration_us - park_wait_us - worker_queue_wait_us) / 1000`. Caveats: lines are rate-limited to 5/s (`suppressed=N`), so the table is a sample; `kubectl logs` kept only 43 min of a 6 h window on 12-08; and no request id joins a gateway timeout to a geo-db line, so the split is by population, not per request.
+
+**Decision tree**
+
+| What you see | Reading | Next |
+| --- | --- | --- |
+| Step 1: timeouts are most failures, step 2: `claim_queue_cap` dominates, step 3: pool mostly idle with burst peaks, step 4: unparked lines rarely exceed the deadline and the over-deadline ones have large `park_wait_us` | Parked, not slow (the 12-08 finding): geo-db had not started the request, or started it late | Report to the lead. The levers are lowering the shadow burst or a geo-db shadow lane; see the rule below |
+| Step 2 shows little parking, step 4 shows unparked lines with large `exec_ms` over the deadline | Slow execution | Read by `op`, `plan`/`root`/`first`, `search_scope` (see "geodb p99 spike triage" and the search stage timing above) |
+| `session_cap` dominates live parks | One session pool is at its in-flight cap | `api` pooling or `live_requests_in_flight` |
+| `claim_short` rising (`GeoDbClaimsShort`) | The query-eval claim region ran short | Find the mispriced query; do not raise caps blindly |
+| Gateway timeouts but geo-db slow lines and parks are both quiet | Not geo-db: gateway pool, network or the api itself | Compare `stage="wait"` against `stage="first_byte"` in step 1 of the latency-tail section |
+
+**What a park is and is not (from reading geo-db code at `final` 5090ac4d35, not tested on a live node).**
+
+- A record parked at `claim_queue_cap` holds no claim slot (`mayProceed` returns the cause when `tryReserveClaimSlot` fails; the slot is taken only after a successful reserve). Parked reads do not keep other parked reads parked by holding a slot.
+- geo-db does not know a parked request's own deadline. `deadline_ms` is in the request payload, which a parked record has not read; the reactor knows only the class default. The deadline is learned in `Reader.admitDeadline` when a worker runs the job, which refuses `DeadlineExceeded` if `arrival + ms` has already passed. A request that reserved a slot and sits in the worker queue holds that slot until a worker pops it.
+- A client cancel is not seen while the request is parked. The `CancelStream` frame follows the request's payload in the byte stream and a record reads one frame at a time (inferred from the record state machine; the parked-read-past-cancel behaviour was not run). So `outcome=cut:Cancelled` on a parked line means the gateway gave up and geo-db saw the cancel only after the park ended. On 12-08, 207 of 209 `execute_query` cancellations were parked at `claim_queue_cap`, and unparked `execute_query` exceeded 1500 ms in 2 of 1827 lines.
+- Pending on geo-db: a `background`-listener cap on the claim queue (`backgroundClaimCapFor`, commit `c7e5786951`, not on `final` when this was written) so shadow bursts park themselves rather than live reads. Until it lands and rolls, that cap does not exist.
+
+**Rule: no knob is changed from this reading without the lead.** Do not change `GATEWAY_SHADOW_*` rates or `GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD`, the timeouts above, `claim_queue_cap`, or `workers`, and do not restart `geodb-0`, on the strength of these four steps alone. Record the numbers and hand them to the lead; `claim_queue_cap` is already at its ceiling (the worker count), so raising it alone cannot help.
+
 ### geodb p99 spike triage
 
 Use this procedure when gateway `geo-db` shadow or serve p99 spikes (for example, `relation` and `entity` 30 m p99 rising above 0.5 s together) and you need to separate shared worker-pool contention on `geodb-0` from background writes, memory pressure, or gateway/caller overhead.
@@ -2990,14 +3050,15 @@ Query the node-level fold (`session=""`) so per-session rows are never double-co
 sum by (class, cause) (increase(geodb_requests_parked_by_cause_total{namespace="gaia", job="geodb", session=""}[1h]))
 ```
 
-Value-frame parks have no boundary cause, so the four causes sum to `<= geodb_requests_parked_total`. Read each `cause` as follows:
+On geo-db `final` every park is counted under one of five causes (`ParkCause` in `src/server/stats.zig`: `session_cap`, `claim_queue_cap`, `claim_short`, `no_free_context`, `value_sink`). The live image `geodb:31494e0070` has no `value_sink` series (four per class, checked 12-08), and on it value-frame parks are in no cause, so its four causes sum to `<= geodb_requests_parked_total`. Read each `cause` as follows:
 
 | `cause` | what it means | triage direction |
 | --- | --- | --- |
 | `claim_short` | Request parked because the query-eval claim region did not have enough free bytes (`geodb_claims_short_total`). | Heavy concurrent reads (`every_space` `lexical_search`, large `execute_query` pages) are exhausting the claim budget; inspect top slow ops and shadow load. |
-| `claim_queue_cap` | The claim wait queue reached its cap while earlier requests held claim bytes. | Sustained claim-region pressure; check `geodb_claims_in_use_max`, `geodb_query_region_free_bytes`, and whether bursts of heavy reads are queueing behind each other. |
+| `claim_queue_cap` | The count of claim-holding queued jobs reached `claim_queue_cap` (default and ceiling: the worker count; `claimQueueCapFor` clamps to `1..workers`, so raising it alone changes nothing). The parked record holds no claim slot while it waits. | Bursts of heavy reads are queueing behind each other; see "Reading a shadow timeout" below. Check `geodb_claims_in_use_max`, `geodb_query_region_free_bytes`. |
 | `session_cap` | A session hit its per-session in-flight request limit (`live = 16`, `pinned = 8`, `bulk = 1` when `session_requests_in_flight = 8` and `live_requests_in_flight` is unset). | Check `api` client pooling / per-session concurrency and consider tuning `live_requests_in_flight` in `geodb-serve-config` rather than engine internals. |
 | `no_free_context` | Reactor request-context slots were exhausted node-wide. | Connection and in-flight fan-out exceeded reactor capacity; check `geodb_sessions_open`, `geodb_requests_in_flight`, and `api` worker churn. |
+| `value_sink` | A value frame arrived before its write's sink was registered and waits for it (geo-db `final`; not yet on the live image). | Write-path ordering, not read load; look at the writer (feeder) and the stream's open. |
 
 On serve images that predate `geodb_requests_parked_by_cause_total`, `geodb_requests_parked_total - geodb_requests_claim_parked_total` leaves non-claim parks unlabeled; do not assume unlabeled parks are claim parks.
 
@@ -3025,7 +3086,7 @@ On testnet, `*_shadow` callers (`governance_queries_shadow`, `keyed_records_shad
 Always pass `--timestamps` when pulling slow lines (`$K logs geodb-0 --timestamps --since=1h | grep 'slow=1'`); lines have no built-in timestamp and are capped at 5 lines/s (`suppressed=<N>` counts dropped lines). Focus on these fields to attribute a spike:
 
 - **`plan`, `root`, `first`** (on `op=execute_query`): identifies the query shape and page size — for example, `plan=geoql root=entity first=4096` flags 4,096-row entity pages (typically ~325 ms p50 on testnet). Note that `relation` lookups also log `root=entity`. Pair with `op=lexical_search` (`search_scope=every_space`, `search_mode=typeahead|bm25`) and `op=apply_edit` (writes appearing in slow logs alongside reads confirm shared-pool contention rather than a read-only issue).
-- **`park_cause`**: prints the boundary park cause (`session_cap`, `claim_queue_cap`, `claim_short`, `no_free_context`) when the request parked at its boundary (present on serve images with the slow-log park-cause field; absent on older images).
+- **`park_cause`**: prints the boundary park cause (`session_cap`, `claim_queue_cap`, `claim_short`, `no_free_context`, or `value_sink` on `final`) when the request parked at its boundary (present on serve images with the slow-log park-cause field; absent on older images).
 - **`worker_queue_wait_us`**: microseconds the request's worker-pool jobs waited in the lane queue before a worker thread started executing them (printed when `> 0` on serve images that carry it).
 - **`park_wait_ms` and `exec_ms` decomposition**: convert the raw microsecond fields (`duration_us`, `park_wait_us`, `worker_queue_wait_us`) into milliseconds to see where the slow request actually spent its time:
   - `park_wait_ms = park_wait_us / 1000` (admission/claim parking before dispatch)
