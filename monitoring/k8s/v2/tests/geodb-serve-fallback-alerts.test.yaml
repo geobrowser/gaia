@@ -89,6 +89,49 @@ tests:
     alert_rule_test:
       - {eval_time: 30m, alertname: GeoDbApiServeFallbackHigh, exp_alerts: []}
 
+  # The api counters are registered at zero for both families with every switch off, so the first flip is a rate:
+  # the series exist (flat 0) for half an hour, the switch turns on, and traffic starts at 11% fallback.
+  - name: api first flip from registered-at-zero series fires on the rate, not on a series born late
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_serve_total{namespace="gaia", job="api", family="governance", read="proposal_status"}'
+        values: '0x30 0+8x60'
+      - series: 'gaia_api_geodb_serve_fallback_total{namespace="gaia", job="api", family="governance", read="proposal_status", reason="no_comparison"}'
+        values: '0x30 0+1x60'
+      - series: 'gaia_api_geodb_serve_fallback_total{namespace="gaia", job="api", family="governance", read="proposal_status", reason="stale"}'
+        values: '0x90'
+      - series: 'gaia_api_geodb_serve_total{namespace="gaia", job="api", family="versions", read="relation_lookup"}'
+        values: '0x90'
+      - series: 'gaia_api_geodb_serve_fallback_total{namespace="gaia", job="api", family="versions", read="relation_lookup", reason="shadow_off"}'
+        values: '0x90'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: GeoDbApiServeFallbackHigh, exp_alerts: []}
+      - eval_time: 60m
+        alertname: GeoDbApiServeFallbackHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+              family: governance
+            exp_annotations:
+              summary: More than 10% of geo-db governance reads are falling back to Postgres
+              description: >-
+                The family's serve switch is on but Postgres is answering instead. Break it down with
+                sum by (read, reason) (increase(gaia_api_geodb_serve_fallback_total{family="governance"}[15m])):
+                shadow_off, no_comparison, stale and mismatch mean the shadow gate is not holding;
+                timeout and error mean geo-db is slow or down. RUNBOOK section 13.
+
+  - name: api ratio just under 10% stays silent with traffic above the floor
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_serve_total{namespace="gaia", job="api", family="governance", read="proposal_status"}'
+        values: '0+10x60'
+      - series: 'gaia_api_geodb_serve_fallback_total{namespace="gaia", job="api", family="governance", read="proposal_status", reason="no_comparison"}'
+        values: '0+1x60'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: GeoDbApiServeFallbackHigh, exp_alerts: []}
+
   - name: api fallback ratio of 100% under the traffic floor stays silent
     interval: 1m
     input_series:

@@ -59,7 +59,8 @@ describe("relation lookup serve", () => {
 		shadow.lookup([REL_A], pg)
 		await settle()
 		expect(await shadow.serve([REL_A])).toBeNull()
-		expect(renderServeGateMetrics()).toBe("")
+		expect(served()).toBe(0)
+		expect(renderServeGateMetrics()).not.toMatch(/fallback_total\{[^}]*\} [1-9]/)
 	})
 
 	it("serves the map Postgres would have built, once every id's last comparison matched", async () => {
