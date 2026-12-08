@@ -5,6 +5,22 @@
  */
 const wouldBeReadBudget = new Map<string, number>()
 
+const LIST_FIELDS = ["entitiesConnection", "entitiesOrderedByProperty", "entitiesOrderedByPropertyConnection"] as const
+const LIST_SITES = ["ordered_page", "type_scan", "empty_ordered_page", "backlink_rows", "backlink_count"] as const
+
+/**
+ * The (field, site) pairs that can occur, registered at 0 so the first refusal is a rate, not a series born at 1.
+ * The list fields reach every site; `entity` reaches only the two backlink reads. `other` is left out on purpose.
+ * Field names are literals (a test pins them to the shadows' constants) to avoid an import cycle.
+ */
+export const WOULD_BE_READ_BUDGET_PAIRS: ReadonlyArray<readonly [string, string]> = [
+	["entity", "backlink_rows"],
+	["entity", "backlink_count"],
+	...LIST_FIELDS.flatMap((field) => LIST_SITES.map((site) => [field, site] as const)),
+]
+
+for (const [field, site] of WOULD_BE_READ_BUDGET_PAIRS) wouldBeReadBudget.set(`${field}\t${site}`, 0)
+
 const SAFE = /^[A-Za-z0-9_]{1,64}$/
 
 /** The root field named in a shadow's log label (`gateway <field> shadow`), `other` when it names none. */
@@ -19,7 +35,6 @@ export function recordShadowWouldBeReadBudget(label: string, site: string): void
 }
 
 export function renderShadowWouldBeReadBudget(): string {
-	if (wouldBeReadBudget.size === 0) return ""
 	const lines = [
 		"# HELP gaia_api_gateway_shadow_would_be_read_budget_total Shadow reads geo-db refused for their size (still counted failed in the shadow series), by root field and read site. Observe-only.",
 		"# TYPE gaia_api_gateway_shadow_would_be_read_budget_total counter",
@@ -34,4 +49,5 @@ export function renderShadowWouldBeReadBudget(): string {
 /** Tests only. */
 export function __resetShadowWouldBeReadBudgetForTests(): void {
 	wouldBeReadBudget.clear()
+	for (const [field, site] of WOULD_BE_READ_BUDGET_PAIRS) wouldBeReadBudget.set(`${field}\t${site}`, 0)
 }
