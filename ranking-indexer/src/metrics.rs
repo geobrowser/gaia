@@ -189,6 +189,12 @@ pub enum PgWriteSite {
     UpsertRankingBlock,
     UpsertRanking,
     SetRankingBlock,
+    SetRankingTarget,
+    UpsertRankingKey,
+    DeleteRankingKey,
+    NoteRankingKeyAbsent,
+    RecordRankingKeyResolution,
+    RecoverKeyRanking,
     ReplaceRankingItems,
     DeleteRankingItems,
     UnlinkRankings,
@@ -218,7 +224,7 @@ pub enum PgWriteSite {
 }
 
 impl PgWriteSite {
-    pub(crate) const ALL: [PgWriteSite; 33] = [
+    pub(crate) const ALL: [PgWriteSite; 39] = [
         PgWriteSite::AddMember,
         PgWriteSite::RemoveMember,
         PgWriteSite::AddEditor,
@@ -226,6 +232,12 @@ impl PgWriteSite {
         PgWriteSite::UpsertRankingBlock,
         PgWriteSite::UpsertRanking,
         PgWriteSite::SetRankingBlock,
+        PgWriteSite::SetRankingTarget,
+        PgWriteSite::UpsertRankingKey,
+        PgWriteSite::DeleteRankingKey,
+        PgWriteSite::NoteRankingKeyAbsent,
+        PgWriteSite::RecordRankingKeyResolution,
+        PgWriteSite::RecoverKeyRanking,
         PgWriteSite::ReplaceRankingItems,
         PgWriteSite::DeleteRankingItems,
         PgWriteSite::UnlinkRankings,
@@ -263,6 +275,12 @@ impl PgWriteSite {
             PgWriteSite::UpsertRankingBlock => "upsert_ranking_block",
             PgWriteSite::UpsertRanking => "upsert_ranking",
             PgWriteSite::SetRankingBlock => "set_ranking_block",
+            PgWriteSite::SetRankingTarget => "set_ranking_target",
+            PgWriteSite::UpsertRankingKey => "upsert_ranking_key",
+            PgWriteSite::DeleteRankingKey => "delete_ranking_key",
+            PgWriteSite::NoteRankingKeyAbsent => "note_ranking_key_absent",
+            PgWriteSite::RecordRankingKeyResolution => "record_ranking_key_resolution",
+            PgWriteSite::RecoverKeyRanking => "recover_key_ranking",
             PgWriteSite::ReplaceRankingItems => "replace_ranking_items",
             PgWriteSite::DeleteRankingItems => "delete_ranking_items",
             PgWriteSite::UnlinkRankings => "unlink_rankings",

@@ -130,7 +130,7 @@ impl KeyVoters {
 /// an editor of **any canonical space** of the key: the target's home space if
 /// a DAO, and DAO spaces that tag the target Featured. Personal spaces never
 /// count. With no canonical space both sets are empty, so the members-based
-/// modes admit nobody. `excluded` (`ranks.account_exclusions`) is refused in
+/// modes admit nobody. `excluded` (`public.account_exclusions`) is refused in
 /// every mode.
 pub fn key_admits(
     mode: KeyVoters,

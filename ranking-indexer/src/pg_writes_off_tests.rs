@@ -4,10 +4,10 @@
 //! connections. A statement needs a connection, so zero accepts means zero statements. A control
 //! run with the flag on proves the listener would have seen one.
 
-use crate::models::{BlockMeta, Ranking, RankingBlock, RankingItem};
+use crate::models::{BlockMeta, Ranking, RankingBlock, RankingItem, RankingKey};
 use crate::publish::RankPositionRow;
 use crate::scoring::ScoreRow;
-use crate::storage::{pg_writes_enabled_from, Storage};
+use crate::storage::{pg_writes_enabled_from, Storage, TargetGuard, TargetLinkWrite};
 use metrics_exporter_prometheus::PrometheusBuilder;
 use sqlx::postgres::PgPoolOptions;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -86,6 +86,24 @@ async fn call_every_write(s: &Storage) -> Vec<Result<(), crate::error::IndexerEr
         ballots: 1,
         weight: None,
     };
+    let key = RankingKey {
+        id: a,
+        target_entity_id: a,
+        ranking_property_id: b,
+        config_type_id: b,
+        config_home_space_id: b,
+        restriction_id: b,
+        editor_weight: 1.0,
+        scoring_mode: "average".into(),
+        max_rows: 2000,
+        item_type_id: None,
+        item_relation_id: None,
+        item_direction: None,
+        half_life_hours: None,
+        target_home_space_id: None,
+        canonical_space_ids: Vec::new(),
+        absent_sweeps: 0,
+    };
     let proj = RankPositionRow {
         entity_id: a,
         space_id: b,
@@ -116,6 +134,27 @@ async fn call_every_write(s: &Storage) -> Vec<Result<(), crate::error::IndexerEr
             .await
             .map(|n| assert_eq!(n, (0, 0))),
         s.replace_ranking_scores(a, &[score]).await,
+        s.upsert_ranking_key(&key).await,
+        s.delete_ranking_key(a).await,
+        s.note_ranking_key_absent(a).await.map(|n| assert_eq!(n, 0)),
+        s.set_ranking_target(
+            TargetLinkWrite {
+                ranking_id: a,
+                space_id: b,
+                key: b,
+                ranked_for_relation_id: a,
+                property_relation_id: b,
+                submitted_at: None,
+                updated_at_block: 1,
+                update_index: 0,
+            },
+            TargetGuard::Live,
+        )
+        .await
+        .map(|t| assert!(!t.linked && t.moved_from.is_empty())),
+        s.recover_key_ranking(&ranking, b)
+            .await
+            .map(|ins| assert!(!ins)),
         s.replace_rank_position_projection(
             a,
             b,
@@ -191,6 +230,11 @@ fn pg_writes_off_issues_no_statements_and_counts_skips() {
         "recover_ranking",
         "replace_ranking_scores",
         "replace_rank_position_projection",
+        "upsert_ranking_key",
+        "delete_ranking_key",
+        "note_ranking_key_absent",
+        "set_ranking_target",
+        "recover_key_ranking",
     ] {
         let line = format!("ranking_indexer_pg_writes_skipped_total{{site=\"{site}\"}} 1");
         assert!(rendered.contains(&line), "missing `{line}` in:\n{rendered}");

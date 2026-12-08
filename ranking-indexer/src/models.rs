@@ -76,3 +76,30 @@ pub struct RankingItem {
     #[sqlx(default)]
     pub rank_space_id: Option<Uuid>,
 }
+
+/// A `ranks.ranking_keys` row (GEO-3945): one per rankable (target entity,
+/// ranking property) pair. `id` is [`crate::ranking_property::ranking_key`] of
+/// the pair, the ballots' `rankings.block_id` and the score rows' `block_id`.
+/// The config columns are what the indexer resolved from the graph; see
+/// migration 0132 for each column.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct RankingKey {
+    pub id: Uuid,
+    pub target_entity_id: Uuid,
+    pub ranking_property_id: Uuid,
+    pub config_type_id: Uuid,
+    pub config_home_space_id: Uuid,
+    pub restriction_id: Uuid,
+    pub editor_weight: f64,
+    pub scoring_mode: String,
+    pub max_rows: i32,
+    pub item_type_id: Option<Uuid>,
+    pub item_relation_id: Option<Uuid>,
+    pub item_direction: Option<String>,
+    pub half_life_hours: Option<f64>,
+    /// Written by each recompute, not by [`crate::storage::Storage::upsert_ranking_key`].
+    pub target_home_space_id: Option<Uuid>,
+    /// Written by each recompute, not by [`crate::storage::Storage::upsert_ranking_key`].
+    pub canonical_space_ids: Vec<Uuid>,
+    pub absent_sweeps: i32,
+}

@@ -19,6 +19,10 @@ use crate::models::{BlockMeta, Ranking, RankingBlock, RankingItem};
 use crate::publish::{provenance_ids, RankPositionRow};
 use crate::scoring::{BlockScoring, ScoreRow, ScoringMode};
 
+/// Ranking-property keys (GEO-3945).
+mod keys;
+pub use keys::{CanonicalSpaces, KgPair, TargetGuard, TargetLinkWrite, TargetLinked};
+
 /// Resolve one submission-window bound from separately queried legacy/datetime
 /// columns: the datetime property (GEO-2253) wins per-bound; the legacy date
 /// property is the fallback. Mirrors `detect::window_bound`'s precedence so
@@ -984,6 +988,9 @@ impl Storage {
     /// the rank's space — a same-id rank perspectived into another space is left
     /// untouched. `relation_id` is the `RANK_BLOCK` relation's id, kept so a
     /// later delete of it unlinks the rank ([`Self::unlink_rankings_by_relation`]).
+    /// It also clears `ranking_property_relation_id` (always NULL on a block
+    /// ballot), so a key ballot moved onto a block can't later be unlinked by a
+    /// delete of its old "Ranking property" relation (GEO-3945).
     pub async fn set_ranking_block(
         &self,
         ranking_id: Uuid,
@@ -1003,7 +1010,8 @@ impl Storage {
                  WHERE id = $1 AND space_id = $3 FOR UPDATE \
              ), moved AS ( \
                  UPDATE ranks.rankings r \
-                 SET block_id = $2, block_relation_id = $4, updated_at = now() \
+                 SET block_id = $2, block_relation_id = $4, ranking_property_relation_id = NULL, \
+                     updated_at = now() \
                  FROM old WHERE r.id = old.id AND r.space_id = old.space_id \
                  RETURNING old.block_id \
              ) \
@@ -1020,8 +1028,9 @@ impl Storage {
         Ok(moved_from)
     }
 
-    /// Unlink every rank in `space_id` whose `RANK_BLOCK` relation is among
-    /// `relation_ids` (deleted by an edit in that space), so it stops counting
+    /// Unlink every rank in `space_id` whose `RANK_BLOCK` relation (or, for a
+    /// ranking-property ballot, its "Ranked for" or "Ranking property" relation,
+    /// GEO-3945) is among `relation_ids` (deleted by an edit in that space), so it stops counting
     /// in that block. A delete from any other space is ignored, as the
     /// kg-indexer ignores it (it deletes relations by `(id, space_id)`).
     ///
@@ -1039,11 +1048,13 @@ impl Storage {
         let blocks: Vec<Uuid> = sqlx::query_scalar(
             "WITH old AS ( \
                  SELECT id, space_id, block_id FROM ranks.rankings \
-                 WHERE block_relation_id = ANY($1) AND space_id = $2 AND block_id IS NOT NULL \
+                 WHERE (block_relation_id = ANY($1) OR ranking_property_relation_id = ANY($1)) \
+                   AND space_id = $2 AND block_id IS NOT NULL \
                  FOR UPDATE \
              ), unlinked AS ( \
                  UPDATE ranks.rankings r \
-                 SET block_id = NULL, block_relation_id = NULL, updated_at = now() \
+                 SET block_id = NULL, block_relation_id = NULL, \
+                     ranking_property_relation_id = NULL, updated_at = now() \
                  FROM old WHERE r.id = old.id AND r.space_id = old.space_id \
                  RETURNING old.block_id \
              ) \
