@@ -309,7 +309,8 @@ $$;
 --> statement-breakpoint
 
 -- Linked claims (source E): the 40 most recently updated entities typed Claim (in any space) with a
--- Topics relation to T written in S (geogenesis useTopicLinkedEntities), then re-sorted by Best
+-- Topics relation to T written in S and a non-empty Name in some space (geogenesis
+-- useTopicLinkedEntities, whose read excludes empty names), then re-sorted by Best
 -- (claims-best-order): the ids entities_ranked_for_feed([S], [Claim]) returns, in its order, then
 -- the rest in updated order. The page reads these entities' values in S only, so the title is their
 -- Name in S when they have one (even empty, which then drops the row), else their global name; and
@@ -331,6 +332,12 @@ LANGUAGE sql STABLE AS $$
                   WHERE r.from_entity_id = e.id
                     AND r.type_id = '8f151ba4de204e3c9cb499ddf96f48f1'::uuid          -- Types
                     AND r.to_entity_id = '96f859efa1ca4b229372c86ad58b694b'::uuid)    -- Claim
+      -- The page's read adds `name: {isNull: false, isNot: ""}` (convertWhereConditionToEntityFilter),
+      -- which entityComputedTextFilterPlugin turns into this, so a nameless claim takes no slot of the 40.
+      AND EXISTS (SELECT 1 FROM public.values v
+                  WHERE v.entity_id = e.id
+                    AND v.property_id = 'a126ca530c8e48d5b88882c734c38935'::uuid      -- Name
+                    AND v.text IS NOT NULL AND v.text <> '')
     ORDER BY e.updated_at DESC, e.id
     LIMIT 40
   ),

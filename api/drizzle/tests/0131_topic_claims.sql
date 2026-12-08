@@ -20,6 +20,8 @@
 --           isn't JS-blank, not the first by position.
 --   TERANK  linked claims: ranked by entities_ranked_for_feed first, the rest (failing a feed filter)
 --           in updated order; their space is S even when their values live elsewhere.
+--   TENAME  linked claims with no non-empty Name in any space take none of the 40 slots (the page's
+--           read excludes empty names); a whitespace-only Name does take one.
 --   TAGENDA agenda pins: 21-day window, DAO spaces only, removed versions count, a relation written in
 --           another space doesn't, Topics must be in S, a malformed created_at is ignored without
 --           raising, a JS-blank name is not pinned; Best rank, then newest listing.
@@ -68,12 +70,14 @@ FROM unnest(ARRAY[
   'TVOTE','AGV','BLKV','GA','GB','FA','FB','FC',
   'TTOP','TOPA','TOPB','TOPC','TOPD','TOPE','TOPF','TOPG',
   'U1','U2','U3',
-  'TFALL','FBEST','FTOP','TOPH','TOPI','TOPJ','TOPK'
+  'TFALL','FBEST','FTOP','TOPH','TOPI','TOPJ','TOPK',
+  'TENAME','ENONE','EEMPTY','EBLANK'
 ]) WITH ORDINALITY AS u(k, n);
--- Generated keys: TWIN W01..W30, TRESCAN decoys Q01..Q30, TCAP K01..K41, TBIG B01..B45, TNAMES N01..N19.
+-- Generated keys: TWIN W01..W30, TRESCAN decoys Q01..Q30, TCAP K01..K41, TBIG B01..B45, TNAMES N01..N19,
+-- TENAME M01..M40.
 INSERT INTO ids
 SELECT p || lpad(n::text, 2, '0'), ('b3939001-' || lpad(to_hex(o), 4, '0') || '-4000-8000-' || lpad(to_hex(n), 12, '0'))::uuid
-FROM (VALUES ('W', 1, 30), ('Q', 2, 30), ('K', 3, 41), ('B', 4, 45), ('N', 5, 19)) AS g(p, o, c)
+FROM (VALUES ('W', 1, 30), ('Q', 2, 30), ('K', 3, 41), ('B', 4, 45), ('N', 5, 19), ('M', 6, 40)) AS g(p, o, c)
 CROSS JOIN LATERAL generate_series(1, g.c) AS n;
 INSERT INTO ids VALUES
   ('ROOT',    'a19c345ab9866679b001d7d2138d88a1'),   -- ranked first in SPACE_RANK
@@ -344,6 +348,21 @@ SELECT assert((SELECT array_agg(pg_temp.k(f.id) ORDER BY f.ordinality)
               'linked rank equals entities_ranked_for_feed''s own order on the page');
 SELECT assert((pg_temp.row_of('TERANK', 'EX')).claim_space_id = pg_temp.i('S1') AND (pg_temp.row_of('TERANK', 'EX')).name IS NOT NULL,
               'linked: a claim whose values live in other spaces is still linked in S (the page reads its values in S only)');
+
+-- ---------------------------------------------------------------------------
+-- TENAME: M01..M40 named in S1, typed Claim only in S2 (so linked only), tagged in S1, M01 updated
+-- last. ENONE (no Name value) and EEMPTY (Name '' in S1 and S2) are updated after all of them, so
+-- they'd be the two newest; EBLANK (Name '  ' in S1) is the next newest and does take a slot
+-- (the read keeps it; the page then skips its blank title), so M40 is the one left out.
+-- ---------------------------------------------------------------------------
+SELECT pg_temp.ent(k, (1790000100 - n)::text) FROM unnest(ARRAY(SELECT 'M' || lpad(n::text, 2, '0') FROM generate_series(1, 40) n)) WITH ORDINALITY AS u(k, n);
+SELECT pg_temp.typed(k, 'CLAIM', 'S2'), pg_temp.tag(k, 'TENAME', 'S1'), pg_temp.name(k, 'S1', 'Named ' || k)
+FROM unnest(ARRAY(SELECT 'M' || lpad(n::text, 2, '0') FROM generate_series(1, 40) n)) k;
+SELECT pg_temp.ent('ENONE', '1790000300'); SELECT pg_temp.ent('EEMPTY', '1790000200'); SELECT pg_temp.ent('EBLANK', '1790000150');
+SELECT pg_temp.typed(k, 'CLAIM', 'S2'), pg_temp.tag(k, 'TENAME', 'S1') FROM unnest(ARRAY['ENONE','EEMPTY','EBLANK']) k;
+SELECT pg_temp.name('EEMPTY', 'S1', ''); SELECT pg_temp.name('EEMPTY', 'S2', ''); SELECT pg_temp.name('EBLANK', 'S1', '  ');
+SELECT assert(pg_temp.order_of('TENAME') = ARRAY(SELECT 'M' || lpad(n::text, 2, '0') FROM generate_series(1, 39) n),
+              'linked: claims with no non-empty Name take no slot of the 40; a whitespace Name does');
 
 -- ---------------------------------------------------------------------------
 -- TAGENDA (S1): AGNEW (1 day ago) lists G1, G2 (its item version removed), G3 (item written in S2),
