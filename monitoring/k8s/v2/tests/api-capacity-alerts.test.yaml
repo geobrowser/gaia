@@ -704,3 +704,38 @@ tests:
       - {eval_time: 15m, alertname: ApiGeoDbWorkerChurnHigh, exp_alerts: []}
       - {eval_time: 25m, alertname: ApiGeoDbWorkerChurnHigh, exp_alerts: []}
 
+
+  # Refusals at 1 per minute for 10 minutes fire ApiGraphqlResponseBudgetRefused once the 5m hold has passed.
+  - name: response budget refusals rising fire after the hold
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_graphql_response_budget_refused_total{namespace="gaia", job="api", pod="api-0"}'
+        values: '0+1x10 10x30'
+    alert_rule_test:
+      - {eval_time: 3m, alertname: ApiGraphqlResponseBudgetRefused, exp_alerts: []}
+      - eval_time: 12m
+        alertname: ApiGraphqlResponseBudgetRefused
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              namespace: gaia
+            exp_annotations:
+              summary: API is refusing GraphQL responses over the byte ceiling
+              description: >-
+                The API refused GraphQL responses in the last 10 minutes because they
+                reached GRAPHQL_RESPONSE_BYTE_CEILING (40000000 bytes in api/k8s/v2/api.yaml), and it has held for
+                5 minutes. Clients got an error instead of data. Find the caller in the api logs (the refusal logs
+                the query and size) and compare gaia_api_graphql_response_budget_exceeded_total. Tuning is the env
+                value, not code; this alert changes nothing.
+
+  # A flat counter, and a counter that resets to zero on a pod restart without a real refusal, stay silent.
+  - name: response budget flat or reset stays silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_graphql_response_budget_refused_total{namespace="gaia", job="api", pod="api-0"}'
+        values: '0x40'
+      - series: 'gaia_api_graphql_response_budget_refused_total{namespace="gaia", job="api", pod="api-1"}'
+        values: '5x10 0x30'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: ApiGraphqlResponseBudgetRefused, exp_alerts: []}
