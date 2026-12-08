@@ -57,6 +57,16 @@ spec:
             items:
               - key: key
                 path: scores.key
+        # The CURSOR key (derived=10 only) for the consumer-position write: the scores key does not grant collection 10
+        # (position writes refused NotFoundOrRestricted). Optional, so an absent Secret blocks nothing.
+        - name: geodb-cursor-key
+          secret:
+            secretName: geodb-cursor-key
+            optional: true
+            defaultMode: 0440
+            items:
+              - key: key
+                path: cursor.key
       initContainers:
         - name: geodb-setup
           # Pinned, never :latest: deploy-v2 rewrites every :latest in this file to this service's tag.
@@ -130,6 +140,9 @@ spec:
             - name: geodb-key
               mountPath: /etc/geodb/key
               readOnly: true
+            - name: geodb-cursor-key
+              mountPath: /etc/geodb/cursor-key
+              readOnly: true
           env:
             # Explicit since the cutover-day flip is a one-value diff: unset already reads as on (see the parser); "1" is today's behaviour.
             - name: RANKING_INDEXER_PG_WRITES
@@ -159,6 +172,9 @@ spec:
             # applied position (gaia#2416). Shadow only; write errors are logged and counted, never returned. "0" is the rollback.
             - name: GEODB_CONSUMER_POSITION
               value: "1"
+            # The position row is written with the cursor key (collection 10); reads keep the scores key above.
+            - name: GEODB_CURSOR_KEY_PATH
+              value: /etc/geodb/cursor-key/cursor.key
             - name: PGSSLROOTCERT
               value: /ssl/ca.crt
             - name: DATABASE_URL
