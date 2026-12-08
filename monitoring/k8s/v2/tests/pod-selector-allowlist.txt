@@ -1,0 +1,2 @@
+# Alerts whose `pod=~` regex also matches a pod of a sibling workload on purpose, one per line:
+# `<alert> <sibling-workload> # why`. pod-selector-lint.py fails on an unjustified entry and on an unused one.
