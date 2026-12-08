@@ -2122,7 +2122,7 @@ export async function checkLight(
 			derivedScope = wide.scope
 		}
 	}
-	const derived = await compareDerivedWide(deps, plan.card, judged, derivedRows, derivedScope, label)
+	const derived = await compareDerivedWide(deps, plan.card, judged, derivedRows, derivedScope, label, entityId)
 	const wrong = Object.entries(derived.checks)
 		.filter(([, result]) => result === "mismatch")
 		.map(([field]) => field)

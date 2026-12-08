@@ -1121,6 +1121,11 @@ export type PostgresCard = {
 	/** unix seconds as PostGraphile spelled them: null for an entity it has none of, absent when not selected. */
 	updatedAt?: number | null
 	createdAt?: number | null
+	/**
+	 * True when the entity has an open deletion record (kg_archive.deleted_entity_rows, `restored_at IS NULL`): Postgres
+	 * stopped advancing its updated_at at the delete while geo-db goes on stamping it. Absent when not looked up.
+	 */
+	softDeleted?: boolean
 	types?: string[]
 	/** The names of `types`, in order, when `types { name }` was selected. */
 	typeNames?: (string | null)[]
@@ -1508,7 +1513,7 @@ export function compareDerived(
 			checks.updatedAt = "inconclusive"
 			uncompared.add("updated_at")
 		} else if (times.updatedAt === card.updatedAt) checks.updatedAt = "ok"
-		else if (times.updatedAt - card.updatedAt <= TIME_LAG_SECONDS) {
+		else if (times.updatedAt - card.updatedAt <= TIME_LAG_SECONDS || card.softDeleted === true) {
 			checks.updatedAt = "inconclusive"
 			uncompared.add("updated_at")
 		} else checks.updatedAt = "mismatch"
@@ -1578,6 +1583,11 @@ export function compareDerived(
 
 export type EntityShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	log: CardLogger
+	/**
+	 * Whether Postgres holds an open deletion record for the entity (`GEODB_ENTITY_SOFT_DELETE_SIGNAL`). Asked only when
+	 * `updatedAt` would be a mismatch; a failure leaves the mismatch standing.
+	 */
+	softDeleted?: (entityId: string) => Promise<boolean>
 	/** Caps the geo-db reads of the wide (several-space) comparisons; absent means no cap. */
 	budget?: ReadBudget
 	/**
@@ -2162,8 +2172,19 @@ export async function compareDerivedWide(
 	geo: GeoRow[],
 	scope: ReadScope | undefined,
 	label: string,
+	entityId?: string,
 ): Promise<DerivedChecks> {
-	const first = compareDerived(plan, card, geo, scope)
+	let first = compareDerived(plan, card, geo, scope)
+	if (first.checks.updatedAt === "mismatch" && deps.softDeleted && entityId) {
+		try {
+			if (await deps.softDeleted(entityId)) {
+				card = {...card, softDeleted: true}
+				first = compareDerived(plan, card, geo, scope)
+			}
+		} catch (error) {
+			deps.log.warn(`${label} soft-delete lookup failed`, {entityId, error: String(error)})
+		}
+	}
 	if (deps.crossSpaceNames !== true || !first.uncompared.includes("cross_space")) return first
 	const ids = nestedNameIds(card)
 	const names = await readNames(deps, ids, label)
@@ -2349,7 +2370,7 @@ export async function checkCard(
 		const wide = await widenCrossSpace(deps, postgres, entityId, label)
 		if (wide) judged = wide
 	}
-	const derived = await compareDerivedWide(deps, plan, judged.card, judged.rows, judged.scope, label)
+	const derived = await compareDerivedWide(deps, plan, judged.card, judged.rows, judged.scope, label, entityId)
 	const wrong = Object.entries(derived.checks)
 		.filter(([, result]) => result === "mismatch")
 		.map(([field]) => field)

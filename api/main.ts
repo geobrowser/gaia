@@ -61,6 +61,7 @@ import {createSearchResolver} from "./src/gateway/searchServe"
 import {createSearchShadows, SEARCH_FIELDS} from "./src/gateway/searchShadow"
 import {createTieKeys, readGlobalScoreCache} from "./src/gateway/searchTieKeys"
 import {createServeBreakers, readServeBreakerConfig} from "./src/gateway/serveBreaker"
+import {createSoftDeletedReader} from "./src/gateway/softDeleted"
 import {createSpaceResolver, SPACE_ROOT, SPACES_ROOT} from "./src/gateway/spaceServe"
 import {createSpaceShadow, createSpacesShadow, SPACE_FIELD, SPACES_FIELD} from "./src/gateway/spacesShadow"
 import {createPipeGeoDbClient, createSpaceMap, type PoolLoad, poolSaturated} from "./src/geodb/client"
@@ -1187,6 +1188,10 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										...(geoDbCardConfig.backlinkReads === true
 											? {backlinkTypesOf: createBacklinkTypesReader(db)}
 											: {}),
+										// Off unless GEODB_ENTITY_SOFT_DELETE_SIGNAL=on: an updatedAt crossing on an entity with an open deletion record is inconclusive.
+										...(process.env.GEODB_ENTITY_SOFT_DELETE_SIGNAL?.trim().toLowerCase() === "on"
+											? {softDeleted: createSoftDeletedReader(db)}
+											: {}),
 										datatypes: geoDbCardConfig.datatypes === true,
 										derivedFields: geoDbCardConfig.derivedFields === true,
 										relationsTypeFilter: geoDbCardConfig.relationsTypeFilter === true,
@@ -1222,6 +1227,9 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							emptyProbeExtended: geoDbCardConfig.emptyProbeExtended === true,
 							...(geoDbCardConfig.backlinkReads === true
 								? {backlinkTypesOf: createBacklinkTypesReader(db)}
+								: {}),
+							...(process.env.GEODB_ENTITY_SOFT_DELETE_SIGNAL?.trim().toLowerCase() === "on"
+								? {softDeleted: createSoftDeletedReader(db)}
 								: {}),
 							entitiesBatch: geoDbCardConfig.entitiesBatch === true,
 							derivedFields: geoDbCardConfig.derivedFields === true,

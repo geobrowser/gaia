@@ -18,6 +18,7 @@ import {stripWhitespace} from "../../test-support/stripWhitespace"
 import {
 	analyzeEntityOperation,
 	compareDerived,
+	compareDerivedWide,
 	createEntityShadow,
 	type EntityPlan,
 	extractPostgresCard,
@@ -212,6 +213,61 @@ describe("compareDerived on updatedAt and createdAt", () => {
 				updatedAt: PG_UPDATED,
 				createdAt: null,
 			}).checks.updatedAt,
+		).toBe("mismatch")
+	})
+
+	it("a soft-deleted Postgres entity (its updated_at stopped advancing) makes a far-ahead geo-db updatedAt inconclusive", () => {
+		const far = [time(UPDATED_AT_PROPERTY, PG_UPDATED + TIME_LAG_SECONDS + 1)]
+		const p = plan()
+		const card = {
+			...extractPostgresCard({data: {[p.key]: {...fixture.response.data.entity, createdAt: "1"}}}, p),
+			updatedAt: PG_UPDATED,
+			createdAt: null,
+			softDeleted: true,
+		} as NonNullable<PostgresCard>
+		const r = compareDerived(p, card, far)
+		expect(r.checks.updatedAt).toBe("inconclusive")
+		expect(r.uncompared).toContain("updated_at")
+		// Not soft-deleted, or the signal unknown: still a mismatch.
+		expect(compareDerived(p, {...card, softDeleted: false}, far).checks.updatedAt).toBe("mismatch")
+		expect(compareDerived(p, {...card, softDeleted: undefined}, far).checks.updatedAt).toBe("mismatch")
+	})
+
+	it("compareDerivedWide asks the soft-delete reader only for an updatedAt mismatch, and a failing reader changes nothing", async () => {
+		const far = [time(UPDATED_AT_PROPERTY, PG_UPDATED + TIME_LAG_SECONDS + 1)]
+		const p = plan()
+		const card = {
+			...extractPostgresCard({data: {[p.key]: {...fixture.response.data.entity, createdAt: "1"}}}, p),
+			updatedAt: PG_UPDATED,
+			createdAt: null,
+		} as NonNullable<PostgresCard>
+		const base = {log: {info: vi.fn(), warn: vi.fn()}, geoDb: {}, geoSpaceOf: async () => null}
+		const reader = vi.fn(async () => true)
+		const deps = {...base, softDeleted: reader} as unknown as Parameters<typeof compareDerivedWide>[0]
+		const judged = await compareDerivedWide(deps, p, card, far, undefined, "t", "e1")
+		expect(judged.checks.updatedAt).toBe("inconclusive")
+		expect(reader).toHaveBeenCalledWith("e1")
+		const ok = await compareDerivedWide(
+			deps,
+			p,
+			card,
+			[time(UPDATED_AT_PROPERTY, PG_UPDATED)],
+			undefined,
+			"t",
+			"e1",
+		)
+		expect(ok.checks.updatedAt).toBe("ok")
+		expect(reader).toHaveBeenCalledTimes(1)
+		const broken = {
+			...base,
+			softDeleted: async () => {
+				throw new Error("down")
+			},
+		} as unknown as typeof deps
+		expect((await compareDerivedWide(broken, p, card, far, undefined, "t", "e1")).checks.updatedAt).toBe("mismatch")
+		expect(
+			(await compareDerivedWide(base as unknown as typeof deps, p, card, far, undefined, "t", "e1")).checks
+				.updatedAt,
 		).toBe("mismatch")
 	})
 
