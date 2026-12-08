@@ -487,7 +487,7 @@ tests:
       - {eval_time: 15m, alertname: GatewayShadowTimeoutShareHigh, exp_alerts: []}
       - {eval_time: 20m, alertname: GatewayShadowTimeoutShareHigh, exp_alerts: []}
 
-  # GatewayShadowTimeoutShareHigh: timeout share of failed over 15m above 50%, at least 10 failed in 15m, for 8m.
+  # GatewayShadowTimeoutShareHigh: timeout share of failed above 50% over both 15m (at least 10 failed) and 5m (at least 5 failed), for 8m.
   # search: 1 timeout and 0.5 client_failed a minute (67%, 22 failed) fires. entity: 0.2 timeout of 1.2 failed (17%) is
   # silent. metas: all timeouts but 0.3 a minute (4 in 15m) is under the floor of 10.
   - name: shadow timeout share fires per field above half of failures with at least 10 failed
@@ -510,13 +510,42 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, service: api, namespace: gaia, field: search}
             exp_annotations:
-              summary: More than half of search shadow failures are timeouts (15m, at least 10 failed)
+              summary: More than half of search shadow failures are timeouts (15m and 5m, at least 10 and 5 failed)
               description: >-
-                More than 50% of the field's failed shadow reads in the last 15m were geo-db deadline
-                timeouts, with at least 10 failed. This also catches the timeout burst after an api roll.
+                More than 50% of the field's failed shadow reads were geo-db deadline timeouts in both the
+                last 15m (at least 10 failed) and the last 5m (at least 5 failed). The 5m leg stops one bad
+                minute from holding the alert up for the whole 15m window. This also catches the timeout burst
+                after an api roll.
                 Break it down with
                 sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="search"}[15m])).
                 RUNBOOK section 7.
+
+  # The 5m leg ends the alert about 5m after the burst stops instead of 15m: timeouts at 2 a minute for 30m (fires),
+  # then none, with 0.3 client_failed a minute. By 40m the 5m window holds 1.5 failures (under the floor of 5) and the
+  # alert is gone; with the 15m window alone it would still be firing (15m window clears at 45m).
+  - name: shadow timeout share clears within minutes of the burst ending
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_shadow_failed_total{namespace="gaia", job="api", field="search", reason="timeout", scope="one", error_code="none"}'
+        values: '0+2x30 60x30'
+      - series: 'gaia_api_gateway_shadow_failed_total{namespace="gaia", job="api", field="search", reason="client_failed", scope="one", error_code="refused"}'
+        values: '0+0.3x60'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: GatewayShadowTimeoutShareHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, service: api, namespace: gaia, field: search}
+            exp_annotations:
+              summary: More than half of search shadow failures are timeouts (15m and 5m, at least 10 and 5 failed)
+              description: >-
+                More than 50% of the field's failed shadow reads were geo-db deadline timeouts in both the
+                last 15m (at least 10 failed) and the last 5m (at least 5 failed). The 5m leg stops one bad
+                minute from holding the alert up for the whole 15m window. This also catches the timeout burst
+                after an api roll.
+                Break it down with
+                sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="search"}[15m])).
+                RUNBOOK section 7.
+      - {eval_time: 40m, alertname: GatewayShadowTimeoutShareHigh, exp_alerts: []}
 
   # GatewayOnWithoutResolver: fires on any increase in gaia_api_gateway_on_without_resolver_total over 10m,
   # per field, after 1m. Stays silent when flat (zero or non-zero) and clears once the 10m window is flat again.
