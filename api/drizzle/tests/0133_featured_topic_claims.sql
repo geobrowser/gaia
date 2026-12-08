@@ -3,7 +3,7 @@
 -- Run per drizzle/tests/README.md; also runs in CI via rankingSqlSuites.test.ts.
 --
 -- Rules covered, each by the fixtures named:
---   1. Rows equal topic_claims(T, S, 10), live before any refresh and cached after it (T1, T2, TX ...).
+--   1. Before any refresh no slot returns rows; after it, rows equal topic_claims(T, S, 10) (T1, T2, TX ...).
 --   2. Only Tags -> Featured relations written in a DAO space make a slot (TP personal space, TO another
 --      relation type); only topics typed Topic in a DAO space (TN typed Claim, TPT typed Topic only in a
 --      personal space; TX typed Topic in another DAO space counts).
@@ -18,11 +18,12 @@
 --      relations on one (T, S) are one slot with the newest relation's id (T1, by created_at not id).
 --   7. Zero claims (TZ): no rows, cached as a hit; fewer than 10 (T1); more than 10 cut at 10 (T2); a claim
 --      in two topics shows under both (C1 under T1 and TX); one topic in two spaces is two slots (T1).
---   8. claimsLimit clamp; a cached limit is a prefix of the cached 10 and equals a live call's.
+--   8. claimsLimit clamp; a cached limit is a prefix of the cached 10 and equals topic_claims with it.
 --   9. The cache is what is served (a sentinel planted in it comes back), keyed by (T, S) so a re-tag
---      still hits; a live slot is computed while another is poisoned; votes move the order only after a
---      refresh; a rename shows at once; an un-feature disappears at once and the refresh removes it;
---      uncached slots past the live cap (5) return nothing until a refresh; refreshes are idempotent.
+--      still hits; votes move the order only after a refresh; a rename shows at once; an un-feature
+--      disappears at once and the refresh removes it; an uncached slot (before the first refresh, or newly
+--      tagged beside cached ones) returns nothing until a refresh, and a read NEVER calls topic_claim_rows
+--      (swapped for one that raises); refreshes are idempotent.
 --  10. Caps, through the candidates and the refresh counts: 20 per space (21 -> 20, another space
 --      untouched); 90 in all, round-robin by section position then space id (5 x 19 + one space's single
 --      old slot -> 18/18/18/18/17/1), whatever the space order.
@@ -231,27 +232,55 @@ SELECT assert(pg_temp.slots('S2') = ARRAY['TM','T1','TS2','TS1'],
               'S2 sections: a time tie falls to the ASCII-lowercased name, not the id');
 
 -- ---------------------------------------------------------------------------
--- 1, 10 (live cap). Before any refresh nothing is cached: S1 has 7 uncached slots, so the first 5 in
--- section order are computed live and equal topic_claims; TG and TU return nothing yet.
+-- 1, 9 (no compute on read). Before any refresh nothing is cached: every slot is skipped, and the read
+-- never calls topic_claim_rows (a cold pair cost 2.5-3.7 s on testnet).
 -- ---------------------------------------------------------------------------
+-- Whether running `q` calls trending.topic_claim_rows: it is swapped for one that raises, inside a
+-- subtransaction that is rolled back.
+CREATE OR REPLACE FUNCTION pg_temp.calls_topic_claim_rows(q text) RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE
+  called boolean := false;
+BEGIN
+  BEGIN
+    CREATE OR REPLACE FUNCTION trending.topic_claim_rows(topic_ids uuid[], space_ids uuid[], claims_limit integer)
+    RETURNS SETOF public.topic_claim
+    LANGUAGE plpgsql STABLE AS $f$ BEGIN RAISE EXCEPTION 'topic_claim_rows called'; END $f$;
+    EXECUTE q;
+    RAISE EXCEPTION 'undo';
+  EXCEPTION WHEN raise_exception THEN
+    called := SQLERRM = 'topic_claim_rows called';
+  END;
+  RETURN called;
+END $$;
+SELECT assert(pg_temp.calls_topic_claim_rows(
+                format('SELECT count(*) FROM public.topic_claims(%L, %L, 10)', pg_temp.i('T1'), pg_temp.i('S1'))),
+              'control: the swap catches a topic_claim_rows call');
 SELECT assert((SELECT count(*) FROM trending.featured_cache_slots) = 0, 'the cache starts empty');
-SELECT assert((SELECT array_agg(pg_temp.k(s.topic_id) ORDER BY s.section_position)
-               FROM trending.featured_topic_slots(ARRAY[pg_temp.i('S1')]) s WHERE s.live)
-              = ARRAY['TD2','T2','T1','TX','TZ'], 'the first 5 uncached slots are live');
+SELECT assert((SELECT count(*) = 11 AND bool_and(NOT s.cached) FROM trending.featured_topic_slots(NULL) s),
+              'before any refresh all 11 slots are found, none cached');
+SELECT assert((SELECT count(*) FROM public.featured_topic_claims(NULL)) = 0 AND pg_temp.tc('T1', 'S1') <> '{}',
+              'an uncached slot returns no rows, though topic_claims has claims for it');
+SELECT assert(NOT pg_temp.calls_topic_claim_rows('SELECT count(*) FROM public.featured_topic_claims(NULL)')
+              AND NOT pg_temp.calls_topic_claim_rows('SELECT count(*) FROM public.featured_topic_claims(NULL, 3)'),
+              'a read with every slot uncached never calls topic_claim_rows');
+
+-- ---------------------------------------------------------------------------
+-- 9. Refresh; then the cache is what is served.
+-- ---------------------------------------------------------------------------
+SELECT assert((SELECT (r.slots, r.truncated, r.removed) = (11, 0, 0) FROM trending.refresh_featured_topic_claims() r),
+              'the refresh keeps every slot: 7 in S1 and 4 in S2');
 SELECT assert(pg_temp.f('T1', 'S1') = pg_temp.tc('T1', 'S1', 10) AND pg_temp.f('T1', 'S1') = ARRAY['C1','C2','C3'],
-              'live: T1 equals topic_claims (fewer than 10)');
+              'T1 equals topic_claims (fewer than 10)');
 SELECT assert(pg_temp.f('T2', 'S1') = pg_temp.tc('T2', 'S1', 10) AND cardinality(pg_temp.f('T2', 'S1')) = 10,
-              'live: T2 equals topic_claims cut at 10');
+              'T2 equals topic_claims cut at 10');
 SELECT assert(cardinality(pg_temp.f('T2', 'S1', 50)) = 10 AND pg_temp.f('T2', 'S1', 3) = pg_temp.tc('T2', 'S1', 3),
-              'live: claimsLimit 50 clamps to 10 (T2 has 12); a live limit of 3 equals topic_claims with 3');
+              'claimsLimit 50 clamps to 10 (T2 has 12); a limit of 3 equals topic_claims with 3');
 SELECT assert(pg_temp.f('TX', 'S1') = pg_temp.tc('TX', 'S1', 10) AND 'C1' = ANY(pg_temp.f('TX', 'S1')),
-              'live: a claim in two topics is under both');
-SELECT assert(pg_temp.f('TG', 'S1') = '{}' AND pg_temp.f('TU', 'S1') = '{}' AND pg_temp.tc('TG', 'S1') <> '{}',
-              'uncached slots past the live cap return nothing until a refresh');
+              'a claim in two topics is under both');
 SELECT assert(pg_temp.f('TZ', 'S1') = '{}', 'a topic with no claims has no section');
 
 -- ---------------------------------------------------------------------------
--- 4, 5. Row shape and spaces, live (S2 has 4 uncached slots, all live).
+-- 4, 5. Row shape and spaces, from the cache.
 -- ---------------------------------------------------------------------------
 SELECT assert((SELECT bool_and(f.agenda_id = pg_temp.rid(9001)) FROM public.featured_topic_claims(ARRAY[pg_temp.i('S1')]) f
                WHERE f.section_topic_id = pg_temp.i('T1')),
@@ -307,21 +336,19 @@ SELECT assert((SELECT bool_and(f.n = f.expected) FROM (
                  FROM trending.featured_topic_slots(NULL) f) f), 'slots come in output order');
 
 -- ---------------------------------------------------------------------------
--- 9. Refresh; then the cache is what is served.
+-- 9, continued. The cache.
 -- ---------------------------------------------------------------------------
-SELECT assert((SELECT (r.slots, r.truncated, r.removed) = (11, 0, 0) FROM trending.refresh_featured_topic_claims() r),
-              'the refresh keeps every slot: 7 in S1 and 4 in S2');
 SELECT assert((SELECT claim_count FROM trending.featured_cache_slots
                WHERE topic_id = pg_temp.i('TZ') AND space_id = pg_temp.i('S1')) = 0,
               'a slot with no claims is cached with count 0');
-SELECT assert((SELECT bool_and(s.cached AND NOT s.live) FROM trending.featured_topic_slots(NULL) s),
-              'after the refresh every slot is cached and none is live');
+SELECT assert((SELECT bool_and(s.cached) FROM trending.featured_topic_slots(NULL) s),
+              'after the refresh every slot is cached');
 SELECT assert(pg_temp.f('TG', 'S1') = pg_temp.tc('TG', 'S1') AND pg_temp.f('TU', 'S1') = ARRAY['U1'],
-              'after the refresh, the slots past the live cap have their rows');
+              'after the refresh, every slot has its rows (TG, TU sort last in S1)');
 SELECT assert(pg_temp.f('T2', 'S1') = pg_temp.tc('T2', 'S1', 10) AND pg_temp.f('T1', 'S2') = ARRAY['E1'],
               'cached rows equal topic_claims');
 SELECT assert(pg_temp.f('T2', 'S1', 3) = pg_temp.tc('T2', 'S1', 3) AND pg_temp.f('T2', 'S1', 3) = (pg_temp.f('T2', 'S1'))[1:3],
-              'a cached limit of 3 is the first 3 of the cached 10 and equals a live call with 3');
+              'a cached limit of 3 is the first 3 of the cached 10 and equals topic_claims with 3');
 SELECT assert(cardinality(pg_temp.f('T2', 'S1', NULL)) = 10 AND cardinality(pg_temp.f('T2', 'S1', 0)) = 1
               AND cardinality(pg_temp.f('T2', 'S1', 50)) = 10, 'claimsLimit: NULL 10, 0 clamps to 1, 50 to 10');
 CREATE TEMP TABLE first_cache AS SELECT * FROM trending.featured_cache_rows;
@@ -333,24 +360,8 @@ SELECT assert(NOT EXISTS (SELECT * FROM trending.featured_cache_rows EXCEPT SELE
               AND NOT EXISTS (SELECT * FROM first_cache EXCEPT SELECT * FROM trending.featured_cache_rows),
               'and writes the same rows');
 
--- With every slot cached, a read runs no live compute at all: topic_claim_rows reads the agenda
--- claims even for an empty pair list, so an unguarded call would cost that read on every request.
--- The agenda read is swapped for one that raises, inside a subtransaction that is rolled back.
-DO $$
-DECLARE
-  computed boolean := false;
-BEGIN
-  BEGIN
-    CREATE OR REPLACE FUNCTION trending.topic_order_agenda_claims()
-    RETURNS TABLE (entity_id uuid, name text, listed_at numeric)
-    LANGUAGE plpgsql STABLE AS $f$ BEGIN RAISE EXCEPTION 'live compute ran'; END $f$;
-    PERFORM count(*) FROM public.featured_topic_claims(NULL);
-    RAISE EXCEPTION 'undo';
-  EXCEPTION WHEN raise_exception THEN
-    computed := SQLERRM = 'live compute ran';
-  END;
-  PERFORM assert(NOT computed, 'an all-cached read runs no live compute');
-END $$;
+SELECT assert(NOT pg_temp.calls_topic_claim_rows('SELECT count(*) FROM public.featured_topic_claims(NULL)'),
+              'an all-cached read never calls topic_claim_rows');
 
 -- The sentinel: plant an id in T2's cached first row. The read serves it, so it reads the cache.
 UPDATE trending.featured_cache_rows SET entity_id = pg_temp.i('SENT')
@@ -365,16 +376,20 @@ SELECT assert((SELECT bool_and(f.agenda_id = pg_temp.rid(9006) AND f.featured_at
                                AND f.section_position = 1)
                FROM public.featured_topic_claims(ARRAY[pg_temp.i('S1')]) f WHERE f.section_topic_id = pg_temp.i('T2')),
               'the re-tag moves agenda_id, featured_at and the section position at once');
--- A newly tagged slot is computed live while the cache holds the sentinel for another.
+-- A newly tagged slot waits for the refresh, beside a cached one; the read still computes nothing.
 SELECT pg_temp.topic('TNEW', 'Nu');
 SELECT pg_temp.feature('TNEW', 'S1', '1790000350');
 SELECT pg_temp.claim('TNEW', 'Z1', 'S1', 20);
-SELECT assert(pg_temp.f('TNEW', 'S1') = ARRAY['Z1'] AND (pg_temp.f('T2', 'S1'))[1] = 'SENT',
-              'an uncached slot is computed live beside a cached one');
+SELECT assert(pg_temp.has_slot('TNEW') AND pg_temp.f('TNEW', 'S1') = '{}' AND pg_temp.tc('TNEW', 'S1') = ARRAY['Z1']
+              AND (pg_temp.f('T2', 'S1'))[1] = 'SENT',
+              'a newly tagged slot returns nothing until the refresh, beside a cached one');
+SELECT assert(NOT pg_temp.calls_topic_claim_rows(
+                format('SELECT count(*) FROM public.featured_topic_claims(ARRAY[%L]::uuid[])', pg_temp.i('S1'))),
+              'a read with one uncached slot beside cached ones never calls topic_claim_rows');
 -- Zero claims, cached: a new claim stays out until the next refresh.
 SELECT pg_temp.claim('TZ', 'Z1', 'S1', 21);
 SELECT assert(pg_temp.f('TZ', 'S1') = '{}' AND pg_temp.tc('TZ', 'S1') = ARRAY['Z1'],
-              'a slot cached with no claims is not recomputed live');
+              'a slot cached with no claims gets a new claim only at the next refresh');
 -- Votes move topic_claims at once; the read keeps the cached order until the refresh.
 SELECT pg_temp.votes('C3', 3);
 SELECT assert(pg_temp.tc('T1', 'S1') = ARRAY['C3','C1','C2'] AND pg_temp.f('T1', 'S1') = ARRAY['C1','C2','C3'],

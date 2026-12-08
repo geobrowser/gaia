@@ -140,7 +140,7 @@ describe("featuredTopicClaims", () => {
 				)
 			}
 		}
-		// Only 5 uncached slots are computed per read, so fill the cache as the hourly job does.
+		// A read never computes a slot, so fill the cache as the hourly job does.
 		await pool.query("SELECT * FROM trending.refresh_featured_topic_claims()")
 	}, 60_000)
 

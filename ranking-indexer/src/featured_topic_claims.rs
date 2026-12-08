@@ -1,8 +1,8 @@
 //! Refreshes the Featured topic claims cache (GEO-3941, migration 0133).
 //!
 //! `public.featured_topic_claims` serves the top 10 claims of every Featured topic slot from
-//! `trending.featured_cache_slots` / `featured_cache_rows`, and computes at most a few uncached slots
-//! live. `trending.refresh_featured_topic_claims()` recomputes the whole cache in one call. The
+//! `trending.featured_cache_slots` / `featured_cache_rows` only; it never computes a slot, so a newly
+//! Featured topic appears after this refresh. `trending.refresh_featured_topic_claims()` recomputes the whole cache in one call. The
 //! `agenda_listings_refresh` binary runs it hourly as its last step, after the agenda refresh has
 //! re-scored Best, so the cache follows this hour's agendas and scores.
 //!

@@ -210,6 +210,10 @@ async fn the_refresh_commits_the_top_ten_and_the_age_reads_fresh() {
         None,
         "not cached before a refresh"
     );
+    assert!(
+        served(&pool, &f).await.is_empty(),
+        "a read never computes an uncached slot: a new Featured topic waits for the refresh"
+    );
 
     let r = refresh(&pool).await.expect("refresh");
     assert!(r.slots >= 1, "this file's slot is counted: {r:?}");

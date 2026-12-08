@@ -3,9 +3,9 @@
 -- WHY. Debate lists (web, T4) and geo-chat (T5) are moving from Debate agendas to Featured topics: a
 -- space marks a Topic as Featured (a Tags relation to Featured), and the list shows that topic's top
 -- 10 claims in the topic page's order (GEO-3939, trending.topic_claim_rows). Computing that order for
--- every Featured topic on each read is too slow (50 slots on testnet, 8 Dec; one pair costs 0.1-0.5 s),
--- so the order is cached per slot and refreshed hourly; which topics are Featured, their names and the
--- listing day stay live.
+-- every Featured topic on each read is too slow (50 slots on testnet, 8 Dec; one uncached pair cost
+-- 2.5-3.7 s on testnet), so the order is cached per slot and refreshed hourly, and a read never computes
+-- it; which topics are Featured, their names and the listing day stay live.
 --
 -- WHAT IT RETURNS. `featuredTopicClaims(spaceIds, claimsLimit = 10)`: the row shape of
 -- currentDebateAgendas (0118), column for column, plus a trailing `featured_at`, so a client can swap
@@ -47,9 +47,10 @@
 -- THE CACHE. trending.featured_cache_slots / featured_cache_rows hold, per slot, the first 10 claim ids
 -- of topic_claim_rows(T, S, 10). trending.refresh_featured_topic_claims() recomputes them all; the
 -- ranking-indexer agenda-listings CronJob calls it hourly, after its agenda refresh (which moves Best and
--- the agenda pins, the order's inputs) has committed. A read serves cached slots from the tables and
--- computes up to 5 uncached slots live (a newly tagged topic shows on the next read); uncached slots past
--- that wait for the next refresh. A cached top 10 lags votes and agenda changes by up to about an hour.
+-- the agenda pins, the order's inputs) has committed. A read serves cached slots from the tables only and
+-- never calls topic_claim_rows: an uncached slot (a newly tagged topic) returns no rows until the next
+-- refresh, up to about an hour later. An un-feature still drops the slot at once (the slot finder is
+-- live). A cached top 10 lags votes and agenda changes by up to about an hour.
 --
 -- PRIMARY SLOT (for T5's payment stamp). A claim in several slots belongs to the one with the oldest
 -- featured_at (NULLs last), then the lowest space_id, then the lowest section_topic_id, over a call
@@ -58,7 +59,7 @@
 CREATE TABLE IF NOT EXISTS "trending"."featured_cache_slots" (
   "topic_id"    uuid NOT NULL,
   "space_id"    uuid NOT NULL,
-  -- 0 is a hit: a slot computed with no claims is not recomputed live.
+  -- 0 is a hit: a slot computed with no claims counts as cached (no rows until the next refresh).
   "claim_count" integer NOT NULL,
   "computed_at" timestamptz NOT NULL,
   PRIMARY KEY ("topic_id", "space_id")
@@ -162,17 +163,15 @@ LANGUAGE sql STABLE AS $$
 $$;
 --> statement-breakpoint
 
--- The kept slots, flagged `cached` (the slot has a cache row, even with zero claims) or `live` (not
--- cached and among the first 5 uncached slots in output order, so a read computes at most 5 pairs).
--- Uncached slots past that return no rows until the next refresh, with one WARNING per read.
+-- The kept slots, flagged `cached` (the slot has a cache row, even with zero claims). Uncached slots
+-- return no rows until the next refresh, with one WARNING per read naming how many were skipped.
 -- plpgsql only for that WARNING; cap warnings come from the refresh, which owns the cut.
 CREATE OR REPLACE FUNCTION trending.featured_topic_slots(space_ids uuid[])
 RETURNS TABLE (topic_id uuid, space_id uuid, rel_id uuid, featured_at timestamptz, name text,
-               space_ord integer, section_position integer, cached boolean, live boolean)
+               space_ord integer, section_position integer, cached boolean)
 LANGUAGE plpgsql STABLE AS $$
 #variable_conflict use_column
 DECLARE
-  live_cap CONSTANT integer := 5;     -- uncached slots computed per read (GEO-3941 latency gate)
   misses integer := 0;
   r record;
 BEGIN
@@ -191,17 +190,13 @@ BEGIN
     space_ord := r.space_ord;
     section_position := r.section_position;
     cached := r.is_cached;
-    IF r.is_cached THEN
-      live := false;
-    ELSE
+    IF NOT r.is_cached THEN
       misses := misses + 1;
-      live := misses <= live_cap;
     END IF;
     RETURN NEXT;
   END LOOP;
-  IF misses > live_cap THEN
-    RAISE WARNING 'featured_topic_slots: % uncached slots over the live cap (%), served after the next refresh',
-      misses - live_cap, live_cap;
+  IF misses > 0 THEN
+    RAISE WARNING 'featured_topic_slots: % uncached slots skipped, served after the next refresh', misses;
   END IF;
 END;
 $$;
@@ -268,8 +263,18 @@ END;
 $$;
 --> statement-breakpoint
 
--- LANGUAGE sql, so with check_function_bodies on (the default) this file fails at migrate time if
--- trending.topic_claim_rows (0131) is missing, rather than at the first call.
+-- The refresh (plpgsql, so not checked at create time) needs trending.topic_claim_rows (0131): fail at
+-- migrate time if it is missing, rather than at the first hourly run.
+DO $$
+BEGIN
+  IF to_regprocedure('trending.topic_claim_rows(uuid[], uuid[], integer)') IS NULL THEN
+    RAISE EXCEPTION '0133 needs trending.topic_claim_rows(uuid[], uuid[], integer) from 0131';
+  END IF;
+END
+$$;
+--> statement-breakpoint
+
+-- Cached slots only: a read never computes a slot (GEO-3941; a cold pair cost 2.5-3.7 s on testnet).
 CREATE OR REPLACE FUNCTION public.featured_topic_claims(space_ids uuid[] DEFAULT NULL, claims_limit integer DEFAULT 10)
 RETURNS TABLE (space_id uuid, agenda_id uuid, listed_on date, listed_at timestamptz, is_current boolean,
                source text, section_id uuid, section_name text, section_topic_id uuid,
@@ -283,26 +288,14 @@ LANGUAGE sql STABLE AS $$
   slots AS MATERIALIZED (
     SELECT * FROM trending.featured_topic_slots(space_ids)
   ),
-  live_pairs AS (
-    SELECT COALESCE(array_agg(s.topic_id ORDER BY s.space_ord, s.section_position), '{}') AS t,
-           COALESCE(array_agg(s.space_id ORDER BY s.space_ord, s.section_position), '{}') AS sp
-    FROM slots s WHERE s.live
-  ),
+  -- topic_claim_rows cuts at its fixed list size before any limit, so a limit is a prefix of the
+  -- cached 10.
   claim_rows AS (
     SELECT c.topic_id, c.space_id, c.position, c.entity_id
     FROM slots s
     JOIN trending.featured_cache_rows c ON c.topic_id = s.topic_id AND c.space_id = s.space_id
     CROSS JOIN params p
     WHERE s.cached AND c.position <= p.lim
-    UNION ALL
-    -- topic_claim_rows cuts at its fixed list size before the limit, so a limit gives a prefix of the
-    -- cached 10. Only called when a slot is live: it reads every recent agenda's claims even for no
-    -- pairs, which an all-cached read must not pay.
-    SELECT l.topic_id, l.space_id, l.position, l.entity_id
-    FROM live_pairs lp
-    CROSS JOIN params p
-    CROSS JOIN LATERAL trending.topic_claim_rows(lp.t, lp.sp, p.lim) l
-    WHERE cardinality(lp.t) > 0
   )
   SELECT s.space_id, s.rel_id, p.today, p.today::timestamp AT TIME ZONE trending.time_zone(), true,
          'block_item'::text, s.topic_id, s.name, s.topic_id, s.section_position, c.entity_id, c.position,
@@ -314,7 +307,7 @@ LANGUAGE sql STABLE AS $$
 $$;
 --> statement-breakpoint
 COMMENT ON FUNCTION public.featured_topic_claims(uuid[], integer) IS
-  E'The top claims of every Featured topic (GEO-3941), one row per claim, in order, in the row shape of currentDebateAgendas plus featuredAt. A slot is a Topic (typed Topic in a DAO space, named) tagged Featured in a DAO space; one per name per space. Per slot: agendaId is the newest Featured tag relation, sectionId and sectionTopicId the topic, sectionName its name in the space (else its global name), sectionPosition newest tag first, and entityId / itemPosition the first claimsLimit (1 to 10, default 10) claims of topicClaims for the topic in that space, cached hourly (a new slot is computed on read, up to 5 at a time). listedOn and lastListedOn are today in New York, listedAt its midnight; featuredAt is when the tag was made. Spaces come as asked, or with none asked newest featuredAt first. At most 20 slots per space and 90 in all. A claim in several slots is primary in the one with the oldest featuredAt (nulls last), then lowest spaceId, then lowest sectionTopicId, over a call with no spaceIds; deterministic at the time of the call. Like every list, it returns 100 rows unless first asks for more (up to 1000).';
+  E'The top claims of every Featured topic (GEO-3941), one row per claim, in order, in the row shape of currentDebateAgendas plus featuredAt. A slot is a Topic (typed Topic in a DAO space, named) tagged Featured in a DAO space; one per name per space. Per slot: agendaId is the newest Featured tag relation, sectionId and sectionTopicId the topic, sectionName its name in the space (else its global name), sectionPosition newest tag first, and entityId / itemPosition the first claimsLimit (1 to 10, default 10) claims of topicClaims for the topic in that space, cached hourly (a newly Featured topic appears at the next hourly refresh; an un-feature drops it at once). listedOn and lastListedOn are today in New York, listedAt its midnight; featuredAt is when the tag was made. Spaces come as asked, or with none asked newest featuredAt first. At most 20 slots per space and 90 in all. A claim in several slots is primary in the one with the oldest featuredAt (nulls last), then lowest spaceId, then lowest sectionTopicId, over a call with no spaceIds; deterministic at the time of the call. Like every list, it returns 100 rows unless first asks for more (up to 1000).';
 --> statement-breakpoint
 
 DO $$
