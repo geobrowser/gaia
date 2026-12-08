@@ -7,14 +7,14 @@ tests:
   - name: GatewayShadowComparedVolumeBelowFloor fires for a starved cut field, not a healthy or unlisted one
     interval: 1m
     input_series:
-      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-0", field="relations", result="match"}'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-6bb66d4789-old01", field="relations", result="match"}'
         values: '0+1x480'
-      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-0", field="spaces", result="match"}'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-6bb66d4789-old01", field="spaces", result="match"}'
         values: '0+6x480'
-      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-0", field="metas", result="match"}'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-6bb66d4789-old01", field="metas", result="match"}'
         values: '0+1x480'
       # The api pod started long before the run, so the 12h window is full.
-      - series: 'kube_pod_start_time{namespace="gaia", pod="api-0"}'
+      - series: 'kube_pod_start_time{namespace="gaia", pod="api-6bb66d4789-old01"}'
         values: '-100000x480'
     alert_rule_test:
       - {eval_time: 5h, alertname: GatewayShadowComparedVolumeBelowFloor, exp_alerts: []}
@@ -42,9 +42,9 @@ tests:
   - name: GatewayShadowComparedVolumeBelowFloor stays quiet for a healthy field on api pods younger than 12h
     interval: 1m
     input_series:
-      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-new-0", field="spaces", result="match"}'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-6bb66d4789-new01", field="spaces", result="match"}'
         values: '0+6x780'
-      - series: 'kube_pod_start_time{namespace="gaia", pod="api-new-0"}'
+      - series: 'kube_pod_start_time{namespace="gaia", pod="api-6bb66d4789-new01"}'
         values: '0x780'
     alert_rule_test:
       - {eval_time: 6h30m, alertname: GatewayShadowComparedVolumeBelowFloor, exp_alerts: []}
@@ -53,9 +53,9 @@ tests:
   - name: GatewayShadowComparedVolumeBelowFloor fires for a starved field once the api pods are older than 12h and the 6h hold has run
     interval: 1m
     input_series:
-      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-new-0", field="relations", result="match"}'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-6bb66d4789-new01", field="relations", result="match"}'
         values: '0+1x1140'
-      - series: 'kube_pod_start_time{namespace="gaia", pod="api-new-0"}'
+      - series: 'kube_pod_start_time{namespace="gaia", pod="api-6bb66d4789-new01"}'
         values: '0x1140'
     alert_rule_test:
       - {eval_time: 11h30m, alertname: GatewayShadowComparedVolumeBelowFloor, exp_alerts: []}
@@ -76,3 +76,15 @@ tests:
                 sum by (result) (increase(gaia_api_gateway_shadow_total{field="relations"}[12h])):
                 refused_busy or failed means samples are being skipped or timing out; otherwise the sample rate is
                 too low for the traffic. Raising a rate is the lead's call (it loads geo-db). Held back until the api pods are 12h old (after a roll). RUNBOOK section 7.
+  # api-cache pods match a loose `api-.*` and can be weeks old; they must not open the guard for the young api pods.
+  - name: GatewayShadowComparedVolumeBelowFloor stays quiet when an old api-cache pod sits next to young api pods
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", pod="api-6bb66d4789-abcde", field="spaces", result="match"}'
+        values: '0+6x780'
+      - series: 'kube_pod_start_time{namespace="gaia", pod="api-6bb66d4789-abcde"}'
+        values: '0x780'
+      - series: 'kube_pod_start_time{namespace="gaia", pod="api-cache-7c88d8db4c-d8plc"}'
+        values: '-1900000x780'
+    alert_rule_test:
+      - {eval_time: 6h30m, alertname: GatewayShadowComparedVolumeBelowFloor, exp_alerts: []}
