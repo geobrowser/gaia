@@ -61,7 +61,7 @@ spec:
               > 0.1
             and
             sum by (field) (increase(gaia_api_gateway_served_total{namespace="gaia", job="api"}[15m])) >= 20
-          for: 5m
+          for: 8m
           labels:
             severity: warning
             service: api
@@ -79,7 +79,7 @@ spec:
             histogram_quantile(0.99, sum by (field, le) (rate(gaia_api_gateway_serve_seconds_bucket{namespace="gaia", job="api", outcome="served"}[15m]))) > 0.25
             and
             sum by (field) (increase(gaia_api_gateway_serve_seconds_count{namespace="gaia", job="api", outcome="served"}[15m])) >= 20
-          for: 5m
+          for: 8m
           labels:
             severity: warning
             service: api
@@ -196,7 +196,7 @@ spec:
               > 0.5
             and
             sum by (field) (increase(gaia_api_gateway_shadow_failed_total{namespace="gaia", job="api"}[15m])) >= 10
-          for: 5m
+          for: 8m
           labels:
             severity: warning
             service: api

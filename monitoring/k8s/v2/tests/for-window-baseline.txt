@@ -4,16 +4,14 @@
 ApiHiddenSurfaceProbed
 ApiReadinessFlapping
 ApiRestartingRepeatedly
+# Kept on purpose: first-event page. A security-signal detector throwing even once means ApiHiddenSurfaceProbed may be blind; for: 0m.
 ApiSecuritySignalsDegraded
 AtlasRestartingRepeatedly
 GatewayOnWithoutResolver
-GatewayServeFallbackHigh
-GatewayServeLatencyHigh
+# Kept on purpose: 6h smoothed ratio with a 1000-compared floor; it holds for hours as a steady state (not a blip), and for >= 3h would delay a real mismatch regression.
 GatewayShadowMismatchRateHigh
-GatewayShadowTimeoutShareHigh
 GeoDbAdmissionCeiling
 GeoDbAdmissionClaimOverClamp
-GeoDbApiServeFallbackHigh
 GeoDbClaimsRefused
 GeoDbClaimsShort
 GeoDbDeliveryWorkerLeaseLost
