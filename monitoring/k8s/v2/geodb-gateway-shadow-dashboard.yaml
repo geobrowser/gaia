@@ -986,6 +986,74 @@ data:
             "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
             "tooltip": { "mode": "multi" }
           }
+        },
+        {
+          "type": "row",
+          "title": "Consumer position shadow (ranking-indexer geo-db position writes and feeder comparison)",
+          "id": 31,
+          "gridPos": { "h": 1, "w": 24, "x": 0, "y": 102 },
+          "collapsed": false,
+          "panels": []
+        },
+        {
+          "type": "timeseries",
+          "title": "Consumer position shadow outcome by consumer",
+          "description": "Increase over the dashboard range of geodb_consumer_position_shadow_total by consumer and outcome (caught_up, behind, inconclusive, start, failed). This is the stage-5 resume decision input: behind or inconclusive means a resume from geo-db would not be trusted. Series are created on first use, so an absent outcome means it has not happened.",
+          "id": 32,
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 103 },
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "sum by (consumer, outcome) (increase(geodb_consumer_position_shadow_total{namespace=\"gaia\"}[$__rate_interval])) > 0",
+              "refId": "A",
+              "legendFormat": "{{consumer}}:{{outcome}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 10, "showPoints": "never" }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+            "tooltip": { "mode": "multi" }
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Consumer position writes vs write errors",
+          "description": "Rate of geodb_consumer_position_writes_total (successful geo-db position writes) and geodb_consumer_position_write_errors_total (failed writes; the series does not exist until the first error). Errors with flat writes fire GeodbConsumerPositionWriteErrors.",
+          "id": 33,
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 103 },
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "sum by (consumer) (rate(geodb_consumer_position_writes_total{namespace=\"gaia\"}[$__rate_interval]))",
+              "refId": "A",
+              "legendFormat": "writes {{consumer}}"
+            },
+            {
+              "datasource": { "type": "prometheus", "uid": "$datasource" },
+              "expr": "sum by (consumer) (rate(geodb_consumer_position_write_errors_total{namespace=\"gaia\"}[$__rate_interval]))",
+              "refId": "B",
+              "legendFormat": "errors {{consumer}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 10, "showPoints": "never" }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+            "tooltip": { "mode": "multi" }
+          }
         }
       ]
     }

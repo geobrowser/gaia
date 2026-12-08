@@ -1,0 +1,46 @@
+# Alert for the geo-db consumer-position writer (geodb-cursor/src/consumer_position.rs), which the
+# ranking-indexer runs after each commit:
+#   geodb_consumer_position_writes_total{consumer}        successful position writes
+#   geodb_consumer_position_write_errors_total{consumer}  failed writes (the series does not exist until the first error)
+#   geodb_consumer_position_shadow_total{consumer,outcome} resume comparison with the feeder row (charted, not alerted)
+# These are emitted by the indexer's own metrics endpoint (job="ranking-indexer"), not by geo-db serve.
+# Before gaia#2421 the writer failed 100% with NotFoundOrRestricted and nothing paged.
+#
+#   GeodbConsumerPositionWriteErrors  errors increased over 5m while no write succeeded over 5m, held 15m, per consumer
+#
+# "Errors with no writes" (not a ratio) because a position write is a side channel that never fails the
+# consumer's own commit: a healthy consumer with an occasional CoolingDown error still writes. The alert
+# is for the case where every write fails. `unless` also covers writes_total being absent.
+#
+# Tests: monitoring/k8s/v2/tests/run.sh.
+# Applied by .github/workflows/deploy-monitoring-rules.yml on merge to main.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: geodb-consumer-position
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: geodb.consumer-position
+      rules:
+        - alert: GeodbConsumerPositionWriteErrors
+          expr: |
+            sum by (consumer) (increase(geodb_consumer_position_write_errors_total{namespace="gaia", job="ranking-indexer"}[5m])) > 0
+              unless
+            sum by (consumer) (increase(geodb_consumer_position_writes_total{namespace="gaia", job="ranking-indexer"}[5m])) > 0
+          for: 15m
+          labels:
+            severity: warning
+            service: ranking-indexer
+            namespace: gaia
+          annotations:
+            summary: Consumer position writes to geo-db are all failing for consumer {{ $labels.consumer }} (15m)
+            description: >-
+              geodb_consumer_position_write_errors_total for consumer {{ $labels.consumer }} kept increasing for
+              15m while geodb_consumer_position_writes_total did not. The indexer's own commits are unaffected,
+              but the geo-db position the stage-5 resume decision compares with the feeder is stale. Read the
+              indexer log for the event geodb_consumer_position.write_failed (the error is in the line), and
+              compare sum by (consumer, outcome) (increase(geodb_consumer_position_shadow_total[1h])). The
+              geo-db gateway shadow dashboard has a Consumer position shadow row. RUNBOOK section 6.
