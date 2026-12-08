@@ -155,6 +155,10 @@ spec:
             # (derived=...,11), which grants that collection; no reader key is needed.
             - name: RANKING_INDEXER_GEODB_READS_SHADOW
               value: "1"
+            # Write `consumer-position:ranking` to geo-db after each Edits offset commit and compare it with the feeder's
+            # applied position (gaia#2416). Shadow only; write errors are logged and counted, never returned. "0" is the rollback.
+            - name: GEODB_CONSUMER_POSITION
+              value: "1"
             - name: PGSSLROOTCERT
               value: /ssl/ca.crt
             - name: DATABASE_URL
