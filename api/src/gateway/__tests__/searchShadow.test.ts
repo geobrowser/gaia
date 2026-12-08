@@ -830,6 +830,31 @@ describe("classifyDegraded", () => {
 				.class,
 		).toBe("proposal_uuid")
 	})
+	it("keeps Proposal <uuid> degraded when the exact-name refinement is not asked for", () => {
+		const query = "Proposal c08105dd-336d-4012-be88-6e5686dac424"
+		expect(classifyDegraded({query, postgresName: "00378-4012-01", geodbName: query})).toEqual({
+			verdict: "degraded",
+			class: "proposal_uuid",
+		})
+	})
+	it("judges Proposal <uuid> ok_exact when geo-db's first result is named like the query and the refinement is on", () => {
+		const query = "Proposal c08105dd-336d-4012-be88-6e5686dac424"
+		expect(
+			classifyDegraded({query, postgresName: "00378-4012-01", geodbName: query, proposalUuidExact: true}),
+		).toEqual({verdict: "ok_exact", class: "proposal_uuid"})
+		expect(
+			classifyDegraded({
+				query,
+				postgresName: "00378-4012-01",
+				geodbName: "Proposal 11111111-336d-4012-be88-6e5686dac424",
+				proposalUuidExact: true,
+			}),
+		).toEqual({verdict: "degraded", class: "proposal_uuid"})
+		expect(classifyDegraded({query, postgresName: "00378-4012-01", proposalUuidExact: true})).toEqual({
+			verdict: "degraded",
+			class: "proposal_uuid",
+		})
+	})
 	it("is class other when names are unreadable", () => {
 		expect(classifyDegraded({query: "ada"})).toEqual({verdict: "degraded", class: "other"})
 	})
