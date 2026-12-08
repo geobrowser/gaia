@@ -308,38 +308,60 @@ LANGUAGE sql STABLE AS $$
 $$;
 --> statement-breakpoint
 
--- Linked claims (source E): the 40 most recently updated entities typed Claim (in any space) with a
--- Topics relation to T written in S and a non-empty Name in some space (geogenesis
--- useTopicLinkedEntities, whose read excludes empty names), then re-sorted by Best
+-- The linked-claims read's window (geogenesis useTopicLinkedEntities): entities typed Claim (in any
+-- space) with a Topics relation to T written in S and a non-empty Name in some space (the read's
+-- `name: {isNull: false, isNot: ""}`, which entityComputedTextFilterPlugin turns into the EXISTS
+-- below), most recently updated first, then id; the first `rows_wanted`. The page reads 40 and
+-- prefetches the next 40 into its store, so source E uses 40 and source F's titles use 80.
+CREATE OR REPLACE FUNCTION trending.topic_order_linked_window(topic uuid, space uuid, rows_wanted integer)
+RETURNS TABLE (entity_id uuid, n bigint)
+LANGUAGE sql STABLE AS $$
+  SELECT e.id, row_number() OVER (ORDER BY e.updated_at DESC, e.id)
+  FROM public.entities e
+  WHERE EXISTS (SELECT 1 FROM public.relations r
+                WHERE r.from_entity_id = e.id AND r.space_id = space
+                  AND r.type_id = '806d52bc27e94c9193c057978b093351'::uuid            -- Topics
+                  AND r.to_entity_id = topic)
+    AND EXISTS (SELECT 1 FROM public.relations r
+                WHERE r.from_entity_id = e.id
+                  AND r.type_id = '8f151ba4de204e3c9cb499ddf96f48f1'::uuid            -- Types
+                  AND r.to_entity_id = '96f859efa1ca4b229372c86ad58b694b'::uuid)      -- Claim
+    AND EXISTS (SELECT 1 FROM public.values v
+                WHERE v.entity_id = e.id
+                  AND v.property_id = 'a126ca530c8e48d5b88882c734c38935'::uuid        -- Name
+                  AND v.text IS NOT NULL AND v.text <> '')
+  ORDER BY e.updated_at DESC, e.id
+  LIMIT rows_wanted
+$$;
+--> statement-breakpoint
+
+-- The name the page's store gives an entity it loaded through the linked-claims read, which reads
+-- values in S only: its Name in S (a non-empty one first, then by id; a lone empty one stays empty),
+-- else the API's name (entities_name).
+CREATE OR REPLACE FUNCTION trending.topic_order_name_in_space(entity uuid, space uuid)
+RETURNS text
+LANGUAGE sql STABLE AS $$
+  SELECT COALESCE((SELECT v.text FROM public.values v
+                   WHERE v.entity_id = entity AND v.space_id = space
+                     AND v.property_id = 'a126ca530c8e48d5b88882c734c38935'::uuid     -- Name
+                   ORDER BY (v.text IS NULL OR v.text = ''), v.id
+                   LIMIT 1),
+                  (SELECT public.entities_name(e) FROM public.entities e WHERE e.id = entity))
+$$;
+--> statement-breakpoint
+
+-- Linked claims (source E): the first 40 of the linked-claims window, re-sorted by Best
 -- (claims-best-order): the ids entities_ranked_for_feed([S], [Claim]) returns, in its order, then
--- the rest in updated order. The page reads these entities' values in S only, so the title is their
--- Name in S when they have one (even empty, which then drops the row), else their global name; and
--- the space the page links them in is always S (resolveEntitySpaceId: they have a value in S, or
--- their spaces include S through the Topics relation).
+-- the rest in updated order. The title is topic_order_name_in_space (an empty Name in S drops the
+-- row); the space the page links them in is always S (resolveEntitySpaceId: they have a value in S,
+-- or their spaces include S through the Topics relation).
 -- entities_ranked_for_feed is called without ORDINALITY so it inlines and ranks only the page; its
 -- own order (ranking_score DESC, entity_id DESC) is applied here.
 CREATE OR REPLACE FUNCTION trending.topic_order_linked(topic uuid, space uuid)
 RETURNS TABLE (ord integer, entity_id uuid, title text)
 LANGUAGE sql STABLE AS $$
   WITH page AS (
-    SELECT e.id, row_number() OVER (ORDER BY e.updated_at DESC, e.id) AS n
-    FROM public.entities e
-    WHERE EXISTS (SELECT 1 FROM public.relations r
-                  WHERE r.from_entity_id = e.id AND r.space_id = space
-                    AND r.type_id = '806d52bc27e94c9193c057978b093351'::uuid          -- Topics
-                    AND r.to_entity_id = topic)
-      AND EXISTS (SELECT 1 FROM public.relations r
-                  WHERE r.from_entity_id = e.id
-                    AND r.type_id = '8f151ba4de204e3c9cb499ddf96f48f1'::uuid          -- Types
-                    AND r.to_entity_id = '96f859efa1ca4b229372c86ad58b694b'::uuid)    -- Claim
-      -- The page's read adds `name: {isNull: false, isNot: ""}` (convertWhereConditionToEntityFilter),
-      -- which entityComputedTextFilterPlugin turns into this, so a nameless claim takes no slot of the 40.
-      AND EXISTS (SELECT 1 FROM public.values v
-                  WHERE v.entity_id = e.id
-                    AND v.property_id = 'a126ca530c8e48d5b88882c734c38935'::uuid      -- Name
-                    AND v.text IS NOT NULL AND v.text <> '')
-    ORDER BY e.updated_at DESC, e.id
-    LIMIT 40
+    SELECT w.entity_id AS id, w.n FROM trending.topic_order_linked_window(topic, space, 40) w
   ),
   ranked AS (
     SELECT f.id, row_number() OVER (ORDER BY rs.ranking_score DESC, rs.entity_id DESC) AS r
@@ -349,12 +371,7 @@ LANGUAGE sql STABLE AS $$
     WHERE f.id IN (SELECT p.id FROM page p)
   )
   SELECT row_number() OVER (ORDER BY rk.r NULLS LAST, p.n)::integer, p.id,
-         COALESCE((SELECT v.text FROM public.values v
-                   WHERE v.entity_id = p.id AND v.space_id = space
-                     AND v.property_id = 'a126ca530c8e48d5b88882c734c38935'::uuid     -- Name
-                   ORDER BY (v.text IS NULL OR v.text = ''), v.id
-                   LIMIT 1),
-                  (SELECT public.entities_name(e) FROM public.entities e WHERE e.id = p.id))
+         trending.topic_order_name_in_space(p.id, space)
   FROM page p
   LEFT JOIN ranked rk ON rk.id = p.id
 $$;
@@ -364,18 +381,24 @@ $$;
 -- (geogenesis readEntityRelations walks the topic's relations as the entity read returns them, the
 -- API's primary-key order, and keeps a target's first; `position` plays no part); the page links each
 -- in the relation's target space, else S. The title is the target's highest-ranked non-empty Name
--- (geogenesis RelationDtoLive: SPACE_RANK, earlier value on a tie), else its global name.
+-- (geogenesis RelationDtoLive: SPACE_RANK, earlier value on a tie), else its global name. But the
+-- page reads these relations from its store, which renames a target it has loaded itself
+-- (resolveRelationNames): a target in the first 80 rows of the linked-claims window (the 40 the page
+-- shows and the 40 it prefetches, both read with values in S only) takes topic_order_name_in_space,
+-- so an empty Name in S drops it here too.
 CREATE OR REPLACE FUNCTION trending.topic_order_direct(topic uuid, space uuid)
 RETURNS TABLE (ord integer, entity_id uuid, title text, to_space_id uuid)
 LANGUAGE sql STABLE AS $$
   SELECT row_number() OVER (ORDER BY d.id)::integer, d.to_entity_id,
-         COALESCE((SELECT v.text FROM public.values v
-                   WHERE v.entity_id = d.to_entity_id
-                     AND v.property_id = 'a126ca530c8e48d5b88882c734c38935'::uuid     -- Name
-                     AND v.text <> ''
-                   ORDER BY trending.topic_order_space_rank(v.space_id), v.id
-                   LIMIT 1),
-                  public.entities_name(t)),
+         CASE WHEN d.to_entity_id IN (SELECT w.entity_id FROM trending.topic_order_linked_window(topic, space, 80) w)
+           THEN trending.topic_order_name_in_space(d.to_entity_id, space)
+           ELSE COALESCE((SELECT v.text FROM public.values v
+                          WHERE v.entity_id = d.to_entity_id
+                            AND v.property_id = 'a126ca530c8e48d5b88882c734c38935'::uuid -- Name
+                            AND v.text <> ''
+                          ORDER BY trending.topic_order_space_rank(v.space_id), v.id
+                          LIMIT 1),
+                         public.entities_name(t)) END,
          d.to_space_id
   FROM (
     SELECT DISTINCT ON (r.to_entity_id) r.id, r.to_entity_id, r.to_space_id
