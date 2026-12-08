@@ -16,7 +16,16 @@ import {
 	SPACE_VOTING_COLUMNS,
 	SPACE_VOTING_KIND,
 } from "../spaceServe"
-import {analyzeSpaces, createSpaceShadow, createSpacesShadow, runSpaces} from "../spacesShadow"
+import {
+	analyzeSpaces,
+	createSpaceShadow,
+	createSpacesShadow,
+	MAX_SAMPLED_SPACES,
+	MAX_SAMPLED_SPACES_FULL,
+	runSpaces,
+	SPACE_SHAPES,
+	spaceShape,
+} from "../spacesShadow"
 
 const NAME = conformingId("entity", "a126ca53-0c8e-48d5-b888-82c734c38935")
 const SPACE_A = "32d38f87126c47678444b55859859fbc"
@@ -36,6 +45,7 @@ function deps(options: {held?: string[]; name?: string | null; fail?: boolean} =
 	})
 	return {
 		geoDb: {readCard} as never,
+		fullSampleSpaces: 3,
 		geoSpaceOf: vi.fn(async (id: string) =>
 			held.has(id) ? `${id.slice(0, 12)}4${id.slice(13, 16)}8${id.slice(17)}` : null,
 		),
@@ -60,6 +70,13 @@ const metric = (name: string, labels: string) => {
 		.find((l) => l.startsWith(`${name}{${labels}}`) || l.startsWith(`${name}{${labels},`))
 	return Number(line?.split(" ").pop())
 }
+
+/** A stage series summed over both `shape` labels (card, full) at scope one. */
+const shapeTotal = (name: string, field: string, stage: string) =>
+	SPACE_SHAPES.reduce(
+		(sum, shape) => sum + metric(name, `field="${field}",stage="${stage}",scope="one",shape="${shape}"`),
+		0,
+	)
 
 beforeEach(() => __resetGatewayMetricsForTests())
 
@@ -159,6 +176,25 @@ describe("runSpaces", () => {
 		// 3 sampled Spaces * 2 card reads each (system entity for `type`, plus `page`).
 		expect(d.readCard).toHaveBeenCalledTimes(6)
 		expect((out as {uncompared: string[]}).uncompared).toContain("sampled_rows")
+	})
+
+	it("samples one Space on a FullSpace shape (members/editors/voting) and three on a card-only shape", async () => {
+		const full = analyze(
+			`{ spaces { id membersList { memberSpaceId } spaceVotingSetting { quorum } page { id name } } }`,
+		)
+		if (!full.ok) throw new Error("no plan")
+		expect(spaceShape(full.plan)).toBe("full")
+		const card = analyze(`{ spaces { id type page { id name } } }`)
+		if (!card.ok) throw new Error("no plan")
+		expect(spaceShape(card.plan)).toBe("card")
+		const many = Array.from({length: 7}, (_, i) => space(i % 2 ? SPACE_A : SPACE_B))
+		const base = deps({held: [SPACE_A, SPACE_B]})
+		const d = {...base} as typeof base
+		delete (d as {fullSampleSpaces?: number}).fullSampleSpaces
+		const out = await runSpaces(d, full.plan, answer(many))
+		expect((out as {detail?: {sampled?: number}}).detail?.sampled).toBe(MAX_SAMPLED_SPACES_FULL)
+		const cardOut = await runSpaces(deps({held: [SPACE_A, SPACE_B]}), card.plan, answer(many))
+		expect((cardOut as {detail?: {sampled?: number}}).detail?.sampled).toBe(MAX_SAMPLED_SPACES)
 	})
 
 	it("skips an empty answer and fails on a geo-db error", async () => {
@@ -374,6 +410,7 @@ describe("space / spaces settings comparison (type, address, topicId)", () => {
 		})
 		return {
 			geoDb: {readCard} as never,
+			fullSampleSpaces: 3,
 			geoSpaceOf: vi.fn(async (id: string) => (id === SPACE_A ? `geo-${id}` : null)),
 			systemSpaceOf: gov === null ? undefined : vi.fn(async () => gov),
 			gaiaIdsOf,
@@ -634,6 +671,7 @@ describe("space / spaces members, editors and voting settings", () => {
 		})
 		return {
 			geoDb: {readCard} as never,
+			fullSampleSpaces: 3,
 			geoSpaceOf: vi.fn(async (id: string) => (id === SPACE_A ? `geo-${id}` : null)),
 			systemSpaceOf: opts.gov === false ? undefined : vi.fn(async () => GOV),
 			gaiaIdsOf,
@@ -1262,11 +1300,21 @@ describe("space / spaces members, editors and voting settings", () => {
 	it("records the cards and idmap stage series for space and spaces, and no read/compare stage", async () => {
 		createSpacesShadow(make())
 		expect(renderGatewayMetrics()).toContain(
-			'shadow_stage_seconds_count{field="spaces",stage="idmap",scope="one"} 0',
+			'shadow_stage_seconds_count{field="spaces",stage="idmap",scope="one",shape="full"} 0',
 		)
 		await run(make({roles, keyed: roles, voting: votingRows()}), served())
-		expect(metric("gaia_api_gateway_shadow_stage_seconds_count", 'field="space",stage="cards",scope="one"')).toBe(1)
-		expect(metric("gaia_api_gateway_shadow_stage_seconds_count", 'field="space",stage="idmap",scope="one"')).toBe(1)
+		expect(
+			metric(
+				"gaia_api_gateway_shadow_stage_seconds_count",
+				'field="space",stage="cards",scope="one",shape="full"',
+			),
+		).toBe(1)
+		expect(
+			metric(
+				"gaia_api_gateway_shadow_stage_seconds_count",
+				'field="space",stage="idmap",scope="one",shape="full"',
+			),
+		).toBe(1)
 		expect(renderGatewayMetrics()).not.toContain('field="space",stage="read"')
 	})
 })
@@ -1314,6 +1362,7 @@ describe("spacesShadow governance membership read edge cases", () => {
 		})
 		return {
 			geoDb: {readCard} as never,
+			fullSampleSpaces: 3,
 			geoSpaceOf: vi.fn(async (id: string) => (id === SPACE_A ? `geo-${id}` : null)),
 			systemSpaceOf: opts.gov === false ? undefined : vi.fn(async () => GOV),
 			gaiaIdsOf,
@@ -1534,6 +1583,7 @@ describe("spacesShadow governance membership read edge cases", () => {
 			)
 			return {
 				geoDb: {readCard} as never,
+				fullSampleSpaces: 3,
 				geoSpaceOf: vi.fn(async (id: string) => (held.has(id) ? `geo-${id}` : null)),
 				systemSpaceOf: vi.fn(async () => GOV),
 				gaiaIdsOf: vi.fn(async (ids: readonly string[]) => {
@@ -1678,6 +1728,7 @@ describe("page / topic selected without id", () => {
 		const readTypeScan = vi.fn(async () => opts.pages ?? [PAGE_GEO])
 		return {
 			geoDb: {readCard, readTypeScan} as never,
+			fullSampleSpaces: 3,
 			geoSpaceOf: vi.fn(async (id: string) => (id === SPACE_A ? `geo-${id}` : null)),
 			systemSpaceOf: vi.fn(async () => GOV),
 			gaiaIdsOf: vi.fn(
@@ -1765,9 +1816,9 @@ describe("concurrent shadow reads when idmap rejects while cards succeed", () =>
 	const resultCount = (field: "space" | "spaces", r: string) =>
 		metric("gaia_api_gateway_shadow_total", `field="${field}",result="${r}"`)
 	const stageCount = (field: "space" | "spaces", stage: "cards" | "idmap") =>
-		metric("gaia_api_gateway_shadow_stage_seconds_count", `field="${field}",stage="${stage}"`)
+		shapeTotal("gaia_api_gateway_shadow_stage_seconds_count", field, stage)
 	const stageSum = (field: "space" | "spaces", stage: "cards" | "idmap") =>
-		metric("gaia_api_gateway_shadow_stage_seconds_sum", `field="${field}",stage="${stage}"`)
+		shapeTotal("gaia_api_gateway_shadow_stage_seconds_sum", field, stage)
 
 	it("space root: cards succeed and gaiaIdsOf (idmap) rejects -> one failed record, both stages timed, no unhandled rejection", async () => {
 		await trackUnhandled(async () => {
@@ -1810,6 +1861,7 @@ describe("concurrent shadow reads when idmap rejects while cards succeed", () =>
 
 				await createSpaceShadow({
 					geoDb: {readCard} as never,
+					fullSampleSpaces: 3,
 					geoSpaceOf,
 					systemSpaceOf: vi.fn(async () => GOV),
 					gaiaIdsOf,
@@ -1881,6 +1933,7 @@ describe("concurrent shadow reads when idmap rejects while cards succeed", () =>
 
 				await createSpacesShadow({
 					geoDb: {readCard} as never,
+					fullSampleSpaces: 3,
 					geoSpaceOf,
 					systemSpaceOf: vi.fn(async () => GOV),
 					gaiaIdsOf,
@@ -1937,6 +1990,7 @@ describe("concurrent shadow reads when idmap rejects while cards succeed", () =>
 
 				await createSpacesShadow({
 					geoDb: {readCard} as never,
+					fullSampleSpaces: 3,
 					geoSpaceOf,
 					log,
 				})({
@@ -1981,6 +2035,7 @@ describe("concurrent shadow reads when idmap rejects while cards succeed", () =>
 
 			await createSpacesShadow({
 				geoDb: {readCard} as never,
+				fullSampleSpaces: 3,
 				geoSpaceOf: vi.fn(async (id: string) => `geo-${id}`),
 				systemSpaceOf: vi.fn(async () => GOV),
 				gaiaIdsOf: vi.fn(async (ids: readonly string[]) => new Map(ids.map((i) => [i, M1]))),
@@ -2039,6 +2094,7 @@ describe("concurrent shadow reads when idmap rejects while cards succeed", () =>
 
 				await createSpaceShadow({
 					geoDb: {readCard} as never,
+					fullSampleSpaces: 3,
 					geoSpaceOf,
 					systemSpaceOf: vi.fn(async () => GOV),
 					gaiaIdsOf,
@@ -2086,6 +2142,7 @@ describe("page name without id when two Spaces share a name", () => {
 					geoSpaceIds[0] === `geo-${SPACE_A}` ? PAGE_GEO_A : PAGE_GEO_B,
 				]),
 			} as never,
+			fullSampleSpaces: 3,
 			geoSpaceOf: vi.fn(async (id: string) => `geo-${id}`),
 			systemSpaceOf: vi.fn(async () => null),
 			gaiaIdsOf: vi.fn(

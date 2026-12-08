@@ -311,6 +311,8 @@ const geodbLatency = new Map<string, Histogram>()
 const stageLatency = new Map<string, Histogram>()
 const DEFAULT_SHADOW_STAGES: readonly ShadowStage[] = ["read", "compare", "scoped_read"]
 const stageFields = new Map<string, readonly ShadowStage[]>()
+/** Fields whose stage series also carry a `shape` label (the space roots); every other field renders without one. */
+const stageShapes = new Map<string, readonly string[]>()
 /**
  * The stages a shadow run's time is split into: the geo-db read, and the in-process comparison, plus `scoped_read` (a
  * relation read of one known Space). The `space` / `spaces` shadows split a run differently (their reads are many and
@@ -440,8 +442,10 @@ export function observeGatewayGeoDb(field: string, seconds: number, scope: ReadS
 export function activateGatewayShadowStages(
 	field: string,
 	stages: readonly ShadowStage[] = DEFAULT_SHADOW_STAGES,
+	shapes?: readonly string[],
 ): void {
 	stageFields.set(field, stages)
+	if (shapes) stageShapes.set(field, shapes)
 }
 
 /**
@@ -454,8 +458,9 @@ export function observeGatewayShadowStage(
 	stage: ShadowStage,
 	seconds: number,
 	scope: ReadScope = notedReadScope(),
+	shape?: string,
 ): void {
-	observe(stageLatency, `${field}\t${stage}\t${scope}`, seconds)
+	observe(stageLatency, `${field}\t${stage}\t${scope}\t${shape ?? ""}`, seconds)
 }
 
 /**
@@ -608,27 +613,28 @@ export function renderGatewayMetrics(): string {
 	{
 		const name = "gaia_api_gateway_shadow_stage_seconds"
 		lines.push(
-			`# HELP ${name} Time a sampled shadow run spent in one stage, by root field, stage and scope (one: the request or answer named the Spaces read; every: some read of the shadow covered every loaded Space; sum without (scope) for the whole series): read (waiting on geo-db, a failed or timed-out read included) compare (the api's own parsing and comparison), or scoped_read (a relation read of one known Space, kept out of the geodb series because serving reads every Space). Under api CPU saturation both stages stretch, but a read that grows while geo-db's own latency does not points at the api, not geo-db. gaia_api_gateway_shadow_geodb_seconds is read plus compare.`,
+			`# HELP ${name} Time a sampled shadow run spent in one stage, by root field, stage, scope and (space and spaces only) shape (card: the selection needs only entity cards; full: it also reads governance, voting or the page/topic entities, so one sampled Space costs several reads) (one: the request or answer named the Spaces read; every: some read of the shadow covered every loaded Space; sum without (scope) for the whole series): read (waiting on geo-db, a failed or timed-out read included) compare (the api's own parsing and comparison), or scoped_read (a relation read of one known Space, kept out of the geodb series because serving reads every Space). Under api CPU saturation both stages stretch, but a read that grows while geo-db's own latency does not points at the api, not geo-db. gaia_api_gateway_shadow_geodb_seconds is read plus compare.`,
 			`# TYPE ${name} histogram`,
 		)
 		for (const [field, stages] of [...stageFields].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
 			for (const stage of stages)
-				for (const scope of READ_SCOPES) {
-					const histogram = stageLatency.get(`${field}\t${stage}\t${scope}`) ?? {
-						counts: new Array<number>(SHADOW_LATENCY_BUCKETS_SECONDS.length + 1).fill(0),
-						sum: 0,
+				for (const scope of READ_SCOPES)
+					for (const shape of stageShapes.get(field) ?? [""]) {
+						const histogram = stageLatency.get(`${field}\t${stage}\t${scope}\t${shape}`) ?? {
+							counts: new Array<number>(SHADOW_LATENCY_BUCKETS_SECONDS.length + 1).fill(0),
+							sum: 0,
+						}
+						const labels = `field="${field}",stage="${stage}",scope="${scope}"${shape ? `,shape="${shape}"` : ""}`
+						let cumulative = 0
+						SHADOW_LATENCY_BUCKETS_SECONDS.forEach((edge, i) => {
+							cumulative += histogram.counts[i] ?? 0
+							lines.push(`${name}_bucket{${labels},le="${edge}"} ${cumulative}`)
+						})
+						cumulative += histogram.counts[SHADOW_LATENCY_BUCKETS_SECONDS.length] ?? 0
+						lines.push(`${name}_bucket{${labels},le="+Inf"} ${cumulative}`)
+						lines.push(`${name}_sum{${labels}} ${histogram.sum}`)
+						lines.push(`${name}_count{${labels}} ${cumulative}`)
 					}
-					const labels = `field="${field}",stage="${stage}",scope="${scope}"`
-					let cumulative = 0
-					SHADOW_LATENCY_BUCKETS_SECONDS.forEach((edge, i) => {
-						cumulative += histogram.counts[i] ?? 0
-						lines.push(`${name}_bucket{${labels},le="${edge}"} ${cumulative}`)
-					})
-					cumulative += histogram.counts[SHADOW_LATENCY_BUCKETS_SECONDS.length] ?? 0
-					lines.push(`${name}_bucket{${labels},le="+Inf"} ${cumulative}`)
-					lines.push(`${name}_sum{${labels}} ${histogram.sum}`)
-					lines.push(`${name}_count{${labels}} ${cumulative}`)
-				}
 	}
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_failed_total Gateway shadow comparisons whose geo-db read failed (the failed result above), by root field, reason (timeout, client_failed, cooling_down or other) scope (one: the request or answer named the Spaces read; every: some read of the shadow covered every loaded Space) and error_code (a closed set of GeoDbError kinds, see geodb/failReason.ts errorCode; none when no code applies; never message text). sum without (scope, error_code) is the total.",
@@ -729,6 +735,7 @@ export function __resetGatewayMetricsForTests(): void {
 	geodbLatency.clear()
 	stageLatency.clear()
 	stageFields.clear()
+	stageShapes.clear()
 	__resetEmptyProbeForTests()
 	__resetShadowWouldBeReadBudgetForTests()
 	__resetSearchMetricsForTests()
