@@ -27,7 +27,8 @@ pub struct KgPair {
     pub property_relation_id: Uuid,
     /// The "Ranked for" relation entity's `created_at`.
     pub submitted_at: Option<DateTime<Utc>>,
-    /// The "Ranked for" relation entity's `created_at_block`.
+    /// The later of the two relation entities' `created_at_block`: the block
+    /// the pair was complete at.
     pub updated_at_block: i64,
 }
 
@@ -39,7 +40,10 @@ pub enum TargetGuard {
     /// The hourly backfill: link only a rank that is still unlinked, whose
     /// pair is still in the graph, that isn't the pair the live path unlinked
     /// it from (kept on the row by `unlink_rankings_by_relation`), and that
-    /// the live path hasn't touched for [`BACKFILL_SETTLE`]. So a live link
+    /// the live path hasn't touched for [`BACKFILL_SETTLE`]. A rank once
+    /// linked to a key also refuses any pair completed before its own
+    /// `updated_at_block` (its last live link or write): every pair it was
+    /// retargeted away from is that old, and the kg-indexer may still hold one. So a live link
     /// written after the backfill listed the rank is never overwritten, and a
     /// live unlink is never undone from a `relations` table the kg-indexer
     /// hasn't caught up on, however far behind it is.
@@ -259,6 +263,7 @@ impl Storage {
                    AND (NOT $9 OR (r.block_id IS NULL \
                         AND (r.block_relation_id, r.ranking_property_relation_id) \
                             IS DISTINCT FROM ($4::uuid, $5::uuid) \
+                        AND (r.ranking_property_relation_id IS NULL OR $7 >= r.updated_at_block) \
                         AND r.updated_at < now() - make_interval(secs => $10) \
                         AND EXISTS (SELECT 1 FROM relations x WHERE x.id = $4 \
                                     AND x.from_entity_id = $1 AND x.space_id = $2) \
@@ -705,10 +710,14 @@ impl Storage {
                 .as_deref()
                 .and_then(|s| s.parse::<i64>().ok())
                 .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0)),
-            updated_at_block: f
-                .4
-                .as_deref()
-                .and_then(|s| s.parse::<i64>().ok())
+            updated_at_block: [f, p]
+                .iter()
+                .map(|h| {
+                    h.4.as_deref()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0)
+                })
+                .max()
                 .unwrap_or(0),
         }))
     }

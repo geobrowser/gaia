@@ -1011,6 +1011,91 @@ async fn the_backfill_never_relinks_a_withdrawn_pair() {
     w.clean().await;
 }
 
+/// A ballot retargeted and then withdrawn live is never relinked by the
+/// backfill to the pair it was retargeted away from, which a lagging
+/// kg-indexer still holds; a pair completed later still links.
+#[tokio::test]
+async fn the_backfill_never_relinks_a_pair_retargeted_away_from() {
+    let Some(url) = e2e_database_url() else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let w = World::new(&url, 15).await;
+    w.rankable(&[T1, T2], true).await;
+    w.apply(
+        V1,
+        &key_ballot(&w, R1, Some(T1), 0x1_0000, &[A], true),
+        10,
+        0,
+    )
+    .await;
+    // The kg-indexer has edit 1's pair and nothing after it.
+    for (off, ty, to) in [
+        (0xC0, RANKED_FOR_RELATION_TYPE_ID, u(w.id(T1))),
+        (0xC1, RANKING_PROPERTY_RELATION_TYPE_ID, u(w.id(PROP))),
+    ] {
+        w.rel(0x1_0000 + off, su(ty), u(w.id(R1)), to, V1, 10).await;
+    }
+    // Retarget to T2, as the SDK does: delete the old pair, emit a new one.
+    let retarget = with_pair(
+        &w,
+        EditBuilder::new(gid(w.id(0x2_0001)))
+            .delete_relation(gid(w.id(0x1_0000 + 0xC0)))
+            .delete_relation(gid(w.id(0x1_0000 + 0xC1))),
+        R1,
+        0x2_0000,
+        T2,
+    )
+    .build();
+    w.apply(V1, &retarget, 20, 0).await;
+    assert_eq!(w.link(R1, V1).await.0, Some(w.key(T2)));
+    // Then withdraw.
+    let withdraw = EditBuilder::new(gid(w.id(0x2_0002)))
+        .delete_relation(gid(w.id(0x2_0000 + 0xC0)))
+        .delete_relation(gid(w.id(0x2_0000 + 0xC1)))
+        .build();
+    w.apply(V1, &withdraw, 30, 0).await;
+    assert_eq!(w.link(R1, V1).await.0, None);
+
+    w.exec(
+        "UPDATE ranks.rankings SET updated_at = now() - interval '1 day' \
+         WHERE id BETWEEN $1 AND $2",
+    )
+    .await;
+    let stats = w.sweep().await;
+    assert_eq!((stats.linked, stats.failed), (0, 0));
+    assert_eq!(w.link(R1, V1).await.0, None);
+    assert!(
+        w.rows(T1).await.is_empty(),
+        "the ballot counts on the topic it was moved away from"
+    );
+
+    // A pair completed after the withdrawal links: an old "Ranked for" with a
+    // new "Ranking property".
+    w.rel(
+        0x41,
+        su(RANKING_PROPERTY_RELATION_TYPE_ID),
+        u(w.id(R1)),
+        u(w.id(PROP)),
+        V1,
+        40,
+    )
+    .await;
+    let stats = w.sweep().await;
+    assert_eq!((stats.linked, stats.failed), (1, 0));
+    let (block, for_rel, prop_rel, _, blk) = w.link(R1, V1).await;
+    assert_eq!(
+        (block, for_rel, prop_rel, blk),
+        (
+            Some(w.key(T1)),
+            Some(u(w.id(0x1_0000 + 0xC0))),
+            Some(u(w.id(0x41))),
+            40
+        )
+    );
+    w.clean().await;
+}
+
 /// A Ranking Block ballot with a stray pair stays on its block; a key ballot
 /// moved onto a block has its property relation cleared and leaves the key.
 #[tokio::test]
