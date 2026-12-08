@@ -152,6 +152,7 @@ import {
 	readAccountWeightsShadowConfig,
 } from "./src/pairFit/accountWeightsShadow"
 import {createUserVotesShadow, readUserVotesShadowConfig} from "./src/pairFit/userVotesShadow"
+import {installProcessExitHandlers} from "./src/processExit"
 import {createProfileRouter} from "./src/profile"
 import {createProfileShadow, readProfileShadowConfig} from "./src/profile/shadow"
 import {createProposalsRouter} from "./src/proposals"
@@ -248,6 +249,9 @@ log.info("HTTP compression disabled in API (managed by ingress)")
 
 // Per-IP rate limiting (skips /health internally). No-op if VALKEY_URL is
 // not set — see createRateLimiter.
+// Leave a log line and a Sentry event before any crash or signal ends the process (GAIA-1208).
+installProcessExitHandlers()
+
 const rateLimiter = createRateLimiter(process.env.VALKEY_URL, {
 	windowMs: process.env.RATE_LIMIT_WINDOW_MS ? Number(process.env.RATE_LIMIT_WINDOW_MS) : undefined,
 	maxRequests: process.env.RATE_LIMIT_MAX_REQUESTS ? Number(process.env.RATE_LIMIT_MAX_REQUESTS) : undefined,
