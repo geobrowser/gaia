@@ -278,6 +278,26 @@ export const TOP1_MISS_QUERY_CLASSES = [
 ] as const
 export type Top1MissQueryClass = (typeof TOP1_MISS_QUERY_CLASSES)[number]
 
+/** Hits whose scores the sampled `top1 miss` line carries, and the longest name it carries. */
+const MISS_TOP_HITS = 5
+const MISS_NAME_MAX = 80
+
+/** A name bounded for the miss line (by code points); `null` when unread. */
+function capMissName(name: string | undefined): string | null {
+	if (name === undefined) return null
+	const points = [...name]
+	return points.length <= MISS_NAME_MAX ? name : `${points.slice(0, MISS_NAME_MAX).join("")}…`
+}
+
+/** Passes tie-key reads through unchanged and notes each finite score returned, so the miss line needs no read of its own. */
+function recordingTieKeys(inner: TieKeys, into: Map<string, number>): TieKeys {
+	return async (ids, scopeSpace, signal) => {
+		const keys = await inner(ids, scopeSpace, signal)
+		for (const [id, key] of keys) if (Number.isFinite(key.score)) into.set(id, key.score)
+		return keys
+	}
+}
+
 /** Fair top1 miss verdict on the sampled `top1 miss` log line: `near` (geo-db rank 2–3) vs `different`. */
 export const TOP1_MISS_VERDICTS = ["near", "different"] as const
 export type Top1MissVerdict = (typeof TOP1_MISS_VERDICTS)[number]
@@ -1413,6 +1433,8 @@ function createSearchShadow(
 			let geodb: string[]
 			const rankTrace = newRankTrace()
 			const bm25Scores = new Map<string, number>()
+			// Each finite global score the rerank's tie-key read returned (geo-db id -> score), for the top1 miss line.
+			const globalScores = new Map<string, number>()
 			let searched: string[] = []
 			let spaces = 1
 			let served = false
@@ -1487,7 +1509,12 @@ function createSearchShadow(
 								{
 									trace: rankTrace,
 									bm25Scores,
-									...(deps.tieKeys ? {tieKeys: deps.tieKeys, tieKeysPath: "shadow"} : {}),
+									...(deps.tieKeys
+										? {
+												tieKeys: recordingTieKeys(deps.tieKeys, globalScores),
+												tieKeysPath: "shadow" as const,
+											}
+										: {}),
 									...(deps.readCards
 										? {
 												names: (ids: string[]) =>
@@ -1682,6 +1709,12 @@ function createSearchShadow(
 					geodbLastBm25 !== null &&
 					geodbTop1Bm25 === geodbLastBm25
 				const geodbSet = new Set(geodb)
+				const finiteOrNull = (n: number | undefined) => (n !== undefined && Number.isFinite(n) ? n : null)
+				const scoresOf = (id: string) => ({
+					id,
+					bm25: finiteOrNull(bm25Scores.get(id)),
+					global: finiteOrNull(globalScores.get(id)),
+				})
 				deps.log.warn(`${label} top1 miss (sampled about 1 a minute)`, {
 					query: plan.query,
 					candidateOverlap: postgres.filter((id) => geodbSet.has(id)).length,
@@ -1692,6 +1725,13 @@ function createSearchShadow(
 					geodbTop1Bm25,
 					geodbLastBm25,
 					postgresTop1AbsentTied,
+					// For refitting the non-exact weights: PostGraphile's top1 name (capped) and its scores here (null when it is
+					// outside geo-db's scored or key-read hits), and geo-db's final top five with the scores the code already held.
+					postgresTop1Name: capMissName(
+						names?.postgresName ?? extractTop1Name(body, plan, analysis.nodesKey, analysis.edges),
+					),
+					postgresTop1Scores: scoresOf(postgres[0] as string),
+					geodbTop5: geodb.slice(0, MISS_TOP_HITS).map(scoresOf),
 					scope: plan.spaceId ? "one" : "every",
 					postgresCount: postgres.length,
 					geodbCount: geodb.length,

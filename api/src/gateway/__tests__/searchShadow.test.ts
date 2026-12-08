@@ -211,6 +211,13 @@ describe("top1-miss replay log", () => {
 			geodbTop1Bm25: null,
 			geodbLastBm25: null,
 			postgresTop1AbsentTied: false,
+			postgresTop1Name: null,
+			postgresTop1Scores: {id: geo(pg[0] as string), bm25: null, global: null},
+			geodbTop5: [pg[5], pg[1], pg[0], pg[2], pg[3]].map((id) => ({
+				id: geo(id as string),
+				bm25: null,
+				global: null,
+			})),
 			scope: "one",
 			postgresCount: 10,
 			geodbCount: 5,

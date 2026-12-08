@@ -291,6 +291,42 @@ describe("top1 miss log line emits BM25 tie fields and near/different verdict", 
 		expect(top1MissVerdict(-1)).toBe("different")
 	})
 
+	it("carries PostGraphile's top1 name (capped) and geo-db's top five with bm25 and global scores", async () => {
+		__resetGatewayMetricsForTests()
+		__resetSearchMetricsForTests()
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const longName = "n".repeat(200)
+		const hits = other.slice(0, 7).map((id, i) => ({entity: geo(id), score: 9 - i, texts: ["ethereum item"]}))
+		const shadows = createSearchShadows({
+			search: {
+				searchLexical: vi.fn(async () => []),
+				searchLexicalScored: vi.fn(async (a: {optional?: boolean}) => (a.optional ? [] : hits)),
+			},
+			tieKeys: async (ids: string[]) => new Map(ids.map((id) => [id, {score: 0.5, id}])),
+			allGeoSpaces: async () => [GEO_SPACE],
+			geoSpaceOf: async (space: string) => (space === SPACE.replaceAll("-", "") ? GEO_SPACE : null),
+			log,
+		})
+		await shadows.get("search")?.({
+			classification: {operationName: null, operationType: "query", rootFields: ["search"]},
+			params: {query: SEARCH, operationName: null, variables: {q: "ethereum", spaceId: SPACE}},
+			document: parse(SEARCH),
+			response: Response.json({data: {search: pg.map((id, i) => ({id, ...(i === 0 ? {name: longName} : {})}))}}),
+		})
+		const lines = log.warn.mock.calls.filter((c) => String(c[0]).includes("top1 miss"))
+		expect(lines).toHaveLength(1)
+		const line = lines[0]?.[1] as {
+			postgresTop1Name: string
+			geodbTop5: Array<{id: string; bm25: number | null; global: number | null}>
+		}
+		expect(line.postgresTop1Name).toBe(`${"n".repeat(80)}\u2026`)
+		expect(line.geodbTop5).toHaveLength(5)
+		for (const h of line.geodbTop5) {
+			expect(typeof h.bm25).toBe("number")
+			expect(h.global).toBe(0.5)
+		}
+	})
+
 	it("sets postgresTop1AbsentTied=true when pg top1 is absent and geodb last hit ties geodb top1 BM25", async () => {
 		const tied = other.slice(0, 5).map((id) => ({entity: geo(id), score: 4.25, texts: ["ethereum note"]}))
 		const lines = await runScoredMiss(tied)
