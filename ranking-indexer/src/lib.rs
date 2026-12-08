@@ -39,6 +39,7 @@ pub mod metrics;
 pub mod models;
 pub mod not_interested;
 pub mod pg_bin_writes;
+pub mod position;
 pub mod primer_claims_mirror;
 pub mod primer_mirror;
 pub mod primer_stats;
