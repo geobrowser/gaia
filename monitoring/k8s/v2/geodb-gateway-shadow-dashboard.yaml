@@ -1068,20 +1068,20 @@ data:
         {
           "type": "timeseries",
           "title": "Shadow stage seconds p50 and p99 by field, stage, shape and scope",
-          "description": "gaia_api_gateway_shadow_stage_seconds (histogram) quantiles. stage: read (waiting on geo-db), compare (the api's own work), scoped_read. shape (card or full) exists on space and spaces only; other fields have no shape label. scope: one or every. A read that grows while geo-db's own latency does not points at the api. Series from pods older than gaia#2423 carry no shape label.",
+          "description": "gaia_api_gateway_shadow_stage_seconds (histogram) quantiles. stage: read (waiting on geo-db), compare (the api's own work), scoped_read. shape (card or full) exists on space and spaces only; other fields have no shape label. scope: one or every. A read that grows while geo-db's own latency does not points at the api. Series from pods older than gaia#2423 carry no shape label on space and spaces; they are shown with shape \"unlabelled\", which disappears once every api pod runs the post-#2423 image. The other fields never have a shape.",
           "id": 35,
           "gridPos": { "h": 8, "w": 12, "x": 0, "y": 112 },
           "datasource": { "type": "prometheus", "uid": "$datasource" },
           "targets": [
             {
               "datasource": { "type": "prometheus", "uid": "$datasource" },
-              "expr": "histogram_quantile(0.5, sum by (field, stage, shape, scope, le) (rate(gaia_api_gateway_shadow_stage_seconds_bucket{namespace=\"gaia\", job=\"api\", field=~\"$field\"}[$__rate_interval])))",
+              "expr": "histogram_quantile(0.5, sum by (field, stage, shape, scope, le) (label_replace(rate(gaia_api_gateway_shadow_stage_seconds_bucket{namespace=\"gaia\", job=\"api\", field=~\"$field\", field=~\"space|spaces\"}[$__rate_interval]), \"shape\", \"unlabelled\", \"shape\", \"^$\") or rate(gaia_api_gateway_shadow_stage_seconds_bucket{namespace=\"gaia\", job=\"api\", field=~\"$field\", field!~\"space|spaces\"}[$__rate_interval])))",
               "refId": "A",
               "legendFormat": "p50 {{field}}:{{stage}}:{{shape}}:{{scope}}"
             },
             {
               "datasource": { "type": "prometheus", "uid": "$datasource" },
-              "expr": "histogram_quantile(0.99, sum by (field, stage, shape, scope, le) (rate(gaia_api_gateway_shadow_stage_seconds_bucket{namespace=\"gaia\", job=\"api\", field=~\"$field\"}[$__rate_interval])))",
+              "expr": "histogram_quantile(0.99, sum by (field, stage, shape, scope, le) (label_replace(rate(gaia_api_gateway_shadow_stage_seconds_bucket{namespace=\"gaia\", job=\"api\", field=~\"$field\", field=~\"space|spaces\"}[$__rate_interval]), \"shape\", \"unlabelled\", \"shape\", \"^$\") or rate(gaia_api_gateway_shadow_stage_seconds_bucket{namespace=\"gaia\", job=\"api\", field=~\"$field\", field!~\"space|spaces\"}[$__rate_interval])))",
               "refId": "B",
               "legendFormat": "p99 {{field}}:{{stage}}:{{shape}}:{{scope}}"
             }
@@ -1101,14 +1101,14 @@ data:
         {
           "type": "timeseries",
           "title": "Shadow stage mean seconds by field, stage, shape and scope",
-          "description": "Mean of gaia_api_gateway_shadow_stage_seconds: rate of _sum over rate of _count, by field, stage, shape and scope. Compare the card and full shapes of space and spaces.",
+          "description": "Mean of gaia_api_gateway_shadow_stage_seconds: rate of _sum over rate of _count, by field, stage, shape and scope. Compare the card and full shapes of space and spaces. shape \"unlabelled\" is space/spaces data from pods older than gaia#2423 and disappears once every api pod runs the post-#2423 image; other fields have no shape.",
           "id": 36,
           "gridPos": { "h": 8, "w": 12, "x": 12, "y": 112 },
           "datasource": { "type": "prometheus", "uid": "$datasource" },
           "targets": [
             {
               "datasource": { "type": "prometheus", "uid": "$datasource" },
-              "expr": "sum by (field, stage, shape, scope) (rate(gaia_api_gateway_shadow_stage_seconds_sum{namespace=\"gaia\", job=\"api\", field=~\"$field\"}[$__rate_interval])) / sum by (field, stage, shape, scope) (rate(gaia_api_gateway_shadow_stage_seconds_count{namespace=\"gaia\", job=\"api\", field=~\"$field\"}[$__rate_interval]))",
+              "expr": "sum by (field, stage, shape, scope) (label_replace(rate(gaia_api_gateway_shadow_stage_seconds_sum{namespace=\"gaia\", job=\"api\", field=~\"$field\", field=~\"space|spaces\"}[$__rate_interval]), \"shape\", \"unlabelled\", \"shape\", \"^$\") or rate(gaia_api_gateway_shadow_stage_seconds_sum{namespace=\"gaia\", job=\"api\", field=~\"$field\", field!~\"space|spaces\"}[$__rate_interval])) / sum by (field, stage, shape, scope) (label_replace(rate(gaia_api_gateway_shadow_stage_seconds_count{namespace=\"gaia\", job=\"api\", field=~\"$field\", field=~\"space|spaces\"}[$__rate_interval]), \"shape\", \"unlabelled\", \"shape\", \"^$\") or rate(gaia_api_gateway_shadow_stage_seconds_count{namespace=\"gaia\", job=\"api\", field=~\"$field\", field!~\"space|spaces\"}[$__rate_interval]))",
               "refId": "A",
               "legendFormat": "{{field}}:{{stage}}:{{shape}}:{{scope}}"
             }

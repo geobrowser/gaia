@@ -143,7 +143,7 @@ Per-scope p99: `histogram_quantile(0.99, sum by (le, scope) (rate(gaia_api_gatew
 ## Shadow stage, read-budget and feeder-lag series
 
 The `geodb-gateway-shadow` dashboard has a row for `gaia_api_gateway_shadow_stage_seconds{field,stage,scope,shape}`
-(p50/p99 and mean; `shape` is `card` or `full` on `space` and `spaces` only, so sum without it elsewhere),
+(p50/p99 and mean; `shape` is `card` or `full` on `space` and `spaces` only, so sum without it elsewhere; on those two fields a series with no `shape`, from api pods older than gaia#2423, is shown as `shape="unlabelled"` and disappears once every api pod runs the post-#2423 image),
 `gaia_api_gateway_shadow_would_be_read_budget_total{field,site}` (shadow reads geo-db refused for size; created on the
 first refusal, so absent until one happens) and `gaia_api_gateway_shadow_feeder_lag_would_uncompare_total{field}` /
 `gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total{field}` (mismatches an observe-only feeder-lag guard

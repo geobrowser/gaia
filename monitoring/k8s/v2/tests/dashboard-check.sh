@@ -65,6 +65,11 @@ check_json() {
   jq '[.[] | .expr |= gsub("\"[^\"]*\""; "\"\"")]' "${work}/series.json" > "${work}/series-noval.json"
   python3 "${here}/lint-api-series.py" "${here}/../../../../api/src" "${work}/series-noval.json" > "${work}/apilint.out" \
     || { echo "dashboard-check FAIL: gaia_api_ series not registered in api/src"; cat "${work}/apilint.out"; return 1; }
+  # Pods older than gaia#2423 emit the stage-seconds histogram with no shape label on space/spaces: every
+  # expr reading it must relabel an empty shape to "unlabelled" so the old series stay visible but labelled.
+  if grep 'gaia_api_gateway_shadow_stage_seconds_' "${work}/exprs.txt" | grep -v 'label_replace(.*"shape", *"unlabelled", *"shape", *"^\$")' > "${work}/stage.out"; then
+    echo "dashboard-check FAIL: stage_seconds expr does not label a missing shape as unlabelled:"; cat "${work}/stage.out"; return 1
+  fi
   for s in ${required}; do
     grep -q "${s}" "${work}/exprs.txt" || { echo "dashboard-check FAIL: no panel charts ${s}"; return 1; }
   done
@@ -137,5 +142,6 @@ expect_fail "${work}/served.json" "" "gateway-served bogus geodb_ series" '.pane
 yq -r '.data["gaia-api-security.json"]' "${here}/../api-security-dashboard.yaml" > "${work}/sec.json"
 expect_fail "${work}/sec.json" "" "api-security duplicate panel id" '.panels[2].id = .panels[1].id'
 expect_fail "${work}/geodb-gateway-shadow.json" "${gateway_shadow_required}" "gateway shadow unparsable PromQL" '.panels[1].targets[0].expr = "sum by (field) (rate(gaia_api_gateway_shadow_total[5m])"'
+expect_fail "${work}/geodb-gateway-shadow.json" "${gateway_shadow_required}" "stage seconds expr without the unlabelled shape relabel" '.panels |= map(if .id == 36 then .targets[0].expr |= gsub("label_replace\\("; "label_replace_x(") else . end)'
 expect_fail "${work}/geodb-gateway-shadow.json" "${gateway_shadow_required}" "gateway shadow duplicate panel id" '.panels[2].id = .panels[1].id'
 expect_fail "${work}/geodb-gateway-shadow.json" "${gateway_shadow_required}" "gateway shadow skip-counter panels dropped" '.panels |= map(select(.id != 28 and .id != 29 and .id != 30))'
