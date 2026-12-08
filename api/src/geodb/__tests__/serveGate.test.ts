@@ -120,7 +120,10 @@ describe("first flip against GeoDbApiServeFallbackHigh", () => {
 		new URL("../../../../monitoring/k8s/v2/geodb-serve-fallback-alerts.yaml", import.meta.url),
 		"utf8",
 	)
-	const apiRule = rule.slice(rule.indexOf("alert: GeoDbApiServeFallbackHigh"), rule.indexOf("alert: GeoDbRankedReads"))
+	const apiRule = rule.slice(
+		rule.indexOf("alert: GeoDbApiServeFallbackHigh"),
+		rule.indexOf("alert: GeoDbRankedReads"),
+	)
 	beforeEach(() => __resetServeGateForTests())
 
 	it("the rule reads exactly the metric names and the family label the render emits, and scopes to job api", () => {
