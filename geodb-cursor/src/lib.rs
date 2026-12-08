@@ -27,6 +27,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
+pub mod consumer_position;
 pub mod derived;
 pub mod derived_read;
 pub mod meta_read;
