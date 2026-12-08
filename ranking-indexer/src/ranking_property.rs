@@ -19,11 +19,17 @@
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::eligibility::KeyVoters;
-use crate::models::{Ranking, RankingItem};
-use crate::scoring::{ScoringMode, KEY_DEFAULT_MAX_ROWS};
+use crate::dedup::dedup_latest;
+use crate::detect::TargetLink;
+use crate::eligibility::{key_admits, key_voter_weight, KeyVoters};
+use crate::error::IndexerError;
+use crate::models::{BlockMeta, Ranking, RankingItem, RankingKey};
+use crate::recompute::{ballots_with_items, recompute_block};
+use crate::scoring::{self, ScoringMode, KEY_DEFAULT_MAX_ROWS};
+use crate::storage::{Storage, TargetGuard, TargetLinkWrite};
 
 static NS: LazyLock<Uuid> = LazyLock::new(|| {
     Uuid::parse_str(sdk::core::ids::GEO_SYSTEM_NAMESPACE).expect("valid GEO_SYSTEM_NAMESPACE")
@@ -220,6 +226,352 @@ pub fn apply_item_rule<'a>(
         })
         .filter(|(_, items)| !items.is_empty())
         .collect()
+}
+
+/// Make sure a key that ballots link to has its `ranks.ranking_keys` row:
+/// resolve it from the graph when there is none. Returns whether the key is
+/// rankable. A read error is returned (the consumer retries the edit).
+pub async fn ensure_key(
+    storage: &Storage,
+    target: Uuid,
+    property: Uuid,
+) -> Result<bool, IndexerError> {
+    let key = ranking_key(target, property);
+    if storage.get_ranking_key(key).await?.is_some() {
+        return Ok(true);
+    }
+    match storage.resolve_ranking_key(target, property).await? {
+        Some(row) => {
+            storage.upsert_ranking_key(&row).await?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// Link one detected pair (the live path of `apply_detected_edit`). Returns the
+/// keys to recompute: the key, when the rank was linked, and any key or block
+/// it moved away from. A key that isn't rankable yet still gets the link, so
+/// the hourly sweep can create it later (a topic the kg-indexer had not typed
+/// when the ballot arrived).
+pub async fn link_target(
+    storage: &Storage,
+    link: &TargetLink,
+    space_id: Uuid,
+    meta: BlockMeta,
+) -> Result<Vec<Uuid>, IndexerError> {
+    let key = ranking_key(link.target_entity_id, link.ranking_property_id);
+    let done = storage
+        .set_ranking_target(
+            TargetLinkWrite {
+                ranking_id: link.ranking_id,
+                space_id,
+                key,
+                ranked_for_relation_id: link.ranked_for_relation_id,
+                property_relation_id: link.property_relation_id,
+                submitted_at: DateTime::<Utc>::from_timestamp(meta.timestamp, 0),
+                updated_at_block: meta.number,
+                update_index: link.op_index,
+            },
+            TargetGuard::Live,
+        )
+        .await?;
+    let mut out = done.moved_from;
+    if done.linked {
+        ensure_key(storage, link.target_entity_id, link.ranking_property_id).await?;
+        out.push(key);
+    }
+    Ok(out)
+}
+
+/// Recompute a key's scores, inside its recompute lock (the key branch of
+/// `recompute::recompute_locked`). The key row is the one read after the lock
+/// was taken, so a key deleted meanwhile is never written back.
+///
+/// Latest ballot per voter -> canonical spaces and eligibility -> items -> the
+/// item rule (places renumber over the items that count) -> fixed position
+/// points ([`scoring::aggregate_key`]) -> `ranks.ranking_scores` with `weight`.
+/// No `RANK_POSITION` projection, provenance relations or block config.
+pub async fn recompute_key_locked(
+    key: RankingKey,
+    seen: Vec<i64>,
+    storage: &Storage,
+    mut lock: sqlx::Transaction<'static, sqlx::Postgres>,
+) -> Result<(), IndexerError> {
+    let deduped = dedup_latest(storage.get_rankings_for_block(key.id).await?);
+
+    let canonical = storage
+        .canonical_spaces(key.target_entity_id, key.config_type_id)
+        .await?;
+    if let (Some(before), Some(now_home)) =
+        (key.target_home_space_id, canonical.target_home_space_id)
+    {
+        if before != now_home {
+            tracing::warn!(key = %key.id, target = %key.target_entity_id, from = %before,
+                to = %now_home, "a ranking key's target changed home space");
+        }
+    }
+    let mode = KeyVoters::from_restriction(key.restriction_id).unwrap_or_else(|| {
+        tracing::warn!(key = %key.id, restriction = %key.restriction_id,
+            "unknown Voters option on a key row; using Members and editors");
+        KeyVoters::MembersAndEditors
+    });
+    let voters: Vec<Uuid> = deduped.iter().map(|r| r.space_id).collect();
+    let (members, editors) = storage
+        .key_voter_sets(&canonical.space_ids, &voters)
+        .await?;
+    let excluded = storage.excluded_voters(&voters).await?;
+    let eligible: Vec<Ranking> = deduped
+        .into_iter()
+        .filter(|r| key_admits(mode, r.space_id, &members, &editors, &excluded))
+        .collect();
+
+    let ids: Vec<(Uuid, Uuid)> = eligible.iter().map(|r| (r.id, r.space_id)).collect();
+    let items = storage.get_items_for_rankings(&ids).await?;
+    let ballots = ballots_with_items(&eligible, items);
+    let ballots = if key.item_type_id.is_some() || key.item_relation_id.is_some() {
+        let mut distinct: Vec<Uuid> = ballots
+            .iter()
+            .flat_map(|(_, items)| items.iter().map(|i| i.entity_id))
+            .collect();
+        distinct.sort();
+        distinct.dedup();
+        let passing = storage.items_passing_rule(&key, &distinct).await?;
+        apply_item_rule(ballots, Some(&passing))
+    } else {
+        ballots
+    };
+
+    let mode_scoring = ScoringMode::parse(&key.scoring_mode).unwrap_or(ScoringMode::Average);
+    let max_rows = usize::try_from(key.max_rows)
+        .ok()
+        .filter(|n| *n > 0)
+        .unwrap_or(KEY_DEFAULT_MAX_ROWS);
+    let scores = scoring::aggregate_key(
+        &ballots,
+        |r| key_voter_weight(r.space_id, &editors, key.editor_weight),
+        mode_scoring,
+        max_rows,
+    );
+    storage.replace_ranking_scores(key.id, &scores).await?;
+    storage
+        .record_ranking_key_resolution(&mut lock, key.id, &canonical)
+        .await?;
+    storage.clear_pending_recompute(&mut lock, &seen).await?;
+    lock.commit().await?;
+
+    tracing::debug!(key = %key.id, ballots = ballots.len(), rows = scores.len(),
+        "ranking-indexer recompute: scored ranking-property key");
+    Ok(())
+}
+
+/// For a Rank the backfill recovers from the graph with no `RANK_BLOCK` link:
+/// fall back to its latest pair. Fills `block_id` (the key),
+/// `block_relation_id` and the pair's `submitted_at` / `updated_at_block`, and
+/// returns the "Ranking property" relation id to store with it. `None` (rank
+/// untouched) when the Rank has a block link or no whole pair.
+pub async fn attach_kg_pair(
+    storage: &Storage,
+    rank: &mut Ranking,
+) -> Result<Option<Uuid>, IndexerError> {
+    if rank.block_id.is_some() {
+        return Ok(None);
+    }
+    let Some(pair) = storage.latest_target_pair(rank.id, rank.space_id).await? else {
+        return Ok(None);
+    };
+    ensure_key(storage, pair.target_entity_id, pair.ranking_property_id).await?;
+    rank.block_id = Some(ranking_key(pair.target_entity_id, pair.ranking_property_id));
+    rank.block_relation_id = Some(pair.ranked_for_relation_id);
+    rank.submitted_at = pair.submitted_at;
+    rank.updated_at_block = pair.updated_at_block;
+    rank.update_index = 0;
+    Ok(Some(pair.property_relation_id))
+}
+
+/// What [`run_key_passes`] did.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KeyPassStats {
+    /// Registered ranks linked to a key from their pair in the graph (pass 1).
+    pub linked: usize,
+    /// Keys resolved rankable and recomputed (sweep).
+    pub recomputed: usize,
+    /// Keys found not rankable on this sweep but kept (first miss).
+    pub absent_kept: usize,
+    /// Keys deleted after two sweeps in a row found them not rankable.
+    pub deleted: usize,
+    /// Failures (logged); the caller exits non-zero.
+    pub failed: usize,
+}
+
+/// Sweeps in a row that must find a key not rankable before it is deleted
+/// (N6): a transient miss, or a Properties relation deleted and re-added, keeps
+/// the topic's ranking.
+pub const KEY_ABSENT_SWEEPS_TO_DELETE: i32 = 2;
+
+/// The hourly backfill's key passes (`bin/backfill_blocks.rs`):
+/// 1. link registered, unlinked ranks that carry a whole pair in the graph
+///    (guarded: a live link written meanwhile wins);
+/// 2. for every key row and every orphan key (ballots linked, no row): resolve
+///    it; rankable -> refresh the row and recompute **always**, so canonical
+///    spaces, typing, exclusions, item tags and config all refresh within the
+///    hour (and GEO-3946's fade is applied against `now`); not rankable -> count
+///    a miss, and delete the row and its scores at the second miss in a row.
+///    A read error never counts as a miss.
+///
+/// `skip` lists keys already recomputed by this run. With `dry_run` it only
+/// logs the candidates.
+pub async fn run_key_passes(
+    storage: &Storage,
+    now: DateTime<Utc>,
+    dry_run: bool,
+    skip: &mut HashSet<Uuid>,
+) -> Result<KeyPassStats, IndexerError> {
+    let mut stats = KeyPassStats::default();
+    let unlinked = storage.find_unlinked_target_ranks().await?;
+    let keys = storage.find_all_ranking_keys().await?;
+    let orphans = storage.find_orphan_ranking_keys().await?;
+    tracing::info!(
+        unlinked_ranks = unlinked.len(),
+        keys = keys.len(),
+        orphan_keys = orphans.len(),
+        dry_run,
+        "ranking-property key passes"
+    );
+    if dry_run {
+        for (rank, space) in &unlinked {
+            tracing::info!(rank_id = %rank, space_id = %space, "would link rank to its ranking-property key");
+        }
+        for (key, target, property) in keys.iter().chain(&orphans) {
+            tracing::info!(key = %key, target = %target, property = %property, "would resolve + recompute key");
+        }
+        return Ok(stats);
+    }
+    let meta = storage.current_chain_meta().await?;
+
+    let mut touched: Vec<Uuid> = Vec::new();
+    for (rank, space) in unlinked {
+        let linked = async {
+            let Some(pair) = storage.latest_target_pair(rank, space).await? else {
+                return Ok::<_, IndexerError>(Vec::new());
+            };
+            let key = ranking_key(pair.target_entity_id, pair.ranking_property_id);
+            let done = storage
+                .set_ranking_target(
+                    TargetLinkWrite {
+                        ranking_id: rank,
+                        space_id: space,
+                        key,
+                        ranked_for_relation_id: pair.ranked_for_relation_id,
+                        property_relation_id: pair.property_relation_id,
+                        submitted_at: pair.submitted_at,
+                        updated_at_block: pair.updated_at_block,
+                        update_index: 0,
+                    },
+                    TargetGuard::Backfill,
+                )
+                .await?;
+            let mut out = done.moved_from;
+            if done.linked {
+                ensure_key(storage, pair.target_entity_id, pair.ranking_property_id).await?;
+                out.push(key);
+            }
+            Ok(out)
+        }
+        .await;
+        match linked {
+            Ok(keys) if keys.is_empty() => {}
+            Ok(keys) => {
+                tracing::info!(rank_id = %rank, space_id = %space, "linked rank to its ranking-property key");
+                stats.linked += 1;
+                touched.extend(keys);
+            }
+            Err(e) => {
+                tracing::error!(rank_id = %rank, space_id = %space, error = %e, "failed to link rank to its key");
+                stats.failed += 1;
+            }
+        }
+    }
+
+    // Every key row and orphan key, once each.
+    let mut seen_keys: HashSet<Uuid> = HashSet::new();
+    let candidates: Vec<(Uuid, Uuid, Uuid, bool)> = keys
+        .into_iter()
+        .map(|(k, t, p)| (k, t, p, true))
+        .chain(orphans.into_iter().map(|(k, t, p)| (k, t, p, false)))
+        .filter(|(k, ..)| seen_keys.insert(*k))
+        .collect();
+    for (key, target, property, has_row) in candidates {
+        if key != ranking_key(target, property) {
+            // An orphan read back through relations that no longer match the
+            // key it is linked to (a relation rewritten in place): skip.
+            tracing::warn!(key = %key, target = %target, property = %property,
+                "key does not match its target and property; skipped");
+            continue;
+        }
+        match storage.resolve_ranking_key(target, property).await {
+            Ok(Some(row)) => {
+                if let Err(e) = storage.upsert_ranking_key(&row).await {
+                    tracing::error!(key = %key, error = %e, "failed to refresh key config");
+                    stats.failed += 1;
+                    continue;
+                }
+                if !skip.insert(key) {
+                    continue;
+                }
+                match recompute_block(key, meta, now, storage).await {
+                    Ok(()) => stats.recomputed += 1,
+                    Err(e) => {
+                        tracing::error!(key = %key, error = %e, "key recompute failed");
+                        stats.failed += 1;
+                    }
+                }
+            }
+            Ok(None) if has_row => match storage.note_ranking_key_absent(key).await {
+                Ok(n) if n >= KEY_ABSENT_SWEEPS_TO_DELETE => {
+                    match storage.delete_ranking_key(key).await {
+                        Ok(()) => {
+                            tracing::info!(key = %key, "key no longer rankable; deleted (ballots kept)");
+                            stats.deleted += 1;
+                        }
+                        Err(e) => {
+                            tracing::error!(key = %key, error = %e, "failed to delete key");
+                            stats.failed += 1;
+                        }
+                    }
+                }
+                Ok(n) => {
+                    tracing::warn!(key = %key, absent_sweeps = n,
+                        "key not rankable on this sweep; kept until the next confirms it");
+                    stats.absent_kept += 1;
+                }
+                Err(e) => {
+                    tracing::error!(key = %key, error = %e, "failed to count a key miss");
+                    stats.failed += 1;
+                }
+            },
+            Ok(None) => {
+                tracing::debug!(key = %key, "orphan key still not rankable");
+            }
+            Err(e) => {
+                tracing::error!(key = %key, error = %e, "failed to resolve key; left as is");
+                stats.failed += 1;
+            }
+        }
+    }
+
+    // Keys a pass-1 link touched that the sweep didn't recompute (moved-from
+    // keys or blocks, or a key not rankable).
+    for key in touched {
+        if !skip.insert(key) {
+            continue;
+        }
+        if let Err(e) = recompute_block(key, meta, now, storage).await {
+            tracing::error!(key = %key, error = %e, "recompute after linking failed");
+            stats.failed += 1;
+        }
+    }
+    Ok(stats)
 }
 
 #[cfg(test)]

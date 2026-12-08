@@ -143,6 +143,13 @@ async fn recompute_locked(
     // committed after this read stays queued for the next recompute.
     let seen = storage.pending_recompute_seen(&mut lock, block_id).await?;
 
+    // A ranking-property key (GEO-3945) is scored by its own branch. With no
+    // key row, the Ranking Block path below runs and no-ops on a key id, as an
+    // old image does.
+    if let Some(key) = storage.get_ranking_key(block_id).await? {
+        return crate::ranking_property::recompute_key_locked(key, seen, storage, lock).await;
+    }
+
     let block = match storage.get_ranking_block(block_id).await? {
         Some(block) => block,
         None => {
@@ -320,6 +327,14 @@ pub async fn apply_detected_edit(
     }
 
     // This edit's own blocks first, with errors propagating as for any edit.
+    // Ranking-property pairs (GEO-3945), after the ranks are registered so a
+    // Rank created with its pair in one edit is linked.
+    for link in &detected.target_links {
+        own.extend(
+            crate::ranking_property::link_target(storage, link, space_id, detected.meta).await?,
+        );
+    }
+
     let now = Utc::now();
     own.extend(affected_blocks(detected, space_id, storage).await?);
     for block_id in &own {

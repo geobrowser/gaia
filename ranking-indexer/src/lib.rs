@@ -69,6 +69,7 @@ pub mod user_interest;
 pub mod user_interest_shadow;
 pub mod user_topic_signals_mirror;
 pub mod user_topic_signals_reconcile;
+pub mod verify_blocks;
 pub mod wallet_hash;
 
 #[cfg(test)]
