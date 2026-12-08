@@ -77,6 +77,19 @@ export const SPACE_FIELD = "space"
 /** Most Spaces of one answer compared. */
 export const MAX_SAMPLED_SPACES = 3
 /**
+ * Most Spaces of one answer compared when the selection is a FullSpace shape (see spaceShape): each sampled Space then
+ * costs up to 7 geo-db reads, and geo-db's own read is ~0.1 ms per Space, so three of them only multiplied gateway
+ * fan-out and queueing. One Space still compares every field of the selection.
+ */
+export const MAX_SAMPLED_SPACES_FULL = 1
+
+/** The stage-series `shape` label: `full` when the selection also reads governance (members, editors or voting), else `card`. */
+export type SpaceShape = "card" | "full"
+export const SPACE_SHAPES: readonly SpaceShape[] = ["card", "full"]
+export function spaceShape(plan: SpacesPlan): SpaceShape {
+	return plan.roles.length > 0 || plan.voting ? "full" : "card"
+}
+/**
  * Most geo-db reads one run keeps in flight. A FullSpace selection wants up to 7 reads per sampled Space (21 in all)
  * from a pool of 8 geo-db workers shared with every other request; started all at once they queue behind each other
  * and behind live traffic. The reads still start in the loop's own order, so the first Space's are never held back.
@@ -281,6 +294,8 @@ export type SpacesShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	gaiaIdsOf?: GaiaIdsOf
 	/** Timeout in ms for space shadow point reads (`GEODB_SHADOW_POINT_READ_TIMEOUT_MS`). */
 	shadowPointReadTimeoutMs?: number
+	/** Most Spaces of one answer compared on a FullSpace shape; defaults to MAX_SAMPLED_SPACES_FULL. */
+	fullSampleSpaces?: number
 	/**
 	 * Seconds the feeder is behind Postgres, or null when that cannot be told (same contract as `createEntityShadow`'s
 	 * `feederLagObserve` dep). OBSERVE-ONLY: a members or editors difference that is only people Postgres holds and geo-db
@@ -401,7 +416,10 @@ export async function runSpaces(
 	if (!Array.isArray(list) || list.length === 0) return {result: "skip"}
 	const uncompared = new Set<UncomparedReason>(plan.uncompared)
 	const mismatchParts = new Set<MismatchPart>()
-	const spaces = list.slice(0, MAX_SAMPLED_SPACES)
+	const spaces = list.slice(
+		0,
+		spaceShape(plan) === "full" ? (deps.fullSampleSpaces ?? MAX_SAMPLED_SPACES_FULL) : MAX_SAMPLED_SPACES,
+	)
 	let held = 0
 	let notHeld = 0
 	let nameMismatch = 0
@@ -832,7 +850,7 @@ function idSampleDetail(samples: Record<"member" | "editor", {missing: Set<strin
 /** The shadow of one Space root. Registers its metric series; never throws. */
 function createSpaceRootShadow(field: typeof SPACES_FIELD | typeof SPACE_FIELD, deps: SpacesShadowDeps): FieldShadow {
 	activateGatewayMetrics(field)
-	activateGatewayShadowStages(field, ["cards", "idmap"])
+	activateGatewayShadowStages(field, ["cards", "idmap"], SPACE_SHAPES)
 	return async ({params, document, classification, response, caller}) => {
 		try {
 			const analysis = analyzeSpaces(document, classification.operationName, params.variables, field)
@@ -861,8 +879,8 @@ function createSpaceRootShadow(field: typeof SPACES_FIELD | typeof SPACE_FIELD, 
 			const timing = {cards: 0, idmap: 0}
 			const outcome = await runSpaces(deps, analysis.plan, body, timing)
 			if (outcome.result !== "skip") {
-				observeGatewayShadowStage(field, "cards", timing.cards)
-				observeGatewayShadowStage(field, "idmap", timing.idmap)
+				observeGatewayShadowStage(field, "cards", timing.cards, undefined, spaceShape(analysis.plan))
+				observeGatewayShadowStage(field, "idmap", timing.idmap, undefined, spaceShape(analysis.plan))
 			}
 			if (outcome.result === "skip") {
 				const root = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : null
