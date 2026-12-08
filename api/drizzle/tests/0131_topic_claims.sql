@@ -568,6 +568,12 @@ SELECT assert((SELECT array_agg(t.entity_id ORDER BY o) FROM public.topic_claims
               'batch: the singles concatenated in the order asked, a repeated pair once');
 SELECT assert((SELECT count(*) FROM public.topic_claims_batch(ARRAY[pg_temp.i('TWIN')], ARRAY[pg_temp.i('S1')])) = 10,
               'batch: claimsLimit defaults to 10');
+SELECT assert((SELECT count(*) FROM public.topic_claims_batch(ARRAY[pg_temp.i('TWIN')], ARRAY[pg_temp.i('S1')], NULL)) = 10
+              AND (SELECT count(*) FROM public.topic_claims(pg_temp.i('TBIG'), pg_temp.i('S1'), NULL)) = 40,
+              'an explicit null claimsLimit gets the default (10 for a batch, 40 for one pair)');
+-- TBIG's list holds 45 rows, so only the default stops it at 40.
+SELECT assert((SELECT count(*) FROM public.topic_claims(pg_temp.i('TBIG'), pg_temp.i('S1'))) = 40,
+              'single: claimsLimit defaults to 40');
 SELECT assert(cardinality(pg_temp.order_of('TSRC', 'S1', 2)) = 2 AND cardinality(pg_temp.order_of('TSRC', 'S1', 0)) = 1
               AND cardinality(pg_temp.order_of('TCAP', 'S1', 5000)) = 40,
               'claimsLimit cuts the list and clamps to 1..200');

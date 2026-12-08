@@ -645,7 +645,8 @@ BEGIN
     RAISE EXCEPTION 'topicClaimsBatch takes at most 50 pairs (got %)', cardinality(topic_ids)
       USING ERRCODE = '22023';
   END IF;
-  RETURN QUERY SELECT * FROM trending.topic_claim_rows(topic_ids, space_ids, claims_limit);
+  -- An explicit null claimsLimit gets the batch default, not the helper's 40.
+  RETURN QUERY SELECT * FROM trending.topic_claim_rows(topic_ids, space_ids, COALESCE(claims_limit, 10));
 END;
 $$;
 --> statement-breakpoint
