@@ -142,7 +142,7 @@ describe("governance serve", () => {
 		shadow.detail(p, NOW)
 		await settle()
 		expect((await shadow.serveStatuses("detail", [p], NOW)).size).toBe(0)
-		expect(renderServeGateMetrics()).toBe("")
+		expect(renderServeGateMetrics()).not.toMatch(/_total\{[^}]*\} [1-9]/)
 	})
 
 	it("falls back no_comparison for a proposal the shadow has not compared", async () => {

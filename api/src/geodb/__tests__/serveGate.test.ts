@@ -1,4 +1,8 @@
+import {readFileSync} from "node:fs"
 import {beforeEach, describe, expect, it} from "vitest"
+
+import {GOVERNANCE_SERVE_READ} from "../../proposals/governance/shadow"
+import {RELATION_LOOKUP_SERVE_READ} from "../relationLookupShadow"
 
 import {
 	__resetServeGateForTests,
@@ -9,6 +13,8 @@ import {
 	recordServed,
 	recordServeFallback,
 	renderServeGateMetrics,
+	SERVE_FALLBACK_REASONS,
+	SERVE_READS,
 	ServeTimeout,
 	withServeTimeout,
 } from "../serveGate"
@@ -76,9 +82,21 @@ describe("timeouts", () => {
 
 describe("metrics", () => {
 	beforeEach(() => __resetServeGateForTests())
-	it("export nothing until a family is activated", () => {
+	it("register every family's read at zero with every switch off, and a read nobody registered adds no series", () => {
+		const text = renderServeGateMetrics()
+		expect(text).toContain('gaia_api_geodb_serve_total{family="governance",read="proposal_status"} 0')
+		expect(text).toContain('gaia_api_geodb_serve_total{family="versions",read="relation_lookup"} 0')
+		for (const reason of SERVE_FALLBACK_REASONS)
+			expect(text).toContain(
+				`gaia_api_geodb_serve_fallback_total{family="versions",read="relation_lookup",reason="${reason}"} 0`,
+			)
+		expect(text).not.toMatch(/\} [1-9]/)
 		recordServed("governance", "r")
-		expect(renderServeGateMetrics()).toBe("")
+		expect(renderServeGateMetrics()).not.toContain('read="r"')
+	})
+	it("names the reads the shadows serve", () => {
+		expect(SERVE_READS.governance).toEqual([GOVERNANCE_SERVE_READ])
+		expect(SERVE_READS.versions).toEqual([RELATION_LOOKUP_SERVE_READ])
 	})
 	it("export every reason at zero once active, and count by family, read and reason", () => {
 		activateServeGate("versions", ["relation_lookup"])
@@ -93,6 +111,45 @@ describe("metrics", () => {
 		expect(text).toContain(
 			'gaia_api_geodb_serve_fallback_total{family="versions",read="relation_lookup",reason="shadow_off"} 0',
 		)
-		expect(text).not.toContain('family="governance"')
+		expect(text).toContain('gaia_api_geodb_serve_total{family="governance",read="proposal_status"} 0')
+	})
+})
+
+describe("first flip against GeoDbApiServeFallbackHigh", () => {
+	const rule = readFileSync(
+		new URL("../../../../monitoring/k8s/v2/geodb-serve-fallback-alerts.yaml", import.meta.url),
+		"utf8",
+	)
+	const apiRule = rule.slice(
+		rule.indexOf("alert: GeoDbApiServeFallbackHigh"),
+		rule.indexOf("alert: GeoDbRankedReads"),
+	)
+	beforeEach(() => __resetServeGateForTests())
+
+	it("the rule reads exactly the metric names and the family label the render emits, and scopes to job api", () => {
+		const text = renderServeGateMetrics()
+		for (const name of ["gaia_api_geodb_serve_total", "gaia_api_geodb_serve_fallback_total"]) {
+			expect(text).toContain(`# TYPE ${name} counter`)
+			expect(apiRule).toContain(`${name}{namespace="gaia", job="api"}`)
+		}
+		expect(apiRule).toContain("sum by (family)")
+		expect(text).toMatch(/serve_total\{family="/)
+		// The rule needs no other label, and the render carries no label the rule's `by` drops wrongly.
+		expect(apiRule).not.toMatch(/reason=|read=/)
+	})
+
+	it("a first flip is a rate: 20 answers at 10% have one fallback, series pre-exist at 0", () => {
+		const before = renderServeGateMetrics()
+		expect(before).toContain('gaia_api_geodb_serve_total{family="versions",read="relation_lookup"} 0')
+		for (let i = 0; i < 18; i++) recordServed("versions", "relation_lookup")
+		recordServeFallback("versions", "relation_lookup", "no_comparison")
+		recordServeFallback("versions", "relation_lookup", "no_comparison")
+		const text = renderServeGateMetrics()
+		expect(text).toContain('gaia_api_geodb_serve_total{family="versions",read="relation_lookup"} 18')
+		expect(text).toContain(
+			'gaia_api_geodb_serve_fallback_total{family="versions",read="relation_lookup",reason="no_comparison"} 2',
+		)
+		// Governance stays at zero: the alert's 20-answer floor keeps it silent.
+		expect(text).toContain('gaia_api_geodb_serve_total{family="governance",read="proposal_status"} 0')
 	})
 })

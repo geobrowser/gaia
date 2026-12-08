@@ -8,7 +8,9 @@
  * the counters (`gaia_api_geodb_serve_total{family,read}`, `gaia_api_geodb_serve_fallback_total{family,read,reason}`).
  *
  * Serving never fails a request: every path that cannot answer from geo-db returns null and the caller keeps its
- * Postgres answer. The counters stay empty until a family's switch is on, so a deploy with both off exports nothing.
+ * Postgres answer. Every family's counters are registered at zero from module load, switch on or off, so
+ * GeoDbApiServeFallbackHigh has a series (and increase() a baseline) from the first scrape and the first flip is a rate,
+ * not a series born at 1. The serve and fallback counts stay 0 until a switch is on.
  */
 
 export const SERVE_FAMILIES = ["governance", "versions"] as const
@@ -132,6 +134,18 @@ const fallbacks = new Map<string, number>()
 const bump = (map: Map<string, number>, key: string) => map.set(key, (map.get(key) ?? 0) + 1)
 const reads = new Map<ServeFamily, Set<string>>()
 
+/**
+ * The read each family serves, registered at zero. Literals (pinned to GOVERNANCE_SERVE_READ and
+ * RELATION_LOOKUP_SERVE_READ by a test) because the shadows import this file.
+ */
+export const SERVE_READS: Readonly<Record<ServeFamily, readonly string[]>> = {
+	governance: ["proposal_status"],
+	versions: ["relation_lookup"],
+}
+const registerAtZero = () => {
+	for (const family of SERVE_FAMILIES) activateServeGate(family, SERVE_READS[family])
+}
+
 /** Register a family whose switch is on, and the reads it can serve, so every series exists at zero. */
 export function activateServeGate(family: ServeFamily, readNames: readonly string[]): void {
 	activeFamilies.add(family)
@@ -139,6 +153,8 @@ export function activateServeGate(family: ServeFamily, readNames: readonly strin
 	for (const r of readNames) set.add(r)
 	reads.set(family, set)
 }
+
+registerAtZero()
 
 export function recordServed(family: ServeFamily, read: string): void {
 	bump(served, `${family}\t${read}`)
@@ -149,7 +165,6 @@ export function recordServeFallback(family: ServeFamily, read: string, reason: S
 }
 
 export function renderServeGateMetrics(): string {
-	if (activeFamilies.size === 0) return ""
 	const lines = [
 		"# HELP gaia_api_geodb_serve_total Reads of a family whose serve switch is on that were answered from geo-db, by family and read.",
 		"# TYPE gaia_api_geodb_serve_total counter",
@@ -178,4 +193,5 @@ export function __resetServeGateForTests(): void {
 	reads.clear()
 	served.clear()
 	fallbacks.clear()
+	registerAtZero()
 }
