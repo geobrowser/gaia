@@ -6,6 +6,30 @@
 # deliberately wrong expectation, and a values.yaml with the staging route removed, must both fail.
 # Reads the config only; never contacts Alertmanager or Slack. Needs yq and amtool (plus alertmanager and curl for the inhibit checks). Run from anywhere.
 set -euo pipefail
+# Finds amtool (and alertmanager): PATH first, then $AMTOOL / $ALERTMANAGER, then $HOME/opt/bin. Missing locally is a loud
+# SKIPPED and exit 0 so run.sh stays usable; with CI set it is a hard failure so CI can never silently skip.
+find_tool() { # <name> <override path>
+  local name="$1" override="${2:-}" c
+  if command -v "${name}" > /dev/null; then command -v "${name}"; return 0; fi
+  for c in "${override}" "${HOME}/opt/bin/${name}"; do
+    if [[ -n "${c}" && -x "${c}" ]]; then echo "${c}"; return 0; fi
+  done
+  return 1
+}
+if amtool_bin="$(find_tool amtool "${AMTOOL:-}")"; then
+  amtool() { "${amtool_bin}" "$@"; }
+else
+  if [[ -n "${CI:-}" ]]; then
+    echo "alertmanager-routes FAIL: amtool not found and CI is set; the workflow must install it" >&2
+    exit 1
+  fi
+  echo "alertmanager-routes SKIPPED (amtool missing): route and inhibit checks NOT run. Install from the alertmanager release tarball, put amtool on PATH or in ~/opt/bin, or set AMTOOL=/path/to/amtool" >&2
+  exit 0
+fi
+if alertmanager_bin="$(find_tool alertmanager "${ALERTMANAGER:-}")"; then
+  alertmanager() { "${alertmanager_bin}" "$@"; }
+fi
+
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 values="${here}/../../../values.yaml"
 work="$(mktemp -d)"
@@ -76,7 +100,7 @@ fi
 # Inhibition: amtool cannot evaluate inhibit_rules, so run a real Alertmanager on a loopback port, post
 # alerts with the labels the live rules produce (checked against Prometheus ALERTS on 2026-12-08), and read
 # back which are inhibited. Skipped, loudly, when no alertmanager binary is on PATH (CI installs it).
-if command -v alertmanager > /dev/null; then
+if [[ -n "${alertmanager_bin:-}" ]]; then
   port="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')"
   alertmanager --config.file="${work}/am.yaml" --storage.path="${work}/data" \
     --web.listen-address="127.0.0.1:${port}" --cluster.listen-address= --log.level=error > "${work}/am.log" 2>&1 &
@@ -123,6 +147,11 @@ if command -v alertmanager > /dev/null; then
   inh_check "feeder down leaves another indexer's stuck group paging" false KafkaConsumerStuck notification-indexer-governance-testnet-v1
   inh_check "feeder down does not hide other alert names on its group" false KafkaConsumerLagHigh geodb-feeder-v1-testnet
 else
-  echo "alertmanager-routes SKIP: no alertmanager binary on PATH, inhibit_rules not exercised" >&2
+  if [[ -n "${CI:-}" ]]; then
+    echo "alertmanager-routes FAIL: alertmanager not found and CI is set; the workflow must install it" >&2
+    status=1
+  else
+    echo "alertmanager-routes SKIPPED (alertmanager missing): inhibit_rules not exercised" >&2
+  fi
 fi
 exit "${status}"
