@@ -1,0 +1,48 @@
+rule_files:
+  - __RULES__
+evaluation_interval: 1m
+tests:
+  # Live reads parking at the claim queue at 20/s for 50m. Fires after the 30m hold.
+  - name: GeodbLiveClaimQueueParking fires on sustained live claim_queue_cap parking
+    interval: 1m
+    input_series:
+      - series: 'geodb_requests_parked_by_cause_total{namespace="gaia", job="geodb", class="live", cause="claim_queue_cap"}'
+        values: '0+1200x50'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: GeodbLiveClaimQueueParking, exp_alerts: []}
+      - eval_time: 50m
+        alertname: GeodbLiveClaimQueueParking
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: geodb
+              namespace: gaia
+            exp_annotations:
+              summary: geo-db is parking live reads at the claim queue (20 per second)
+              description: >-
+                Live reads are waiting for a claim slot (cause claim_queue_cap), so gateway shadow reads time out
+                before geo-db starts them. See the GeodbLiveClaimQueueParking row in geodb/RUNBOOK.md for the cause
+                split, the shadow share and the W-ZCGQ method. Raising claim_queue_cap cannot help (it is clamped to the worker count); lower
+                the shadow burst or add a lane.
+
+  # A flat counter (no parking) never fires.
+  - name: GeodbLiveClaimQueueParking silent on a flat series
+    interval: 1m
+    input_series:
+      - series: 'geodb_requests_parked_by_cause_total{namespace="gaia", job="geodb", class="live", cause="claim_queue_cap"}'
+        values: '5000x60'
+    alert_rule_test:
+      - {eval_time: 50m, alertname: GeodbLiveClaimQueueParking, exp_alerts: []}
+
+  # The measured 12-08 background (about 1 per second) stays below the threshold.
+  - name: GeodbLiveClaimQueueParking silent at background rate and on other causes or classes
+    interval: 1m
+    input_series:
+      - series: 'geodb_requests_parked_by_cause_total{namespace="gaia", job="geodb", class="live", cause="claim_queue_cap"}'
+        values: '0+120x60'
+      - series: 'geodb_requests_parked_by_cause_total{namespace="gaia", job="geodb", class="write", cause="claim_queue_cap"}'
+        values: '0+3000x60'
+      - series: 'geodb_requests_parked_by_cause_total{namespace="gaia", job="geodb", class="live", cause="session_cap"}'
+        values: '0+3000x60'
+    alert_rule_test:
+      - {eval_time: 55m, alertname: GeodbLiveClaimQueueParking, exp_alerts: []}
