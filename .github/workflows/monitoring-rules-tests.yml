@@ -2,7 +2,7 @@ name: monitoring rule tests
 
 # Runs monitoring/k8s/v2/tests/run.sh: promtool check + test over every PrometheusRule that has a
 # tests/<name>.test.yaml, then the geodb_* series lint against the golden /metrics copy and the gaia_api_* series lint against api/src.
-# promtool and yq are pinned by exact version and verified by sha256 before use.
+# promtool, amtool and yq are pinned by exact version and verified by sha256 before use.
 # No `branches:` filter on pull_request, so a PR stacked on another PR branch is tested too.
 
 on:
@@ -13,11 +13,15 @@ on:
     branches: [main]
     paths:
       - 'monitoring/k8s/**'
+      # alertmanager-routes.sh reads alertmanager.config from here.
+      - 'monitoring/values.yaml'
       - 'geodb/RUNBOOK.md'
       - '.github/workflows/monitoring-rules-tests.yml'
   pull_request:
     paths:
       - 'monitoring/k8s/**'
+      # alertmanager-routes.sh reads alertmanager.config from here.
+      - 'monitoring/values.yaml'
       # lint-api-series.sh reads the series names api/src registers, so a rename there must re-run it.
       - 'api/src/**'
       # runbook-alerts-lint.sh checks alert names against geodb/RUNBOOK.md, so edits there must re-run it.
@@ -27,6 +31,8 @@ on:
 env:
   PROMETHEUS_VERSION: 3.16.0
   PROMETHEUS_SHA256: 68727009472a2c02e1ff7f062fd5b3e637285bffc8fc2d340c76fb449d6e0f34
+  ALERTMANAGER_VERSION: 0.35.1
+  ALERTMANAGER_SHA256: 626bb9ae4486e14044705a6d6a0394f2ad8e3bf40df918f18f15b3d3775aa069
   YQ_VERSION: v4.54.3
   YQ_SHA256: 129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973
 
@@ -35,7 +41,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install pinned promtool and yq
+      - name: Install pinned promtool, amtool and yq
         run: |
           set -euo pipefail
           bin="${RUNNER_TEMP}/monitoring-bin"
@@ -45,6 +51,11 @@ jobs:
           echo "${PROMETHEUS_SHA256}  ${RUNNER_TEMP}/prometheus.tar.gz" | sha256sum -c -
           tar -xzf "${RUNNER_TEMP}/prometheus.tar.gz" -C "${bin}" --strip-components=1 \
             "prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool"
+          curl -fsSL -o "${RUNNER_TEMP}/alertmanager.tar.gz" \
+            "https://github.com/prometheus/alertmanager/releases/download/v${ALERTMANAGER_VERSION}/alertmanager-${ALERTMANAGER_VERSION}.linux-amd64.tar.gz"
+          echo "${ALERTMANAGER_SHA256}  ${RUNNER_TEMP}/alertmanager.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/alertmanager.tar.gz" -C "${bin}" --strip-components=1 \
+            "alertmanager-${ALERTMANAGER_VERSION}.linux-amd64/amtool"
           curl -fsSL -o "${bin}/yq" \
             "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64"
           echo "${YQ_SHA256}  ${bin}/yq" | sha256sum -c -
@@ -53,6 +64,7 @@ jobs:
       - name: Show tool versions
         run: |
           promtool --version | head -1
+          amtool --version | head -1
           yq --version
       - name: Run rule tests and series lint
         run: bash monitoring/k8s/v2/tests/run.sh
