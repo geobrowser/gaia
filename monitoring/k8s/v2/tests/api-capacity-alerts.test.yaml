@@ -300,32 +300,58 @@ tests:
       - {eval_time: 12m, alertname: ApiGeoDbWorkerHandshakeTimeouts, exp_alerts: []}
       - {eval_time: 40m, alertname: ApiGeoDbWorkerHandshakeTimeouts, exp_alerts: []}
 
-  # Sustained: three of every four starts time out for 40 minutes, so the timeout alert fires after its 20m.
+  # Sustained: three of every four starts time out for 40 minutes, so the timeout alert fires after its 30m.
   - name: sustained timeouts page the timeout alert only
     interval: 1m
     input_series:
       - series: 'gaia_api_geodb_worker_start_failed_total{namespace="gaia", job="api", reason="timeout", pod="api-n"}'
-        values: '0+3x40'
+        values: '0+3x50'
       - series: 'gaia_api_geodb_worker_starts_total{namespace="gaia", job="api", reason="demand", pod="api-n"}'
-        values: '0+4x40'
+        values: '0+4x50'
     alert_rule_test:
-      - {eval_time: 15m, alertname: ApiGeoDbWorkerHandshakeTimeouts, exp_alerts: []}
-      - eval_time: 35m
+      - {eval_time: 25m, alertname: ApiGeoDbWorkerHandshakeTimeouts, exp_alerts: []}
+      - eval_time: 45m
         alertname: ApiGeoDbWorkerHandshakeTimeouts
         exp_alerts:
           - exp_labels:
               severity: warning
               service: api
             exp_annotations:
-              summary: Most geodb-client worker starts are timing out
+              summary: Many geodb-client worker starts are timing out
               description: >-
-                More than half of API geodb-client worker starts have timed out before their handshake for 20 minutes.
+                More than a fifth of API geodb-client worker starts have timed out before their handshake for 30 minutes.
                 A short burst after an HPA scale-up is expected and does not page; this is sustained, so geodb-0 is
                 not answering new workers. Check geodb-0 load (GeoDbWorkerPoolSaturated) and
                 sum by (reason) (rate(gaia_api_geodb_worker_start_failed_total[10m])).
-      - {eval_time: 35m, alertname: ApiGeoDbWorkerHandshakeFailing, exp_alerts: []}
+      - {eval_time: 45m, alertname: ApiGeoDbWorkerHandshakeFailing, exp_alerts: []}
 
-  # Timeouts at a low share of starts (1 in 8) stay under the 0.5 line however long they last.
+  # The 12-04 shape: about 3 in 8 starts time out for 50 minutes (the share sat at 0.35-0.56, below the old 0.5
+  # line for most of it) and no worker exits. The timeout alert fires; the exit/broken alert stays silent.
+  - name: a 12-04 shaped partial timeout share pages the timeout alert
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_geodb_worker_start_failed_total{namespace="gaia", job="api", reason="timeout", pod="api-n"}'
+        values: '0+3x50'
+      - series: 'gaia_api_geodb_worker_starts_total{namespace="gaia", job="api", reason="demand", pod="api-n"}'
+        values: '0+8x50'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: ApiGeoDbWorkerHandshakeTimeouts, exp_alerts: []}
+      - eval_time: 45m
+        alertname: ApiGeoDbWorkerHandshakeTimeouts
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+            exp_annotations:
+              summary: Many geodb-client worker starts are timing out
+              description: >-
+                More than a fifth of API geodb-client worker starts have timed out before their handshake for 30 minutes.
+                A short burst after an HPA scale-up is expected and does not page; this is sustained, so geodb-0 is
+                not answering new workers. Check geodb-0 load (GeoDbWorkerPoolSaturated) and
+                sum by (reason) (rate(gaia_api_geodb_worker_start_failed_total[10m])).
+      - {eval_time: 45m, alertname: ApiGeoDbWorkerHandshakeFailing, exp_alerts: []}
+
+  # Timeouts at a low share of starts (1 in 8) stay under the 0.2 line however long they last.
   - name: a low timeout share stays silent
     interval: 1m
     input_series:
