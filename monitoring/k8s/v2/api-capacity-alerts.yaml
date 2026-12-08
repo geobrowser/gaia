@@ -71,22 +71,25 @@ spec:
               starting (that reason has its own alert, ApiGeoDbWorkerHandshakeTimeouts). Pods stay out of the Service
               until the geo-db readiness wait passes.
 
-        # Timeouts alone are normal during an HPA burst or a geodb-0 restart, so this pages only when most worker
-        # starts are timing out for a sustained 20 minutes (the 12-03 burst self-healed in under 10).
+        # Timeouts alone are normal during an HPA burst or a geodb-0 restart, so this pages only when a fifth or more
+        # of worker starts are timing out for a sustained 30 minutes (the 12-03 burst self-healed in under 10).
+        # Back-test, read-only Prometheus 12-03 to 12-08: the original `> 0.5 for 20m` fired twice (12-07, 12-08) and
+        # missed 12-04, when the share sat at 0.35-0.56 for 90 minutes and six api containers exited with Error.
+        # `> 0.2 for 30m` fires five times in that window, 12-04 15:4x included; every sub-30m burst stays silent.
         - alert: ApiGeoDbWorkerHandshakeTimeouts
           expr: |
             sum(rate(gaia_api_geodb_worker_start_failed_total{namespace="gaia", job="api", reason="timeout"}[10m]))
             /
             sum(rate(gaia_api_geodb_worker_starts_total{namespace="gaia", job="api"}[10m]))
-            > 0.5
-          for: 20m
+            > 0.2
+          for: 30m
           labels:
             severity: warning
             service: api
           annotations:
-            summary: Most geodb-client worker starts are timing out
+            summary: Many geodb-client worker starts are timing out
             description: >-
-              More than half of API geodb-client worker starts have timed out before their handshake for 20 minutes.
+              More than a fifth of API geodb-client worker starts have timed out before their handshake for 30 minutes.
               A short burst after an HPA scale-up is expected and does not page; this is sustained, so geodb-0 is
               not answering new workers. Check geodb-0 load (GeoDbWorkerPoolSaturated) and
               sum by (reason) (rate(gaia_api_geodb_worker_start_failed_total[10m])).
