@@ -318,10 +318,12 @@ spec:
             # metas, search, searchConnection unchanged (at or below the ~3000 per 6h floor, or no pool reads).
             # 12-08 claim-queue relief (shadow volume only): 29 api pods offered ~44 every-Space shadow reads/s to 8 geo-db workers and
             # 99.99% of 439k parks/6h were claim_queue_cap, so shadows timed out at the 1500 ms deadline while parked (relations 1340 of
-            # ~3800 timeouts/6h). relations 0.6 -> 0.2 (~14.5k -> ~4.8k shadows/6h), spaces 0.2 -> 0.1 (~6.4k -> ~3.2k), entity 0.02 -> 0.01
-            # (~6.4k -> ~3.2k), entities 0.05 default -> 0.03 (~4.7k -> ~2.8k). Each stays above ~2.8k/6h (>= ~11k/day) for the scorecard.
+            # ~3800 timeouts/6h). Cut ~3-6x to bring fleet-wide offered shadow reads to <= ~6/s while each field keeps >= ~800 shadows/6h
+            # (>= ~3k/day): relations 0.6 -> 0.1 (~2.4k/6h), entity 0.02 -> 0.005, entities 0.05 -> 0.015, spaces 0.2 -> 0.05, space 0.1 -> 0.03,
+            # entitiesConnection 0.15 -> 0.05, relation 0.05 -> 0.015, relationsConnection 0.2 -> 0.06, entitiesOrderedByProperty 0.1 -> 0.03,
+            # ...Connection 1 -> 0.4. metas (no geo-db read), search, searchConnection unchanged.
             - name: GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD
-              value: "metas=0.15,entitiesConnection=0.15,space=0.1,spaces=0.1,relations=0.2,relationsConnection=0.2,entitiesOrderedByProperty=0.1,entitiesOrderedByPropertyConnection=1,search=1,searchConnection=1,entity=0.01,entities=0.03"
+              value: "metas=0.15,entitiesConnection=0.05,space=0.03,spaces=0.05,relations=0.1,relation=0.015,relationsConnection=0.06,entitiesOrderedByProperty=0.03,entitiesOrderedByPropertyConnection=0.4,search=1,searchConnection=1,entity=0.005,entities=0.015"
             # 12-02 (second raise): the 48 h forecast (W-ZAZJ) put these fields under 10k compared at the old rates, so each now
             # samples enough for >= 10k on the lower of two rate estimates. Added load is ~0.9 shadows/s cluster-wide (~5% of
             # geo-db's ~200 req/s). entitiesOrderedByProperty is the largest contributor (~3.2k eligible/h): 0.2 (4x its
