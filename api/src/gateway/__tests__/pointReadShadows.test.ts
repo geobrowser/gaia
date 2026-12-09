@@ -197,7 +197,7 @@ describe("analyzePointRead: relation and relations", () => {
 	it("refuses a relation with nothing a card can settle, and other filters or arguments", () => {
 		expect(
 			analyze("relation", "query Q($id: UUID!) { relation(id: $id) { id position verified } }", {id: A}),
-		).toEqual({
+		).toMatchObject({
 			ok: false,
 			reason: "selection",
 		})
@@ -242,7 +242,7 @@ describe("analyzePointRead: relation and relations", () => {
 			}
 		}
 		expect(analyze("relations", keyset("fromEntityId id toEntityId", `x: 1`), {}).ok).toBe(false)
-		expect(analyze("relations", keyset("id", `spaceId: {is: "${SPACE}"}`), {})).toEqual({
+		expect(analyze("relations", keyset("id", `spaceId: {is: "${SPACE}"}`), {})).toMatchObject({
 			ok: false,
 			reason: "selection",
 		})
@@ -1743,7 +1743,7 @@ describe("relationsConnection shadow", () => {
 			expect(plan(`{fromEntity: {createdAt: {greaterThan: "x"}}}`).ok).toBe(true)
 			expect(plan(`{and: [{typeId: {is: "${REL_TYPE}"}}]}`).ok).toBe(true)
 			// ... but with no edge column to read, there is nothing to check.
-			expect(plan(`{and: [{typeId: {is: "${REL_TYPE}"}}]}`, "nodes { id }")).toEqual({
+			expect(plan(`{and: [{typeId: {is: "${REL_TYPE}"}}]}`, "nodes { id }")).toMatchObject({
 				ok: false,
 				reason: "selection",
 			})
@@ -1922,7 +1922,7 @@ fragment R on Query {
 				"not_single_root",
 			],
 		])("reports honest unsupported reason for %s", (_, query, reason) => {
-			expect(analyzePointRead("relationsConnection", parse(query), null, {s: SPACE, t: REL_TYPE})).toEqual({
+			expect(analyzePointRead("relationsConnection", parse(query), null, {s: SPACE, t: REL_TYPE})).toMatchObject({
 				ok: false,
 				reason,
 			})

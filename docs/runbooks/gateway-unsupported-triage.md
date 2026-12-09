@@ -120,7 +120,9 @@ Leaves that supply a column (`planRelation`, `pointReadShadows.ts:263-310`):
 
 Leaves that supply none of them: `id`, `position` and `__typename` (ignored, `pointReadShadows.ts:258`), `toSpaceId`, `verified` and `entityId` (facet fields, `:260`; `entityId` also names a card), `fromEntity`/`toEntity`/`type` with only `name` or other leaves (they only mark `nested_names` or `nested_entity` as uncompared), and `entity { id }` or `entity { id name }` (not a rescue; see below).
 
-Reading a logged `query`:
+Since this change the warn names the missing columns itself: a `relationsConnection` `selection` refusal from this check carries `cause: "edge_missing=spaceId,fromEntityId,toEntityId"` (the columns neither selected nor pinned; fixed vocabulary, column names only, a log field and not a metric label). If the line has that `cause`, the leaf hunt is done: the caller needs to add those columns. A refusal with no `cause` is one of the other selection refusals below. For lines logged before the deploy, which have no `cause`, use the recipe:
+
+Reading a logged `query` (old recipe):
 
 1. Find the `nodes { ... }` (or `edges { node { ... } }`) block.
 2. Tick off which of the four columns are covered by a leaf above.

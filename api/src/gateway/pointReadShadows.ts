@@ -327,6 +327,15 @@ function planRelation(
 	}
 }
 
+/** The edge columns neither selected nor pinned, in a fixed vocabulary (column names only, nothing from the query). */
+const missingEdgeColumns = (plan: RelationPlan): string[] =>
+	[
+		plan.spaceId !== null || plan.fixed.spaceId !== undefined ? null : "spaceId",
+		plan.fromEntityId !== null || plan.fixed.fromEntityId !== undefined ? null : "fromEntityId",
+		plan.typeId !== null || plan.fixed.typeId !== undefined ? null : "typeId",
+		plan.toEntityId !== null || plan.fixed.toEntityId !== undefined ? null : "toEntityId",
+	].filter((c): c is string => c !== null)
+
 const edgeCheckable = (plan: RelationPlan) =>
 	(plan.spaceId !== null || plan.fixed.spaceId !== undefined) &&
 	(plan.fromEntityId !== null || plan.fixed.fromEntityId !== undefined) &&
@@ -498,7 +507,8 @@ function finishRelationPlan(plan: RelationPlan): RelationPlan {
 	// `__typename`, `toSpaceId`, `verified`, `entityId` and other nested fields do not count; a filter `in` of two or more
 	// values does not pin. A plannable `entity { .. }` card rescues the page (relation_edge is then uncompared).
 	// Pinned by relationEdgeCheckable.test.ts.
-	if (!edgeCheckable(plan) && !plan.entity) return refuse("selection")
+	if (!edgeCheckable(plan) && !plan.entity)
+		throw new Unsupported("selection", `edge_missing=${missingEdgeColumns(plan).join(",")}`)
 	if (!edgeCheckable(plan) && !plan.uncompared.includes("relation_edge"))
 		return {...plan, uncompared: [...plan.uncompared, "relation_edge"]}
 	return plan
@@ -631,7 +641,7 @@ function planRelationsRoot(
 	}
 }
 
-export type PointAnalysis = {ok: true; plan: PointPlan} | {ok: false; reason: UnsupportedReason}
+export type PointAnalysis = {ok: true; plan: PointPlan} | {ok: false; reason: UnsupportedReason; cause?: string}
 
 /** Decides whether an operation is a point read the shadow of `field` can settle. */
 export function analyzePointRead(
@@ -720,7 +730,8 @@ export function analyzePointRead(
 		if (compared !== ids) uncompared.add("sampled_rows")
 		return {ok: true, plan: {field, key: keyOf(root), ids: compared, card: cardPlan, uncompared: [...uncompared]}}
 	} catch (error) {
-		if (error instanceof Unsupported) return {ok: false, reason: error.reason}
+		if (error instanceof Unsupported)
+			return {ok: false, reason: error.reason, ...(error.cause ? {cause: error.cause} : {})}
 		return {ok: false, reason: "selection"}
 	}
 }
@@ -1816,7 +1827,7 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 					document,
 					classification.operationName,
 					params.variables,
-					undefined,
+					reason === analysis.reason ? analysis.cause : undefined,
 					caller,
 				)
 				return
@@ -1856,7 +1867,7 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 					document,
 					classification.operationName,
 					params.variables,
-					undefined,
+					reason === analysis.reason ? analysis.cause : undefined,
 					caller,
 				)
 				return

@@ -1,5 +1,6 @@
 import {parse} from "graphql"
-import {describe, expect, it} from "vitest"
+import {describe, expect, it, vi} from "vitest"
+import {noteUnsupported} from "../lightShadow"
 import {analyzePointRead} from "../pointReadShadows"
 
 // A relationsConnection page is only comparable when geo-db can judge each row as an edge, which needs all four of
@@ -41,7 +42,7 @@ describe("relationsConnection edge columns: which selection leaves make a page c
 	})
 
 	it("refuses the typeId-only page that selects only id and position", () => {
-		expect(analyze(only("typeId"), "id position")).toEqual({ok: false, reason: "selection"})
+		expect(analyze(only("typeId"), "id position")).toMatchObject({ok: false, reason: "selection"})
 	})
 
 	// The other three columns are pinned, so each row decides whether the fourth is satisfied by the leaf under test.
@@ -74,7 +75,7 @@ describe("relationsConnection edge columns: which selection leaves make a page c
 			"toEntity { name }",
 			"type { name }",
 		])("is not satisfied by `%s`", (leaf) => {
-			expect(analyze(only(...keep), leaf)).toEqual({ok: false, reason: "selection"})
+			expect(analyze(only(...keep), leaf)).toMatchObject({ok: false, reason: "selection"})
 		})
 	})
 
@@ -85,7 +86,10 @@ describe("relationsConnection edge columns: which selection leaves make a page c
 	})
 
 	it("is not satisfied by the relation's own entityId, which is not an edge column", () => {
-		expect(analyze(only("spaceId", "fromEntityId", "typeId"), "entityId")).toEqual({ok: false, reason: "selection"})
+		expect(analyze(only("spaceId", "fromEntityId", "typeId"), "entityId")).toMatchObject({
+			ok: false,
+			reason: "selection",
+		})
 	})
 
 	describe("filter pinning", () => {
@@ -104,6 +108,7 @@ describe("relationsConnection edge columns: which selection leaves make a page c
 			expect(analyze(three(`toEntityId: {in: ["${TO}", "${OTHER}"]}`), nodes)).toEqual({
 				ok: false,
 				reason: "selection",
+				cause: "edge_missing=toEntityId",
 			})
 		})
 		it("a toEntity { id: {is} } filter pins toEntityId", () => {
@@ -135,7 +140,53 @@ relationsList(first: 1000, filter: {spaceId: {is: $spaceId}}) { typeId toEntityI
 			expect(uncompared(a)).toContain("relation_edge")
 		})
 		it("does not rescue an entity that only selects id and name", () => {
-			expect(analyze(only("typeId"), "id entity { id name }")).toEqual({ok: false, reason: "selection"})
+			expect(analyze(only("typeId"), "id entity { id name }")).toMatchObject({ok: false, reason: "selection"})
 		})
+	})
+})
+
+describe("relationsConnection refusal names the missing edge columns", () => {
+	it("typeId-only filter with `nodes { id }` carries the three missing columns as the cause", () => {
+		expect(analyze(only("typeId"), "id")).toEqual({
+			ok: false,
+			reason: "selection",
+			cause: "edge_missing=spaceId,fromEntityId,toEntityId",
+		})
+	})
+
+	it("names only the column that is absent", () => {
+		expect(analyze(only("spaceId", "fromEntityId", "typeId"), "id")).toEqual({
+			ok: false,
+			reason: "selection",
+			cause: "edge_missing=toEntityId",
+		})
+	})
+
+	it("carries no cause when the page is checkable or rescued by a plannable card", () => {
+		const checkable = analyze(only("typeId"), "spaceId fromEntityId toEntityId")
+		expect(checkable.ok).toBe(true)
+		const card = analyzePointRead(
+			"relationsConnection",
+			parse(
+				`query Q($spaceId: UUID) { relationsConnection(first: 5, filter: ${only("typeId")}) { nodes { id entity { id valuesList(first: 1000, filter: {spaceId: {is: $spaceId}}) { spaceId propertyId text integer float boolean datetime date decimal } relationsList(first: 1000, filter: {spaceId: {is: $spaceId}}) { typeId toEntityId toSpaceId position } } } } }`,
+			),
+			null,
+			{spaceId: SPACE},
+		)
+		expect(card.ok).toBe(true)
+		expect("cause" in card).toBe(false)
+	})
+
+	it("logs the cause on the warn line", () => {
+		const log = {warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn()}
+		const document = parse(
+			`query EdgeCauseProbe { relationsConnection(first: 5, filter: ${only("typeId")}) { nodes { id } } }`,
+		)
+		const a = analyzePointRead("relationsConnection", document, "EdgeCauseProbe", {})
+		if (a.ok) throw new Error("expected a refusal")
+		noteUnsupported({log} as never, "relationsConnection", a.reason, document, "EdgeCauseProbe", {}, a.cause)
+		const [, fields] = log.warn.mock.calls[0] ?? []
+		console.log(`WARN-LINE ${JSON.stringify({field: fields.field, reason: fields.reason, cause: fields.cause})}`)
+		expect(fields.cause).toBe("edge_missing=spaceId,fromEntityId,toEntityId")
 	})
 })

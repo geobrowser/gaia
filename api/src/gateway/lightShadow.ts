@@ -458,7 +458,7 @@ export type LightAnalysis<P> = {ok: true; plan: P} | {ok: false; reason: Unsuppo
 /** A non-Unsupported error mapped to `selection`: keeps its class so the log says what threw. */
 const selectionFailure = (error: unknown): {ok: false; reason: UnsupportedReason; cause?: string} =>
 	error instanceof Unsupported
-		? {ok: false, reason: error.reason}
+		? {ok: false, reason: error.reason, ...(error.cause ? {cause: error.cause} : {})}
 		: {ok: false, reason: "selection", cause: error instanceof Error ? error.constructor.name : typeof error}
 
 // Built on use, not at load: entityShadow.ts imports this file and this file imports entityShadow.ts.
