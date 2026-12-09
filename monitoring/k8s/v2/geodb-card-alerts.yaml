@@ -61,7 +61,9 @@ spec:
               histogram is the geo-db read of one card (route and shadow) and is recorded in modes on and
               shadow; at least 20 reads in 10m are needed. Compare with
               histogram_quantile(0.99, sum by (le) (rate(gaia_api_postgres_card_read_seconds_bucket[10m]))).
-              250 ms mirrors the gateway serve timeout; 12-01 p99 over 48 h peaked at 66 ms.
+              250 ms mirrors the gateway serve timeout. 12-06 to 12-09 about 1.5% of card reads took over 250 ms (mostly
+              the first_byte stage inside geo-db, pool wait about 0.3%), so the p99 steps between 0.1 s and 1 s;
+              split it with gaia_api_geodb_read_stage_by_field_seconds{field="card_route"} by stage.
 
         - alert: ApiGeoDbCardShadowDiffs
           expr: |
