@@ -24,7 +24,12 @@
 
 import {noteEverySpaceRead} from "../geodb/failReason"
 import {observeGeoDbRead} from "../geodb/metrics"
-import {type CreatedAtPlan, planCreatedAtServe, serveCreatedAt} from "./entitiesConnectionCreatedAtServe"
+import {
+	type CreatedAtPlan,
+	MAX_WHOLE_SET_READS,
+	planCreatedAtServe,
+	serveCreatedAt,
+} from "./entitiesConnectionCreatedAtServe"
 import type {EntityShadowDeps} from "./entityShadow"
 import type {LightOutcome} from "./lightShadow"
 import type {MismatchPart, UnsupportedReason} from "./metrics"
@@ -45,6 +50,9 @@ function cursorIdOf(cursor: unknown): string | null {
 		return null
 	}
 }
+
+/** The longest a whole-set page may take in all, whatever the per-read timeout. */
+const WHOLE_SET_DEADLINE_CAP_MS = 10_000
 
 /** The plan of a createdAt page the shadow compares, or null when the document is not that form (or flag off). */
 export function createdAtPageShadowPlan(
@@ -89,6 +97,13 @@ export async function checkCreatedAtPage(
 	const started = performance.now()
 	if (plan.spaceIds === null) noteEverySpaceRead()
 	const timeoutMs = plan.spaceIds === null ? deps.everySpaceTimeoutMs : deps.shadowPointReadTimeoutMs
+	// One signal covers the whole serveCreatedAt call, but a no-order page reads the whole set in up to MAX_WHOLE_SET_READS
+	// sequential reads, each cut by its own `timeoutMs`. So that page's deadline is reads x per-read timeout (capped), not one
+	// read's: the signal is only checked between reads, a read in flight is cut by its own timeout.
+	const baseDeadlineMs = deps.everySpaceTimeoutMs ?? 10_000
+	const deadlineMs = plan.order
+		? baseDeadlineMs
+		: Math.min(baseDeadlineMs * MAX_WHOLE_SET_READS, WHOLE_SET_DEADLINE_CAP_MS)
 	const served = await serveCreatedAt(
 		{
 			geoDb: deps.geoDb,
@@ -100,7 +115,7 @@ export async function checkCreatedAtPage(
 			...(deps.allGeoSpaces ? {allGeoSpaces: deps.allGeoSpaces} : {}),
 		},
 		plan,
-		AbortSignal.timeout(deps.everySpaceTimeoutMs ?? 10_000),
+		AbortSignal.timeout(deadlineMs),
 		timeoutMs,
 	)
 	observeGeoDbRead((performance.now() - started) / 1000, served.ok ? "ok" : "error")
