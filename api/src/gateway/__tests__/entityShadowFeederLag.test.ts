@@ -3,7 +3,7 @@ import {parse} from "graphql"
 import {beforeEach, describe, expect, it, vi} from "vitest"
 import {rowsFromGeoDbOutput} from "../../geodb/card"
 import {APPLIED_BLOCK_KEY, CURSORS_COLLECTION, createAppliedBlockLagSeconds} from "../../geodb/rankedReadsServe"
-import {createEntityShadow, type EntityShadowDeps, entityFeederLagDeps} from "../entityShadow"
+import {createEntityShadow, type EntityShadowDeps, entityFeederLagDeps, entityFeederLagEnforced} from "../entityShadow"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
 
 const SPACE_A = "41e85161-0e13-a194-41c4-d980f2f2ce6b"
@@ -359,9 +359,7 @@ describe("applied-block feeder lag source", () => {
 		expect(pointStart).toBeGreaterThan(entityStart)
 		expect(main).not.toContain(strip("feederLagSeconds: entityShadowFeederLag"))
 		expect(main.slice(entityStart, pointStart)).toContain(strip("...entityFeederLagDeps(entityShadowFeederLag,"))
-		expect(main.slice(entityStart, pointStart)).toContain(
-			strip('GEODB_ENTITY_FEEDER_LAG_ENFORCE?.trim().toLowerCase()==="on"'),
-		)
+		expect(main.slice(entityStart, pointStart)).toContain(strip("entityFeederLagEnforced(process.env)"))
 		const pointEnd = main.indexOf(strip("POINT_READ_FIELDS"), pointStart)
 		expect(main.slice(pointStart, pointEnd)).toContain(strip("feederLagObserve: entityShadowFeederLag"))
 	})
@@ -396,5 +394,20 @@ describe("entity shadow: enforce flag (GEODB_ENTITY_FEEDER_LAG_ENFORCE)", () => 
 	it("no lag source: nothing is wired whatever the flag says", () => {
 		expect(entityFeederLagDeps(undefined, true)).toEqual({})
 		expect(entityFeederLagDeps(false, true)).toEqual({})
+	})
+
+	it("GEODB_ENTITY_FEEDER_LAG_ENFORCE is off when unset, empty, off or anything but on", () => {
+		for (const v of [undefined, "", "  ", "off", "0", "1", "true", "onn"]) {
+			expect(entityFeederLagEnforced({GEODB_ENTITY_FEEDER_LAG_ENFORCE: v})).toBe(false)
+		}
+		expect(entityFeederLagEnforced({})).toBe(false)
+		expect(entityFeederLagEnforced({GEODB_ENTITY_FEEDER_LAG_ENFORCE: " ON "})).toBe(true)
+	})
+
+	it("api/main.ts reads the flag through entityFeederLagEnforced(process.env) and no manifest sets it", () => {
+		const main = readFileSync(new URL("../../../main.ts", import.meta.url), "utf8")
+		expect(main).toContain("entityFeederLagEnforced(process.env)")
+		const manifest = readFileSync(new URL("../../../k8s/v2/api.yaml", import.meta.url), "utf8")
+		expect(manifest).not.toContain("GEODB_ENTITY_FEEDER_LAG_ENFORCE")
 	})
 })

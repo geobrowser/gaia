@@ -3,6 +3,7 @@ import {describe, expect, it} from "vitest"
 import {type GeoDbCardConfig, readGeoDbCardConfig} from "../../geodb/config"
 import {readGeoDbSearchConfig} from "../../geodb/search"
 import {readGatewayConfig, SHADOW_SAMPLE_ENV_BY_FIELD} from "../config"
+import {entityFeederLagEnforced} from "../entityShadow"
 import {readGatewayProbeConfig} from "../probe"
 import {readRankTypedConfig} from "../rankTypedShadow"
 import {readAutoRevertConfig} from "../readSourceSwitch"
@@ -649,6 +650,13 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 		validate: isOnOff,
 	},
 	{
+		name: "GEODB_ENTITY_FEEDER_LAG_ENFORCE",
+		reader: "entityShadow.ts (entityFeederLagEnforced, wired in main.ts)",
+		kind: "shadow",
+		recognised: '"on" enforces; unset, empty or anything else is off (default off)',
+		validate: isOnOff,
+	},
+	{
 		name: "GATEWAY_SHADOW_READS_PER_SECOND",
 		reader: "main.ts",
 		kind: "shadow",
@@ -810,6 +818,15 @@ describe("api k8s manifest gateway and shadow flags", () => {
 		const codeReads = collectGatewayEnvReads()
 		const undocumented = [...codeReads].filter((name) => !FLAGS_BY_NAME.has(name)).sort()
 		expect(undocumented).toEqual([])
+	})
+
+	it("keeps GEODB_ENTITY_FEEDER_LAG_ENFORCE off by default: not set in any api manifest, and unset parses as off", () => {
+		expect(FLAGS_BY_NAME.get("GEODB_ENTITY_FEEDER_LAG_ENFORCE")?.kind).toBe("shadow")
+		for (const text of [v2ManifestText, prodManifestText, stagingManifestText]) {
+			expect(text).not.toContain("GEODB_ENTITY_FEEDER_LAG_ENFORCE")
+		}
+		expect(v2Env.GEODB_ENTITY_FEEDER_LAG_ENFORCE).toBeUndefined()
+		expect(entityFeederLagEnforced(v2Env)).toBe(false)
 	})
 
 	it("has no duplicate env entries in api/k8s/v2/api.yaml", () => {

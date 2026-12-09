@@ -102,6 +102,8 @@ export const UNSUPPORTED_REASONS = [
 	"created_at_legacy_id",
 	/** geo-db refused the entity's card read for its size (`ResourceExhausted requested N limit M`) and no narrower read could judge it: a hub entity the read budget cannot hold, not a geo-db defect, so it is neither `failed` nor compared. */
 	"read_budget",
+	/** A search page past the first (nonzero `offset`, or a non-empty `after` / `before` cursor): geo-db answers page one only. Split out of `args` so paging is visible by itself. */
+	"paged",
 ] as const
 
 /** Why a sampled shadow was not run at all: the gateway's own cap on shadows at once, the geo-db pool already saturated, or the per-pod every-Space typeahead concurrency cap reached. */
