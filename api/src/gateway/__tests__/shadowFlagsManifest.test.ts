@@ -155,7 +155,7 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 		validate: isIntIn(0, 10_000),
 	},
 
-	// api/src/gateway/serveBreaker.ts (readServeBreakerConfig)
+	// api/src/gateway/searchShadow.ts (readShadowTieKeysDeadlineMs)
 	{
 		name: "SHADOW_TIE_KEYS_DEADLINE_MS",
 		reader: "gateway/searchShadow.ts",
