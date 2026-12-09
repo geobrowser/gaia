@@ -36,6 +36,9 @@ export function mismatchIdsOf(detail: Record<string, unknown> | undefined, conte
 			add(detail.first.entityId)
 			if (isRecord(detail.first.first)) add(detail.first.first.entityId)
 		}
+		// A count_total mismatch: the type the count was taken over (ids only), from the first differing root.
+		if (detail.countOnly === true && Array.isArray(detail.differing) && isRecord(detail.differing[0]))
+			add(detail.differing[0].typeId)
 		if (Array.isArray(detail.sampledIds)) for (const id of detail.sampledIds) add(id)
 	}
 	add(contextId)

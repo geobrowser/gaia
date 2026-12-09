@@ -213,7 +213,6 @@ describe("every part a named-entity detail can emit logs one first-id line", () 
 describe("parts whose detail names no entity log no first-id line", () => {
 	beforeEach(() => __resetMismatchFirstIdForTests())
 	const NO_ID: [string, Record<string, unknown>][] = [
-		["count_total", {countOnly: true, roots: 1, differing: [{root: 0, postgres: 3, geoDb: 2}]}],
 		["relation_count", {relationsCount: true, roots: 1, differing: [{root: 0, postgres: 3, geoDb: 2}]}],
 		["relation_count", {relationsDistinctCount: true, roots: 1, differing: [{root: 0, postgres: 3, geoDb: 2}]}],
 		["relation_facets", {relationFacets: true, roots: 1, differing: [{root: 0, targets: 1}]}],
@@ -226,5 +225,26 @@ describe("parts whose detail names no entity log no first-id line", () => {
 		const log = {warn: vi.fn()}
 		logFirstMismatchIds(log, "entitiesConnection", WARN, detail, {operationName: "Op"}, T0)
 		expect(log.warn).not.toHaveBeenCalled()
+	})
+})
+
+describe("count_total names the type the count was taken over", () => {
+	beforeEach(() => __resetMismatchFirstIdForTests())
+	const detail = {
+		countOnly: true,
+		roots: 1,
+		differing: [{root: 0, postgres: 3, geoDb: 2, scanned: 2, scope: "every", typeId: "c".repeat(32)}],
+	}
+	it("returns the first differing root's typeId and logs one first-id line", () => {
+		expect(mismatchPartsOf(detail)).toContain("count_total")
+		expect(mismatchIdsOf(detail, undefined)).toEqual(["c".repeat(32)])
+		const log = {warn: vi.fn()}
+		logFirstMismatchIds(log, "entitiesConnection", WARN, detail, {operationName: "Op"}, T0)
+		logFirstMismatchIds(log, "entitiesConnection", WARN, detail, {operationName: "Op"}, T0 + 1000)
+		expect(log.warn).toHaveBeenCalledTimes(1)
+		expect(log.warn.mock.calls[0]?.[1]).toMatchObject({part: "count_total", entityId: "c".repeat(32)})
+	})
+	it("ignores typeId on non-count details", () => {
+		expect(mismatchIdsOf({relationsCount: true, differing: [{typeId: "c".repeat(32)}]}, undefined)).toEqual([])
 	})
 })
