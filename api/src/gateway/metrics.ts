@@ -12,6 +12,7 @@ import {
 	notedErrorCode,
 	notedFailReason,
 	notedReadScope,
+	notedShadowShape,
 	READ_SCOPES,
 	type ReadScope,
 } from "../geodb/failReason"
@@ -313,6 +314,8 @@ const DEFAULT_SHADOW_STAGES: readonly ShadowStage[] = ["read", "compare", "scope
 const stageFields = new Map<string, readonly ShadowStage[]>()
 /** Fields whose stage series also carry a `shape` label (the space roots); every other field renders without one. */
 const stageShapes = new Map<string, readonly string[]>()
+/** Fields whose stage series carry a `shape` label learned at run time (bounded by the caller), rendered only once observed. */
+const stageSeenShapeFields = new Set<string>()
 /**
  * The stages a shadow run's time is split into: the geo-db read, and the in-process comparison, plus `scoped_read` (a
  * relation read of one known Space). The `space` / `spaces` shadows split a run differently (their reads are many and
@@ -375,7 +378,7 @@ export function recordGatewayShadow(field: string, result: ShadowResult): void {
 			bump(unsupported, `${field}\tcooling_down`)
 			return
 		}
-		bump(failed, `${field}\t${why}\t${notedReadScope()}\t${notedErrorCode()}`)
+		bump(failed, `${field}\t${why}\t${notedReadScope()}\t${notedErrorCode()}\t${notedShadowShape() ?? ""}`)
 	}
 	bump(results, `${field}\t${result}`)
 }
@@ -446,6 +449,15 @@ export function activateGatewayShadowStages(
 ): void {
 	stageFields.set(field, stages)
 	if (shapes) stageShapes.set(field, shapes)
+}
+
+/** Registers `field`'s stage series with a `shape` label taken from the observations (the caller bounds the set). */
+export function activateGatewayShadowStageObservedShapes(
+	field: string,
+	stages: readonly ShadowStage[] = ["read"],
+): void {
+	stageFields.set(field, stages)
+	stageSeenShapeFields.add(field)
 }
 
 /**
@@ -523,6 +535,15 @@ function renderOnWithoutResolver(): string {
 	for (const [field, count] of onWithoutResolver)
 		lines.push(`gaia_api_gateway_on_without_resolver_total{field="${field}"} ${count}`)
 	return `${lines.join("\n")}\n`
+}
+
+function stageShapesOf(field: string, stage: string, scope: string): readonly string[] {
+	const fixed = stageShapes.get(field)
+	if (fixed) return fixed
+	if (!stageSeenShapeFields.has(field)) return [""]
+	const prefix = `${field}\t${stage}\t${scope}\t`
+	const seen = [...stageLatency.keys()].filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length))
+	return seen.length === 0 ? [""] : seen.sort()
 }
 
 export function renderGatewayMetrics(): string {
@@ -619,7 +640,7 @@ export function renderGatewayMetrics(): string {
 		for (const [field, stages] of [...stageFields].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
 			for (const stage of stages)
 				for (const scope of READ_SCOPES)
-					for (const shape of stageShapes.get(field) ?? [""]) {
+					for (const shape of stageShapesOf(field, stage, scope)) {
 						const histogram = stageLatency.get(`${field}\t${stage}\t${scope}\t${shape}`) ?? {
 							counts: new Array<number>(SHADOW_LATENCY_BUCKETS_SECONDS.length + 1).fill(0),
 							sum: 0,
@@ -636,20 +657,31 @@ export function renderGatewayMetrics(): string {
 						lines.push(`${name}_count{${labels}} ${cumulative}`)
 					}
 	}
+	const failedShapes = [...failed.keys()].filter((k) => !k.endsWith("\t"))
 	lines.push(
-		"# HELP gaia_api_gateway_shadow_failed_total Gateway shadow comparisons whose geo-db read failed (the failed result above), by root field, reason (timeout, client_failed, cooling_down or other) scope (one: the request or answer named the Spaces read; every: some read of the shadow covered every loaded Space) and error_code (a closed set of GeoDbError kinds, see geodb/failReason.ts errorCode; none when no code applies; never message text). sum without (scope, error_code) is the total.",
+		"# HELP gaia_api_gateway_shadow_failed_total Gateway shadow comparisons whose geo-db read failed (the failed result above), by root field, reason (timeout, client_failed, cooling_down or other) scope (one: the request or answer named the Spaces read; every: some read of the shadow covered every loaded Space) and error_code (a closed set of GeoDbError kinds, see geodb/failReason.ts errorCode; none when no code applies; never message text). a shadow that labels by request shape (entitiesConnection: the same argument shape as gaia_api_gateway_shadow_unsupported_shape_total, at most 40 per process, later ones other) adds shape to its series. sum without (scope, error_code, shape) is the total.",
 		"# TYPE gaia_api_gateway_shadow_failed_total counter",
 	)
 	for (const field of fields)
 		for (const reason of FAIL_REASONS)
 			for (const scope of READ_SCOPES)
 				for (const code of ERROR_CODES) {
-					const n = failed.get(`${field}\t${reason}\t${scope}\t${code}`) ?? 0
+					const n = failed.get(`${field}\t${reason}\t${scope}\t${code}\t`) ?? 0
 					// `none` is always printed (the zero baseline); a code only once it has been seen, to keep the series count down.
 					if (n > 0 || code === "none")
 						lines.push(
 							`gaia_api_gateway_shadow_failed_total{field="${field}",reason="${reason}",scope="${scope}",error_code="${code}"} ${n}`,
 						)
+					// A shadow that labels its requests by shape (entitiesConnection) adds one series per seen shape, so
+					// `sum without (shape)` is the field's total and a shapeless alert expression still reads the rest.
+					for (const shape of failedShapes)
+						if (shape.startsWith(`${field}\t${reason}\t${scope}\t${code}\t`)) {
+							const label = shape.slice(`${field}\t${reason}\t${scope}\t${code}\t`.length)
+							if (label)
+								lines.push(
+									`gaia_api_gateway_shadow_failed_total{field="${field}",reason="${reason}",scope="${scope}",error_code="${code}",shape="${label}"} ${failed.get(shape)}`,
+								)
+						}
 				}
 	lines.push(
 		"# HELP gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total Space and spaces comparisons whose mismatch (only members or editors Postgres holds, while the feeder lagged >= 60 s) the observe-only feeder-lag guard would have counted uncompared{feeder_lag}; the mismatch is still counted as before.",

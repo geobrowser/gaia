@@ -138,6 +138,13 @@ ordered page with no Space filter, the cross-space names read, a backlink, count
 `one` is everything else, including reads of several named Spaces. The search shadows do not note a scope yet, so
 they read `one`. Anything that did not group by `scope` must `sum by (field, le)` / `sum by (field, reason)` (every
 query in this repo and the work-queue scorecard already does); a selector without a `sum` now returns two series.
+
+`entitiesConnection` only: `gaia_api_gateway_shadow_failed_total` and `gaia_api_gateway_shadow_stage_seconds{stage="read"}` also
+carry `shape`, the same argument shape as `gaia_api_gateway_shadow_unsupported_shape_total` (names and filter keys, never
+a value; at most 40 distinct per process, then `other`, counted apart from the unsupported-shape budget). A timeout flood
+is attributed with `sum by (shape) (increase(gaia_api_gateway_shadow_failed_total{field="entitiesConnection",reason="timeout"}[1h]))`.
+The stage time is the whole sampled run (geo-db read plus comparison), a timed-out read included. Existing `sum by (field, ...)`
+queries are unchanged; shaped series are only rendered once seen.
 Per-scope p99: `histogram_quantile(0.99, sum by (le, scope) (rate(gaia_api_gateway_shadow_geodb_seconds_bucket{field="entity"}[1h])))`.
 
 ## Shadow stage, read-budget and feeder-lag series

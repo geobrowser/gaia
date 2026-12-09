@@ -190,11 +190,34 @@ const MAX_SHAPE_DEPTH = 6
 const MAX_SHAPES = 150
 const shapesSeen = new Set<string>()
 const MAX_NOTED = 200
+/** Distinct read shapes per process labelling the failed and stage series of a shadow; kept apart from MAX_SHAPES so reads cannot crowd out the unsupported shapes. */
+export const MAX_READ_SHAPES = 40
+const readShapesSeen = new Set<string>()
+
+/**
+ * The bounded `shape` label of a shadowed read: the same argument shape as the unsupported-shape series (never a value),
+ * a shape past MAX_READ_SHAPES (or not label-safe) is `other`.
+ */
+export function readShapeOf(
+	document: DocumentNode,
+	operationName: string | null,
+	variables: Record<string, unknown>,
+	field: string,
+): string {
+	let shape = shapeOfRoot(document, operationName, variables, field)
+	if (!/^[A-Za-z0-9_.,;:=()[\]|+-]{1,200}$/.test(shape)) return "other"
+	if (!readShapesSeen.has(shape)) {
+		if (readShapesSeen.size >= MAX_READ_SHAPES) shape = "other"
+		else readShapesSeen.add(shape)
+	}
+	return shape
+}
 
 /** Test hook: forget the per-process unsupported-shape dedupe and shape budget. */
 export function __resetUnsupportedNotedForTests(): void {
 	noted.clear()
 	shapesSeen.clear()
+	readShapesSeen.clear()
 }
 
 /** A value's shape: an object's keys (sorted), each with its own shape; a list's distinct element shapes. No values. */
