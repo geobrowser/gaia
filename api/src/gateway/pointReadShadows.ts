@@ -493,6 +493,11 @@ function planRelationList(args: Args, filter: RelationFilter, connection = false
 
 /** A relation selection must be checkable in at least one way, else it has nothing geo-db can settle. */
 function finishRelationPlan(plan: RelationPlan): RelationPlan {
+	// Edge-checkable = all four of spaceId, fromEntityId, typeId, toEntityId are each selected (as the column, or as
+	// `fromEntity { id }` / `toEntity { id }` / `type { id }`) or pinned to one value by the filter. `id`, `position`,
+	// `__typename`, `toSpaceId`, `verified`, `entityId` and other nested fields do not count; a filter `in` of two or more
+	// values does not pin. A plannable `entity { .. }` card rescues the page (relation_edge is then uncompared).
+	// Pinned by relationEdgeCheckable.test.ts.
 	if (!edgeCheckable(plan) && !plan.entity) return refuse("selection")
 	if (!edgeCheckable(plan) && !plan.uncompared.includes("relation_edge"))
 		return {...plan, uncompared: [...plan.uncompared, "relation_edge"]}
