@@ -254,6 +254,17 @@ describe("createEntitiesCardsResolver", () => {
 		expect(await createEntitiesCardsResolver(deps)(context(q))).toEqual({ok: false, reason: "truncated"})
 	})
 
+	it("declines a root typeId that disagrees with filter.typeIds, without a scan; the same Type serves", async () => {
+		const {deps, readTypeScan} = make([A], {}, {entitiesFilter: true})
+		const resolve = createEntitiesCardsResolver(deps)
+		const disagree = page(`first: 10, filter: {typeIds: {anyEqualTo: "${T2}"}}`, "id name")
+		expect(await resolve(context(disagree))).toEqual({ok: false, reason: "filter"})
+		expect(readTypeScan).not.toHaveBeenCalled()
+		const agree = page(`first: 10, filter: {typeIds: {anyEqualTo: "${TYPE}"}}`, "id name")
+		expect((await resolve(context(agree))).ok).toBe(true)
+		expect(readTypeScan).toHaveBeenCalledTimes(1)
+	})
+
 	it("serves an empty page without a card read", async () => {
 		const {deps, readCards} = make([])
 		expect(await createEntitiesCardsResolver(deps)(context(Q))).toEqual({ok: true, data: {entities: []}})
