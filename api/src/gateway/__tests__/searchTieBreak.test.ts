@@ -849,6 +849,22 @@ describe("rankAsServed tie-keys deadline", () => {
 			expect(readShadowTieKeysDeadlineMs({SHADOW_TIE_KEYS_DEADLINE_MS: bad})).toBe(2000)
 	})
 
+	it("pins the 10 s boundary: past it falls back to the default, it is not capped", () => {
+		const read = (v: string) => readShadowTieKeysDeadlineMs({SHADOW_TIE_KEYS_DEADLINE_MS: v})
+		expect(read("10000")).toBe(10_000) // the boundary itself is kept
+		for (const past of ["10001", "15000", "1e5"]) expect(read(past)).toBe(2000) // 2000, never 10000
+	})
+
+	it("accepts what Number() accepts, so an operator value behaves as it does today", () => {
+		const read = (v: string) => readShadowTieKeysDeadlineMs({SHADOW_TIE_KEYS_DEADLINE_MS: v})
+		// Pins only: the parser is Number() on the trimmed string, not a decimal-digits check. Do not tighten it.
+		expect(read("1e3")).toBe(1000)
+		expect(read(" 800 ")).toBe(800)
+		expect(read("08")).toBe(8)
+		expect(read("+5")).toBe(5)
+		expect(read("0x10")).toBe(16)
+	})
+
 	it("counts a tie_keys rejection by reason, and not a read the deadline already gave up on", async () => {
 		__resetSearchCallMetricsForTests()
 		const search = scored([hit(A, 42), hit(B, 42), hit(C, 42)])

@@ -396,7 +396,7 @@ export const TIE_KEYS_DEADLINE_MS = 400
  * EXACT_RERANK_MAX + NON_EXACT_RERANK_MAX (100) derived gets down a pipe that answers one at a time, and shadow
  * rankings share that pipe, so at 400 ms about a third of organic shadow compares dropped to geo-db's raw order (and
  * so ranked worse than serving would). The shadow already takes 1 to 3 s per compare, so waiting longer costs it nothing;
- * serve keeps `TIE_KEYS_DEADLINE_MS`. Invalid or unset gives the default; the value is capped at 10 s.
+ * serve keeps `TIE_KEYS_DEADLINE_MS`. Unset, invalid or past 10 s (10001 and up) gives the default; there is no cap, so 15000 gives 2000, not 10000.
  */
 export const TIE_KEYS_SHADOW_DEADLINE_MS = 2000
 export function readShadowTieKeysDeadlineMs(env: Record<string, string | undefined>): number {
