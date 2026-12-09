@@ -248,6 +248,10 @@ export async function checkRelationsCount(
 				postgres: expected,
 				geoDb: counted.rows,
 				...(counted.members !== undefined ? {members: counted.members} : {}),
+				// Ids only, so the first-id line can name the group that differed.
+				...(root.route === "card"
+					? {entityId: root.fromEntityId, typeId: root.typeIds[0], spaceId: root.spaceId}
+					: {typeId: root.typeId, ...(root.spaceIds?.length === 1 ? {spaceId: root.spaceIds[0]} : {})}),
 			})
 	}
 	if (differing.length > 0)
