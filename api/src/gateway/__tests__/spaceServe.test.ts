@@ -23,6 +23,7 @@ import {
 	SPACE_VOTING_COLUMNS,
 	SPACE_VOTING_KIND,
 	spaceTypeOf,
+	votingFromRows,
 } from "../spaceServe"
 
 const A = "25a8a6b8c33b4b6ab8f3c2e0a2b1c0d9"
@@ -1231,5 +1232,84 @@ describe("page and topic entities (GEODB_SPACES_PAGE_TOPIC_SERVE)", () => {
 	})
 	it("does not plan page or topic without the flag", async () => {
 		expect(await run(make({flag: false, cards: agree}), "topic { id }")).toEqual({ok: false, reason: "selection"})
+	})
+})
+
+// votingFromRows is the parse half of the Space voting serve. `undefined` (decline to Postgres) is the answer for every
+// malformed record; `null` means only "this Space has no voting settings" (a personal Space with no record).
+describe("votingFromRows", () => {
+	type Col = keyof typeof SPACE_VOTING_COLUMNS
+	const full = (over: Partial<Record<Col, string>> = {}, space = A): GeoCardRow[] => {
+		const v: Record<string, string> = {
+			partial: "50",
+			universal: "60",
+			flat: "3",
+			quorum: "2",
+			duration: "86400",
+			disableFastPath: "false",
+			grace: "7",
+			...over,
+		}
+		return [
+			{prop: SPACE_VOTING_COLUMNS.space, raw: entityRef(space)},
+			...Object.entries(v).map(([k, raw]) => ({prop: SPACE_VOTING_COLUMNS[k as Col], raw})),
+		]
+	}
+
+	it("no rows: null for a personal Space, undefined for a DAO", () => {
+		expect(votingFromRows([], A, "PERSONAL")).toBeNull()
+		expect(votingFromRows([], A, "DAO")).toBeUndefined()
+	})
+
+	it("a full record gives bigint columns and a boolean", () => {
+		expect(votingFromRows(full(), A, "DAO")).toEqual({
+			partial: 50n,
+			universal: 60n,
+			flat: 3n,
+			quorum: 2n,
+			duration: 86400n,
+			grace: 7n,
+			disableFastPath: false,
+		})
+		expect(votingFromRows(full({disableFastPath: "true"}), A, "PERSONAL")?.disableFastPath).toBe(true)
+	})
+
+	it("ignores unrelated rows", () => {
+		const rows = [
+			{prop: "feedfeedfeedfeedfeedfeedfeedfeed", raw: "x"},
+			...full(),
+			{prop: "beef".repeat(8), raw: "y"},
+		]
+		expect(votingFromRows(rows, A, "DAO")?.quorum).toBe(2n)
+	})
+
+	it("whole numbers: 5.0 and -3 parse; 1e3, 5.5, empty and x decline", () => {
+		expect(votingFromRows(full({flat: "5.0"}), A, "DAO")?.flat).toBe(5n)
+		expect(votingFromRows(full({flat: "-3"}), A, "DAO")?.flat).toBe(-3n)
+		for (const bad of ["1e3", "5.5", "", "x"]) expect(votingFromRows(full({flat: bad}), A, "DAO")).toBeUndefined()
+	})
+
+	it("a record naming a different Space declines", () => {
+		expect(votingFromRows(full({}, B), A, "DAO")).toBeUndefined()
+		expect(votingFromRows(full({}, B), A, "PERSONAL")).toBeUndefined()
+	})
+
+	it("one column holding two different raws declines; the same raw twice is accepted", () => {
+		const two = [...full(), {prop: SPACE_VOTING_COLUMNS.flat, raw: "4"}]
+		expect(votingFromRows(two, A, "DAO")).toBeUndefined()
+		const same = [...full(), {prop: SPACE_VOTING_COLUMNS.flat, raw: "3"}]
+		expect(votingFromRows(same, A, "DAO")?.flat).toBe(3n)
+	})
+
+	it("any missing column declines", () => {
+		for (const col of Object.keys(SPACE_VOTING_COLUMNS).filter((c) => c !== "space") as Col[]) {
+			const rows = full().filter((r) => r.prop !== SPACE_VOTING_COLUMNS[col])
+			expect(votingFromRows(rows, A, "DAO")).toBeUndefined()
+		}
+	})
+
+	it("disableFastPath must be exactly true or false", () => {
+		for (const bad of ["True", "1", ""])
+			expect(votingFromRows(full({disableFastPath: bad}), A, "DAO")).toBeUndefined()
 	})
 })
