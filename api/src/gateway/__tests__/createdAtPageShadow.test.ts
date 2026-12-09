@@ -271,3 +271,52 @@ describe("the createdAt page names the first differing entity id", () => {
 		expect(firstIdLines(d)).toHaveLength(0)
 	})
 })
+
+describe("a no-order whole-set page in the shadow and its deadline", () => {
+	beforeEach(() => __resetGatewayMetricsForTests())
+
+	// 450 rows is four full chunks of MAX_PAGE and a short fifth: five sequential reads. Each read takes 40 ms against a 150 ms
+	// signal (the manifest's 1500 ms, scaled): 200 ms in all, though no single read is near its own timeout.
+	const set = Array.from({length: 450}, (_, i) => ({id: hex(i + 1), seconds: T0 + i}))
+	const WHOLE = `query Whole { entitiesConnection(first: 500, typeId: "${TYPE}", spaceId: "${SPACE}", filter: {createdAt: {greaterThanOrEqualTo: "${T0}"}}) { nodes { id createdAt } pageInfo { hasNextPage } } }`
+	const pgAnswer = {
+		data: {
+			entitiesConnection: {
+				nodes: set.map((m) => ({id: m.id, createdAt: String(m.seconds)})),
+				pageInfo: {hasNextPage: false},
+			},
+		},
+	}
+	const slowReads = (delayMs: number) =>
+		vi.fn(async (args: {gteMicros?: string; first: number}) => {
+			await new Promise((resolve) => setTimeout(resolve, delayMs))
+			return set
+				.filter((m) => args.gteMicros === undefined || m.seconds * 1_000_000 >= Number(args.gteMicros))
+				.slice(0, args.first)
+				.map((m) => ({entity: geoOf(m.id), prop: CREATED_AT_PROPERTY, raw: `instant:${m.seconds}.000000000`}))
+		})
+	const wholeDeps = (r: ReturnType<typeof vi.fn>) => {
+		const d = deps(r, {everySpaceTimeoutMs: 150, shadowPointReadTimeoutMs: 150})
+		const ids = new Map(set.map((m) => [geoOf(m.id), m.id]))
+		return {
+			...d,
+			gaiaIdsOf: async (g: readonly string[]) => new Map(g.map((id) => [id, ids.get(id) as string])),
+		} as EntityShadowDeps
+	}
+
+	// Option (b): the whole-set path's deadline is its read count times the per-read timeout (capped), not one read's timeout.
+	// Before: the shared 150 ms signal fired after the 4th read and the page declined "timeout", counted `failed`.
+	it("compares a whole-set page whose reads each fit their timeout though their sum outruns one read's", async () => {
+		const r = slowReads(40)
+		await run(wholeDeps(r), pgAnswer, WHOLE)
+		expect(r).toHaveBeenCalledTimes(5)
+		expect(series("gaia_api_gateway_shadow_total", "result")).toEqual({match: 1})
+	})
+
+	it("still declines timeout when the reads outrun the whole-set deadline", async () => {
+		const r = slowReads(400)
+		const d = wholeDeps(r)
+		await run({...d, everySpaceTimeoutMs: 20, shadowPointReadTimeoutMs: 20} as EntityShadowDeps, pgAnswer, WHOLE)
+		expect(series("gaia_api_gateway_shadow_total", "result")).toEqual({failed: 1})
+	})
+})

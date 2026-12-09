@@ -296,7 +296,7 @@ export type CreatedAtServeDeps = EntitiesServeDeps & {
 }
 
 /** The most rows, and sequential geo-db reads, a no-order page's whole-set read may take (10 chunks of MAX_PAGE). */
-const MAX_WHOLE_SET_READS = 10
+export const MAX_WHOLE_SET_READS = 10
 const MAX_WHOLE_SET_ROWS = MAX_WHOLE_SET_READS * MAX_PAGE
 
 type Row = {id: string; seconds: number; geo: string}
