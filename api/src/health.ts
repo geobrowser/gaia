@@ -39,6 +39,7 @@ import {renderResponseByteMetrics} from "./kg/responseBudgetPlugin"
 import {renderSecuritySignalsPrometheus} from "./kg/securitySignalsPlugin"
 import {renderAccountWeightsMetrics} from "./pairFit/accountWeightsShadow"
 import {renderUserVotesTwinMetrics} from "./pairFit/userVotesShadow"
+import {renderProcessExitMetrics} from "./processExit"
 import {renderProfileShadowMetrics} from "./profile/shadow"
 import {renderGovernanceMetrics} from "./proposals/governance/metrics"
 import {renderQueriesMetrics} from "./proposals/governance/queriesMetrics"
@@ -205,6 +206,7 @@ function renderPrometheusMetrics(): string {
 		renderUserVotesTwinMetrics(),
 		// Process memory and JavaScriptCore heap census, to find what grows per pod (#1600) — see runtimeMemoryMetrics.ts.
 		renderRuntimeMemoryMetrics(),
+		renderProcessExitMetrics(),
 		// Sampled score-table rows from geo-db collections 2/3/4 against Postgres (GEODB_SCORES_SHADOW) — see geodb/scoresShadow.ts.
 		renderScoresShadowMetrics(),
 		// Ordered entity pages against geo-db's collections 2/3/21 (GEODB_ENTITIES_BEST_ORDER_SHADOW) — see geodb/entitiesBestOrderShadow.ts.
