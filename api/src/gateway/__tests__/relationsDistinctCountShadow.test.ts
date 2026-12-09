@@ -551,3 +551,31 @@ describe("the relationsConnection shadow while the distinct count is declined", 
 		expect(read).not.toHaveBeenCalled()
 	})
 })
+
+// MAX_ROOTS (8) caps the aliased relationsConnection roots of one operation. Unlike the facets shadow's cap
+// (relationFacetsShadow.ts, flag-gated), this one is NOT flag-gated: it always applies. A cutover that reads either
+// shadow must know the two caps behave differently.
+describe("analyzeRelationsDistinctCount root cap", () => {
+	const roots = (n: number, extra = "") =>
+		`query { ${Array.from({length: n}, (_, i) => `r${i}: relationsConnection(filter: ${claimFilter(`"${T1}"`)}) { ${COUNT} }`).join(" ")} ${extra} }`
+
+	it("plans exactly 8 roots, each under its own key", () => {
+		const a = analyze(roots(8))
+		expect(a.ok).toBe(true)
+		const keys = a.ok ? a.plan.roots.map((r) => r.key) : []
+		expect(keys).toHaveLength(8)
+		expect(new Set(keys).size).toBe(8)
+	})
+
+	it("refuses a 9th root as count_only", () => {
+		expect(analyze(roots(9))).toEqual({ok: false, reason: "count_only"})
+	})
+
+	it("refuses 8 relationsConnection roots plus one other root field, not a partial plan", () => {
+		expect(analyze(roots(8, "entities { id }"))).toEqual({ok: false, reason: "count_only"})
+	})
+
+	it("refuses an operation with no relationsConnection root", () => {
+		expect(analyze("query { entities { id } }")).toEqual({ok: false, reason: "count_only"})
+	})
+})
