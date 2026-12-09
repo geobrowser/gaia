@@ -82,7 +82,7 @@ export function errorCode(error: unknown): ErrorCode {
 export const READ_SCOPES = ["one", "every"] as const
 export type ReadScope = (typeof READ_SCOPES)[number]
 
-export type ShadowStore = {reason?: FailReason; error?: unknown; readScope?: ReadScope}
+export type ShadowStore = {reason?: FailReason; error?: unknown; readScope?: ReadScope; shape?: string}
 
 const scope = new AsyncLocalStorage<ShadowStore>()
 
@@ -107,6 +107,20 @@ export function noteEverySpaceRead(): void {
 /** The scope of the running shadow: `every` once any read noted it, else `one`. */
 export function notedReadScope(): ReadScope {
 	return scope.getStore()?.readScope ?? "one"
+}
+
+/**
+ * Called by a shadow that labels its failures and stage times by request shape (entitiesConnection): the bounded shape
+ * label of the running shadow. First note wins; a no-op outside a `withFailureScope`.
+ */
+export function noteShadowShape(shape: string): void {
+	const store = scope.getStore()
+	if (store && store.shape === undefined) store.shape = shape
+}
+
+/** The shape the running shadow noted, or undefined (no shape label). */
+export function notedShadowShape(): string | undefined {
+	return scope.getStore()?.shape
 }
 
 /** Called by the pool when a read rejects; a no-op outside a `withFailureScope`. */

@@ -17,7 +17,7 @@
  */
 
 import {type DocumentNode, Kind, valueFromASTUntyped} from "graphql"
-import {errorLogFields} from "../geodb/failReason"
+import {errorLogFields, noteShadowShape} from "../geodb/failReason"
 import {checkCountOnly} from "./countOnlyShadow"
 import {checkCreatedAtPage, createdAtPageShadowPlan} from "./createdAtPageShadow"
 import {countLight, type EntityShadowDeps} from "./entityShadow"
@@ -29,11 +29,14 @@ import {
 	noteUnsupported,
 	ORDERED_CONNECTION_ROOT,
 	ORDERED_ROOT,
+	readShapeOf,
 	runLight,
 	runLightEntitiesMulti,
 } from "./lightShadow"
 import {
 	activateGatewayMetrics,
+	activateGatewayShadowStageObservedShapes,
+	observeGatewayShadowStage,
 	recordGatewayShadow,
 	recordGatewayShadowSkipped,
 	recordGatewayUnsupported,
@@ -102,11 +105,13 @@ function createLightListShadow(
 	activateGatewayMetrics(field)
 	const label = `gateway ${field} shadow`
 	const isEntitiesConnection = mode.connection === true && !mode.ordered
+	// entitiesConnection's failed and stage series carry the request's argument shape (a timeout flood cannot be attributed without it).
+	if (isEntitiesConnection) activateGatewayShadowStageObservedShapes(field)
 	const mismatchLogGate =
 		field === ENTITIES_ORDERED_CONNECTION_FIELD
 			? createMismatchLogGate(EOBPC_MISMATCH_LOG_WINDOW_MS, EOBPC_MISMATCH_LOG_MAX_PER_WINDOW)
 			: undefined
-	const shadow: FieldShadow = async ({params, document, classification, response, caller}) => {
+	const run: FieldShadow = async ({params, document, classification, response, caller}) => {
 		const shape = () => requestShape(document, field, params.variables)
 		try {
 			const opts = {
@@ -216,6 +221,27 @@ function createLightListShadow(
 					...errorLogFields(error),
 				})
 			} catch {}
+		}
+	}
+	const shadow: FieldShadow = async (context) => {
+		if (!isEntitiesConnection) return run(context)
+		const started = performance.now()
+		let shape: string | undefined
+		try {
+			shape = readShapeOf(
+				context.document,
+				context.classification.operationName,
+				context.params.variables ?? {},
+				field,
+			)
+			noteShadowShape(shape)
+		} catch {}
+		try {
+			return await run(context)
+		} finally {
+			// The wall time of the run, a failed or timed-out read included (read plus compare, as geodb_seconds).
+			if (shape !== undefined && !context.probe)
+				observeGatewayShadowStage(field, "read", (performance.now() - started) / 1000, undefined, shape)
 		}
 	}
 	// Multi-root documents holding `entitiesConnection` (beside `metas` or any other root field) are shadowed independently.
