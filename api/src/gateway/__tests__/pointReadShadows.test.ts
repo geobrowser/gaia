@@ -225,6 +225,29 @@ describe("analyzePointRead: relation and relations", () => {
 		})
 	})
 
+	it("plans the relations id keyset page as row checks, never a slice, and refuses a bare cursor", () => {
+		const keyset = (select: string, extra = `spaceId: {is: "${SPACE}"}, typeId: {is: "${REL_TYPE}"}`) =>
+			`query Q { relations(filter: {id: {greaterThan: "${A}"}, ${extra}}, first: 100, orderBy: ID_ASC) { ${select} } }`
+		for (const select of ["fromEntityId id toEntityId", "fromEntityId id position spaceId toEntityId typeId"]) {
+			const r = analyze("relations", keyset(select), {})
+			expect(r.ok).toBe(true)
+			if (r.ok && r.plan.field === "relations") {
+				expect(r.plan.list?.slice).toBeNull()
+				expect(r.plan.list?.probe).toBeNull()
+				expect(r.plan.list?.extProbe).toBeNull()
+			}
+		}
+		expect(analyze("relations", keyset("fromEntityId id toEntityId", `x: 1`), {}).ok).toBe(false)
+		expect(analyze("relations", keyset("id", `spaceId: {is: "${SPACE}"}`), {})).toEqual({
+			ok: false,
+			reason: "selection",
+		})
+		const bare = `query Q { relations(filter: {id: {greaterThan: "${A}"}}, first: 5) { id fromEntityId toEntityId } }`
+		expect(analyze("relations", bare, {})).toEqual({ok: false, reason: "filter"})
+		const lt = `query Q { relations(filter: {id: {lessThan: "${A}"}, spaceId: {is: "${SPACE}"}, typeId: {is: "${REL_TYPE}"}}) { id fromEntityId toEntityId } }`
+		expect(analyze("relations", lt, {})).toEqual({ok: false, reason: "filter"})
+	})
+
 	it("plans a relations filter: a card slice, or row checks without completeness", () => {
 		const byEntity = `query Q($id: UUID!) { relations(filter: {entityId: {is: $id}, spaceId: {is: "${SPACE}"}}) { id fromEntityId typeId toEntityId } }`
 		const a = analyze("relations", byEntity, {id: A})

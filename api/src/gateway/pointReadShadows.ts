@@ -359,6 +359,13 @@ export function relationFilter(
 			notes.partial = true
 			return
 		}
+		// `relations` keyset page: `id: {greaterThan: X}` only drops rows below the cursor. The rows Postgres did return
+		// are real edges, so it narrows (never a whole slice) and each row is still checked.
+		if (!specific && column === "id" && op === "greaterThan") {
+			uuidOrRefuse(value)
+			notes.partial = true
+			return
+		}
 		let values: string[]
 		if (op === "is" || op === "equalTo") {
 			if (value === null) return
@@ -397,6 +404,8 @@ export function relationFilter(
 	}
 	// A connection with nothing pinned is still checked row by row when its filter was only ignored.
 	if (Object.keys(out).length === 0 && !notes.partial) return refuse("filter")
+	// A `relations` page whose only clause was the id cursor pins no Space or type: nothing bounds what is checked.
+	if (!specific && notes.partial && Object.keys(out).length === 0) return refuse("filter")
 	return out
 }
 
