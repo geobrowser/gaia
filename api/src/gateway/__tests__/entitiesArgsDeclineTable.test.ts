@@ -6,6 +6,7 @@ import {analyzeLightEntities} from "../lightShadow"
 const S = "25a8a6b8c33b4b6ab8f3c2e0a2b1c0d9"
 const S2 = "35a8a6b8c33b4b6ab8f3c2e0a2b1c0d9"
 const T = "8f151ba4de204e3c9cb499ddf96f48f1"
+const T2 = "9f151ba4de204e3c9cb499ddf96f48f2"
 const A = "1b9f649e38b24b9a8e3c1b6a0b3c3c3a"
 const BASE = `spaceId: "${S}", typeId: "${T}", first: 10`
 
@@ -81,6 +82,20 @@ const rows: Row[] = [
 	{
 		name: "filter typeIds overlaps",
 		args: `spaceId: "${S}", first: 10, filter: {typeIds: {overlaps: ["${T}"]}}`,
+		off: "filter",
+		on: ok,
+		shadow: ok,
+	},
+	{
+		name: "root typeId and filter typeIds name different Types",
+		args: `spaceId: "${S}", typeId: "${T}", first: 10, filter: {typeIds: {anyEqualTo: "${T2}"}}`,
+		off: "filter",
+		on: "filter",
+		shadow: ok,
+	},
+	{
+		name: "root typeId and filter typeIds name the same Type",
+		args: `spaceId: "${S}", typeId: "${T}", first: 10, filter: {typeIds: {anyEqualTo: "${T}"}}`,
 		off: "filter",
 		on: ok,
 		shadow: ok,
