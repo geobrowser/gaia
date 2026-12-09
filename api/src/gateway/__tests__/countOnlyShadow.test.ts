@@ -153,18 +153,64 @@ describe("analyzeCountOnly", () => {
 		expect(plan(positions)).toEqual({ok: false, reason: "count_only_voted_by"})
 	})
 
-	it("names a relation filter that also pins the Space of the relation (count_only_edge_space)", () => {
-		// The live shape: `relations(some(spaceId(in), toEntityId(is), typeId(is))), spaceIds(overlaps), typeIds(overlaps)`.
-		expect(
-			plan(
-				`n: entitiesConnection(filter: {relations: {some: {spaceId: {in: ["${SPACE}"]}, toEntityId: {is: "${T1}"}, typeId: {is: "${EDGE}"}}}, spaceIds: {overlaps: ["${SPACE}"]}, typeIds: {overlaps: ["${TYPE}"]}}) { totalCount }`,
-			),
-		).toEqual({ok: false, reason: "count_only_edge_space"})
+	it("names a relation filter that pins a Space the scope does not name (count_only_edge_space)", () => {
+		// Without a scope the relation Space cannot be held by geo-db's count (the same-scope case lowers, tested below).
 		expect(
 			plan(
 				`n: entitiesConnection(filter: {and: [{relations: {some: {spaceId: {is: "${SPACE}"}, typeId: {is: "${EDGE}"}, toEntityId: {is: "${T1}"}}}}, {typeIds: {overlaps: ["${TYPE}"]}}]}) { totalCount }`,
 			),
 		).toEqual({ok: false, reason: "count_only_edge_space"})
+	})
+
+	it("lowers a relation Space and a scope that name the same single Space as one scope", () => {
+		const root = {key: "n", spaceIds: [SPACE], typeId: TYPE, edge: {typeId: EDGE, targets: [T1]}}
+		const edge = (space: string) =>
+			`{relations: {some: {spaceId: {in: ["${space}"]}, toEntityId: {is: "${T1}"}, typeId: {is: "${EDGE}"}}}}`
+		// the live shape: edge Space and filter-level spaceIds name the same single Space
+		expect(
+			plan(
+				`n: entitiesConnection(filter: {relations: {some: {spaceId: {in: ["${SPACE}"]}, toEntityId: {is: "${T1}"}, typeId: {is: "${EDGE}"}}}, spaceIds: {overlaps: ["${SPACE}"]}, typeIds: {overlaps: ["${TYPE}"]}}) { totalCount }`,
+			),
+		).toEqual({ok: true, plan: {roots: [root]}})
+		// spaceId: {is}, and the scope given as the root argument
+		expect(
+			plan(
+				`n: entitiesConnection(spaceId: "${SPACE}", filter: {and: [{relations: {some: {spaceId: {is: "${SPACE}"}, typeId: {is: "${EDGE}"}, toEntityId: {is: "${T1}"}}}}, {typeIds: {overlaps: ["${TYPE}"]}}]}) { totalCount }`,
+			),
+		).toEqual({ok: true, plan: {roots: [root]}})
+		// different Spaces: still refused
+		const other = "fedcba9876543210fedcba9876543210"
+		expect(
+			plan(
+				`n: entitiesConnection(filter: {and: [${edge(other)}, {spaceIds: {overlaps: ["${SPACE}"]}}, {typeIds: {overlaps: ["${TYPE}"]}}]}) { totalCount }`,
+			),
+		).toEqual({ok: false, reason: "count_only_edge_space"})
+		// several Spaces on either side: still refused
+		expect(
+			plan(
+				`n: entitiesConnection(filter: {relations: {some: {spaceId: {in: ["${SPACE}", "${other}"]}, toEntityId: {is: "${T1}"}, typeId: {is: "${EDGE}"}}}, spaceIds: {overlaps: ["${SPACE}", "${other}"]}, typeIds: {overlaps: ["${TYPE}"]}}) { totalCount }`,
+			),
+		).toEqual({ok: false, reason: "count_only_edge_space"})
+		expect(
+			plan(
+				`n: entitiesConnection(filter: {relations: {some: {spaceId: {in: ["${SPACE}"]}, toEntityId: {is: "${T1}"}, typeId: {is: "${EDGE}"}}}, spaceIds: {overlaps: ["${SPACE}", "${other}"]}, typeIds: {overlaps: ["${TYPE}"]}}) { totalCount }`,
+			),
+		).toEqual({ok: false, reason: "count_only_edge_space"})
+		// the relation Space with no scope at all: geo-db would count every Space, so refused
+		expect(
+			plan(
+				`n: entitiesConnection(filter: {and: [${edge(SPACE)}, {typeIds: {overlaps: ["${TYPE}"]}}]}) { totalCount }`,
+			),
+		).toEqual({ok: false, reason: "count_only_edge_space"})
+	})
+
+	it("lowers the same-scope relation Space to exactly the plan of the scoped count without it", () => {
+		const withEdgeSpace = plan(
+			`n: entitiesConnection(filter: {relations: {some: {spaceId: {in: ["${SPACE}"]}, toEntityId: {is: "${T1}"}, typeId: {is: "${EDGE}"}}}, spaceIds: {overlaps: ["${SPACE}"]}, typeIds: {overlaps: ["${TYPE}"]}}) { totalCount }`,
+		)
+		const scopedOnly = plan(counter("n", `spaceId: "${SPACE}", `, `"${T1}"`))
+		expect(withEdgeSpace).toEqual(scopedOnly)
+		expect(withEdgeSpace.ok).toBe(true)
 	})
 
 	it("keeps other unlowerable count-only shapes under count_only", () => {
