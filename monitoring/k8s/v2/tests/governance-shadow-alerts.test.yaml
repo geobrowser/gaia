@@ -2,23 +2,33 @@ rule_files:
   - __RULES__
 evaluation_interval: 1m
 tests:
-  - name: shed growth on the list surface fires an info alert after 10m; cap alone never does
+  # A pool that sheds a third of the attempts fires. List attempts exclude reason=rate_limited (the pod's own
+  # sampling): here rate_limited is 100/min, shed 2/min and the compared results 4/min, so the share is 2/6 = 33% only
+  # once rate_limited is taken out of the denominator. Cap alone never alerts.
+  - name: shed at a third of list attempts fires an info alert after 10m, rate_limited left out; cap alone never does
     interval: 1m
     input_series:
-      # two pods, shed grows 1 per 3m each on list: well over 5 in 30m
       - series: 'gaia_api_governance_shadow_unsupported_total{namespace="gaia", pod="api-a", surface="list", reason="shed"}'
-        values: '0+1x40'
+        values: '0+1x60'
       - series: 'gaia_api_governance_shadow_unsupported_total{namespace="gaia", pod="api-b", surface="list", reason="shed"}'
-        values: '0+1x40'
-      # cap climbs fast on detail; must not alert
+        values: '0+1x60'
+      - series: 'gaia_api_governance_shadow_unsupported_total{namespace="gaia", pod="api-a", surface="list", reason="rate_limited"}'
+        values: '0+100x60'
+      - series: 'gaia_api_governance_shadow_total{namespace="gaia", pod="api-a", surface="list", result="match"}'
+        values: '0+4x60'
+      # total also counts the unsupported results: shed and rate_limited above
+      - series: 'gaia_api_governance_shadow_total{namespace="gaia", pod="api-a", surface="list", result="unsupported"}'
+        values: '0+102x60'
+      # detail: cap climbs fast, shed flat; must not alert
       - series: 'gaia_api_governance_shadow_unsupported_total{namespace="gaia", pod="api-a", surface="detail", reason="cap"}'
-        values: '0+50x40'
-      # detail shed flat
+        values: '0+50x60'
       - series: 'gaia_api_governance_shadow_unsupported_total{namespace="gaia", pod="api-a", surface="detail", reason="shed"}'
-        values: '3x40'
+        values: '3x60'
+      - series: 'gaia_api_governance_shadow_total{namespace="gaia", pod="api-a", surface="detail", result="match"}'
+        values: '0+4x60'
     alert_rule_test:
       - {eval_time: 5m, alertname: GovernanceShadowShedGrowing, exp_alerts: []}
-      - eval_time: 30m
+      - eval_time: 40m
         alertname: GovernanceShadowShedGrowing
         exp_alerts:
           - exp_labels:
@@ -29,10 +39,10 @@ tests:
             exp_annotations:
               summary: Governance shadow comparisons are being shed (list)
               description: >-
-                The geo-db client pool was saturated and the proposal-status shadow dropped 60 list comparisons in 30m
-                (reason=shed, not the pod's own cap). The shadow never changes a response; it compares less. Compare
-                governance:shadow_unsupported:increase1h by reason, and check gaia_api_geodb_queue_wait_seconds before
-                reading the match rate.
+                The geo-db client pool was saturated and the proposal-status shadow dropped 60 list comparisons in 30m,
+                at least a quarter of its attempts (reason=shed, not the pod's own cap). The shadow never changes a
+                response; it compares less. Compare governance:shadow_unsupported:increase1h by reason, and check
+                gaia_api_geodb_queue_wait_seconds before reading the match rate.
     promql_expr_test:
       - expr: governance:shadow_unsupported:increase1h{reason="cap"}
         eval_time: 40m
@@ -40,62 +50,101 @@ tests:
           - labels: 'governance:shadow_unsupported:increase1h{surface="detail", reason="cap"}'
             value: 2000
 
-  - name: queries shadow shed fires per query; a trickle under 5 in 30m does not
+  # Today's live shape (7-day back-test): 30 sheds per 30m against about 1800 attempts, 1.7%. The old >= 5 rule fired
+  # on this every window; the share rule must stay silent. Same count at a third of the attempts (next case) fires.
+  - name: a steady trickle of sheds well under a quarter of attempts stays silent
     interval: 1m
     input_series:
-      - series: 'gaia_api_governance_queries_shadow_unsupported_total{namespace="gaia", pod="api-a", query="proposals", reason="shed"}'
-        values: '0+1x40'
-      - series: 'gaia_api_governance_queries_shadow_unsupported_total{namespace="gaia", pod="api-a", query="proposal", reason="shed"}'
-        values: '0+0x40 1x0'
-      - series: 'gaia_api_governance_queries_shadow_unsupported_total{namespace="gaia", pod="api-a", query="votes", reason="cap"}'
-        values: '0+10x40'
+      - series: 'gaia_api_governance_shadow_unsupported_total{namespace="gaia", pod="api-a", surface="detail", reason="shed"}'
+        values: '0+1x90'
+      - series: 'gaia_api_governance_shadow_total{namespace="gaia", pod="api-a", surface="detail", result="match"}'
+        values: '0+60x90'
+      - series: 'gaia_api_governance_queries_shadow_unsupported_total{namespace="gaia", pod="api-a", query="active_member", reason="shed"}'
+        values: '0+1x90'
+      - series: 'gaia_api_governance_queries_shadow_total{namespace="gaia", pod="api-a", query="active_member", result="match"}'
+        values: '0+60x90'
     alert_rule_test:
-      - eval_time: 30m
-        alertname: GovernanceQueriesShadowShedGrowing
-        exp_alerts:
-          - exp_labels:
-              severity: info
-              service: api
-              namespace: gaia
-              query: proposals
-            exp_annotations:
-              summary: Governance queries shadow comparisons are being shed (proposals)
-              description: >-
-                The geo-db client pool was saturated and the governance queries shadow dropped 30 proposals comparisons
-                in 30m (reason=shed, not the pod's own cap). The shadow never changes a response; it compares less.
-                Compare governance:queries_shadow_unsupported:increase1h by reason.
+      - {eval_time: 30m, alertname: GovernanceShadowShedGrowing, exp_alerts: []}
+      - {eval_time: 80m, alertname: GovernanceShadowShedGrowing, exp_alerts: []}
+      - {eval_time: 30m, alertname: GovernanceQueriesShadowShedGrowing, exp_alerts: []}
+      - {eval_time: 80m, alertname: GovernanceQueriesShadowShedGrowing, exp_alerts: []}
 
-  # Threshold boundary: a steady trickle of about 4.2 sheds per 30m is under the >= 5 line and must stay silent; a
-  # non-shed reason moving fast does not count. The next case runs at 5.4 per 30m and fires, so lowering the threshold
-  # by one to >= 4 turns this case red.
-  - name: queries shadow shed just under the threshold and a non-shed reason stay silent
+  # Count floor: a half of the attempts shed, but only about 15 in 30m, is too small a sample to page-ish on.
+  - name: a high share on fewer than 20 sheds in 30m stays silent
     interval: 1m
     input_series:
-      - series: 'gaia_api_governance_queries_shadow_unsupported_total{namespace="gaia", pod="api-a", query="proposals", reason="shed"}'
-        values: '0+0.14x60'
-      - series: 'gaia_api_governance_queries_shadow_unsupported_total{namespace="gaia", pod="api-a", query="votes", reason="cap"}'
+      - series: 'gaia_api_governance_shadow_unsupported_total{namespace="gaia", pod="api-a", surface="detail", reason="shed"}'
+        values: '0+0.5x90'
+      - series: 'gaia_api_governance_shadow_total{namespace="gaia", pod="api-a", surface="detail", result="match"}'
+        values: '0+0.5x90'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: GovernanceShadowShedGrowing, exp_alerts: []}
+      - {eval_time: 80m, alertname: GovernanceShadowShedGrowing, exp_alerts: []}
+
+  - name: queries shadow shed at a third of a query's attempts fires per query; a quiet query does not
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_governance_queries_shadow_unsupported_total{namespace="gaia", pod="api-a", query="active_editor", reason="shed"}'
+        values: '0+1x60'
+      - series: 'gaia_api_governance_queries_shadow_total{namespace="gaia", pod="api-a", query="active_editor", result="match"}'
+        values: '0+2x60'
+      # shed trickle against plenty of attempts on another query
+      - series: 'gaia_api_governance_queries_shadow_unsupported_total{namespace="gaia", pod="api-a", query="list", reason="shed"}'
+        values: '0+1x60'
+      - series: 'gaia_api_governance_queries_shadow_total{namespace="gaia", pod="api-a", query="list", result="match"}'
+        values: '0+100x60'
+      # cap climbs fast; does not count
+      - series: 'gaia_api_governance_queries_shadow_unsupported_total{namespace="gaia", pod="api-a", query="detail", reason="cap"}'
         values: '0+10x60'
     alert_rule_test:
-      - {eval_time: 20m, alertname: GovernanceQueriesShadowShedGrowing, exp_alerts: []}
-      - {eval_time: 50m, alertname: GovernanceQueriesShadowShedGrowing, exp_alerts: []}
-
-  - name: queries shadow shed at 5.4 in 30m fires
-    interval: 1m
-    input_series:
-      - series: 'gaia_api_governance_queries_shadow_unsupported_total{namespace="gaia", pod="api-a", query="proposals", reason="shed"}'
-        values: '0+0.18x60'
-    alert_rule_test:
-      - eval_time: 50m
+      - eval_time: 40m
         alertname: GovernanceQueriesShadowShedGrowing
         exp_alerts:
           - exp_labels:
               severity: info
               service: api
               namespace: gaia
-              query: proposals
+              query: active_editor
             exp_annotations:
-              summary: Governance queries shadow comparisons are being shed (proposals)
+              summary: Governance queries shadow comparisons are being shed (active_editor)
               description: >-
-                The geo-db client pool was saturated and the governance queries shadow dropped 5.4 proposals comparisons
-                in 30m (reason=shed, not the pod's own cap). The shadow never changes a response; it compares less.
-                Compare governance:queries_shadow_unsupported:increase1h by reason.
+                The geo-db client pool was saturated and the governance queries shadow dropped 30 active_editor
+                comparisons in 30m, at least a quarter of its attempts (reason=shed, not the pod's own cap). The shadow
+                never changes a response; it compares less. Compare governance:queries_shadow_unsupported:increase1h by
+                reason.
+
+  # Share boundary: 24% of the attempts stays silent; 26% fires, so loosening the 0.25 line turns this pair red.
+  - name: share just under a quarter stays silent
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_governance_queries_shadow_unsupported_total{namespace="gaia", pod="api-a", query="list", reason="shed"}'
+        values: '0+24x90'
+      - series: 'gaia_api_governance_queries_shadow_total{namespace="gaia", pod="api-a", query="list", result="match"}'
+        values: '0+100x90'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: GovernanceQueriesShadowShedGrowing, exp_alerts: []}
+      - {eval_time: 80m, alertname: GovernanceQueriesShadowShedGrowing, exp_alerts: []}
+
+  - name: share just over a quarter fires
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_governance_queries_shadow_unsupported_total{namespace="gaia", pod="api-a", query="list", reason="shed"}'
+        values: '0+26x90'
+      - series: 'gaia_api_governance_queries_shadow_total{namespace="gaia", pod="api-a", query="list", result="match"}'
+        values: '0+100x90'
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: GovernanceQueriesShadowShedGrowing
+        exp_alerts:
+          - exp_labels:
+              severity: info
+              service: api
+              namespace: gaia
+              query: list
+            exp_annotations:
+              summary: Governance queries shadow comparisons are being shed (list)
+              description: >-
+                The geo-db client pool was saturated and the governance queries shadow dropped 780 list comparisons
+                in 30m, at least a quarter of its attempts (reason=shed, not the pod's own cap). The shadow never
+                changes a response; it compares less. Compare governance:queries_shadow_unsupported:increase1h by
+                reason.
