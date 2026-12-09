@@ -78,6 +78,8 @@ export const UNSUPPORTED_REASONS = [
 	"count_only_targets_over_4",
 	/** A `totalCount`-only `entitiesConnection` root carrying a vote filter (`votedBy`, `votedByKinds`, `votedByTypes`): geo-db holds no count form over user votes. */
 	"count_only_voted_by",
+	/** A vote-filtered `totalCount` root (`votedBy`, ..) inside a multi-root document that also holds a root the count form cannot take (the profile rail): geo-db holds no votes, so this is not count-only work. */
+	"count_only_voted_by_multi_root",
 	/** A `totalCount`-only `entitiesConnection` root whose relation filter also names the Space of the relation (`relations: {some: {spaceId, typeId, toEntityId}}`): geo-db's count form holds no Space of the relation. */
 	"count_only_edge_space",
 	/** A `totalCount`-only `entitiesConnection` lowered to geo-db's count form that the serve refused (`.args.count` with `.where` is geo-db DR-154 item 8 or later): the serve has not rolled yet. */

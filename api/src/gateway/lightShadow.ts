@@ -1443,6 +1443,17 @@ export function analyzeCountOnly(
 	try {
 		const parsed = parseOperation(document, operationName, variables, {evaluateDirectives: true})
 		const roots = parsed.roots.filter((r) => r.name.value !== METAS_FIELD)
+		// A vote-filtered count root inside a document that also holds a root this form cannot count (the profile rail): named
+		// apart so it does not read as count-only work. Checked before the root cap and the first non-count root.
+		const isVoteCountRoot = (root: (typeof roots)[number]) =>
+			root.name.value === "entitiesConnection" &&
+			isCountOnly(root, parsed.fragments, parsed.variables) &&
+			Object.keys(argsOf(root, parsed.variables)).some((arg) => COUNT_ONLY_VOTED_BY_ARGS.has(arg))
+		if (roots.length > 1 && roots.some(isVoteCountRoot)) {
+			const countRoot = (root: (typeof roots)[number]) =>
+				root.name.value === "entitiesConnection" && isCountOnly(root, parsed.fragments, parsed.variables)
+			if (!roots.every(countRoot)) return {ok: false, reason: "count_only_voted_by_multi_root"}
+		}
 		if (roots.length === 0 || roots.length > MAX_COUNT_ONLY_ROOTS) return notLowerable
 		const lowered: CountOnlyRoot[] = []
 		for (const root of roots) {
