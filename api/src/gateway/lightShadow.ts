@@ -1439,6 +1439,66 @@ function edgeNamesSpace(filter: unknown, depth = 0): boolean {
 	return asRecord(asRecord(asRecord(object.relations)?.some))?.spaceId !== undefined
 }
 
+/**
+ * A count whose relation names a Space (`relations.some.spaceId` `in: [S]` or `is: S`) and whose scope names the same single
+ * Space `S` (a filter-level `spaceIds` `overlaps: [S]` / `anyEqualTo: S`, or the root `spaceId`/`spaceIds`), read as the
+ * ordinary scoped count with those two clauses removed. geo-db's count form holds the relation inside the scope Space, so for
+ * this shape the relation Space is exactly the scope: the count is the entities of type T with a scope-S row, holding a
+ * relation of the type to the target in S. It lowers nothing the scope does not already say: any other Space, several
+ * Spaces on either side, a repeated relation Space, or a relation Space with no scope stays refused (the scope would be
+ * every Space, which counts relations in any Space). The type is still read as the scoped lowering reads it (the entity's
+ * type in the scope Space, not anywhere): the type-cross-space difference is unchanged, and no shape is lowered here that
+ * the same scope without the relation Space would not lower.
+ */
+function sameScopeEdge(filter: unknown, args: Record<string, unknown>): {filter: unknown; space: string} | null {
+	const edgeSpaces: string[][] = []
+	const scopes: string[][] = []
+	const listOf = (clause: unknown, one: string, many: string): string[] | null => {
+		const c = asRecord(clause)
+		if (!c || Object.keys(c).length !== 1) return null
+		const raw = typeof c[one] === "string" ? [c[one]] : Array.isArray(c[many]) ? (c[many] as unknown[]) : null
+		return raw?.length && raw.every((id) => typeof id === "string" && isValidUuid(id))
+			? [...new Set((raw as string[]).map((id) => normalizeUuid(id)))]
+			: null
+	}
+	let ok = true
+	const strip = (node: unknown, depth: number): unknown => {
+		const object = asRecord(node)
+		if (!object || depth > 4) return node
+		const copy: Record<string, unknown> = {}
+		for (const [key, clause] of Object.entries(object)) {
+			if (key === "and" && Array.isArray(clause)) copy[key] = clause.map((inner) => strip(inner, depth + 1))
+			else if (key === "spaceIds") {
+				const listed = listOf(clause, "anyEqualTo", "overlaps")
+				if (listed) scopes.push(listed)
+				else ok = false
+			} else if (key === "relations") {
+				const some = asRecord(asRecord(clause)?.some)
+				if (some && some.spaceId !== undefined) {
+					const listed = listOf(some.spaceId, "is", "in")
+					if (listed) edgeSpaces.push(listed)
+					else ok = false
+					const {spaceId: _spaceId, ...rest} = some
+					copy[key] = {some: rest}
+				} else copy[key] = clause
+			} else copy[key] = clause
+		}
+		return copy
+	}
+	const stripped = strip(filter, 0)
+	const given = (name: string) => args[name] !== undefined && args[name] !== null
+	try {
+		if (given("spaceId")) scopes.push([uuidArg(args.spaceId)])
+		if (given("spaceIds")) scopes.push(inList(args.spaceIds))
+	} catch {
+		return null
+	}
+	const space = edgeSpaces[0]?.[0]
+	if (!ok || edgeSpaces.length !== 1 || edgeSpaces[0]?.length !== 1 || space === undefined) return null
+	if (scopes.length === 0 || !scopes.every((scope) => scope.length === 1 && scope[0] === space)) return null
+	return {filter: stripped, space}
+}
+
 export function analyzeCountOnly(
 	document: DocumentNode,
 	operationName: string | null,
@@ -1473,14 +1533,17 @@ export function analyzeCountOnly(
 			}
 			if (args.systemTypeId != null || args.systemTypeIds != null) return notLowerable
 			const sink = new Set<UncomparedReason>()
-			const {claims, ids, exact} = readFilter(args.filter, sink)
+			const same = sameScopeEdge(args.filter, args)
+			const {claims, ids, exact} = readFilter(same ? same.filter : args.filter, sink)
 			if (!exact && edgeNamesSpace(args.filter)) return {ok: false, reason: "count_only_edge_space"}
 			if (ids !== null || !exact) return notLowerable
-			const spaceIds = readRootArgs(args, claims, sink)
+			const spaceIds = readRootArgs(args, claims, sink) ?? (same ? [same.space] : null)
 			const types = claims.filter((c): c is Extract<FilterClaim, {kind: "type"}> => c.kind === "type")
 			const edges = claims.filter((c): c is Extract<FilterClaim, {kind: "edge"}> => c.kind === "edge")
 			const type = types[0]
-			if (!type || type.typeIds.length === 0) return notLowerable
+			// Without a type the count cannot lower; the relation Space it names is still what refuses it, as before.
+			if (!type || type.typeIds.length === 0)
+				return same ? {ok: false, reason: "count_only_edge_space"} : notLowerable
 			if (types.length > 1 || type.typeIds.length > 1) return {ok: false, reason: "count_only_multi_type"}
 			if (edges.length > 1) return notLowerable
 			const edge = edges[0]

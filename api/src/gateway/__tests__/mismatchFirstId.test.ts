@@ -1,7 +1,13 @@
 import {beforeEach, describe, expect, it, vi} from "vitest"
 import {countLight} from "../entityShadow"
 import {__resetGatewayMetricsForTests, activateGatewayMetrics} from "../metrics"
-import {__resetMismatchFirstIdForTests, FIRST_ID_LOG_WINDOW_MS, logFirstMismatchIds} from "../mismatchFirstId"
+import {
+	__resetMismatchFirstIdForTests,
+	FIRST_ID_LOG_WINDOW_MS,
+	logFirstMismatchIds,
+	mismatchIdsOf,
+} from "../mismatchFirstId"
+import {mismatchPartsOf} from "../mismatchParts"
 
 const ID_A = "a".repeat(32)
 const ID_B = "b".repeat(32)
@@ -81,5 +87,144 @@ describe("first mismatching id per part", () => {
 		const log = {warn: vi.fn()}
 		logFirstMismatchIds(log, "entity", "gateway entity shadow", {entityId: ID_A, onlyPostgres: [1]})
 		expect(log.warn.mock.calls[0]?.[1]).not.toHaveProperty("direction")
+	})
+})
+
+/**
+ * Every part a detail that names an entity can produce, with a detail shaped like the one its builder emits
+ * (entityShadow.ts checkCard / lightShadow.ts runLight / checkAbsent / runBacklinks). Each must log exactly one line.
+ */
+const OBJ = {x: 1}
+const PART_DETAILS: [part: string, extra: Record<string, unknown>][] = [
+	["statements_missing", {onlyPostgres: 2}],
+	["statements_missing", {missingInGeoDb: 2}],
+	["statements_extra", {onlyGeoDb: 1}],
+	["statements_extra", {geoOnlyRows: 1}],
+	["name", {derivedMismatches: ["name"]}],
+	["description", {derivedMismatches: ["description"]}],
+	["types", {derivedMismatches: ["types"]}],
+	["types_names", {derivedMismatches: ["typesNames"]}],
+	["space_ids", {derivedMismatches: ["spaceIds"]}],
+	["updated_at", {derivedMismatches: ["updatedAt"]}],
+	["created_at", {derivedMismatches: ["createdAt"]}],
+	["datatype", {derivedMismatches: ["datatype"]}],
+	["all_values_list", {derivedMismatches: ["allValuesList"]}],
+	["property_names", {derivedMismatches: ["propertyNames"]}],
+	["type_names", {derivedMismatches: ["typeNames"]}],
+	["to_entity_names", {derivedMismatches: ["toEntityNames"]}],
+	["from_entity_names", {derivedMismatches: ["fromEntityNames"]}],
+	["nested_entity", {nestedMismatches: OBJ}],
+	["property_info", {propertyInfoMismatches: OBJ}],
+	["relations_membership", {relationsMembership: OBJ}],
+	["relation_count", {relationCountMismatches: [OBJ]}],
+	["page_info", {pageInfoMismatches: [OBJ]}],
+	["relation_facets", {relationFacets: [OBJ]}],
+	["unmet_filter", {unmetFilter: [OBJ]}],
+	["not_in_space", {notInSpace: true}],
+	["absent_in_postgres", {absentInPostgres: true}],
+	["filter_breach", {filterBreach: OBJ}],
+	["ordered_page", {orderedPage: OBJ}],
+	["type_scan", {typeScan: OBJ}],
+	["property_order", {propertyOrder: OBJ}],
+	["backlink_rows", {parts: ["backlink_rows"], onlyPostgres: ["k"]}],
+]
+const WARN = "gateway entity shadow"
+const T0 = 1_000_000
+
+describe("every part a named-entity detail can emit logs one first-id line", () => {
+	beforeEach(() => __resetMismatchFirstIdForTests())
+
+	it.each(PART_DETAILS)("%s: one line with the entity id, none inside the window, again after it", (part, extra) => {
+		const log = {warn: vi.fn()}
+		const detail = (id: string) => ({entityId: id, ...extra})
+		expect(mismatchPartsOf(detail(ID_A))).toContain(part)
+		logFirstMismatchIds(log, "entity", WARN, detail(ID_A), {}, T0)
+		const first = log.warn.mock.calls.filter(([, f]) => f?.part === part)
+		expect(first).toHaveLength(1)
+		expect(first[0]?.[0]).toBe(`${WARN} mismatch first id`)
+		expect(first[0]?.[1]).toMatchObject({field: "entity", part, entityId: ID_A})
+		const n = log.warn.mock.calls.length
+		// A later mismatch of the same field and part, inside the window, with another entity: nothing new for that part.
+		logFirstMismatchIds(log, "entity", WARN, detail(ID_B), {}, T0 + FIRST_ID_LOG_WINDOW_MS - 1)
+		expect(log.warn.mock.calls.filter(([, f]) => f?.part === part)).toHaveLength(1)
+		expect(log.warn.mock.calls).toHaveLength(n)
+		logFirstMismatchIds(log, "entity", WARN, detail(ID_B), {}, T0 + FIRST_ID_LOG_WINDOW_MS)
+		const again = log.warn.mock.calls.filter(([, f]) => f?.part === part)
+		expect(again).toHaveLength(2)
+		expect(again[1]?.[1]).toMatchObject({part, entityId: ID_B})
+	})
+
+	it("reads the id from a multi-root detail's first entity for every part", () => {
+		for (const [part, extra] of PART_DETAILS) {
+			__resetMismatchFirstIdForTests()
+			const log = {warn: vi.fn()}
+			logFirstMismatchIds(log, "entities", WARN, {parts: [part], first: {entityId: ID_A, ...extra}}, {}, T0)
+			expect(log.warn).toHaveBeenCalledTimes(1)
+			expect(log.warn.mock.calls[0]?.[1]).toMatchObject({field: "entities", part, entityId: ID_A})
+		}
+	})
+
+	it("falls back to the context entity id when the detail names none", () => {
+		const log = {warn: vi.fn()}
+		logFirstMismatchIds(log, "entity", WARN, {onlyPostgres: 1}, {entityId: ID_B}, T0)
+		expect(log.warn.mock.calls[0]?.[1]).toMatchObject({part: "statements_missing", entityId: ID_B})
+	})
+
+	it("one detail with several parts logs one line per part", () => {
+		const log = {warn: vi.fn()}
+		logFirstMismatchIds(
+			log,
+			"entity",
+			WARN,
+			{entityId: ID_A, onlyPostgres: 1, derivedMismatches: ["updatedAt"], absentInPostgres: true},
+			{},
+			T0,
+		)
+		expect(log.warn.mock.calls.map(([, f]) => f.part).sort()).toEqual([
+			"absent_in_postgres",
+			"statements_missing",
+			"updated_at",
+		])
+	})
+
+	it("dedupes per field: the same part on another field logs again inside the window", () => {
+		const log = {warn: vi.fn()}
+		const d = {entityId: ID_A, onlyPostgres: 1}
+		logFirstMismatchIds(log, "entity", WARN, d, {}, T0)
+		logFirstMismatchIds(log, "entities", WARN, d, {}, T0 + 1)
+		logFirstMismatchIds(log, "entitiesConnection", WARN, d, {}, T0 + 2)
+		logFirstMismatchIds(log, "entity", WARN, d, {}, T0 + 3)
+		expect(log.warn.mock.calls.map(([, f]) => f.field)).toEqual(["entity", "entities", "entitiesConnection"])
+	})
+
+	it("dedupes per part: a new part on the same field inside the window still logs", () => {
+		const log = {warn: vi.fn()}
+		logFirstMismatchIds(log, "entity", WARN, {entityId: ID_A, onlyPostgres: 1}, {}, T0)
+		logFirstMismatchIds(log, "entity", WARN, {entityId: ID_B, derivedMismatches: ["updatedAt"]}, {}, T0 + 1)
+		expect(log.warn.mock.calls.map(([, f]) => f.part)).toEqual(["statements_missing", "updated_at"])
+	})
+})
+
+/**
+ * Characterisation: the grouped-count, facet and createdAt-page shadows build details of root indexes and counts, with no
+ * entity id anywhere, and their countLight context carries none. They count a part but name no row, so they log no
+ * first-id line. This pins that today; naming a row for them needs the detail builders to carry an id.
+ */
+describe("parts whose detail names no entity log no first-id line", () => {
+	beforeEach(() => __resetMismatchFirstIdForTests())
+	const NO_ID: [string, Record<string, unknown>][] = [
+		["count_total", {countOnly: true, roots: 1, differing: [{root: 0, postgres: 3, geoDb: 2}]}],
+		["relation_count", {relationsCount: true, roots: 1, differing: [{root: 0, postgres: 3, geoDb: 2}]}],
+		["relation_count", {relationsDistinctCount: true, roots: 1, differing: [{root: 0, postgres: 3, geoDb: 2}]}],
+		["relation_facets", {relationFacets: true, roots: 1, differing: [{root: 0, targets: 1}]}],
+		["ordered_page", {createdAtPage: true, first: 10, offset: 0, parts: ["ordered_page"]}],
+		["page_cursor", {createdAtPage: true, first: 10, offset: 0, parts: ["page_cursor"]}],
+	]
+	it.each(NO_ID)("%s", (part, detail) => {
+		expect(mismatchPartsOf(detail)).toContain(part)
+		expect(mismatchIdsOf(detail, undefined)).toEqual([])
+		const log = {warn: vi.fn()}
+		logFirstMismatchIds(log, "entitiesConnection", WARN, detail, {operationName: "Op"}, T0)
+		expect(log.warn).not.toHaveBeenCalled()
 	})
 })
