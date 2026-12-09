@@ -1699,6 +1699,11 @@ export type EntityShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	feederLagObserve?: () => Promise<number | null>
 }
 
+/** `GEODB_ENTITY_FEEDER_LAG_ENFORCE`: only the value `on` (any case, trimmed) enforces; unset, empty and anything else is off. */
+export function entityFeederLagEnforced(env: Record<string, string | undefined>): boolean {
+	return env.GEODB_ENTITY_FEEDER_LAG_ENFORCE?.trim().toLowerCase() === "on"
+}
+
 /**
  * Wires the shared feeder-lag source into the `entity` shadow only. Default (`enforce` false, i.e. `GEODB_ENTITY_FEEDER_LAG_ENFORCE`
  * unset): observe-only, a lag-explained diff stays a mismatch and `would_uncompare` counts it. With `enforce` true the same

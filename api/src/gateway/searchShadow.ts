@@ -40,6 +40,7 @@
  */
 
 import {type FieldNode, Kind, type SelectionSetNode, valueFromASTUntyped} from "graphql"
+import {geodbBuild} from "../geodb/build"
 import {conformingId} from "../geodb/card"
 import {type GeoDbCardClient, GeoDbError} from "../geodb/client"
 import {errorLogFields, noteReadFailure} from "../geodb/failReason"
@@ -1797,6 +1798,8 @@ function createSearchShadow(
 					// Request shape, so organic misses can be split: `filtered` carried a typeIds filter. A paged request (nonzero
 					// offset or a cursor) is refused as `args` before any comparison, so it never reaches this line.
 					shape: plan.typeFilter ? "filtered" : "plain",
+					// The geo-db pin this pod compares against (null when GEODB_BUILD is unset), so a reader drops old builds by field.
+					geodbBuild: geodbBuild(),
 					top1Verdict: top1MissVerdict(geodbRankOfPostgresTop1),
 					geodbTop1Bm25,
 					geodbLastBm25,

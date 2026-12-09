@@ -208,6 +208,7 @@ describe("top1-miss replay log", () => {
 			queryClass: "short_prefix",
 			tokenCount: 1,
 			shape: "plain",
+			geodbBuild: null,
 			top1Verdict: "near",
 			geodbTop1Bm25: null,
 			geodbLastBm25: null,
@@ -2645,6 +2646,47 @@ describe("a Type filter on search and searchConnection", () => {
 		const miss = log.warn.mock.calls.filter((c) => String(c[0]).includes("top1 miss"))
 		expect(miss).toHaveLength(1)
 		expect(miss[0]?.[1]).toMatchObject({shape: "filtered", scope: "every"})
+	})
+
+	it.each([
+		["geodb-abc123", "geodb-abc123"],
+		[undefined, null],
+	] as const)("carries the geodb build pin on a sampled top1 miss (GEODB_BUILD=%s -> %s)", async (env, want) => {
+		const saved = process.env.GEODB_BUILD
+		try {
+			{
+				if (env === undefined) delete process.env.GEODB_BUILD
+				else process.env.GEODB_BUILD = env
+				const [a, b] = ids(2)
+				const readCards = vi.fn(async () => [
+					typeRow(geo(a as string), TYPE_A),
+					typeRow(geo(b as string), TYPE_B),
+				])
+				const log = {info: vi.fn(), warn: vi.fn()}
+				const shadows = createSearchShadows({
+					search: {searchLexical: vi.fn(async () => ids(12).map(geo))},
+					mode: "typeahead",
+					allGeoSpaces: async () => [GEO_SPACE],
+					geoSpaceOf: async () => GEO_SPACE,
+					log,
+					excludeTypes: true,
+					readCards,
+				})
+				await run(
+					shadows as ReturnType<typeof setup>["shadows"],
+					"searchConnection",
+					conn(`{typeIds: {in: ["${TYPE_A}"]}}`),
+					{data: {searchConnection: {nodes: [{id: b}]}}},
+					{q: "ada"},
+				)
+				const miss = log.warn.mock.calls.filter((c) => String(c[0]).includes("top1 miss"))
+				expect(miss).toHaveLength(1)
+				expect(miss[0]?.[1]).toHaveProperty("geodbBuild", want)
+			}
+		} finally {
+			if (saved === undefined) delete process.env.GEODB_BUILD
+			else process.env.GEODB_BUILD = saved
+		}
 	})
 
 	it("counts a filtered shadow as unsupported (filter) when no card read is wired, and records its shape", async () => {

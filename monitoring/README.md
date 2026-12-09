@@ -201,6 +201,13 @@ first refusal, so absent until one happens) and `gaia_api_gateway_shadow_feeder_
 `gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total{field}` (mismatches an observe-only feeder-lag guard
 would forgive) next to the mismatch rate. No alert reads them.
 
+`GEODB_ENTITY_FEEDER_LAG_ENFORCE` (api env, entity shadow only, default off; only the value `on` enables it, unset, empty
+or anything else is off) is the switch behind the `entity` series: off, a mismatch the feeder lag explains stays a
+`mismatch` and `gaia_api_gateway_shadow_feeder_lag_would_uncompare_total{field="entity"}` counts it; on, the same diff is
+counted `gaia_api_gateway_shadow_uncompared_total{field="entity",reason="feeder_lag"}` instead (a statement only
+geo-db holds stays a mismatch). Shadow accounting only: no read or serve path changes. It is not set in any manifest, and
+must not be set without a lead/Patrick call; watch the would_uncompare rate first.
+
 ## Search overlap, result-count and type-filter series
 
 The `geodb-search-quality` dashboard has a row for the rank 4-20 misses: `gaia_api_gateway_shadow_search_overlap_total{field,origin,kind,bucket}`
