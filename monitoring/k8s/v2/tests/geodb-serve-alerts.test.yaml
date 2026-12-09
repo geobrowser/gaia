@@ -297,6 +297,7 @@ tests:
         values: '1x400'
     alert_rule_test:
       - {eval_time: 380m, alertname: GeoDbSpacesNearCap, exp_alerts: []}
+      - {eval_time: 380m, alertname: GeoDbSpacesCapCritical, exp_alerts: []}
       - {eval_time: 380m, alertname: GeoDbRoomsNearCap, exp_alerts: []}
       - {eval_time: 380m, alertname: GeoDbRoomsAtCap, exp_alerts: []}
       - {eval_time: 380m, alertname: GeoDbParkWaitSustained, exp_alerts: []}
@@ -307,26 +308,50 @@ tests:
       - {eval_time: 380m, alertname: GeoDbStoreFoldRefused, exp_alerts: []}
       - {eval_time: 380m, alertname: GeoDbResourceExhaustedByReason, exp_alerts: []}
 
-  - name: spaces at 80% stay silent, at 95% fire after 15m
+  - name: spaces at the live 82.4% stay silent, at 86% warn after 1h, at 96% go critical after 15m
     interval: 1m
     input_series:
       - series: 'geodb_spaces_in_use{namespace="gaia", job="geodb"}'
-        values: '1638x20 1946x40'
+        values: '1687x100 1760x80 1965x30'
       - series: 'geodb_spaces_max{namespace="gaia", job="geodb"}'
-        values: '2047x60'
+        values: '2047x210'
     alert_rule_test:
-      - {eval_time: 19m, alertname: GeoDbSpacesNearCap, exp_alerts: []}
-      - {eval_time: 30m, alertname: GeoDbSpacesNearCap, exp_alerts: []}
-      - eval_time: 45m
+      - {eval_time: 99m, alertname: GeoDbSpacesNearCap, exp_alerts: []}
+      - {eval_time: 99m, alertname: GeoDbSpacesCapCritical, exp_alerts: []}
+      - {eval_time: 150m, alertname: GeoDbSpacesNearCap, exp_alerts: []}
+      - eval_time: 170m
         alertname: GeoDbSpacesNearCap
         exp_alerts:
           - exp_labels: {severity: warning, service: geodb, namespace: gaia}
             exp_annotations:
-              summary: geo-db's Space table is more than 90% full
+              summary: geo-db's Space table is more than 85% full
               description: >-
                 A founding past geodb_spaces_max is refused ResourceExhausted, so the feeder dead-letters
-                space_cap and a new Space gets no geo-db copy. Raise spaces in the geodb-serve-config ConfigMap
-                (serve.cfg; one serve restart; RUNBOOK 2d) before the table fills.
+                space_cap and a new Space gets no geo-db copy. Raising spaces is a decision, not a config bump: the
+                medium profile (7Gi pod) opens at most about 2,903 Spaces and refuses to open above that
+                (heads_pool_carving), so a serve.cfg value past about 2,900 makes the next restart fail. Read
+                RUNBOOK 2d and the per-profile cap table before editing serve.cfg.
+      - {eval_time: 170m, alertname: GeoDbSpacesCapCritical, exp_alerts: []}
+      - {eval_time: 190m, alertname: GeoDbSpacesCapCritical, exp_alerts: []}
+      - eval_time: 205m
+        alertname: GeoDbSpacesCapCritical
+        exp_alerts:
+          - exp_labels: {severity: critical, service: geodb, namespace: gaia}
+            exp_annotations:
+              summary: geo-db's Space table is more than 95% full
+              description: >-
+                New Spaces are about to be refused ResourceExhausted and dead-lettered as space_cap by the feeder.
+                The medium profile (7Gi pod) cannot open with more than about 2,903 Spaces (heads_pool_carving), so
+                raise spaces in serve.cfg only within that cap, or move to a bigger profile first (RUNBOOK 2d).
+
+  - name: spaces absent series stay silent
+    interval: 1m
+    input_series:
+      - series: 'geodb_derived_rows{namespace="gaia", job="geodb"}'
+        values: '1x200'
+    alert_rule_test:
+      - {eval_time: 190m, alertname: GeoDbSpacesNearCap, exp_alerts: []}
+      - {eval_time: 190m, alertname: GeoDbSpacesCapCritical, exp_alerts: []}
 
   - name: rooms near cap warn after 10m, at cap go critical after 5m, below stay silent
     interval: 1m

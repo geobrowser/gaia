@@ -20,7 +20,8 @@
 #   GeoDbClaimParkedSustained geodb_requests_claim_parked_total above 0.2/s for 10m, per class
 #
 #   The names serve gains over the live pin (geo-db final; every rule is silent while the series is absent):
-#   GeoDbSpacesNearCap        geodb_spaces_in_use above 90% of geodb_spaces_max for 15m
+#   GeoDbSpacesNearCap        geodb_spaces_in_use above 85% of geodb_spaces_max for 1h
+#   GeoDbSpacesCapCritical    geodb_spaces_in_use above 95% of geodb_spaces_max for 15m (critical)
 #   GeoDbRoomsNearCap         geodb_rooms_taken at 90% of geodb_rooms_max for 10m
 #   GeoDbRoomsAtCap           geodb_rooms_taken at geodb_rooms_max for 5m (critical)
 #   GeoDbParkWaitSustained    mean geodb_requests_park_wait_us above 100ms for 10m, per class
@@ -291,20 +292,39 @@ spec:
         # pool). None of these series exist on the pinned image, so each expression selects nothing and
         # stays silent until the pin lands; the unit tests cover the absent case.
         - alert: GeoDbSpacesNearCap
+          # 82.4% used on 12-08 (1687 of 2047), growing about 5 Spaces a day. 85% for 1h is the planning warning.
           expr: |
             max(geodb_spaces_in_use{namespace="gaia", job="geodb"})
-              / max(geodb_spaces_max{namespace="gaia", job="geodb"}) > 0.9
-          for: 15m
+              / max(geodb_spaces_max{namespace="gaia", job="geodb"}) > 0.85
+          for: 1h
           labels:
             severity: warning
             service: geodb
             namespace: gaia
           annotations:
-            summary: geo-db's Space table is more than 90% full
+            summary: geo-db's Space table is more than 85% full
             description: >-
               A founding past geodb_spaces_max is refused ResourceExhausted, so the feeder dead-letters
-              space_cap and a new Space gets no geo-db copy. Raise spaces in the geodb-serve-config ConfigMap
-              (serve.cfg; one serve restart; RUNBOOK 2d) before the table fills.
+              space_cap and a new Space gets no geo-db copy. Raising spaces is a decision, not a config bump: the
+              medium profile (7Gi pod) opens at most about 2,903 Spaces and refuses to open above that
+              (heads_pool_carving), so a serve.cfg value past about 2,900 makes the next restart fail. Read
+              RUNBOOK 2d and the per-profile cap table before editing serve.cfg.
+
+        - alert: GeoDbSpacesCapCritical
+          expr: |
+            max(geodb_spaces_in_use{namespace="gaia", job="geodb"})
+              / max(geodb_spaces_max{namespace="gaia", job="geodb"}) > 0.95
+          for: 15m
+          labels:
+            severity: critical
+            service: geodb
+            namespace: gaia
+          annotations:
+            summary: geo-db's Space table is more than 95% full
+            description: >-
+              New Spaces are about to be refused ResourceExhausted and dead-lettered as space_cap by the feeder.
+              The medium profile (7Gi pod) cannot open with more than about 2,903 Spaces (heads_pool_carving), so
+              raise spaces in serve.cfg only within that cap, or move to a bigger profile first (RUNBOOK 2d).
 
         - alert: GeoDbRoomsNearCap
           expr: |
