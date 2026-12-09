@@ -4,7 +4,7 @@ import {describe, expect, it} from "vitest"
 import {feedRunKey} from "../../geodb/feedRunsShadow"
 import {APPLIED_BLOCK_KEY} from "../../geodb/rankedReadsServe"
 import {EXPECTED_CURSOR_IDS} from "../metasServe"
-import {isMetaCursorKey} from "../metasShadow"
+import {isMetaCursorKey, MAX_CURSOR_ROWS} from "../metasShadow"
 
 /**
  * `cursors` (collection 10) group "0" is shared: the metas shadow and the serve resolver scan it and treat every key
@@ -131,5 +131,15 @@ describe("cursors collection keys vs isMetaCursorKey", () => {
 		for (const [key, reason] of Object.entries(ALLOWED_META_LOOKING_LITERALS)) {
 			expect(reason.trim().length, `${key} needs a reason`).toBeGreaterThan(0)
 		}
+	})
+
+	it("meta keys plus the non-meta keys gaia writes use at most half of the metas scan limit", () => {
+		const nonMeta = [...collectCursorKeyLiterals().keys()].filter((key) => !isMetaCursorKey(key))
+		const used = EXPECTED_CURSOR_IDS.length + nonMeta.length
+		expect(
+			used,
+			`${EXPECTED_CURSOR_IDS.length} meta + ${nonMeta.length} non-meta (${nonMeta.join(", ")}) = ${used} of ${MAX_CURSOR_ROWS} scan rows; budget is ${MAX_CURSOR_ROWS / 2}`,
+		).toBeLessThanOrEqual(MAX_CURSOR_ROWS / 2)
+		console.info(`cursors group 0 keys: ${EXPECTED_CURSOR_IDS.length} meta + ${nonMeta.length} non-meta = ${used}`)
 	})
 })
