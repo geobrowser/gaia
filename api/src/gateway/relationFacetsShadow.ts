@@ -219,7 +219,15 @@ export async function checkRelationFacets(
 	if (!postgres) return {result: "skip"}
 	const read = deps.geoDb.readRelationGroups?.bind(deps.geoDb)
 	if (!read) return {result: "skip"}
-	const wrong: {root: number; targets: number; postgres: number; geoDb: number}[] = []
+	const wrong: {
+		root: number
+		targets: number
+		postgres: number
+		geoDb: number
+		typeId: string
+		spaceId?: string
+		entityId?: string
+	}[] = []
 	let unread: LightOutcome | null = null
 	for (const [at, root] of plan.roots.entries()) {
 		const scope = await geoScopeOf(deps, root.spaceIds)
@@ -264,7 +272,16 @@ export async function checkRelationFacets(
 			continue
 		}
 		const targets = differing(expected, groups)
-		if (targets > 0) wrong.push({root: at, targets, postgres: expected.size, geoDb: groups.length})
+		if (targets > 0)
+			wrong.push({
+				root: at,
+				targets,
+				postgres: expected.size,
+				geoDb: groups.length,
+				typeId: root.typeId,
+				...(root.spaceIds?.length === 1 ? {spaceId: root.spaceIds[0]} : {}),
+				...(root.fromEntityIds.length === 1 ? {entityId: root.fromEntityIds[0]} : {}),
+			})
 	}
 	if (wrong.length > 0)
 		return {

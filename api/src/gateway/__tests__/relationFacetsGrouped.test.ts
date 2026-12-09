@@ -222,7 +222,7 @@ describe("checkRelationFacets", () => {
 			),
 		).toMatchObject({
 			result: "mismatch",
-			detail: {relationFacets: true, differing: [{root: 0, targets: 1}]},
+			detail: {relationFacets: true, differing: [{root: 0, targets: 1, typeId: EDGE}]},
 		})
 		expect(await checkRelationFacets(d, PLAN, answer([[T1, "2"]]), "t")).toMatchObject({result: "mismatch"})
 		expect(

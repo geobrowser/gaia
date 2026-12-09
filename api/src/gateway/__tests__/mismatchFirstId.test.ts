@@ -214,9 +214,6 @@ describe("parts whose detail names no entity log no first-id line", () => {
 	beforeEach(() => __resetMismatchFirstIdForTests())
 	const NO_ID: [string, Record<string, unknown>][] = [
 		["count_total", {countOnly: true, roots: 1, differing: [{root: 0, postgres: 3, geoDb: 2}]}],
-		["relation_count", {relationsCount: true, roots: 1, differing: [{root: 0, postgres: 3, geoDb: 2}]}],
-		["relation_count", {relationsDistinctCount: true, roots: 1, differing: [{root: 0, postgres: 3, geoDb: 2}]}],
-		["relation_facets", {relationFacets: true, roots: 1, differing: [{root: 0, targets: 1}]}],
 		["ordered_page", {createdAtPage: true, first: 10, offset: 0, parts: ["ordered_page"]}],
 		["page_cursor", {createdAtPage: true, first: 10, offset: 0, parts: ["page_cursor"]}],
 	]
@@ -226,5 +223,31 @@ describe("parts whose detail names no entity log no first-id line", () => {
 		const log = {warn: vi.fn()}
 		logFirstMismatchIds(log, "entitiesConnection", WARN, detail, {operationName: "Op"}, T0)
 		expect(log.warn).not.toHaveBeenCalled()
+	})
+})
+
+describe("grouped relation_count and relation_facets name the first differing root's ids", () => {
+	beforeEach(() => __resetMismatchFirstIdForTests())
+	const [E, T, S] = ["e".repeat(32), "c".repeat(32), "5".repeat(32)]
+	const row = {root: 0, postgres: 3, geoDb: 2, entityId: E, typeId: T, spaceId: S}
+	const CASES: [string, string, Record<string, unknown>][] = [
+		["relation_count", "relationsCount", {relationsCount: true, roots: 1, differing: [row]}],
+		["relation_count", "relationsDistinctCount", {relationsDistinctCount: true, roots: 1, differing: [row]}],
+		["relation_facets", "relationFacets", {relationFacets: true, roots: 1, differing: [{...row, targets: 1}]}],
+	]
+	it.each(CASES)("%s (%s)", (part, _kind, detail) => {
+		expect(mismatchPartsOf(detail)).toContain(part)
+		expect(mismatchIdsOf(detail, undefined)).toEqual([E, T, S])
+		const log = {warn: vi.fn()}
+		logFirstMismatchIds(log, "entitiesConnection", WARN, detail, {operationName: "Op"}, T0)
+		logFirstMismatchIds(log, "entitiesConnection", WARN, detail, {operationName: "Op"}, T0 + 1000)
+		expect(log.warn).toHaveBeenCalledTimes(1)
+		expect(log.warn.mock.calls[0]?.[1]).toMatchObject({part, entityId: E, sampledIds: [E, T, S]})
+		logFirstMismatchIds(log, "entitiesConnection", WARN, detail, {operationName: "Op"}, T0 + FIRST_ID_LOG_WINDOW_MS)
+		expect(log.warn).toHaveBeenCalledTimes(2)
+	})
+	it("a root without an entity or Space names its type alone; non-id values are dropped", () => {
+		const d = {relationsCount: true, differing: [{root: 0, typeId: T, spaceId: "not an id"}]}
+		expect(mismatchIdsOf(d, undefined)).toEqual([T])
 	})
 })

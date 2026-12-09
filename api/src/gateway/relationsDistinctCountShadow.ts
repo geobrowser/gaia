@@ -324,7 +324,14 @@ export async function checkRelationsDistinctCount(
 ): Promise<LightOutcome> {
 	const postgres = distinctCountsOf(body, plan)
 	if (!postgres) return {result: "skip"}
-	const differing: {root: number; postgres: number; geoDb: number; members: number}[] = []
+	const differing: {
+		root: number
+		postgres: number
+		geoDb: number
+		members: number
+		typeId: string
+		spaceId: string
+	}[] = []
 	let unread: LightOutcome | null = null
 	for (const [at, root] of plan.roots.entries()) {
 		const read = await readRoot(deps, root, label)
@@ -334,7 +341,14 @@ export async function checkRelationsDistinctCount(
 		}
 		const expected = postgres.get(root.key) as number
 		if (read.count !== expected)
-			differing.push({root: at, postgres: expected, geoDb: read.count, members: read.members})
+			differing.push({
+				root: at,
+				postgres: expected,
+				geoDb: read.count,
+				members: read.members,
+				typeId: root.typeId,
+				spaceId: root.spaceId,
+			})
 	}
 	if (differing.length > 0)
 		return {
