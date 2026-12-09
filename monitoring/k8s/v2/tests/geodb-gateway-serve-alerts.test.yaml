@@ -692,7 +692,8 @@ tests:
   # GatewayShadowMismatchRateHigh: per-field mismatch share > 0.1% of compared (match|mismatch|failed) over 6h,
   # with >= 1000 compared, sustained 30m, only for fields staying in shadow (excluded when served_total rises
   # in 15m), annotated with the top mismatch part via a second annotation query.
-  # entity: 5 compared/m across two pods, 0.01 mismatch/m (0.2% > 0.1%), 1800 compared in 6h, served_total flat at 0 -> fires with top_part statements_missing.
+  # entity: 5 compared/m across two pods, 0.02 mismatch/m (0.4% > 0.1%, about 7 mismatches in 6h), 1800 compared in 6h, served_total flat at 0 -> fires with top_part statements_missing.
+  # relationsConnection: 5 compared/m, 0.0125 mismatch/m (0.25% > 0.1% but about 4.5 mismatches in 6h, under the 5 minimum) -> stays silent.
   # entitiesConnection: 5 compared/m, 0.02 mismatch/m (0.4% > 0.1%) with no mismatch_total parts -> fires with top_part none.
   # relation: 5 compared/m, 0.004 mismatch/m (0.08% <= 0.1%) -> stays silent.
   # metas: 5 compared/m, 0.005 mismatch/m (exact 0.1%, not > 0.1%) -> stays silent.
@@ -707,9 +708,9 @@ tests:
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="match", pod="api-1"}'
         values: '0+2.495x420'
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="mismatch", pod="api-0"}'
-        values: '0+0.005x420'
+        values: '0+0.01x420'
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="mismatch", pod="api-1"}'
-        values: '0+0.005x420'
+        values: '0+0.01x420'
       - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="entity", source="geodb", pod="api-0"}'
         values: '0x420'
       - series: 'gaia_api_gateway_shadow_mismatch_total{namespace="gaia", job="api", field="entity", part="statements_missing", pod="api-0"}'
@@ -722,6 +723,10 @@ tests:
         values: '0+4.98x420'
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entitiesConnection", result="mismatch", pod="api-0"}'
         values: '0+0.02x420'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="relationsConnection", result="match", pod="api-0"}'
+        values: '0+4.9875x420'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="relationsConnection", result="mismatch", pod="api-0"}'
+        values: '0+0.0125x420'
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="relation", result="match", pod="api-0"}'
         values: '0+4.996x420'
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="relation", result="mismatch", pod="api-0"}'
@@ -761,7 +766,7 @@ tests:
               summary: "More than 0.1% of compared entity shadow reads mismatched over 6h (top part: statements_missing)"
               description: >-
                 geo-db shadow reads for entity mismatched Postgres in more than 0.1% of
-                compared reads over the last 6h (at least 1000 compared, sustained 30m), breaching the
+                compared reads over the last 6h (at least 1000 compared and 5 mismatches, sustained 30m), breaching the
                 12-04 scorecard 0.100% mismatch-rate bar outside GatewayShadowFailing's 10% threshold.
                 Fields actively serving (mode on) are excluded. Top mismatch part:
                 statements_missing.
@@ -775,7 +780,7 @@ tests:
               summary: "More than 0.1% of compared entitiesConnection shadow reads mismatched over 6h (top part: none)"
               description: >-
                 geo-db shadow reads for entitiesConnection mismatched Postgres in more than 0.1% of
-                compared reads over the last 6h (at least 1000 compared, sustained 30m), breaching the
+                compared reads over the last 6h (at least 1000 compared and 5 mismatches, sustained 30m), breaching the
                 12-04 scorecard 0.100% mismatch-rate bar outside GatewayShadowFailing's 10% threshold.
                 Fields actively serving (mode on) are excluded. Top mismatch part:
                 none.

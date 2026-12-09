@@ -1,0 +1,56 @@
+import {beforeEach, describe, expect, it, vi} from "vitest"
+import {countLight} from "../entityShadow"
+import {__resetGatewayMetricsForTests, activateGatewayMetrics} from "../metrics"
+import {__resetMismatchFirstIdForTests, FIRST_ID_LOG_WINDOW_MS, logFirstMismatchIds} from "../mismatchFirstId"
+
+const ID_A = "a".repeat(32)
+const ID_B = "b".repeat(32)
+const missing = (id: string) => ({result: "mismatch" as const, uncompared: [], detail: {entityId: id, onlyPostgres: 1}})
+const firstIdCalls = (log: {warn: ReturnType<typeof vi.fn>}) =>
+	log.warn.mock.calls.filter(([m]) => String(m).endsWith("mismatch first id"))
+
+describe("first mismatching id per part", () => {
+	beforeEach(() => {
+		__resetGatewayMetricsForTests()
+		__resetMismatchFirstIdForTests()
+		activateGatewayMetrics("entities")
+	})
+
+	it("logs the first id per part even when mismatchLogGate suppresses the full line", () => {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		countLight({log}, "entities", missing(ID_A), {operationName: "Op"}, () => ({log: false, suppressed: 0}))
+		expect(log.warn.mock.calls.filter(([m]) => m === "gateway entities shadow mismatch (light)")).toHaveLength(0)
+		const calls = firstIdCalls(log)
+		expect(calls).toHaveLength(1)
+		expect(calls[0]?.[1]).toMatchObject({part: "statements_missing", entityId: ID_A, field: "entities"})
+	})
+
+	it("logs one line per part per window, then again after the window", () => {
+		const log = {warn: vi.fn()}
+		const d = {entityId: ID_A, onlyPostgres: 1}
+		logFirstMismatchIds(log, "entities", "gateway entities shadow", d, {}, 1000)
+		logFirstMismatchIds(log, "entities", "gateway entities shadow", {...d, entityId: ID_B}, {}, 2000)
+		expect(log.warn).toHaveBeenCalledTimes(1)
+		logFirstMismatchIds(
+			log,
+			"entities",
+			"gateway entities shadow",
+			{...d, entityId: ID_B},
+			{},
+			1000 + FIRST_ID_LOG_WINDOW_MS,
+		)
+		expect(log.warn).toHaveBeenCalledTimes(2)
+		expect(log.warn.mock.calls[1]?.[1]).toMatchObject({entityId: ID_B})
+	})
+
+	it("reads the id from a multi-root first entity and ignores non-id strings", () => {
+		const log = {warn: vi.fn()}
+		logFirstMismatchIds(log, "entities", "gateway entities shadow", {
+			parts: ["statements_missing"],
+			first: {entityId: ID_A},
+			sampledIds: ["not an id with caller text"],
+		})
+		expect(log.warn).toHaveBeenCalledTimes(1)
+		expect(JSON.stringify(log.warn.mock.calls)).not.toContain("caller text")
+	})
+})

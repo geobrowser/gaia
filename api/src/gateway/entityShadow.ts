@@ -102,6 +102,7 @@ import {
 	type UncomparedReason,
 	type UnsupportedReason,
 } from "./metrics"
+import {logFirstMismatchIds} from "./mismatchFirstId"
 import {mismatchPartsOf} from "./mismatchParts"
 import {
 	checkNestedEntities,
@@ -2457,6 +2458,8 @@ export function countLight(
 	recordGatewayShadow(field, outcome.result)
 	if (outcome.result === "mismatch") {
 		recordGatewayMismatchParts(field, mismatchPartsOf(outcome.detail))
+		// Before the gate: one first-id line per part per window survives a suppressed or lost full line.
+		logFirstMismatchIds(deps.log, field, `gateway ${field} shadow`, outcome.detail, context)
 		const gate = mismatchLogGate ? mismatchLogGate() : {log: true, suppressed: 0}
 		if (gate.log)
 			deps.log.warn(`gateway ${field} shadow mismatch (light)`, {
@@ -2696,6 +2699,10 @@ export function createEntityShadow(deps: EntityShadowDeps): FieldShadow {
 			if (lagWould && result === "mismatch" && !otherMismatch) recordGatewayFeederLagWouldUncompare(ENTITY_FIELD)
 			recordGatewayShadow(ENTITY_FIELD, result)
 			if (result === "mismatch") recordGatewayMismatchParts(ENTITY_FIELD, mismatchPartsOf(detail))
+			if (result === "mismatch")
+				logFirstMismatchIds(deps.log, ENTITY_FIELD, "gateway entity shadow", detail, {
+					operationName: classification.operationName,
+				})
 			if (result === "mismatch")
 				deps.log.warn("gateway entity shadow mismatch", {
 					operationName: classification.operationName,
