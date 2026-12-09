@@ -10,7 +10,7 @@
 #   GatewayServeLatencyHigh        served p99 over the 250 ms serve timeout, at least 20 served in 15m, per field
 #   GatewayReadSourceAutoReverted  runtime read-source switch latched a field back to Postgres (gaia_api_gateway_read_source_reverted == 1)
 #   GatewayShadowFailing           more than 10% of a field's compared shadow reads failed or mismatched over 1h, at least 30 compared, sustained 30m
-#   GatewayShadowFailedShareHigh   more than 1% of a shadow-only field's compared shadow reads failed over 1h, at least 100 compared, sustained 30m (12-04 scorecard failed bar: < 1%)
+#   GatewayShadowFailedShareHigh   more than 1% of a shadow-only field's compared shadow reads failed over 1h, at least 100 compared and at least 10 failed, sustained 30m (12-04 scorecard failed bar: < 1%)
 #   GatewayShadowComparedStalled   a field's shadow requests keep arriving (at least 200 in 1h) but no read was compared in that hour (match, mismatch, both_empty, postgres_empty), sustained 15m
 #   GatewayShadowTimeoutShareHigh  more than 50% of a field's failed shadow reads were timeouts over 15m and over 5m, at least 10 and 5 failed, sustained 8m
 #   GatewayShadowMismatchRateHigh  more than 0.1% of a shadow-only field's compared shadow reads mismatched over 6h, at least 1000 compared and at least 5 mismatches, sustained 30m (12-04 scorecard mismatch bar: < 0.1%, top part in annotation)
@@ -145,6 +145,8 @@ spec:
                 > 0.01
               and
               sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|failed"}[1h])) >= 100
+              and
+              sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result="failed"}[1h])) >= 10
             )
             unless
             (sum by (field) (increase(gaia_api_gateway_served_total{namespace="gaia", job="api"}[15m])) > 0)
@@ -157,7 +159,8 @@ spec:
             summary: More than 1% of compared {{ $labels.field }} shadow reads failed (1h, at least 100 compared)
             description: >-
               geo-db shadow reads for the field failed (not mismatched) in more than 1% of the comparisons
-              made in the last hour, sustained for 30m, with at least 100 compared. 1% is the 12-04 scorecard
+              made in the last hour, sustained for 30m, with at least 100 compared and at least 10 failed (at a few
+              hundred compared an hour, 1% is three or four timeouts). 1% is the 12-04 scorecard
               failed bar; GatewayShadowFailing only fires above 10% of failed plus mismatch. Fields actively
               serving (mode on) are excluded. Break it down with
               sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="{{ $labels.field }}"}[1h])).

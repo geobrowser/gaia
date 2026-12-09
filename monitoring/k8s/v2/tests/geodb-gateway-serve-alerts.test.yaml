@@ -396,7 +396,8 @@ tests:
 
   # GatewayShadowFailedShareHigh: failed / (match + mismatch + failed) over 1h above 1% (12-04 scorecard bar),
   # at least 100 compared, for 30m, only for fields staying in shadow (excluded when served_total increases in 15m).
-  # entity: 10 compared/m, 0.12 failed (1.2% > 1%), served_total flat at 0 (shadow) -> fires.
+  # entity: 10 compared/m, 0.2 failed (2% > 1%, 12 failed an hour), served_total flat at 0 (shadow) -> fires.
+  # small: 6.67 compared/m, 0.1 failed (1.5% > 1%, but only 6 failed an hour, under the floor of 10) -> silent.
   # relation: 0.09 failed of 10 (0.9% < 1%) -> under the bar, silent.
   # entities: 0.1 failed of 10 (exact 1.0%, not > 1%) -> silent.
   # space: all failed but 0.4/m (24/h) -> under the floor of 100, silent.
@@ -406,9 +407,13 @@ tests:
     interval: 1m
     input_series:
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="match"}'
-        values: '0+9.88x120'
+        values: '0+9.8x120'
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="failed"}'
-        values: '0+0.12x120'
+        values: '0+0.2x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="small", result="match"}'
+        values: '0+6.57x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="small", result="failed"}'
+        values: '0+0.1x120'
       - series: 'gaia_api_gateway_served_total{namespace="gaia", job="api", field="entity", source="geodb"}'
         values: '0x120'
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="relation", result="match"}'
@@ -441,7 +446,8 @@ tests:
               summary: More than 1% of compared entity shadow reads failed (1h, at least 100 compared)
               description: >-
                 geo-db shadow reads for the field failed (not mismatched) in more than 1% of the comparisons
-                made in the last hour, sustained for 30m, with at least 100 compared. 1% is the 12-04 scorecard
+                made in the last hour, sustained for 30m, with at least 100 compared and at least 10 failed (at a few
+                hundred compared an hour, 1% is three or four timeouts). 1% is the 12-04 scorecard
                 failed bar; GatewayShadowFailing only fires above 10% of failed plus mismatch. Fields actively
                 serving (mode on) are excluded. Break it down with
                 sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="entity"}[1h])).
