@@ -23,6 +23,7 @@ const NOT_FAILURE_CLASS = [
 	"many_spaces",
 	"derived_property",
 	"truncated",
+	"truncated_over_max_page",
 	"count_where_declined",
 	"count_incomplete",
 	"unmapped_space",

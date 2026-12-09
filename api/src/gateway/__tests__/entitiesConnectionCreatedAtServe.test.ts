@@ -362,7 +362,7 @@ describe("serving the createdAt page", () => {
 		})
 		expect(await run(make(tied, deps).deps, q(MAX_PAGE))).toEqual({
 			ok: false,
-			reason: "truncated",
+			reason: "truncated_over_max_page",
 			shape: "createdAt_range",
 		})
 		// many rows, but the window ends in a group that closes inside the read
