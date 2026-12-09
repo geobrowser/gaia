@@ -326,6 +326,60 @@ describe("createServeBreaker", () => {
 		expect(breaker.admit()).toBe("closed")
 	})
 
+	describe("readServeBreakerConfig table", () => {
+		const OPEN = "GEODB_SERVE_BREAKER_OPEN_MS"
+		const THRESHOLD = "GEODB_SERVE_BREAKER_THRESHOLD"
+		const MAX_OPEN = "GEODB_SERVE_BREAKER_MAX_OPEN_MS"
+		const DEFAULTS = {threshold: 5, openMs: 2000, maxOpenMs: 30000}
+
+		it("an unset env gives the whole default table", () => {
+			expect(readServeBreakerConfig({})).toEqual(DEFAULTS)
+		})
+
+		it.each([
+			["empty", ""],
+			["blank", " "],
+			["text", "abc"],
+			["fractional", "1.5"],
+			["negative", "-1"],
+			["NaN", "NaN"],
+			["Infinity", "Infinity"],
+		])("a %s value falls back to that var's default", (_name, raw) => {
+			expect(readServeBreakerConfig({[THRESHOLD]: raw})).toEqual(DEFAULTS)
+			expect(readServeBreakerConfig({[OPEN]: raw})).toEqual(DEFAULTS)
+			expect(readServeBreakerConfig({[MAX_OPEN]: raw})).toEqual(DEFAULTS)
+		})
+
+		it("zero: OPEN_MS 0 is below its min so it defaults; THRESHOLD 0 is kept (off)", () => {
+			// An operator zero must not produce a zero-cooldown breaker.
+			expect(readServeBreakerConfig({[OPEN]: "0"}).openMs).toBe(2000)
+			expect(readServeBreakerConfig({[MAX_OPEN]: "0"}).maxOpenMs).toBe(30000)
+			expect(readServeBreakerConfig({[THRESHOLD]: "0"}).threshold).toBe(0)
+		})
+
+		it("clamps each var to its ceiling", () => {
+			expect(readServeBreakerConfig({[OPEN]: "999999999"}).openMs).toBe(600_000)
+			expect(readServeBreakerConfig({[THRESHOLD]: "99999"}).threshold).toBe(10_000)
+			expect(readServeBreakerConfig({[MAX_OPEN]: "999999999"}).maxOpenMs).toBe(3_600_000)
+		})
+
+		it("maxOpenMs is never below openMs", () => {
+			expect(readServeBreakerConfig({[OPEN]: "5000"}).maxOpenMs).toBe(30000)
+			expect(readServeBreakerConfig({[OPEN]: "60000", [MAX_OPEN]: "1000"})).toMatchObject({
+				openMs: 60000,
+				maxOpenMs: 60000,
+			})
+		})
+
+		it("Number() quirks are accepted as today: surrounding spaces are trimmed and 1e3 is 1000", () => {
+			// Pinned, not endorsed: an operator value must keep behaving as it does now.
+			expect(readServeBreakerConfig({[THRESHOLD]: " 7 "}).threshold).toBe(7)
+			expect(readServeBreakerConfig({[THRESHOLD]: "1e3"}).threshold).toBe(1000)
+			expect(readServeBreakerConfig({[OPEN]: " 7 "}).openMs).toBe(7)
+			expect(readServeBreakerConfig({[OPEN]: "1e3"}).openMs).toBe(1000)
+		})
+	})
+
 	describe("half-open probe", () => {
 		const openIt = (b: ReturnType<typeof createServeBreaker>) => {
 			for (let i = 0; i < 3; i++) b.failure("client_failed")
