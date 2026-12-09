@@ -23,6 +23,19 @@ export function __resetMismatchFirstIdForTests(): void {
 	lastLogged.clear()
 }
 
+/** The ids a relation edge / relationFromEntity / absent-in-Postgres detail names: from, to, then the relation. */
+function relationIdsOf(d: Record<string, unknown>, add: (id: unknown) => void): void {
+	if (isRecord(d.edge)) {
+		add(d.edge.fromEntityId)
+		add(d.edge.toEntityId)
+	}
+	if (isRecord(d.relationFromEntity)) {
+		add(d.relationFromEntity.relationId)
+		add(d.relationFromEntity.postgres)
+	}
+	if (d.absentInPostgres === true) add(d.relationId)
+}
+
 /** The entity ids a mismatch detail names, first mismatching entity first, at most `FIRST_ID_MAX_IDS`. */
 export function mismatchIdsOf(detail: Record<string, unknown> | undefined, contextId?: unknown): string[] {
 	const out: string[] = []
@@ -35,6 +48,12 @@ export function mismatchIdsOf(detail: Record<string, unknown> | undefined, conte
 		if (isRecord(detail.first)) {
 			add(detail.first.entityId)
 			if (isRecord(detail.first.first)) add(detail.first.first.entityId)
+		}
+		relationIdsOf(detail, add)
+		if (isRecord(detail.first)) relationIdsOf(detail.first, add)
+		if (isRecord(detail.rootRelations)) {
+			relationIdsOf(detail.rootRelations, add)
+			if (isRecord(detail.rootRelations.first)) relationIdsOf(detail.rootRelations.first, add)
 		}
 		if (Array.isArray(detail.sampledIds)) for (const id of detail.sampledIds) add(id)
 	}

@@ -91,6 +91,7 @@ import {
 	type UncomparedReason,
 	type UnsupportedReason,
 } from "./metrics"
+import {logFirstMismatchIds} from "./mismatchFirstId"
 import {mismatchPartsOf} from "./mismatchParts"
 import {RECORD_REFERENCE_COLUMN_SET} from "./recordColumns"
 import {analyzeRelationFacets, checkRelationFacets} from "./relationFacetsShadow"
@@ -1930,6 +1931,17 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 			recordGatewayShadow(field, result)
 			if (result === "mismatch")
 				recordGatewayMismatchParts(field, new Set(mismatched.flatMap((j) => mismatchPartsOf(j.detail))))
+			if (result === "mismatch")
+				logFirstMismatchIds(
+					deps.log,
+					field,
+					label,
+					{
+						first: mismatched[0]?.detail,
+						parts: [...new Set(mismatched.flatMap((j) => mismatchPartsOf(j.detail)))],
+					},
+					{operationName: classification.operationName},
+				)
 			if (result === "mismatch")
 				deps.log.warn(`${label} mismatch`, {
 					operationName: classification.operationName,
