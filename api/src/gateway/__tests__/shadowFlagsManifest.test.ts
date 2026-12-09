@@ -804,6 +804,44 @@ function collectGatewayEnvReads(): Set<string> {
 	return found
 }
 
+/**
+ * Every GEODB_* name that api/src/gateway non-test source reads as an environment variable, in any spelling: `env.NAME`,
+ * `process.env.NAME`, `env["NAME"]`, or a quoted `"NAME"` string (config tables such as SHADOW_SAMPLE_ENV_BY_FIELD). Walks
+ * subdirectories, skips __tests__, and ignores names that appear only in comments.
+ */
+function collectGatewayGeoDbEnvReads(): Map<string, string> {
+	const found = new Map<string, string>()
+	const patterns = [
+		/\benv\.(GEODB_[A-Z0-9_]+)\b/g,
+		/\benv\[\s*["'`](GEODB_[A-Z0-9_]+)["'`]\s*\]/g,
+		/["'`](GEODB_[A-Z0-9_]+)["'`]/g,
+	]
+	const walk = (dir: URL) => {
+		for (const entry of readdirSync(dir, {withFileTypes: true})) {
+			if (entry.isDirectory()) {
+				if (entry.name !== "__tests__") walk(new URL(`${entry.name}/`, dir))
+			} else if (entry.isFile() && entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts")) {
+				const text = readFileSync(new URL(entry.name, dir), "utf8")
+					.replace(/\/\*[\s\S]*?\*\//g, "")
+					.replace(/^\s*\/\/.*$/gm, "")
+				for (const re of patterns) {
+					for (const match of text.matchAll(re)) {
+						if (match[1] && !found.has(match[1])) found.set(match[1], entry.name)
+					}
+				}
+			}
+		}
+	}
+	walk(new URL("../", import.meta.url))
+	return found
+}
+
+/**
+ * GEODB_* reads in api/src/gateway that are deliberately not in GATEWAY_ENV_FLAGS. Each needs a one-line reason; an entry
+ * here must still be read by the code, or the allow-list check below fails so stale entries do not pile up.
+ */
+const UNLISTED_GEODB_ENV_READS: Readonly<Record<string, string>> = {}
+
 describe("api k8s manifest gateway and shadow flags", () => {
 	const v2ManifestText = readFileSync(new URL("../../../k8s/v2/api.yaml", import.meta.url), "utf8")
 	const v2ConfigMapText = readFileSync(
@@ -818,6 +856,23 @@ describe("api k8s manifest gateway and shadow flags", () => {
 		const codeReads = collectGatewayEnvReads()
 		const undocumented = [...codeReads].filter((name) => !FLAGS_BY_NAME.has(name)).sort()
 		expect(undocumented).toEqual([])
+	})
+
+	it("lists every GEODB_* env read in api/src/gateway (any subdirectory or spelling) in GATEWAY_ENV_FLAGS or the allow-list", () => {
+		const reads = collectGatewayGeoDbEnvReads()
+		expect(reads.size).toBeGreaterThanOrEqual(20)
+		const unlisted = [...reads.keys()]
+			.filter((name) => !FLAGS_BY_NAME.has(name) && !(name in UNLISTED_GEODB_ENV_READS))
+			.map((name) => `${name} (read in gateway/${reads.get(name)})`)
+			.sort()
+		expect(unlisted).toEqual([])
+		const stale = Object.keys(UNLISTED_GEODB_ENV_READS).filter(
+			(name) => !reads.has(name) || FLAGS_BY_NAME.has(name),
+		)
+		expect(stale).toEqual([])
+		for (const [name, reason] of Object.entries(UNLISTED_GEODB_ENV_READS)) {
+			expect(reason.trim().length, `${name} needs a reason`).toBeGreaterThan(0)
+		}
 	})
 
 	it("keeps GEODB_ENTITY_FEEDER_LAG_ENFORCE off by default: not set in any api manifest, and unset parses as off", () => {
