@@ -20,6 +20,7 @@
  * sentinel as `metas_cursor` (this shadow tolerates no other root).
  */
 
+import {createHash} from "node:crypto"
 import type {SelectionSetNode} from "graphql"
 import type {DerivedReader, DerivedScanReader} from "../geodb/derived"
 import {errorLogFields, type FailReason, failReason, noteReadFailure} from "../geodb/failReason"
@@ -239,6 +240,32 @@ export const NON_META_CURSOR_PREFIXES: readonly string[] = ["feed_signal_run:"]
 export const isMetaCursorKey = (key: string): boolean =>
 	!NON_META_CURSOR_KEYS.has(key) && !NON_META_CURSOR_PREFIXES.some((p) => key.startsWith(p))
 
+/** Prefixes (before the first ':') of gaia's own cursor-key families; only these may appear in a log line by name. */
+const KNOWN_KEY_PREFIXES: ReadonlySet<string> = new Set([
+	"feed_signal_run",
+	"geodb-feeder-applied",
+	"hermes_ipfs_cache",
+	"hermes_pipeline",
+])
+
+/**
+ * A non-identifying description of a cursor key for the warn line: its shape (a known gaia prefix, else "other"), the first
+ * 8 hex of its sha256 and its length. Raw key names can carry writer ids, so the name itself is never logged; the hash
+ * still tells a new key apart from a previous one and can be matched against a candidate name offline.
+ */
+export function describeExtraKey(key: string): {
+	firstExtraKeyShape: string
+	firstExtraKeyHash: string
+	firstExtraKeyLength: number
+} {
+	const prefix = key.split(":", 1)[0] as string
+	return {
+		firstExtraKeyShape: KNOWN_KEY_PREFIXES.has(prefix) ? prefix : "other",
+		firstExtraKeyHash: createHash("sha256").update(key).digest("hex").slice(0, 8),
+		firstExtraKeyLength: key.length,
+	}
+}
+
 /** The writers whose rows the serve resolver requires (metasServe.ts re-exports the same list). */
 const SCAN_EXPECTED_IDS = ["hermes_ipfs_cache", "hermes_pipeline"] as const
 /** Rows one scan reads; the same bound the serve resolver uses. */
@@ -287,7 +314,7 @@ export async function runMetasScan(
 		const parts = new Set<MetasMismatchPart>()
 		let mismatches = 0
 		let compared = 0
-		let firstExtraKey: string | undefined
+		let firstExtra: string | undefined
 		for (const row of rows.slice(0, MAX_SAMPLED_ROWS)) {
 			const mirrored = held.get(row[plan.idKey] as string)
 			if (!mirrored) return {result: "unsupported", reason: "not_mirrored"}
@@ -321,8 +348,7 @@ export async function runMetasScan(
 				if (!pgIds.has(id)) {
 					mismatches++
 					parts.add("meta_rows_extra")
-					// Key name only (never the value), so a new non-meta writer in group 0 is named by the warn line.
-					firstExtraKey = id.slice(0, 64)
+					firstExtra = id
 					break
 				}
 			}
@@ -351,7 +377,7 @@ export async function runMetasScan(
 				rows: compared,
 				mismatches,
 				path: "scan",
-				...(firstExtraKey !== undefined ? {firstExtraKey} : {}),
+				...(firstExtra !== undefined ? describeExtraKey(firstExtra) : {}),
 			},
 		}
 	} catch (error) {
