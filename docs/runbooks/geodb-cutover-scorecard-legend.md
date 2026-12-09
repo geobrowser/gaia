@@ -15,7 +15,7 @@ Each row in the main scorecard table carries a five-slot **`R N C L Z`** cell su
 | `?` | **Unknown** — criterion could not be measured (no data, missing series, incomplete refusal breakdown, or `UNREADABLE` field) | Never treated as a pass; forces `UNPROVEN` / `DEFER` (or `UNREADABLE` / `NO DATA`) |
 | `I` | **Insufficient-N** (`L` only) — p99 ratio exists, but fewer than 30 shadow latency observations (`MIN_LAT_N = 30`) exist in `--lat-window` | Forces `INSUFFICIENT-N` / `HOLD` (or `DEFER` until traffic accumulates) |
 
-> For gateway fields backed by a serve wire op, the `Z` slot prints `per wire op, see Z per wire op table` instead of a single letter; for `gateway.metas`, it prints `n/a, no serve wire op (derived collection)`. The underlying `Z` status still participates in the row's verdict.
+> For gateway fields backed by a serve wire op, the `Z` slot prints `per wire op, see Z per wire op table` instead of a single letter; `gateway.metas` does the same, with its row being `derived_scan` (script line 638 prints it for any row that has an op; the old `n/a, no serve wire op` text is gone). The underlying `Z` status still participates in the row's verdict.
 
 ### The Five Criteria
 
@@ -42,9 +42,12 @@ Each row in the main scorecard table carries a five-slot **`R N C L Z`** cell su
 
 `Z` is a property of the **serve wire op**, not an individual GraphQL field:
 
-- Every non-`metas` gateway read field (other than search) arrives at geo-db as wire op `execute_query`.
-- `search` and `searchConnection` ride `lexical_search` on the serve side.
-- `metas` is served from derived collection 10 (cursors) and has no serve wire op (`Z` is `n/a`).
+- `execute_query`: every gateway read field except `metas` arrives at geo-db as this op, and the script lists all of them (including `search` and `searchConnection`) in this row's "gateway fields behind it" cell (`tools/cutover_scorecard.py` lines 121, 681, 730 in geo-db at `origin/final` b17291e834).
+- `derived_scan`: `gateway.metas` is served from derived collection 10 (cursors) with one `reader.scan` (`api/src/gateway/metasServe.ts:98`), so its `Z` is this op's row, not `n/a` (script line 121, `op=METAS_OP`). Landed in geo-db as a9e3e0423d (originally 5d084ee178).
+- `derived_get`: the per-row derived read. The gateway caller is the search tie-key score read, `reader.get` on `global_scores` (collection 2) and `local_scores` (collection 3) in `api/src/gateway/searchTieKeys.ts:103` and `:151-152`, behind `search` and `searchConnection`; the row's fields cell is `search, searchConnection (tie-key score reads)`. Landed in geo-db as 4d09cce0f0 (originally 07fe40a49b).
+- `lexical_search`: the search serve op. The script has no fields mapping for it (search rows use `GATEWAY_OP`, line 121), so it appears as a row only when it has refusals.
+
+Always-present versus judged only when seen: `execute_query`, `derived_scan` and `derived_get` each always get a row, with a count of 0 and `Z` of `PASS` on a clean window (script lines 687-689, `ops.setdefault`), so a clean window reads `PASS`, not unmeasured; `Z` stays `?` only when `zero_refusals` cannot be known. Every other op, such as `lexical_search`, gets a row only if it occurs in `geodb_requests_refused_by_code_total` (the family prints only refusals seen).
 
 ### How `Z` Evaluates Refusal Codes
 
