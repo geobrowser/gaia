@@ -88,6 +88,27 @@ export function createTieKeys(deps: {
 	reader: DerivedReader
 	globalScoreCache?: GlobalScoreCache
 }): TieKeys {
+	// Global-score reads in flight, shared by every call on this tie-keys function. An entry lives until its score is in the
+	// cache, and is dropped on failure too, so a failed read is never kept. The shared read ignores each caller's `signal`:
+	// a caller that gives up only stops issuing further reads, and the other callers sharing this one still get their score.
+	const inflight = new Map<string, Promise<number>>()
+	const readGlobal = (id: string, cache: GlobalScoreCache): Promise<number> => {
+		const hit = cache.get(id)
+		if (hit !== undefined) return Promise.resolve(hit)
+		let p = inflight.get(id)
+		if (!p) {
+			p = deps.reader
+				.get(GLOBAL_SCORES_COLLECTION, id)
+				.then((row) => {
+					const score = row ? row.score : Number.NaN
+					cache.set(id, score)
+					return score
+				})
+				.finally(() => inflight.delete(id))
+			inflight.set(id, p)
+		}
+		return p
+	}
 	return async (geoIds, scopeSpace, signal) => {
 		const space = scopeSpace?.replaceAll("-", "").toLowerCase()
 		const gaia = await timedSearchCall("tie_keys_id_map", () => deps.gaiaIdsOf(geoIds))
@@ -122,11 +143,13 @@ export function createTieKeys(deps: {
 				const p = i === undefined ? undefined : placed[i]
 				if (i === undefined || !p) return
 				try {
-					const row = await (space
-						? deps.reader.get(LOCAL_SCORES_COLLECTION, p.id + space)
-						: deps.reader.get(GLOBAL_SCORES_COLLECTION, p.id))
-					scores[i] = row ? row.score : Number.NaN
-					cache?.set(p.id, scores[i] as number)
+					if (cache) scores[i] = await readGlobal(p.id, cache)
+					else {
+						const row = await (space
+							? deps.reader.get(LOCAL_SCORES_COLLECTION, p.id + space)
+							: deps.reader.get(GLOBAL_SCORES_COLLECTION, p.id))
+						scores[i] = row ? row.score : Number.NaN
+					}
 				} catch (error) {
 					failed = true
 					throw error
