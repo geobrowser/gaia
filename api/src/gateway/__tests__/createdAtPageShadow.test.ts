@@ -140,6 +140,20 @@ describe("the entitiesConnection shadow with a createdAt range and order page", 
 		expect(series("gaia_api_gateway_shadow_unsupported_total", "reason")).toEqual({created_at_legacy_id: 1})
 	})
 
+	it("labels a createdAt page the read declines with its argument shape", async () => {
+		await run(deps(read(), {budget: {tryAcquire: () => false}} as never), answer())
+		const shaped = renderGatewayMetrics()
+			.split("\n")
+			.filter(
+				(l) =>
+					l.startsWith("gaia_api_gateway_shadow_unsupported_shape_total{") &&
+					l.includes('reason="throttled"'),
+			)
+		expect(shaped).toHaveLength(1)
+		expect(shaped[0]).toContain('field="entitiesConnection"')
+		expect(shaped[0]?.endsWith(" 1")).toBe(true)
+	})
+
 	it("counts a throttled read unsupported and a timed out one failed", async () => {
 		await run(deps(read(), {budget: {tryAcquire: () => false}} as never), answer())
 		expect(series("gaia_api_gateway_shadow_unsupported_total", "reason")).toEqual({throttled: 1})
