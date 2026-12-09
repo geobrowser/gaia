@@ -127,7 +127,21 @@ function createLightListShadow(
 					recordGatewayShadowSkipped(field, "response_unreadable")
 					return
 				}
-				countLight(deps, field, await checkCreatedAtPage(deps, createdAt, pageBody, label), {
+				const pageOutcome = await checkCreatedAtPage(deps, createdAt, pageBody, label)
+				// A planned page the read declines (truncated, no_space, ...) is counted by argument shape too, as the
+				// analysis-time refusals are: `truncated` is the largest entitiesConnection refusal and had no shape.
+				if (pageOutcome.result === "unsupported")
+					noteUnsupported(
+						deps,
+						field,
+						pageOutcome.reason,
+						document,
+						classification.operationName,
+						params.variables,
+						undefined,
+						caller,
+					)
+				countLight(deps, field, pageOutcome, {
 					operationName: classification.operationName,
 					...shape(),
 				})
