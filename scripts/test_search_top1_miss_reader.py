@@ -60,6 +60,45 @@ class Reader(unittest.TestCase):
         p, g, _, _ = r.pair_terms(rec)
         self.assertGreater(p, g)
 
+def named_line(query, pg_name, geo_name, pg, geo, rank=5, key="a"):
+    rec = {
+        "message": "gateway search shadow top1 miss (sampled about 1 a minute)",
+        "query": query,
+        "tieKeys": "ok",
+        "restReranked": True,
+        "geodbRankOfPostgresTop1": rank,
+        "postgresTop1Name": pg_name,
+        "postgresTop1Scores": dict(id="p" + key, bm25=pg[0], **{"global": pg[1]}),
+        "geodbTop5": [dict(id="g" + key, bm25=geo[0], name=geo_name, **{"global": geo[1]})],
+    }
+    return "2026-12-09T01:00:00Z " + json.dumps(rec)
+
+
+class Coverage(unittest.TestCase):
+    def test_pg_top1_wins_only_with_coverage_term(self):
+        # geo-db's pick has the larger bm25 + global terms, so the old replay says Postgres's top1 loses;
+        # the full score (coverage 1 vs 0.5, shorter-name penalty) puts Postgres's top1 first.
+        ln = named_line("bitcoin core", "Bitcoin Core", "Bitcoin", (10.0, 0.5), (40.0, 0.5))
+        kept, _, _ = r.load([ln])
+        s = r.summarize(kept)["search"]
+        self.assertEqual(s["refit_pg_top1_ahead_on_bm25_global_terms"], 0)
+        self.assertEqual(s["refit_replayed_with_names"], 1)
+        self.assertEqual(s["refit_pg_top1_ahead_full_score"], 1)
+        self.assertEqual(s["refit_no_name"], 0)
+
+    def test_null_name_counts_no_name_and_keeps_bm25_global(self):
+        ln = named_line("bitcoin core", "Bitcoin Core", None, (30.0, 0.9), (20.0, 0.1))
+        kept, _, _ = r.load([ln])
+        s = r.summarize(kept)["search"]
+        self.assertEqual(s["refit_no_name"], 1)
+        self.assertEqual(s["refit_replayed_with_names"], 0)
+        self.assertEqual(s["refit_pg_top1_ahead_on_bm25_global_terms"], 1)
+
+    def test_coverage_matches_ranker_tokens(self):
+        # stopwords dropped, trailing plural s folded (length > 3), same as coverageTokens/textCoverage
+        self.assertEqual(r.coverage_length("the Cats of Rome", "Roman cats"), (0.5, 2))
+        self.assertEqual(r.coverage_length("the of", "the Of"), (1.0, 2))
+
 
 if __name__ == "__main__":
     unittest.main()

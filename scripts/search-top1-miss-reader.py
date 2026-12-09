@@ -18,12 +18,15 @@ tieKeys == "none" (no rerank ran, so the weights did not decide the order) is no
 reported as its own count and kept out of the fit pool.
 
 The pool is then split by where geo-db ranked Postgres's top1 (geodbRankOfPostgresTop1, 0-based, -1 absent):
-rank 2-3, rank 4-20 (the refit set), rank >20 or absent. A line's name is only known for Postgres's top1, so
-coverage/length of geo-db's own picks cannot be rebuilt from the line; the replay therefore covers the bm25 and
-global-score terms only and says so.
+rank 2-3, rank 4-20 (the refit set), rank >20 or absent. The replay rebuilds the full non-exact score (bm25 and global terms, the
+coverage bonus and the log length penalty, as in api/src/gateway/searchShadow.ts) for Postgres's top1 and geo-db's top1
+when both carry a Name (geodbTop5[].name, gaia#2469). A line with a null name is counted as `refit_no_name`, left out
+of the coverage/length replay and kept for the bm25 and global terms.
 """
 import argparse
 import json
+import math
+import re
 import sys
 from collections import Counter
 
@@ -32,6 +35,10 @@ BM25_W = 0.1
 GLOBAL_W = 0.1
 SCORE_SHIFT = 1
 SCORE_BOOST = 75
+COVERAGE_BONUS = 200
+LENGTH_PENALTY = 40
+# COVERAGE_STOPWORDS in api/src/gateway/searchShadow.ts
+STOPWORDS = frozenset("the a an of and in on for to is what how with by at vs or".split())
 
 OLD_BUILD_CUTOFF = "2026-12-03T01:00:00"  # ISO prefix compare; kubectl --timestamps is UTC
 
@@ -129,6 +136,40 @@ def pair_terms(rec):
     return term(pb, pgl), term(gb, ggl), pb - gb, pgl - ggl
 
 
+def coverage_tokens(text):
+    """coverageTokens in searchShadow.ts: lowercase, [\\p{L}\\p{N}_]+ runs, a trailing s dropped from tokens longer than 3."""
+    toks = re.findall(r"[^\W]+", text.lower())
+    return [t[:-1] if len(t) > 3 and t.endswith("s") else t for t in toks]
+
+
+def coverage_length(query, name):
+    """textCoverage on a single text: (fraction of the query's content words in the name, the name's token count)."""
+    q = coverage_tokens(query)
+    content = [t for t in q if t not in STOPWORDS]
+    want = content or q
+    toks = coverage_tokens(name)
+    have = set(toks)
+    cov = sum(1 for t in want if t in have) / len(want) if want else 0
+    return cov, len(toks)
+
+
+def full_pair_scores(rec):
+    """(Postgres top1 score, geo-db top1 score) under the full non-exact rerank formula, or None when a score or Name is missing."""
+    pg_name = rec.get("postgresTop1Name")
+    top = rec["geodbTop5"][0] if rec["geodbTop5"] else {}
+    geo_name = top.get("name")
+    terms = pair_terms(rec)
+    if terms is None or not isinstance(pg_name, str) or not isinstance(geo_name, str):
+        return None
+    query = str(rec.get("query", ""))
+
+    def extra(name):
+        cov, length = coverage_length(query, name)
+        return COVERAGE_BONUS * cov - LENGTH_PENALTY * math.log(1 + length)
+
+    return terms[0] + extra(pg_name), terms[1] + extra(geo_name)
+
+
 def summarize(kept):
     out = {}
     for field in ("search", "searchConnection"):
@@ -137,6 +178,8 @@ def summarize(kept):
         refit = [r for r in rows if rank_bucket(r.get("geodbRankOfPostgresTop1")) == "rank4-20"]
         paired = [(r, pair_terms(r)) for r in refit]
         paired = [(r, t) for r, t in paired if t]
+        full = [full_pair_scores(r) for r in refit]
+        replayed = [f for f in full if f]
         flips = sum(1 for _, (p, g, _, _) in paired if p > g)
         out[field] = {
             "pool": len(rows),
@@ -145,6 +188,9 @@ def summarize(kept):
             "refit_rank4_20": len(refit),
             "refit_with_both_scores": len(paired),
             "refit_pg_top1_ahead_on_bm25_global_terms": flips,
+            "refit_replayed_with_names": len(replayed),
+            "refit_no_name": sum(1 for r, f in zip(refit, full) if f is None and pair_terms(r) is not None),
+            "refit_pg_top1_ahead_full_score": sum(1 for p, g in replayed if p > g),
             "refit_pg_top1_name_known": sum(1 for r in refit if r.get("postgresTop1Name")),
         }
     return out
@@ -159,7 +205,7 @@ def report(kept, drops, none_rows):
     lines.append(f"pool (tieKeys ok): {len(kept)}")
     for field, s in summarize(kept).items():
         lines.append(f"{field}: {json.dumps(s, sort_keys=True)}")
-    lines.append("replay scope: bm25 + global terms only; coverage/length need geo-db's Names, which the line does not carry")
+    lines.append("replay scope: bm25 + global terms for every scored line; coverage + length too where both Postgres's top1 and geo-db's top1 carry a Name (lines with a null name count as refit_no_name)")
     return "\n".join(lines)
 
 
