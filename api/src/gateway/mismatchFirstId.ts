@@ -37,6 +37,8 @@ export function mismatchIdsOf(detail: Record<string, unknown> | undefined, conte
 			if (isRecord(detail.first.first)) add(detail.first.first.entityId)
 		}
 		if (Array.isArray(detail.sampledIds)) for (const id of detail.sampledIds) add(id)
+		// createdAt page: the first entity id each side has where the pages part, and each side's end-cursor row id.
+		if (Array.isArray(detail.differingIds)) for (const id of detail.differingIds) add(id)
 	}
 	add(contextId)
 	return out
