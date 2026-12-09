@@ -2,7 +2,7 @@ import type {SelectionSetNode} from "graphql"
 import type {DerivedScanReader} from "../geodb/derived"
 import {argsOf, fieldsOf, parseOperation, responseKeyOf, Unsupported} from "./entityShadow"
 import type {FieldResolver, ResolveResult} from "./gateway"
-import {CURSORS_COLLECTION, isMetaCursorKey, METAS_FIELD, parseCursorValue} from "./metasShadow"
+import {CURSORS_COLLECTION, isMetaCursorKey, MAX_CURSOR_ROWS, METAS_FIELD, parseCursorValue} from "./metasShadow"
 
 /**
  * The geo-db resolver for the `metas` root field (GRAPHQL_GATEWAY_FIELDS `metas=on`).
@@ -29,8 +29,8 @@ import {CURSORS_COLLECTION, isMetaCursorKey, METAS_FIELD, parseCursorValue} from
 
 /** The writers whose `meta` rows Postgres holds live (hermes-pipeline, hermes-ipfs-cache). */
 export const EXPECTED_CURSOR_IDS = ["hermes_ipfs_cache", "hermes_pipeline"] as const
-/** Most rows one scan reads; far above the live two. */
-export const MAX_CURSOR_ROWS = 64
+/** Most rows one scan reads; far above the live two. Defined in metasShadow so the shadow and serve cannot drift. */
+export {MAX_CURSOR_ROWS}
 
 export type MetasServeDeps = {
 	reader: Pick<DerivedScanReader, "scan">

@@ -268,8 +268,8 @@ export function describeExtraKey(key: string): {
 
 /** The writers whose rows the serve resolver requires (metasServe.ts re-exports the same list). */
 const SCAN_EXPECTED_IDS = ["hermes_ipfs_cache", "hermes_pipeline"] as const
-/** Rows one scan reads; the same bound the serve resolver uses. */
-const SCAN_ROWS = 64
+/** Most rows one scan of the cursors collection reads; the shadow and the serve resolver (metasServe re-exports it) share it. */
+export const MAX_CURSOR_ROWS = 64
 
 /**
  * Compares PostGraphile's `body` with what the serve resolver reads: ONE `scan(10, "0", 64)` of the `cursors` collection,
@@ -299,7 +299,7 @@ export async function runMetasScan(
 			.map(record)
 			.filter((r): r is Record<string, unknown> => r !== null && typeof r[plan.idKey] === "string")
 		if (rows.length === 0) return {result: "unsupported", reason: "selection"}
-		const page = await reader.scan(CURSORS_COLLECTION, "0", SCAN_ROWS)
+		const page = await reader.scan(CURSORS_COLLECTION, "0", MAX_CURSOR_ROWS)
 		if (page.more) return {result: "unsupported", reason: "truncated"}
 		const held = new Map<string, {block: bigint; cursor: string}>()
 		for (const row of page.rows) {
