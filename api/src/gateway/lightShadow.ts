@@ -52,6 +52,7 @@ import {
 	ENTITY_TOLERATED_ROOTS,
 	type EntityCardPlan,
 	type EntityShadowDeps,
+	FEEDER_LAG_MIN_SECONDS,
 	fieldsOf,
 	holdsStatement,
 	isPlainField,
@@ -75,6 +76,7 @@ import {
 	readWide,
 	responseKeyOf,
 	secondsOrNull,
+	TIME_LAG_SECONDS,
 	TYPES_PROPERTY,
 	Unsupported,
 	unreadOutcome,
@@ -2314,10 +2316,38 @@ export async function checkLight(
 		if (allSettled && relationCountMismatches.length === 0) settles.push("relation_count")
 	}
 	const badRelationCount = relationCountMismatches.length > 0
+	const isMismatch = bad || badRelations || badInfo || badRelationCount
+	// Observe-only feeder-lag guard, as the card check has it: only statements Postgres holds and geo-db lacks, nothing else wrong.
+	let feederLagWouldUncompare = false
+	if (
+		deps.feederLagObserve &&
+		isMismatch &&
+		missing.length > 0 &&
+		wrong.length === 0 &&
+		unmet.length === 0 &&
+		!outsideSpace &&
+		reverse.geoOnly.length === 0 &&
+		!badRelations &&
+		!badInfo &&
+		!badRelationCount
+	) {
+		let lag: number | null = null
+		try {
+			lag = await deps.feederLagObserve()
+		} catch {
+			lag = null
+		}
+		const updatedAt = plan.card.updatedAt ? (light.card.updatedAt ?? null) : null
+		feederLagWouldUncompare =
+			lag !== null &&
+			lag >= FEEDER_LAG_MIN_SECONDS &&
+			(updatedAt == null || updatedAt >= Math.floor(Date.now() / 1000) - lag - TIME_LAG_SECONDS)
+	}
 	return {
-		result: bad || badRelations || badInfo || badRelationCount ? "mismatch" : "match",
+		result: isMismatch ? "mismatch" : "match",
 		uncompared,
 		settles,
+		...(feederLagWouldUncompare ? {feederLagWouldUncompare: true as const} : {}),
 		detail: {
 			entityId,
 			spaces: read.scope.spaces.length,
@@ -2373,6 +2403,8 @@ export type LightOutcome =
 			detail: Record<string, unknown>
 			/** The page named a property order and its check was skipped for this reason: the order stayed unverified. */
 			orderSkip?: OrderSkipCause
+			/** Mismatch only: the observe-only feeder-lag guard (`feederLagObserve`) would have turned all of it into `uncompared{feeder_lag}`. */
+			feederLagWouldUncompare?: true
 	  }
 
 /**
@@ -2570,6 +2602,15 @@ export async function runLight(
 		return {
 			result: "mismatch",
 			uncompared: plan.uncompared,
+			// Only when the lag guard would have cleared every difference found, not just some of them.
+			...(mismatched.length > 0 &&
+			!filterBreach &&
+			page.result !== "mismatch" &&
+			scan.result !== "mismatch" &&
+			propertyOrder.result !== "mismatch" &&
+			mismatched.every((c) => c.check.result === "mismatch" && c.check.feederLagWouldUncompare === true)
+				? {feederLagWouldUncompare: true as const}
+				: {}),
 			detail: {
 				entities: checks.length,
 				mismatches: mismatched.length,
@@ -2675,13 +2716,19 @@ export async function runLightEntitiesMulti(
 	for (const plan of multiPlan.plans) {
 		outcomes.push({key: plan.key, outcome: await runLight(deps, plan, body, label)})
 	}
-	const mismatched: {key: string; uncompared: UncomparedReason[]; detail: Record<string, unknown>}[] = []
+	const mismatched: {key: string; uncompared: UncomparedReason[]; detail: Record<string, unknown>; lag: boolean}[] =
+		[]
 	const matched: {uncompared: UncomparedReason[]; detail: Record<string, unknown>}[] = []
 	let unsupported: {result: "unsupported"; reason: UnsupportedReason} | null = null
 	let failed = false
 	for (const {key, outcome} of outcomes) {
 		if (outcome.result === "mismatch")
-			mismatched.push({key, uncompared: outcome.uncompared, detail: outcome.detail})
+			mismatched.push({
+				key,
+				uncompared: outcome.uncompared,
+				detail: outcome.detail,
+				lag: outcome.feederLagWouldUncompare === true,
+			})
 		else if (outcome.result === "match") matched.push({uncompared: outcome.uncompared, detail: outcome.detail})
 		else if (outcome.result === "unsupported") unsupported ??= outcome
 		else if (outcome.result === "failed") failed = true
@@ -2697,6 +2744,7 @@ export async function runLightEntitiesMulti(
 		return {
 			result: "mismatch",
 			uncompared: [...uncompared],
+			...(mismatched.every((m) => m.lag) ? {feederLagWouldUncompare: true as const} : {}),
 			detail: {
 				roots: outcomes.length,
 				mismatches: mismatched.length,
