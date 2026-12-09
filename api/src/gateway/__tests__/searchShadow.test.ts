@@ -217,6 +217,7 @@ describe("top1-miss replay log", () => {
 				id: geo(id as string),
 				bm25: null,
 				global: null,
+				name: null,
 			})),
 			scope: "one",
 			postgresCount: 10,
@@ -256,6 +257,31 @@ describe("top1-miss replay log", () => {
 		const lines = missLines(log)
 		expect(lines).toHaveLength(1)
 		expect(lines[0]?.[1]).toMatchObject({tieKeys: "failed", exactLeg: "skipped", exactCount: 2, names: "none"})
+	})
+
+	it("carries each top-five hit's Name, capped at 80 code points, from the rerank's Names read; null when unread", async () => {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const geoIds = [pg[5], pg[1], pg[0]].map((id) => geo(id as string))
+		const long = "x".repeat(200)
+		const searchLexicalScored = vi.fn(async () =>
+			geoIds.map((entity, i) => ({entity, score: 3 - i, texts: ["ada lovelace"]})),
+		)
+		const readCards = vi.fn(async () => [
+			{prop: NAME_PROPERTY, raw: "Ada Lovelace", entity: geoIds[0] as string},
+			{prop: NAME_PROPERTY, raw: long, entity: geoIds[1] as string},
+		])
+		const shadows = createSearchShadows({
+			search: {searchLexical: vi.fn(async () => []), searchLexicalScored},
+			allGeoSpaces: async () => [GEO_SPACE],
+			geoSpaceOf: async (space) => (space === SPACE.replaceAll("-", "") ? GEO_SPACE : null),
+			log,
+			tieKeys: async (ids) => new Map(ids.map((id) => [id, {id, score: 10 - geoIds.indexOf(id)}])),
+			readCards,
+		})
+		await run(shadows, "search", SEARCH, body, {q: "ada", spaceId: SPACE})
+		const top5 = (missLines(log)[0]?.[1] as {geodbTop5: Array<{id: string; name: string | null}>}).geodbTop5
+		const nameOf = new Map(top5.map((h) => [h.id, h.name]))
+		expect([...geoIds.map((id) => nameOf.get(id))]).toEqual(["Ada Lovelace", `${"x".repeat(80)}…`, null])
 	})
 
 	it("reports rank -1 when the other side does not rank the entity, and scope every when unscoped", async () => {
