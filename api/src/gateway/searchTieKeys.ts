@@ -57,8 +57,10 @@ export function createGlobalScoreCache(opts: {
 }
 
 /**
- * The shadow's cache from env: `SHADOW_TIE_KEYS_GLOBAL_SCORE_CACHE_TTL_MS` (default 300000; 0 or invalid-negative turns
- * it off) and `SHADOW_TIE_KEYS_GLOBAL_SCORE_CACHE_MAX_ENTRIES` (default 10000). Undefined when off.
+ * The shadow's cache from env: `SHADOW_TIE_KEYS_GLOBAL_SCORE_CACHE_TTL_MS` (default 300000) and
+ * `SHADOW_TIE_KEYS_GLOBAL_SCORE_CACHE_MAX_ENTRIES` (default 10000). Each value is trimmed and a fraction is floored.
+ * A blank, non-numeric, non-finite or negative value falls back to that variable's default, which is cache ON. Only a
+ * value that comes out as 0 turns the cache off (either variable); then this returns undefined.
  */
 export function readGlobalScoreCache(env: Record<string, string | undefined>): GlobalScoreCache | undefined {
 	const num = (raw: string | undefined, fallback: number) => {
