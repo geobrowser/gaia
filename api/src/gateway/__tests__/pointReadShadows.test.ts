@@ -13,6 +13,7 @@ import {
 	recordGatewayUnsupportedShape,
 	renderGatewayMetrics,
 } from "../metrics"
+import {__resetMismatchFirstIdForTests} from "../mismatchFirstId"
 import {analyzePointRead, createPointReadShadows, MAX_BATCH_IDS} from "../pointReadShadows"
 
 const SPACE = "11111111-1111-4111-8111-111111111111"
@@ -93,7 +94,10 @@ const totals = (field: string, metric = "gaia_api_gateway_shadow_total") =>
 			.map((l) => [l.match(/(?:result|reason|part)="(\w+)"/)?.[1], Number(l.split(" ").pop())]),
 	)
 
-beforeEach(() => __resetGatewayMetricsForTests())
+beforeEach(() => {
+	__resetGatewayMetricsForTests()
+	__resetMismatchFirstIdForTests()
+})
 
 const analyze = (field: "entities" | "relation" | "relations", query: string, vars: Record<string, unknown> = {}) =>
 	analyzePointRead(field, parse(query), null, {spaceId: SPACE, ...vars})
@@ -506,6 +510,42 @@ describe("relation shadow", () => {
 				first: expect.objectContaining({edge: expect.objectContaining({typeId: REL_TYPE})}),
 			}),
 		)
+	})
+
+	it("logs one first-id line for a relation_edge mismatch, and none for a second in the window", async () => {
+		const {shadows, log} = setup(outputs(false))
+		const firstIdLines = () => log.warn.mock.calls.filter(([m]) => String(m).endsWith("mismatch first id"))
+		await run(shadows, "relation", RELATION, {data: {relation: node(cardOf(A, "Ada"))}}, vars)
+		expect(firstIdLines()).toEqual([
+			[
+				"gateway relation shadow mismatch first id",
+				expect.objectContaining({field: "relation", part: "relation_edge", entityId: hex(B)}),
+			],
+		])
+		await run(shadows, "relation", RELATION, {data: {relation: node(cardOf(A, "Ada"))}}, vars)
+		expect(firstIdLines()).toHaveLength(1)
+	})
+
+	it("logs one first-id line for a relation_from_entity mismatch, and none for a second in the window", async () => {
+		const q = `query Q($id: UUID!) { relation(id: $id) { id fromEntityId __typename } }`
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const readRelationEntity = vi.fn(async () => [{prop: REL_TYPE, raw: "", entity: hex(C)}])
+		const shadows = createPointReadShadows({
+			geoDb: {readCard: vi.fn(async () => []), readRelationEntity},
+			geoSpaceOf: async () => GEO_SPACE,
+			log,
+		})
+		const firstIdLines = () => log.warn.mock.calls.filter(([m]) => String(m).endsWith("mismatch first id"))
+		const body = {data: {relation: {id: A, fromEntityId: B, __typename: "Relation"}}}
+		await run(shadows, "relation", q, body, {id: A})
+		expect(firstIdLines()).toEqual([
+			[
+				"gateway relation shadow mismatch first id",
+				expect.objectContaining({field: "relation", part: "relation_from_entity", entityId: hex(A)}),
+			],
+		])
+		await run(shadows, "relation", q, body, {id: A})
+		expect(firstIdLines()).toHaveLength(1)
 	})
 
 	it("is a mismatch when the relation's entity card differs", async () => {

@@ -858,6 +858,7 @@ describe("api k8s manifest gateway and shadow flags", () => {
 		expect(undocumented).toEqual([])
 	})
 
+<<<<<<< HEAD
 	it("lists every GEODB_* env read in api/src/gateway (any subdirectory or spelling) in GATEWAY_ENV_FLAGS or the allow-list", () => {
 		const reads = collectGatewayGeoDbEnvReads()
 		expect(reads.size).toBeGreaterThanOrEqual(20)
@@ -875,6 +876,8 @@ describe("api k8s manifest gateway and shadow flags", () => {
 		}
 	})
 
+=======
+>>>>>>> origin/main
 	it("keeps GEODB_ENTITY_FEEDER_LAG_ENFORCE off by default: not set in any api manifest, and unset parses as off", () => {
 		expect(FLAGS_BY_NAME.get("GEODB_ENTITY_FEEDER_LAG_ENFORCE")?.kind).toBe("shadow")
 		for (const text of [v2ManifestText, prodManifestText, stagingManifestText]) {

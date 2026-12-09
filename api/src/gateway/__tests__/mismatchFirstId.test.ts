@@ -83,6 +83,47 @@ describe("first mismatching id per part", () => {
 		expect(geoOnly.warn.mock.calls[0]?.[1]).toMatchObject({direction: "geodb_extra"})
 	})
 
+	it("names the space, relation type and referrer of the first differing backlink row", () => {
+		const SPACE = "4582fbbee28a16589154f7e36f1ee3c5"
+		const TYPE = "806d52bc27e94c9193c057978b093351"
+		const FROM = "aaaaaaaabbbbbbbbccccccccdddddddd"
+		const pg = {warn: vi.fn()}
+		logFirstMismatchIds(pg, "entity", "gateway entity shadow", {
+			entityId: ID_A,
+			parts: ["backlink_rows"],
+			onlyPostgres: [`${SPACE}:${TYPE}:${FROM}`],
+			onlyGeoDb: [],
+		})
+		expect(pg.warn.mock.calls[0]?.[1]).toMatchObject({
+			direction: "pg_extra",
+			spaceId: SPACE,
+			typeId: TYPE,
+			referrerId: FROM,
+		})
+		__resetMismatchFirstIdForTests()
+		const geo = {warn: vi.fn()}
+		logFirstMismatchIds(geo, "entity", "gateway entity shadow", {
+			entityId: ID_A,
+			parts: ["backlink_rows"],
+			first: {entityId: ID_A, onlyPostgres: [], onlyGeoDb: [`${SPACE}::${FROM}`], onlyGeoDbProps: [TYPE]},
+		})
+		expect(geo.warn.mock.calls[0]?.[1]).toMatchObject({
+			direction: "geodb_extra",
+			spaceId: SPACE,
+			typeId: TYPE,
+			referrerId: FROM,
+		})
+		__resetMismatchFirstIdForTests()
+		const junk = {warn: vi.fn()}
+		logFirstMismatchIds(junk, "entity", "gateway entity shadow", {
+			entityId: ID_A,
+			parts: ["backlink_rows"],
+			onlyPostgres: ["caller text::not an id"],
+		})
+		expect(junk.warn.mock.calls[0]?.[1]).not.toHaveProperty("spaceId")
+		expect(junk.warn.mock.calls[0]?.[1]).not.toHaveProperty("referrerId")
+	})
+
 	it("adds no direction to a part that is not backlink_rows", () => {
 		const log = {warn: vi.fn()}
 		logFirstMismatchIds(log, "entity", "gateway entity shadow", {entityId: ID_A, onlyPostgres: [1]})
