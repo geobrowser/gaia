@@ -4,6 +4,8 @@ What to do when an `api.security` alert fires, or when you want to know who is m
 
 The signals come from `api/src/kg/securitySignalsPlugin.ts`. Alerts are in [`monitoring/k8s/v2/api-security-alerts.yaml`](../../monitoring/k8s/v2/api-security-alerts.yaml), and the **Gaia API Security Signals** dashboard is in [`monitoring/k8s/v2/api-security-dashboard.yaml`](../../monitoring/k8s/v2/api-security-dashboard.yaml).
 
+For the gateway shadow's `unsupported` refusals (who sends a query geo-db cannot judge), see [gateway-unsupported-triage.md](gateway-unsupported-triage.md).
+
 ## What is measured
 
 | signal | meaning | normal? |
