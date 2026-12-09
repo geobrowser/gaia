@@ -42,6 +42,19 @@ export function mismatchIdsOf(detail: Record<string, unknown> | undefined, conte
 	return out
 }
 
+const nonEmpty = (v: unknown): boolean => Array.isArray(v) && v.length > 0
+
+/** Which store held rows the other lacked, for a backlink_rows difference; null when neither list says (or both do). */
+export function backlinkDirectionOf(detail: Record<string, unknown> | undefined): "pg_extra" | "geodb_extra" | null {
+	let pg = false
+	let geo = false
+	for (let d: unknown = detail, depth = 0; isRecord(d) && depth < 3; d = d.first, depth++) {
+		pg ||= nonEmpty(d.onlyPostgres)
+		geo ||= nonEmpty(d.onlyGeoDb)
+	}
+	return pg === geo ? null : pg ? "pg_extra" : "geodb_extra"
+}
+
 /**
  * Logs one `<label> mismatch first id` line for each part of this mismatch not yet logged in the window. Never throws.
  * `log` is called at most once per part per window per field.
@@ -58,6 +71,7 @@ export function logFirstMismatchIds(
 		const ids = mismatchIdsOf(detail, context.entityId)
 		if (ids.length === 0) return
 		const parts: MismatchPart[] = mismatchPartsOf(detail)
+		const direction = parts.includes("backlink_rows") ? backlinkDirectionOf(detail) : null
 		for (const part of parts) {
 			const key = `${field}\t${part}`
 			const last = lastLogged.get(key)
@@ -68,6 +82,7 @@ export function logFirstMismatchIds(
 				field,
 				part,
 				entityId: ids[0],
+				...(part === "backlink_rows" && direction ? {direction} : {}),
 				...(ids.length > 1 ? {sampledIds: ids} : {}),
 			})
 		}

@@ -53,4 +53,33 @@ describe("first mismatching id per part", () => {
 		expect(log.warn).toHaveBeenCalledTimes(1)
 		expect(JSON.stringify(log.warn.mock.calls)).not.toContain("caller text")
 	})
+
+	it("names the direction of a backlink_rows difference on its first-id line", () => {
+		const pgOnly = {warn: vi.fn()}
+		logFirstMismatchIds(pgOnly, "entity", "gateway entity shadow", {
+			entityId: ID_A,
+			parts: ["backlink_rows"],
+			onlyPostgres: ["k1"],
+			onlyGeoDb: [],
+		})
+		expect(pgOnly.warn.mock.calls[0]?.[1]).toMatchObject({
+			part: "backlink_rows",
+			entityId: ID_A,
+			direction: "pg_extra",
+		})
+		__resetMismatchFirstIdForTests()
+		const geoOnly = {warn: vi.fn()}
+		logFirstMismatchIds(geoOnly, "entity", "gateway entity shadow", {
+			entityId: ID_A,
+			parts: ["backlink_rows"],
+			first: {entityId: ID_A, onlyPostgres: [], onlyGeoDb: ["k2"]},
+		})
+		expect(geoOnly.warn.mock.calls[0]?.[1]).toMatchObject({direction: "geodb_extra"})
+	})
+
+	it("adds no direction to a part that is not backlink_rows", () => {
+		const log = {warn: vi.fn()}
+		logFirstMismatchIds(log, "entity", "gateway entity shadow", {entityId: ID_A, onlyPostgres: [1]})
+		expect(log.warn.mock.calls[0]?.[1]).not.toHaveProperty("direction")
+	})
 })
