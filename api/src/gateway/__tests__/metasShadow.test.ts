@@ -1,7 +1,8 @@
+import {createHash} from "node:crypto"
 import {parse} from "graphql"
 import {describe, expect, it} from "vitest"
 import type {DerivedRow} from "../../geodb/derived"
-import {analyzeMetas, type MetasPlan, runMetas, runMetasScan} from "../metasShadow"
+import {analyzeMetas, describeExtraKey, type MetasPlan, runMetas, runMetasScan} from "../metasShadow"
 
 const hex = (s: string) => Buffer.from(s, "utf8").toString("hex")
 const PLAN: MetasPlan = {
@@ -185,6 +186,34 @@ describe("metas shadow compare v2: mismatch parts & serve-parity checks", () => 
 			result: "mismatch",
 			parts: expect.arrayContaining(["meta_rows_extra", "meta_total_count"]),
 		})
+	})
+
+	it("describes the first extra cursor key without naming it, and nothing when only filtered keys are held", async () => {
+		const extra = await runMetasScan(
+			scanner({...live, "unexpected-writer:1": "200:{}"}),
+			PLAN,
+			bothPg(),
+			undefined,
+			{
+				compareV2: true,
+			},
+		)
+		const hash = createHash("sha256").update("unexpected-writer:1").digest("hex").slice(0, 8)
+		expect(extra).toMatchObject({
+			result: "mismatch",
+			detail: {firstExtraKeyShape: "other", firstExtraKeyHash: hash, firstExtraKeyLength: 19},
+		})
+		expect(JSON.stringify(extra)).not.toContain("unexpected-writer")
+		expect(describeExtraKey("feed_signal_run:x").firstExtraKeyShape).toBe("feed_signal_run")
+		const filtered = await runMetasScan(
+			scanner({...live, "geodb-feeder-applied": "200:{}", "feed_signal_run:completed": "300:x"}),
+			PLAN,
+			bothPg(),
+			undefined,
+			{compareV2: true},
+		)
+		expect(filtered).toMatchObject({result: "match", parts: []})
+		if (filtered.result === "match") expect(filtered.detail).not.toHaveProperty("firstExtraKeyHash")
 	})
 
 	it("does NOT flag meta_rows_extra or meta_total_count when query carries meta_filter", async () => {
