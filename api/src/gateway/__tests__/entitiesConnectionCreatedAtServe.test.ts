@@ -343,10 +343,82 @@ describe("serving the createdAt page", () => {
 			[dashed(ids[2]?.id as string)],
 		])
 		const big = Array.from({length: MAX_PAGE + 5}, (_, i) => ({id: hex(i + 1), seconds: T0 + i}))
-		expect(await run(make(big, {allGeoSpaces: async () => [SPACE]} as never).deps, query)).toEqual({
-			ok: false,
-			reason: "truncated",
-			shape: "createdAt_range",
+		// a set past one read is now read whole, in chunks
+		const wide = make(big, {allGeoSpaces: async () => [SPACE]} as never)
+		expect(await run(wide.deps, query)).toMatchObject({
+			ok: true,
+			data: {
+				entitiesConnection: {nodes: big.slice(0, 3).map((m) => ({id: m.id})), pageInfo: {hasNextPage: true}},
+			},
+		})
+		expect(wide.readTypeCreatedAt.mock.calls.length).toBeGreaterThan(1)
+	})
+
+	describe("no-order whole-set read in chunks", () => {
+		const q = (first: number) =>
+			`{ entitiesConnection(typeId: "${TYPE}", first: ${first}, filter: {createdAt: {greaterThanOrEqualTo: "${T0}"}}) { nodes { id createdAt } pageInfo { hasNextPage } } }`
+		const deps = {allGeoSpaces: async () => [SPACE]} as never
+		const nodesOf = (r: unknown) =>
+			(r as {data: {entitiesConnection: {nodes: {id: string}[]}}}).data.entitiesConnection.nodes
+
+		it("serves 250 rows over three chunks, first=300, id-ordered", async () => {
+			const set = Array.from({length: 250}, (_, i) => ({id: hex(((i * 7919) % 100003) + 1), seconds: T0 + i}))
+			const m = make(set, deps)
+			const served = await run(m.deps, q(300))
+			expect(served).toMatchObject({ok: true, data: {entitiesConnection: {pageInfo: {hasNextPage: false}}}})
+			expect(nodesOf(served).map((n) => n.id)).toEqual(set.map((x) => x.id).sort())
+			expect(m.readTypeCreatedAt).toHaveBeenCalledTimes(3)
+		})
+
+		it("reports hasNextPage when the set outruns the window", async () => {
+			const set = Array.from({length: 250}, (_, i) => ({id: hex(i + 1), seconds: T0 + i}))
+			const served = await run(make(set, deps).deps, q(200))
+			expect(nodesOf(served)).toHaveLength(200)
+			expect(served).toMatchObject({data: {entitiesConnection: {pageInfo: {hasNextPage: true}}}})
+		})
+
+		it("sees a second split across two chunks whole, once", async () => {
+			// 95 singles, then 10 rows in one second straddling the 100-row chunk edge
+			const set = [
+				...Array.from({length: 95}, (_, i) => ({id: hex(i + 1), seconds: T0 + i})),
+				...Array.from({length: 10}, (_, i) => ({id: hex(200 + i), seconds: T0 + 500})),
+			]
+			const served = await run(make(set, deps).deps, q(300))
+			expect(nodesOf(served)).toHaveLength(105)
+		})
+
+		it("declines truncated when 100 rows share one second", async () => {
+			const set = Array.from({length: 100}, (_, i) => ({id: hex(i + 1), seconds: T0 + 5}))
+			expect(await run(make(set, deps).deps, q(300))).toEqual({
+				ok: false,
+				reason: "truncated",
+				shape: "createdAt_range",
+			})
+		})
+
+		it("declines truncated when an 11th chunk would be needed", async () => {
+			const set = Array.from({length: 1000}, (_, i) => ({id: hex(i + 1), seconds: T0 + i}))
+			const m = make(set, deps)
+			expect(await run(m.deps, q(300))).toEqual({ok: false, reason: "truncated", shape: "createdAt_range"})
+			expect(m.readTypeCreatedAt).toHaveBeenCalledTimes(10)
+		})
+
+		it("still declines a request past 1000 rows as truncated_over_max_page, without reading", async () => {
+			const m = make([], deps)
+			expect(await run(m.deps, q(1001))).toEqual({
+				ok: false,
+				reason: "truncated_over_max_page",
+				shape: "createdAt_range",
+			})
+			expect(m.readTypeCreatedAt).not.toHaveBeenCalled()
+		})
+
+		it("keeps the ordered first=48 same-second lookahead decline", async () => {
+			const tied = Array.from({length: 150}, (_, i) => ({id: hex(i + 1), seconds: T0 + 1}))
+			const ordered = `{ entitiesConnection(typeId: "${TYPE}", first: 48, filter: {createdAt: {greaterThanOrEqualTo: "${T0}"}}, orderBy: [CREATED_AT_ASC]) { nodes { id } } }`
+			const m = make(tied, deps)
+			expect(await run(m.deps, ordered)).toEqual({ok: false, reason: "truncated", shape: "createdAt_range"})
+			expect(m.readTypeCreatedAt).toHaveBeenCalledTimes(1)
 		})
 	})
 
@@ -542,11 +614,7 @@ describe("serving the createdAt page", () => {
 			const bare = withSpaces(members(), {}, {spacesOf: undefined})
 			expect(await run(bare.deps, AGENDAS, {since: String(T0)})).toEqual({ok: false, reason: "not_enabled"})
 			const big = Array.from({length: MAX_PAGE + 5}, (_, i) => ({id: hex(i + 1), seconds: T0 + i}))
-			expect(await run(withSpaces(big, {}).deps, AGENDAS, {since: String(T0)})).toEqual({
-				ok: false,
-				reason: "truncated",
-				shape: "createdAt_range",
-			})
+			expect((await run(withSpaces(big, {}).deps, AGENDAS, {since: String(T0)})).ok).toBe(true)
 		})
 
 		it("still declines a spacesIn that takes arguments or selects another field", () => {

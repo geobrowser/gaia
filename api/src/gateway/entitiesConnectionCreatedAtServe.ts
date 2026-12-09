@@ -36,7 +36,8 @@ import {type SpaceRow, spacesInOf} from "./spacesInRead"
  * - `spacesIn { id type }` is the Spaces holding the node, in Space id order, read for the page's rows only (spacesInRead.ts,
  *   the same read as the plain `entitiesConnection` serve). With no `orderBy` (RecentDebateAgendas) PostGraphile's order is the
  *   primary key, id ascending (the cursor above is `primary_key_asc`), so the page is the first rows of the filtered set by gaia
- *   id and only a read of the whole set can say which: a read that may hold more declines `truncated`.
+ *   id and only a read of the whole set can say which: the set is read in up to 10 chunks (a chunk is MAX_PAGE rows, the
+ *   next starts at its last second, repeats dropped), and a set not closed by a short chunk, or a second of MAX_PAGE rows, declines `truncated`.
  * - `startCursor`, `hasPreviousPage`, `edges` and `totalCount` decline: a previous-page figure and a total are other reads.
  *
  * Needs a store that reads an instant operand in a `where` term (geo-db bea6d50c97): an older one refuses the document,
@@ -294,6 +295,10 @@ export type CreatedAtServeDeps = EntitiesServeDeps & {
 	allGeoSpaces?: () => Promise<string[]>
 }
 
+/** The most rows, and sequential geo-db reads, a no-order page's whole-set read may take (10 chunks of MAX_PAGE). */
+const MAX_WHOLE_SET_READS = 10
+const MAX_WHOLE_SET_ROWS = MAX_WHOLE_SET_READS * MAX_PAGE
+
 type Row = {id: string; seconds: number; geo: string}
 
 const compareIds = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
@@ -326,7 +331,10 @@ export async function serveCreatedAt(
 	// The window and its lookahead row: whether anything follows the page.
 	const needed = plan.offset + plan.first + 1
 	// The request itself outruns the cap: no read could answer it, so it is told apart from a read that came back possibly partial.
-	if (needed > MAX_PAGE) return decline("truncated_over_max_page", truncatedShape(plan))
+	// A page with no order is the primary-key order, which only the whole set can answer, so it is read in chunks (below).
+	const wholeSet = !plan.order
+	if (needed > (wholeSet ? MAX_WHOLE_SET_ROWS + 1 : MAX_PAGE))
+		return decline("truncated_over_max_page", truncatedShape(plan))
 	// The cursor's own second stays in range (rows of it before the cursor's id are dropped below).
 	let gte = plan.gte
 	let lt = plan.lt
@@ -335,23 +343,58 @@ export async function serveCreatedAt(
 		else lt = Math.min(lt ?? Number.POSITIVE_INFINITY, plan.after.seconds + 1)
 	}
 	if (gte === null && lt === null) return decline("filter")
-	let read: Awaited<ReturnType<typeof readTypeCreatedAt>>
-	try {
-		read = await readTypeCreatedAt({
+	type ReadRows = Awaited<ReturnType<typeof readTypeCreatedAt>>
+	const readOnce = (from: number | null, direction: "asc" | "desc"): Promise<ReadRows> =>
+		readTypeCreatedAt({
 			geoSpaceIds,
 			typeId: conformingId("entity", plan.typeId),
-			direction: plan.order?.direction ?? "asc",
-			...(gte !== null ? {gteMicros: `${gte}000000`} : {}),
+			direction,
+			...(from !== null ? {gteMicros: `${from}000000`} : {}),
 			...(lt !== null && Number.isFinite(lt) ? {ltMicros: `${lt}000000`} : {}),
 			first: MAX_PAGE,
 			...(timeoutMs ? {timeoutMs} : {}),
 		})
+	let read: ReadRows
+	let full: boolean
+	try {
+		if (!wholeSet) {
+			read = await readOnce(gte, plan.order?.direction ?? "asc")
+			full = read.length >= MAX_PAGE
+		} else {
+			// Ascending chunks, each starting at the previous chunk's last second (inclusive, so a second split across two chunks
+			// is seen whole; the repeats are dropped by entity). A chunk under MAX_PAGE ends the set.
+			read = []
+			full = true
+			const seen = new Set<string>()
+			let from = gte
+			for (let reads = 0; reads < MAX_WHOLE_SET_READS && full; reads++) {
+				const chunk = await readOnce(from, "asc")
+				if (signal.aborted) return decline("timeout")
+				if (new Set(chunk.map((row) => row.entity)).size !== chunk.length) return decline("duplicate_entity")
+				for (const row of chunk) {
+					if (seen.has(row.entity)) continue
+					seen.add(row.entity)
+					read.push(row)
+				}
+				if (chunk.length < MAX_PAGE) {
+					full = false
+					break
+				}
+				const nanos = instantNanos(chunk[chunk.length - 1]?.raw as string)
+				if (nanos === null) return decline("error")
+				const next = Number(nanos / 1_000_000_000n)
+				// MAX_PAGE rows in one second: the chunk cannot advance.
+				if (next === from) return decline("truncated", truncatedShape(plan))
+				from = next
+			}
+			// The read cap ran out before a short chunk.
+			if (full) return decline("truncated", truncatedShape(plan))
+		}
 	} catch (error) {
 		// An older store refuses the form, a slow one times out: PostGraphile answers either way.
 		return decline(error instanceof GeoDbError ? error.reason : "error")
 	}
 	if (signal.aborted) return decline("timeout")
-	const full = read.length >= MAX_PAGE
 	const geoIds = read.map((row) => row.entity)
 	if (new Set(geoIds).size !== geoIds.length) return decline("duplicate_entity")
 	const gaia = await deps.gaiaIdsOf(geoIds)
