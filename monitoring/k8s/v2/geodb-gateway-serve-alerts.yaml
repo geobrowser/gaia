@@ -173,7 +173,13 @@ spec:
               )
             ) >= 200
             unless on (field)
-            sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|both_empty|postgres_empty"}[1h])) > 0
+            (
+              sum by (field) (increase(gaia_api_gateway_shadow_total{namespace="gaia", job="api", result=~"match|mismatch|both_empty|postgres_empty"}[1h])) > 0
+              # search and searchConnection record their comparisons in gaia_api_gateway_shadow_search_total (searchMetrics.ts),
+              # never in shadow_total, so without this leg both fields fired with thousands compared per 6h (12-08).
+              or
+              sum by (field) (increase(gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", outcome=~"compared|both_empty|postgres_empty"}[1h])) > 0
+            )
           for: 15m
           labels:
             severity: warning
