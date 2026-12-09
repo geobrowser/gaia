@@ -888,8 +888,44 @@ tests:
                 A geo-db p99 of 5 s is the top histogram bucket, so the true ratio is at least this.
                 RUNBOOK section 7.
 
-  # Same slow search shape, but only 60 compared an hour: under the floor of 100, silent.
+  # Floor of 100 compared in 1h for every field except search and searchConnection (floor 20). Same slow shape
+  # (geo-db in (0.25, 1] s, Postgres in 0.25 s or less) with 60 compared an hour: spaces and entity stay silent.
   - name: shadow p99 ratio ignores a field under 100 compared an hour
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", field="spaces", le="0.25"}'
+        values: '0+0x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", field="spaces", le="1"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", field="spaces", le="+Inf"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", field="spaces", le="0.25"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", field="spaces", le="1"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", field="spaces", le="+Inf"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="spaces", result="match"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", field="entity", le="0.25"}'
+        values: '0+0x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", field="entity", le="1"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", field="entity", le="+Inf"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", field="entity", le="0.25"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", field="entity", le="1"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", field="entity", le="+Inf"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="entity", result="match"}'
+        values: '0+1x120'
+    alert_rule_test:
+      - {eval_time: 100m, alertname: GatewayShadowSlowerThanPostgres, exp_alerts: []}
+
+  # search and searchConnection: 60 compared an hour is over their floor of 20 (under 100), so both fire.
+  - name: shadow p99 ratio floor is 20 compared an hour for search and searchConnection
     interval: 1m
     input_series:
       - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", field="search", le="0.25"}'
@@ -906,6 +942,79 @@ tests:
         values: '0+1x120'
       - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="search", result="match"}'
         values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", field="searchConnection", le="0.25"}'
+        values: '0+0x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", field="searchConnection", le="1"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", field="searchConnection", le="+Inf"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", field="searchConnection", le="0.25"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", field="searchConnection", le="1"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", field="searchConnection", le="+Inf"}'
+        values: '0+1x120'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="searchConnection", result="match"}'
+        values: '0+1x120'
+    alert_rule_test:
+      - eval_time: 100m
+        alertname: GatewayShadowSlowerThanPostgres
+        exp_alerts:
+          - exp_labels: {severity: warning, service: api, namespace: gaia, field: search}
+            exp_annotations:
+              summary: geo-db shadow p99 for search is over 2x the Postgres p99 (1h, at least 100 compared)
+              description: >-
+                The geo-db shadow read p99 for the field has been more than twice the Postgres p99 over the
+                last hour for 30m, with at least 100 compared. This is the Friday latency bar for every
+                shadowed field. Compare the two with
+                histogram_quantile(0.99, sum by (le) (rate(gaia_api_gateway_shadow_geodb_seconds_bucket{field="search"}[1h]))) and
+                histogram_quantile(0.99, sum by (le) (rate(gaia_api_gateway_shadow_postgres_seconds_bucket{field="search"}[1h]))).
+                A geo-db p99 of 5 s is the top histogram bucket, so the true ratio is at least this.
+                RUNBOOK section 7.
+          - exp_labels: {severity: warning, service: api, namespace: gaia, field: searchConnection}
+            exp_annotations:
+              summary: geo-db shadow p99 for searchConnection is over 2x the Postgres p99 (1h, at least 100 compared)
+              description: >-
+                The geo-db shadow read p99 for the field has been more than twice the Postgres p99 over the
+                last hour for 30m, with at least 100 compared. This is the Friday latency bar for every
+                shadowed field. Compare the two with
+                histogram_quantile(0.99, sum by (le) (rate(gaia_api_gateway_shadow_geodb_seconds_bucket{field="searchConnection"}[1h]))) and
+                histogram_quantile(0.99, sum by (le) (rate(gaia_api_gateway_shadow_postgres_seconds_bucket{field="searchConnection"}[1h]))).
+                A geo-db p99 of 5 s is the top histogram bucket, so the true ratio is at least this.
+                RUNBOOK section 7.
+
+  # search and searchConnection with only 5 compared an hour (one sample every 12m) are under the floor of 20: silent.
+  - name: shadow p99 ratio ignores search and searchConnection under 20 compared an hour
+    interval: 12m
+    input_series:
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", field="search", le="0.25"}'
+        values: '0+0x12'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", field="search", le="1"}'
+        values: '0+1x12'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", field="search", le="+Inf"}'
+        values: '0+1x12'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", field="search", le="0.25"}'
+        values: '0+1x12'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", field="search", le="1"}'
+        values: '0+1x12'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", field="search", le="+Inf"}'
+        values: '0+1x12'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="search", result="match"}'
+        values: '0+1x12'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", field="searchConnection", le="0.25"}'
+        values: '0+0x12'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", field="searchConnection", le="1"}'
+        values: '0+1x12'
+      - series: 'gaia_api_gateway_shadow_geodb_seconds_bucket{namespace="gaia", job="api", field="searchConnection", le="+Inf"}'
+        values: '0+1x12'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", field="searchConnection", le="0.25"}'
+        values: '0+1x12'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", field="searchConnection", le="1"}'
+        values: '0+1x12'
+      - series: 'gaia_api_gateway_shadow_postgres_seconds_bucket{namespace="gaia", job="api", field="searchConnection", le="+Inf"}'
+        values: '0+1x12'
+      - series: 'gaia_api_gateway_shadow_total{namespace="gaia", job="api", field="searchConnection", result="match"}'
+        values: '0+1x12'
     alert_rule_test:
       - {eval_time: 100m, alertname: GatewayShadowSlowerThanPostgres, exp_alerts: []}
 
