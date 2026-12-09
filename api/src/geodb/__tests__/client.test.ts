@@ -18,6 +18,8 @@ import {
 	holdersDocument,
 	isHoldersUnknownArgument,
 	MAX_TYPE_SCAN,
+	type PoolLoad,
+	poolSaturated,
 	type SpawnPipe,
 	spacesOfDocument,
 	typeScanDocument,
@@ -2870,5 +2872,44 @@ describe("GEODB_CARD_DEDICATED_SLOTS reserved served/card pool slots", () => {
 		invalid.workers[1]?.replyNext("")
 		await Promise.all([inv1, inv2])
 		invalid.client.close()
+	})
+})
+
+describe("poolSaturated", () => {
+	const withLoad = (load: PoolLoad) => ({load: () => load})
+
+	it("is undefined for no client, a client without load, or a queue limit of 0 or less", () => {
+		expect(poolSaturated(undefined, 4)).toBeUndefined()
+		expect(poolSaturated({}, 4)).toBeUndefined()
+		expect(poolSaturated(withLoad({slots: 2, busy: 2, queued: 9}), 0)).toBeUndefined()
+		expect(poolSaturated(withLoad({slots: 2, busy: 2, queued: 9}), -1)).toBeUndefined()
+	})
+
+	it("is true only when every slot is busy and the queue has reached the limit", () => {
+		expect(poolSaturated(withLoad({slots: 2, busy: 2, queued: 4}), 4)?.()).toBe(true)
+		expect(poolSaturated(withLoad({slots: 2, busy: 2, queued: 3}), 4)?.()).toBe(false)
+		// One idle slot: not saturated however long the queue.
+		expect(poolSaturated(withLoad({slots: 2, busy: 1, queued: 99}), 4)?.()).toBe(false)
+		expect(poolSaturated(withLoad({slots: 2, busy: 3, queued: 4}), 4)?.()).toBe(true)
+	})
+
+	it("re-reads the load on every call", () => {
+		const load = {slots: 2, busy: 2, queued: 0}
+		const saturated = poolSaturated({load: () => load}, 4)
+		expect(saturated?.()).toBe(false)
+		load.queued = 5
+		expect(saturated?.()).toBe(true)
+		load.busy = 1
+		expect(saturated?.()).toBe(false)
+	})
+
+	it("calls load as a method of the client", () => {
+		const client = {
+			slots: 2,
+			load(this: {slots: number}): PoolLoad {
+				return {slots: this.slots, busy: 2, queued: 4}
+			},
+		}
+		expect(poolSaturated(client, 4)?.()).toBe(true)
 	})
 })
