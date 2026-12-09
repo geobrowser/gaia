@@ -130,6 +130,19 @@ describe("analyzeCountOnly", () => {
 		})
 	})
 
+	it("names a vote-filtered count inside a multi-root document (count_only_voted_by_multi_root)", () => {
+		// The live profile-rail shape: positions is one root of a document with non-entitiesConnection roots, past the root cap.
+		const positions = `positions: entitiesConnection(votedBy: "${T1}", votedByKinds: [0], votedByTypes: ["${TYPE}"]) { totalCount }`
+		const members = (alias: string) => `${alias}: membersConnection { totalCount }`
+		expect(plan(`${members("m")} ${positions}`)).toEqual({ok: false, reason: "count_only_voted_by_multi_root"})
+		expect(plan(`${positions} ${members("m")}`)).toEqual({ok: false, reason: "count_only_voted_by_multi_root"})
+		const nine = Array.from({length: 8}, (_, i) => members(`m${i}`)).join(" ")
+		expect(plan(`${nine} ${positions}`)).toEqual({ok: false, reason: "count_only_voted_by_multi_root"})
+		// unchanged: a document without a vote root, and vote roots among count-only entitiesConnection roots only
+		expect(plan(`${members("m")}`)).toEqual({ok: false, reason: "count_only"})
+		expect(plan(positions)).toEqual({ok: false, reason: "count_only_voted_by"})
+	})
+
 	it("names a relation filter that also pins the Space of the relation (count_only_edge_space)", () => {
 		// The live shape: `relations(some(spaceId(in), toEntityId(is), typeId(is))), spaceIds(overlaps), typeIds(overlaps)`.
 		expect(
