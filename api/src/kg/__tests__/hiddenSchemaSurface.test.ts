@@ -132,4 +132,14 @@ describe("hidden schema surface", () => {
 		}
 		expect(queryFields.filter((f) => /^topic(Order|ClaimRows)/.test(f))).toEqual([])
 	})
+
+	// GEO-3941: the Featured topics' claims, as a list and a connection; the finder, cache and refresh stay private.
+	it("exposes featuredTopicClaims with its arguments", () => {
+		const fields = postgraphileSchema.getQueryType()?.getFields() ?? {}
+		for (const name of ["featuredTopicClaims", "featuredTopicClaimsConnection"]) {
+			expect(queryFields).toContain(name)
+			expect(fields[name]?.args.map((a) => a.name)).toEqual(expect.arrayContaining(["spaceIds", "claimsLimit"]))
+		}
+		expect(queryFields.filter((f) => /^featured(TopicSlots|TopicCandidates|Cache)/.test(f))).toEqual([])
+	})
 })

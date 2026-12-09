@@ -13,20 +13,27 @@
 //! the decaying boosts to the new day. It is one function call and so one transaction: readers keep
 //! the previous rows and scores until it commits.
 //!
+//! Last, in a second transaction, it refreshes the Featured topic claims cache
+//! (`trending.refresh_featured_topic_claims()`, GEO-3941, migration 0133) from the agendas and scores
+//! just committed. That step never fails the Job: a failure is logged, counted
+//! (`ranking_indexer_featured_refresh_failures_total`) and leaves the last good rows served, and the
+//! cache's age is pushed as `ranking_indexer_featured_cache_age_seconds` after every run.
+//!
 //! Usage: `DATABASE_URL=... cargo run --bin agenda_listings_refresh`
 
 use std::env;
 use std::time::Instant;
 
 use sqlx::postgres::PgPoolOptions;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use ranking_indexer::agenda_listings_compute as compute;
 use ranking_indexer::agenda_listings_mirror::{self, Ident, Listing};
 use ranking_indexer::agenda_rescore_compute as rescore;
 use ranking_indexer::entity_ranking_score_compute as scores;
 use ranking_indexer::error::IndexerError;
-use ranking_indexer::metrics::PgWriteSite;
+use ranking_indexer::featured_topic_claims;
+use ranking_indexer::metrics::{featured_cache_age, featured_refresh_failed, PgWriteSite};
 use ranking_indexer::metrics::{rust_compute_shadow, ComputeFlag, ShadowOutcome};
 use ranking_indexer::pg_bin_writes;
 
@@ -664,7 +671,66 @@ async fn run() -> Result<(), IndexerError> {
         // is logged and skipped; the SQL scores stay the source.
         shadow_scores(&pool).await;
     }
+    // Last, after the shadows and mirrors, so its minutes (about 3 s per slot on testnet) never widen
+    // the window those compare over.
+    refresh_featured(&pool).await;
     Ok(())
+}
+
+/// Recomputes the Featured topic claims cache (GEO-3941, migration 0133) from the agendas and scores
+/// the refresh above just committed. Own transaction and gate. Never fails the Job: a failure rolls
+/// back, the reads keep serving the last good rows, and it is logged and counted instead, because a
+/// non-zero exit would make Kubernetes re-run the whole agenda pass. The cache's age is pushed after
+/// every run, refreshed or not, so a cache that stops moving shows.
+async fn refresh_featured(pool: &sqlx::PgPool) {
+    let started = Instant::now();
+    let step = pg_bin_writes::run(
+        PgWriteSite::FeaturedTopicClaimsRefresh,
+        featured_topic_claims::refresh(pool),
+    )
+    .await;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let age = featured_topic_claims::cache_age_seconds(pool).await;
+    if let Err(e) = &age {
+        warn!(error = %e, "featured topic claims cache age unreadable");
+    }
+    let report = featured_topic_claims::report(step, age);
+    if let Some(r) = report.refreshed {
+        info!(
+            slots = r.slots,
+            claim_rows = r.claim_rows,
+            truncated = r.truncated,
+            removed = r.removed,
+            elapsed_ms,
+            "featured topic claims cache refreshed"
+        );
+    }
+    if report.truncated {
+        warn!(
+            truncated = report.refreshed.map_or(0, |r| r.truncated),
+            "featured topic claims: slots cut by the caps (20 per space, 90 in all)"
+        );
+    }
+    if let Some(e) = &report.failure {
+        featured_refresh_failed();
+        error!(
+            error = %e,
+            elapsed_ms,
+            "featured topic claims refresh failed; serving the last good rows"
+        );
+    }
+    match report.age_secs {
+        Some(age) => {
+            featured_cache_age(age);
+            if report.stale {
+                warn!(
+                    age_secs = age,
+                    "featured topic claims cache is older than 3 h"
+                );
+            }
+        }
+        None => info!("featured topic claims cache age not set: the cache is empty or unreadable"),
+    }
 }
 
 /// Recomputes the most recently written score rows from the inputs stored beside them and counts

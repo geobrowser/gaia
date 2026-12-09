@@ -78,6 +78,9 @@ export const HIDDEN_SURFACE = {
 		// GEO-3488 Debate agenda listings and the sweep's state (migration 0113), private `trending` schema.
 		"AgendaListing",
 		"RefreshState",
+		// GEO-3941's Featured topic claims cache (migration 0133), private `trending` schema.
+		"FeaturedCacheSlot",
+		"FeaturedCacheRow",
 	],
 	/** Root query fields are matched by prefix, which covers every inflection PostGraphile generated. */
 	queryFieldPrefixes: [
@@ -144,6 +147,11 @@ export const HIDDEN_SURFACE = {
 		// topicClaimsBatch.
 		"topicOrder",
 		"topicClaimRows",
+		// GEO-3941's Featured slot finder and cache (migration 0133); public only as featuredTopicClaims.
+		"featuredTopicSlots",
+		"featuredTopicCandidates",
+		"featuredCacheSlot",
+		"featuredCacheRow",
 	],
 	/** The omitted volatile functions, by their mutation names. */
 	mutations: [
@@ -172,6 +180,8 @@ export const HIDDEN_SURFACE = {
 		"recordFeedSignalRun",
 		// GEO-3488's hourly sweep, run by ranking-indexer's agenda_listings_refresh.
 		"refreshAgendaListings",
+		// GEO-3941's hourly Featured topic claims cache refresh, run by the same job.
+		"refreshFeaturedTopicClaims",
 	],
 } as const
 

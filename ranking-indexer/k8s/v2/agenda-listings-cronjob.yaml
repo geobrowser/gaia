@@ -16,6 +16,13 @@ spec:
   # the last 16 days (trending_horizon_days), and anything still storing a term. Needs the api
   # (migration) deployed first, or the run fails on the missing function.
   #
+  # GEO-3941: also refreshes the Featured topic claims cache (trending.refresh_featured_topic_claims,
+  # migration 0133) as the run's last step, in its own transaction. That step never fails the Job (so
+  # OnFailure never re-runs the agenda pass for it): a failure keeps the last good rows served and
+  # logs an error, and a cache older than 3 h logs a warning. The same two signals go to
+  # ranking_indexer_featured_refresh_failures_total / ranking_indexer_featured_cache_age_seconds once
+  # PUSHGATEWAY_URL is set (k8s/held/pushgateway.yaml; not wired today).
+  #
   # Hourly at :05, clear of the rolling sweep (:00), the feed-composition canary (:17), the feed
   # signals sync (:27), topic suggestions (:41), the topic ranking (:51), the account weights (:53)
   # and the primer claims (:57).

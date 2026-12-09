@@ -24,6 +24,7 @@ pub mod entity_ranking_score_compute;
 pub mod entity_scores_mirror;
 pub mod error;
 pub mod external_interest_mirror;
+pub mod featured_topic_claims;
 pub mod feed_composition;
 pub mod feed_composition_mirror;
 pub mod feed_signal_runs_mirror;

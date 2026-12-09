@@ -932,6 +932,13 @@
       "when": 1795401122975,
       "tag": "0132_ranking_property_keys",
       "breakpoints": true
+    },
+    {
+      "idx": 133,
+      "version": "7",
+      "when": 1795487522975,
+      "tag": "0133_featured_topic_claims",
+      "breakpoints": true
     }
   ]
 }

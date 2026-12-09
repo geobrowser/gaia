@@ -35,6 +35,15 @@ pub const USER_INTEREST_SHADOW_MISMATCHES: &str =
 /// (`job_metrics`) and otherwise count into nothing; the shadow's log line is the reading then.
 pub const RUST_COMPUTE_SHADOW: &str = "ranking_indexer_rust_compute_shadow_total";
 
+/// Featured topic claims cache refreshes that failed (GEO-3941). The agenda-listings job counts the
+/// failure here and still exits 0, so a retry never re-runs the agenda pass; reads keep serving the
+/// last good rows.
+pub const FEATURED_REFRESH_FAILURES: &str = "ranking_indexer_featured_refresh_failures_total";
+/// Seconds since the Featured topic claims cache was last written, read at the end of each
+/// agenda-listings run. Not registered at zero (zero would read as fresh); absent when the cache is
+/// empty or the read failed. Alert on it above 3 h.
+pub const FEATURED_CACHE_AGE: &str = "ranking_indexer_featured_cache_age_seconds";
+
 /// One `*_RUST_COMPUTE` flag: a Rust twin of a SQL job that runs after it and only compares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComputeFlag {
@@ -209,6 +218,7 @@ pub enum PgWriteSite {
     AccountExclusionsReplace,
     AccountWeightsRefresh,
     AgendaListingsRefresh,
+    FeaturedTopicClaimsRefresh,
     FeedCompositionRenderedSample,
     FeedCompositionWindowSample,
     FeedSignalsApply,
@@ -224,7 +234,7 @@ pub enum PgWriteSite {
 }
 
 impl PgWriteSite {
-    pub(crate) const ALL: [PgWriteSite; 39] = [
+    pub(crate) const ALL: [PgWriteSite; 40] = [
         PgWriteSite::AddMember,
         PgWriteSite::RemoveMember,
         PgWriteSite::AddEditor,
@@ -252,6 +262,7 @@ impl PgWriteSite {
         PgWriteSite::AccountExclusionsReplace,
         PgWriteSite::AccountWeightsRefresh,
         PgWriteSite::AgendaListingsRefresh,
+        PgWriteSite::FeaturedTopicClaimsRefresh,
         PgWriteSite::FeedCompositionRenderedSample,
         PgWriteSite::FeedCompositionWindowSample,
         PgWriteSite::FeedSignalsApply,
@@ -295,6 +306,7 @@ impl PgWriteSite {
             PgWriteSite::AccountExclusionsReplace => "account_exclusions_replace",
             PgWriteSite::AccountWeightsRefresh => "account_weights_refresh",
             PgWriteSite::AgendaListingsRefresh => "agenda_listings_refresh",
+            PgWriteSite::FeaturedTopicClaimsRefresh => "featured_topic_claims_refresh",
             PgWriteSite::FeedCompositionRenderedSample => "feed_composition_rendered_sample",
             PgWriteSite::FeedCompositionWindowSample => "feed_composition_window_sample",
             PgWriteSite::FeedSignalsApply => "feed_signals_apply",
@@ -343,6 +355,15 @@ pub fn register() {
         metrics::counter!(PG_WRITES_SKIPPED, "site" => site.as_str()).absolute(0);
     }
     metrics::counter!(PENDING_RECOMPUTE_FAILURES).absolute(0);
+    metrics::describe_counter!(
+        FEATURED_REFRESH_FAILURES,
+        "Featured topic claims cache refreshes that failed and rolled back (the job still exits 0)"
+    );
+    metrics::counter!(FEATURED_REFRESH_FAILURES).absolute(0);
+    metrics::describe_gauge!(
+        FEATURED_CACHE_AGE,
+        "Seconds since the Featured topic claims cache was last written"
+    );
     metrics::gauge!(PENDING_RECOMPUTE_DEAD).set(0.0);
     metrics::counter!(USER_INTEREST_SHADOW_ROWS).absolute(0);
     metrics::counter!(USER_INTEREST_SHADOW_MISMATCHES).absolute(0);
@@ -371,6 +392,14 @@ pub fn pg_write_skipped(site: PgWriteSite) {
 
 pub fn pending_recompute_dead(blocks: i64) {
     metrics::gauge!(PENDING_RECOMPUTE_DEAD).set(blocks as f64);
+}
+
+pub fn featured_refresh_failed() {
+    metrics::counter!(FEATURED_REFRESH_FAILURES).increment(1);
+}
+
+pub fn featured_cache_age(secs: f64) {
+    metrics::gauge!(FEATURED_CACHE_AGE).set(secs);
 }
 
 pub fn pending_recompute_failed() {
@@ -416,6 +445,20 @@ mod tests {
                 assert!(rendered.contains(&line), "missing `{line}` in:\n{rendered}");
             }
         }
+    }
+
+    #[test]
+    fn the_featured_failure_counter_starts_at_zero_and_the_age_only_once_read() {
+        let zero = render_with(register);
+        assert!(zero.contains("ranking_indexer_featured_refresh_failures_total 0"));
+        assert!(!zero.contains("ranking_indexer_featured_cache_age_seconds "));
+        let after = render_with(|| {
+            register();
+            featured_refresh_failed();
+            featured_cache_age(4000.0);
+        });
+        assert!(after.contains("ranking_indexer_featured_refresh_failures_total 1"));
+        assert!(after.contains("ranking_indexer_featured_cache_age_seconds 4000"));
     }
 
     #[test]
