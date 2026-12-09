@@ -207,6 +207,7 @@ describe("top1-miss replay log", () => {
 			class: "none",
 			queryClass: "short_prefix",
 			tokenCount: 1,
+			shape: "plain",
 			top1Verdict: "near",
 			geodbTop1Bm25: null,
 			geodbLastBm25: null,
@@ -2596,6 +2597,31 @@ describe("a Type filter on search and searchConnection", () => {
 		expect(metric("gaia_api_gateway_shadow_total")).toEqual({})
 		expect(metric("gaia_api_gateway_shadow_unsupported_total")).toEqual({})
 		expect(log.info).toHaveBeenCalledWith(expect.stringContaining("compared"), expect.objectContaining({geodb: 1}))
+	})
+
+	it("labels a sampled top1 miss shape=filtered when the request carried a typeIds filter", async () => {
+		const [a, b] = ids(2)
+		const readCards = vi.fn(async () => [typeRow(geo(a as string), TYPE_A), typeRow(geo(b as string), TYPE_B)])
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const shadows = createSearchShadows({
+			search: {searchLexical: vi.fn(async () => ids(12).map(geo))},
+			mode: "typeahead",
+			allGeoSpaces: async () => [GEO_SPACE],
+			geoSpaceOf: async () => GEO_SPACE,
+			log,
+			excludeTypes: true,
+			readCards,
+		})
+		await run(
+			shadows as ReturnType<typeof setup>["shadows"],
+			"searchConnection",
+			conn(`{typeIds: {in: ["${TYPE_A}"]}}`),
+			{data: {searchConnection: {nodes: [{id: b}]}}},
+			{q: "ada"},
+		)
+		const miss = log.warn.mock.calls.filter((c) => String(c[0]).includes("top1 miss"))
+		expect(miss).toHaveLength(1)
+		expect(miss[0]?.[1]).toMatchObject({shape: "filtered", scope: "every"})
 	})
 
 	it("counts a filtered shadow as unsupported (filter) when no card read is wired, and records its shape", async () => {
