@@ -354,6 +354,59 @@ describe("global score cache", () => {
 		expect(calls.map(([c]) => c)).toEqual([3, 3, 2])
 	})
 
+	it("shares one read between concurrent calls for the same uncached ids", async () => {
+		const gets: string[] = []
+		const release: (() => void)[] = []
+		const reader: DerivedReader = {
+			get: (_c, key) => {
+				gets.push(key)
+				return new Promise((resolve) => release.push(() => resolve({score: 0.5} as never)))
+			},
+			close: () => {},
+		}
+		const globalScoreCache = createGlobalScoreCache({ttlMs: 1000, maxEntries: 10})
+		const tieKeys = createTieKeys({gaiaIdsOf: async () => gaia, reader, globalScoreCache})
+		const a = tieKeys(["g1", "g2", "g3"])
+		const b = tieKeys(["g1", "g2", "g3"])
+		await new Promise((r) => setTimeout(r, 10))
+		for (const r of release.splice(0)) r()
+		expect((await a).get("g1")?.score).toBe(0.5)
+		expect((await b).get("g3")?.score).toBe(0.5)
+		expect(gets).toHaveLength(3)
+	})
+
+	it("reads once when two geo ids in one call map to the same gaia id", async () => {
+		const {calls, reader} = counting()
+		const globalScoreCache = createGlobalScoreCache({ttlMs: 1000, maxEntries: 10})
+		const same = new Map([
+			["g1", gaiaOf(1)],
+			["g1b", gaiaOf(1)],
+		])
+		const tieKeys = createTieKeys({gaiaIdsOf: async () => same, reader, globalScoreCache})
+		const keys = await tieKeys(["g1", "g1b"])
+		expect(keys.get("g1b")?.score).toBe(0.5)
+		expect(calls).toHaveLength(1)
+	})
+
+	it("a caller that gives up does not cancel the read another caller shares", async () => {
+		const release: (() => void)[] = []
+		const reader: DerivedReader = {
+			get: () => new Promise((resolve) => release.push(() => resolve({score: 0.9} as never))),
+			close: () => {},
+		}
+		const globalScoreCache = createGlobalScoreCache({ttlMs: 1000, maxEntries: 10})
+		const tieKeys = createTieKeys({gaiaIdsOf: async () => gaia, reader, globalScoreCache})
+		const signal = {aborted: false}
+		const a = tieKeys(["g1"], undefined, signal)
+		const b = tieKeys(["g1"])
+		await new Promise((r) => setTimeout(r, 10))
+		signal.aborted = true
+		for (const r of release.splice(0)) r()
+		await a
+		expect((await b).get("g1")?.score).toBe(0.9)
+		expect(release).toHaveLength(0)
+	})
+
 	it("does not cache a failed read", async () => {
 		let fail = true
 		const reader: DerivedReader = {

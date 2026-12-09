@@ -436,4 +436,67 @@ describe("checkOp and the observer", () => {
 		)
 		expect(log.warn).toHaveBeenCalled()
 	})
+
+	describe("the page-size boundaries", () => {
+		const pageOf = (n: number) => Array.from({length: n}, (_, i) => ({id: id(i + 1), rankingScore: 1000 - i}))
+		const rowsOf = (n: number) => Array.from({length: n}, (_, i) => row(i + 1, 1000 - i))
+		const reasons = () => metric("gaia_api_rank_typed_shadow_unsupported_total{")
+		const spendingBudget = () => {
+			const spent: number[] = []
+			return {spent, budget: {tryAcquire: (n: number) => (spent.push(n), true)}}
+		}
+
+		it("compares a page of exactly 100 nodes, asking for 100 + 32 rows in one scan", async () => {
+			const r = reader(rowsOf(100))
+			const {spent, budget: counting} = spendingBudget()
+			const deps = {config, reader: r, budget: counting, log}
+			createRankTypedObserver(deps)
+			await checkOp(deps, ops(query("first: 100"))[0]!, data(pageOf(100)))
+			expect(r.scan).toHaveBeenCalledTimes(1)
+			expect(r.scan).toHaveBeenCalledWith(0, TYPE, 132)
+			expect(spent).toEqual([1])
+			expect(reasons().filter((l) => l.includes("deep_page") && !l.endsWith(" 0"))).toEqual([])
+		})
+
+		it("refuses 101 nodes as deep_page: no token spent, no geo-db read", async () => {
+			const r = reader(rowsOf(101))
+			const {spent, budget: counting} = spendingBudget()
+			const deps = {config, reader: r, budget: counting, log}
+			createRankTypedObserver(deps)
+			await checkOp(deps, ops(query("first: 101"))[0]!, data(pageOf(101)))
+			// the same without `first`, so only the node count can refuse
+			await checkOp(
+				deps,
+				ops(
+					`query Q { entitiesConnection(typeId: "${T}", orderBy: [RANKING_SCORE_DESC]) { nodes { id rankingScore } } }`,
+				)[0]!,
+				data(pageOf(101)),
+			)
+			expect(spent).toEqual([])
+			expect(r.scan).not.toHaveBeenCalled()
+			expect(r.get).not.toHaveBeenCalled()
+			expect(reasons()).toContain('gaia_api_rank_typed_shadow_unsupported_total{reason="deep_page"} 2')
+		})
+
+		it("refuses first: 101 even when only 5 nodes came back (the op.first arm)", async () => {
+			const r = reader(rowsOf(5))
+			const {spent, budget: counting} = spendingBudget()
+			const deps = {config, reader: r, budget: counting, log}
+			createRankTypedObserver(deps)
+			await checkOp(deps, ops(query("first: 101"))[0]!, data(pageOf(5)))
+			expect(spent).toEqual([])
+			expect(r.scan).not.toHaveBeenCalled()
+			expect(r.get).not.toHaveBeenCalled()
+			expect(reasons()).toContain('gaia_api_rank_typed_shadow_unsupported_total{reason="deep_page"} 1')
+		})
+
+		it("pins the scan ask as page length + 32", async () => {
+			// Math.min(512, ...) cannot bind today: the largest compared page is 100, and 100 + 32 = 132 < 512.
+			// So the 512 arm is unreachable; this pins the SCAN_SLACK formula instead, so changing it is seen.
+			const r = reader(rowsOf(1))
+			const deps = {config, reader: r, budget, log}
+			await checkOp(deps, ops(query("first: 1"))[0]!, data(pageOf(1)))
+			expect(r.scan).toHaveBeenCalledWith(0, TYPE, 33)
+		})
+	})
 })

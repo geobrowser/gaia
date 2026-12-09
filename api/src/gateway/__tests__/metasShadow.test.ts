@@ -2,7 +2,7 @@ import {createHash} from "node:crypto"
 import {parse} from "graphql"
 import {describe, expect, it} from "vitest"
 import type {DerivedRow} from "../../geodb/derived"
-import {analyzeMetas, describeExtraKey, type MetasPlan, runMetas, runMetasScan} from "../metasShadow"
+import {analyzeMetas, describeExtraKey, MAX_SAMPLED_ROWS, type MetasPlan, runMetas, runMetasScan} from "../metasShadow"
 
 const hex = (s: string) => Buffer.from(s, "utf8").toString("hex")
 const PLAN: MetasPlan = {
@@ -57,6 +57,54 @@ describe("runMetas (get path)", () => {
 			result: "unsupported",
 			reason: "selection",
 		})
+	})
+})
+
+describe("runMetas (get path) sample cap", () => {
+	const ids = (n: number) => Array.from({length: n}, (_, i) => `w${i + 1}`)
+	const pgRows = (n: number) => body(ids(n).map((id) => ({id, cursor: "C", blockNumber: "5"})))
+	/** A counting reader: every id is mirrored at `5:C` unless `held` says otherwise. */
+	const counting = (held: Record<string, string> = {}) => {
+		const reads: string[] = []
+		return {
+			reads,
+			async close() {},
+			async get(_c: number, keyHex: string): Promise<DerivedRow | null> {
+				const id = Buffer.from(keyHex, "hex").toString("utf8")
+				reads.push(id)
+				return {group: "0", score: 0, value: Buffer.from(held[id] ?? "5:C", "utf8")}
+			},
+		}
+	}
+
+	it("MAX_SAMPLED_ROWS is 8", () => {
+		expect(MAX_SAMPLED_ROWS).toBe(8)
+	})
+	it("8 rows: 8 gets and no sampled_rows tag", async () => {
+		const r = counting()
+		const out = await runMetas(r, PLAN, pgRows(8))
+		expect(r.reads).toEqual(ids(8))
+		expect(out).toMatchObject({result: "match", detail: {rows: 8, mismatches: 0}})
+		expect((out as {uncompared: string[]}).uncompared).not.toContain("sampled_rows")
+	})
+	it("9 rows: exactly 8 gets, the 9th id is never read, sampled_rows is tagged, detail.rows is 8", async () => {
+		const r = counting()
+		const out = await runMetas(r, PLAN, pgRows(9))
+		expect(r.reads).toEqual(ids(8))
+		expect(r.reads).not.toContain("w9")
+		expect(out).toMatchObject({result: "match", detail: {rows: 8, mismatches: 0}})
+		expect((out as {uncompared: string[]}).uncompared).toContain("sampled_rows")
+	})
+	it("9 rows with only the 9th behind in the mirror is a match: a defect past the sample is invisible here", async () => {
+		// Pinned on purpose. This is why runMetasScan (which sees every row) is the path that catches it.
+		// Not a live concern today: two writers exist, so no body reaches 9 rows.
+		const out = await runMetas(counting({w9: "4:C"}), PLAN, pgRows(9))
+		expect(out).toMatchObject({result: "match"})
+		expect((out as {uncompared: string[]}).uncompared).toContain("sampled_rows")
+	})
+	it("9 rows with the 2nd behind in the mirror is a mismatch meta_block_behind", async () => {
+		const out = await runMetas(counting({w2: "4:C"}), PLAN, pgRows(9))
+		expect(out).toMatchObject({result: "mismatch", parts: ["meta_block_behind"], detail: {rows: 8, mismatches: 1}})
 	})
 })
 
