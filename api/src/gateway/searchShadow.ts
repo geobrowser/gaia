@@ -21,6 +21,7 @@
  *     one request, and rankings of separate searches cannot be merged exactly (each is scored against its own
  *     scope). Up to 1024 Spaces are listed one by one; past that the search asks for every Space (`--space '*'`).
  *   - filter: a connection `filter` changes PostGraphile's set; geo-db's search takes only a type filter.
+ *   - paged: a later page (nonzero offset, or a non-empty after / before cursor); counted apart from `args`.
  *   - args: anything beside query, spaceId and first (offset, cursors, similarityThreshold), or a query the
  *     lexical search cannot take (under two characters, over 250, starting with `-`).
  *   - selection: `id` (or `nodes { id }` / `edges { node { id } }`) is not selected, or a directive is used.
@@ -1169,6 +1170,11 @@ export type SearchPlan = {
 
 export type SearchAnalysis = {ok: true; plan: SearchPlan} | {ok: false; reason: Unsupported["reason"]}
 
+/** A positive numeric `offset`, or a non-empty string `after` / `before` cursor: a later page, not a malformed argument. */
+const isLaterPage = (name: string, value: unknown): boolean =>
+	(name === "offset" && typeof value === "number" && value > 0) ||
+	((name === "after" || name === "before") && typeof value === "string" && value !== "")
+
 const refuse = (reason: Unsupported["reason"]): never => {
 	throw new Unsupported(reason)
 }
@@ -1221,6 +1227,7 @@ export function analyzeSearchOperation(
 		for (const arg of root.arguments ?? []) args[arg.name.value] = valueFromASTUntyped(arg.value, parsed.variables)
 		const typeFilter = parseSearchFilter(args.filter)
 		// A null argument (the client's `after: $after` on a first page) or `offset: 0` is page one; a real cursor or nonzero offset is a later page.
+		for (const [name, value] of Object.entries(args)) if (isLaterPage(name, value)) refuse("paged")
 		for (const [name, value] of Object.entries(args))
 			if (
 				value !== undefined &&

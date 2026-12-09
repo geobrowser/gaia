@@ -542,7 +542,7 @@ describe("analyzeSearchOperation", () => {
 			SEARCH.replace("first: 10", "first: 10, filter: {typeIds: {in: []}}"),
 			"filter_operator",
 		],
-		["an offset", SEARCH.replace("first: 10", "first: 10, offset: 3"), "args"],
+		["an offset", SEARCH.replace("first: 10", "first: 10, offset: 3"), "paged"],
 		["a similarity threshold", SEARCH.replace("first: 10", "first: 10, similarityThreshold: 0.3"), "args"],
 		["no id selected", SEARCH.replace("id name", "name"), "selection"],
 		["a directive", SEARCH.replace("id name", "id @include(if: true) name"), "directives"],
@@ -563,7 +563,7 @@ describe("analyzeSearchOperation", () => {
 		expect(analyze("search", SEARCH.replace("first: 10", "first: 10, offset: null")).ok).toBe(true)
 		expect(analyze("searchConnection", ORGANIC, {q: "bitcoin", after: "WyJjdXJzb3IiXQ=="})).toEqual({
 			ok: false,
-			reason: "args",
+			reason: "paged",
 		})
 	})
 
@@ -588,6 +588,29 @@ describe("analyzeSearchOperation", () => {
 			ok: true,
 			idKey: "id",
 			nodesKey: "nodes",
+		})
+	})
+
+	it("names a later page `paged` and keeps malformed paging arguments as `args`", () => {
+		expect(analyze("searchConnection", ORGANIC, {q: "bitcoin", after: "abc"})).toEqual({ok: false, reason: "paged"})
+		const withOffsetVar = ORGANIC.replace("$q: String!", "$q: String!, $offset: Int").replace(
+			"after: $after",
+			"offset: $offset",
+		)
+		expect(analyze("searchConnection", withOffsetVar, {q: "bitcoin", offset: 20})).toEqual({
+			ok: false,
+			reason: "paged",
+		})
+		expect(analyze("searchConnection", withOffsetVar, {q: "bitcoin", offset: 0})).toMatchObject({ok: true})
+		expect(analyze("searchConnection", ORGANIC, {q: "bitcoin", after: ""})).toEqual({ok: false, reason: "args"})
+		expect(analyze("searchConnection", withOffsetVar, {q: "bitcoin", offset: "0"})).toEqual({
+			ok: false,
+			reason: "args",
+		})
+		// An unpaged request with a bad argument still counts as args.
+		expect(analyze("search", SEARCH.replace("first: 10", "first: 10, similarityThreshold: 0.3"))).toEqual({
+			ok: false,
+			reason: "args",
 		})
 	})
 
@@ -651,7 +674,7 @@ describe("analyzeSearchOperation", () => {
 		})
 		expect(analyze("searchConnection", withBeforeVar, {q: "bitcoin", before: "WyJjdXJzb3IiXQ=="})).toEqual({
 			ok: false,
-			reason: "args",
+			reason: "paged",
 		})
 		expect(analyze("searchConnection", withBeforeVar, {q: "bitcoin", before: null})).toMatchObject({
 			ok: true,
@@ -698,11 +721,11 @@ describe("analyzeSearchOperation", () => {
 		expect(analyze("searchConnection", withOffsetVar, {q: "bitcoin"})).toMatchObject({ok: true})
 		expect(analyze("searchConnection", ORGANIC.replace("after: $after", "offset: 1"), {q: "bitcoin"})).toEqual({
 			ok: false,
-			reason: "args",
+			reason: "paged",
 		})
 		expect(analyze("searchConnection", withOffsetVar, {q: "bitcoin", offset: 1})).toEqual({
 			ok: false,
-			reason: "args",
+			reason: "paged",
 		})
 		expect(analyze("searchConnection", withOffsetVar, {q: "bitcoin", offset: -1})).toEqual({
 			ok: false,
