@@ -9,6 +9,10 @@ Per line it keeps the evidence a refit needs (postgresTop1Name/Scores, geodbTop5
   - no_scores           an older build: no postgresTop1Scores / geodbTop5
   - tie_keys_timeout    tieKeys == "timeout": geo-db kept its raw order, so the miss is a harness effect
   - tie_keys_failed     tieKeys == "failed": same
+  - old_build           line timestamp (kubectl --timestamps prefix) before 2026-12-03T01:00Z, when the old build with no
+                        geodb_build label (top1 ratio about 0.38, outbox/W-ZCMB) was replaced. The miss line carries no
+                        build label itself, so the cutoff is by time; lines with no timestamp are kept (pods run now
+                        are all newer) and counted as `untimed`.
   - duplicate           the identical line seen twice
 tieKeys == "none" (no rerank ran, so the weights did not decide the order) is not dropped as noise: it is
 reported as its own count and kept out of the fit pool.
@@ -29,7 +33,9 @@ GLOBAL_W = 0.1
 SCORE_SHIFT = 1
 SCORE_BOOST = 75
 
-DROPS = ("not_miss_line", "bad_json", "no_scores", "tie_keys_timeout", "tie_keys_failed", "duplicate")
+OLD_BUILD_CUTOFF = "2026-12-03T01:00:00"  # ISO prefix compare; kubectl --timestamps is UTC
+
+DROPS = ("not_miss_line", "bad_json", "no_scores", "old_build", "tie_keys_timeout", "tie_keys_failed", "duplicate")
 
 
 def parse_line(raw):
@@ -63,6 +69,7 @@ def rank_bucket(rank):
 def load(lines):
     """Returns (kept, drops, none_count). kept = records in the fit pool (tieKeys ok), each with `_field`."""
     drops = Counter({k: 0 for k in DROPS})
+    drops["untimed"] = 0  # kept lines without a timestamp, not a drop
     seen = set()
     kept = []
     none_rows = []
@@ -74,6 +81,13 @@ def load(lines):
         if why:
             drops[why] += 1
             continue
+        stamp = raw[: raw.find("{")].strip()[:19]
+        if len(stamp) == 19 and stamp[:4].isdigit():
+            if stamp < OLD_BUILD_CUTOFF:
+                drops["old_build"] += 1
+                continue
+        else:
+            drops["untimed"] += 1
         if "postgresTop1Scores" not in rec or not isinstance(rec.get("geodbTop5"), list):
             drops["no_scores"] += 1
             continue
@@ -139,6 +153,7 @@ def summarize(kept):
 def report(kept, drops, none_rows):
     lines = ["top1 miss reader", "dropped (lines of each kind):"]
     lines += [f"  {k}: {drops[k]}" for k in DROPS]
+    lines.append(f"kept without a timestamp (old-build rule not checkable): {drops['untimed']}")
     nb = Counter(r["_field"] for r in none_rows)
     lines.append(f"tie_keys none (separate, not in the pool): {len(none_rows)} (search {nb['search']}, searchConnection {nb['searchConnection']})")
     lines.append(f"pool (tieKeys ok): {len(kept)}")

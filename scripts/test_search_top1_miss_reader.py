@@ -37,6 +37,13 @@ class Reader(unittest.TestCase):
         self.assertEqual(len(kept), 1)
         self.assertEqual((drops["not_miss_line"], drops["bad_json"], drops["no_scores"], drops["duplicate"]), (1, 1, 1, 1))
 
+    def test_old_build_by_timestamp(self):
+        old = line(query="o").replace("2026-12-09T01:00:00Z", "2026-12-02T20:00:00Z")
+        new = line(query="n").replace("2026-12-09T01:00:00Z", "2026-12-03T01:00:01Z")
+        kept, drops, _ = r.load([old, new, line(query="u").split(" ", 1)[1]])
+        self.assertEqual(len(kept), 2)
+        self.assertEqual((drops["old_build"], drops["untimed"]), (1, 1))
+
     def test_rank_buckets(self):
         self.assertEqual([r.rank_bucket(x) for x in (-1, 1, 2, 3, 19, 20)], ["absent", "rank2-3", "rank2-3", "rank4-20", "rank4-20", "rank>20"])
 
