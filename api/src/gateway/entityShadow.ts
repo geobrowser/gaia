@@ -355,7 +355,11 @@ export type EntityPlan = EntityCardPlan & {
 export type Analysis = {ok: true; plan: EntityPlan} | {ok: false; reason: UnsupportedReason}
 
 export class Unsupported extends Error {
-	constructor(readonly reason: UnsupportedReason) {
+	/** `cause` is an optional fixed-vocabulary note for the warn log (never query text); absent for almost every refusal. */
+	constructor(
+		readonly reason: UnsupportedReason,
+		readonly cause?: string,
+	) {
 		super(reason)
 	}
 }
