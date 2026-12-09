@@ -75,6 +75,51 @@ kubectl port-forward svc/kube-prometheus-stack-prometheus 9090:9090 -n monitorin
 # Open http://localhost:9090
 ```
 
+## Querying Prometheus safely
+
+The monitoring Prometheus (`prometheus-kube-prometheus-stack-prometheus-0`, namespace `monitoring`) is a single pod
+with no spare capacity. On 2026-12-09 it was OOMKilled twice (00:38:22Z and 00:59:22Z) by ad-hoc back-tests: first six,
+then two parallel 24 h range queries at 60 s step of `histogram_quantile(0.99, ... rate(...[1h]))` over
+`gaia_api_gateway_shadow_geodb_seconds_bucket`. That histogram multiplies scope x field x `le` x pod series, and each
+range step evaluates a 1 h `rate` over all of them. The pod restarted within about a minute each time, but while it was
+down every query failed with `no endpoints available for service kube-prometheus-stack-prometheus:9090` and no alert
+rule could evaluate.
+
+Rules:
+
+- **One query at a time.** Never run range queries in parallel, from a script or by hand. Wait for the response before
+  sending the next.
+- **Step of at least 600 s for any range over 6 h.** 60 s steps are only for ranges of an hour or two.
+- **Never `histogram_quantile(rate(...[1h]))` over a 24 h range at 60 s step on the shadow histograms**
+  (`gaia_api_gateway_shadow_geodb_seconds_bucket`, `gaia_api_gateway_shadow_postgres_seconds_bucket`,
+  `gaia_api_gateway_shadow_stage_seconds_bucket`). Split long ranges into per-day chunks, run them serially at
+  step 600, and aggregate away `scope`, `shape` and `pod` with `sum by (field, le)` before the quantile.
+- **Prefer the recording rules.** `gaia:gateway_shadow_geodb_p99_seconds:1h`,
+  `gaia:gateway_shadow_postgres_p99_seconds:1h` and `gaia:gateway_shadow_p99_ratio:1h` (defined in
+  `monitoring/k8s/v2/geodb-gateway-scorecard-alerts.yaml`) already hold the per-field 1 h p99; reading them costs one
+  sample per series per step. The same file records `gaia:gateway_shadow_compared:rate1h`,
+  `gaia:gateway_shadow_mismatch_ratio:rate1h` and `gaia:gateway_shadow_failed_ratio:rate1h`. Only compute from raw
+  buckets when no rule covers the question (for example per-scope p99), and then over a short range.
+- **Use the apiserver proxy, not `port-forward`** (which drops and returns `Unauthorized` intermittently):
+
+  ```bash
+  kubectl --context=do-nyc2-geo-testnet-k8s get --raw \
+    "/api/v1/namespaces/monitoring/services/kube-prometheus-stack-prometheus:9090/proxy/api/v1/query_range?query=<urlencoded>&start=<unix>&end=<unix>&step=600"
+  ```
+
+  `kubectl get --raw` can itself return `Unauthorized` or time out; retry two or three times before concluding access
+  is broken.
+
+After any heavy query, check the pod was not killed:
+
+```bash
+kubectl --context=do-nyc2-geo-testnet-k8s -n monitoring get pod prometheus-kube-prometheus-stack-prometheus-0 \
+  -o jsonpath='{.status.containerStatuses[?(@.name=="prometheus")].restartCount}{"\n"}{.status.containerStatuses[?(@.name=="prometheus")].lastState}{"\n"}'
+```
+
+A `restartCount` that rose, or `lastState.terminated.reason: OOMKilled`, means your query did it: stop, do not retry
+it, and report the time so alert gaps can be explained.
+
 ## Updating
 
 To update the stack, modify `values.yaml` and regenerate:
