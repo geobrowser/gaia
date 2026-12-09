@@ -287,6 +287,7 @@ export async function runMetasScan(
 		const parts = new Set<MetasMismatchPart>()
 		let mismatches = 0
 		let compared = 0
+		let firstExtraKey: string | undefined
 		for (const row of rows.slice(0, MAX_SAMPLED_ROWS)) {
 			const mirrored = held.get(row[plan.idKey] as string)
 			if (!mirrored) return {result: "unsupported", reason: "not_mirrored"}
@@ -320,6 +321,8 @@ export async function runMetasScan(
 				if (!pgIds.has(id)) {
 					mismatches++
 					parts.add("meta_rows_extra")
+					// Key name only (never the value), so a new non-meta writer in group 0 is named by the warn line.
+					firstExtraKey = id.slice(0, 64)
 					break
 				}
 			}
@@ -344,7 +347,12 @@ export async function runMetasScan(
 			result: mismatches > 0 ? "mismatch" : "match",
 			uncompared,
 			parts: [...parts],
-			detail: {rows: compared, mismatches, path: "scan"},
+			detail: {
+				rows: compared,
+				mismatches,
+				path: "scan",
+				...(firstExtraKey !== undefined ? {firstExtraKey} : {}),
+			},
 		}
 	} catch (error) {
 		noteReadFailure(error)

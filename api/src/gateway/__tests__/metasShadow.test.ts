@@ -187,6 +187,33 @@ describe("metas shadow compare v2: mismatch parts & serve-parity checks", () => 
 		})
 	})
 
+	it("names the first extra cursor key in the mismatch detail, and no key when only filtered keys are held", async () => {
+		const extra = await runMetasScan(
+			scanner({...live, "unexpected-writer:1": "200:{}"}),
+			PLAN,
+			bothPg(),
+			undefined,
+			{
+				compareV2: true,
+			},
+		)
+		expect(extra).toMatchObject({result: "mismatch", detail: {firstExtraKey: "unexpected-writer:1"}})
+		const long = await runMetasScan(scanner({...live, ["k".repeat(100)]: "200:{}"}), PLAN, bothPg(), undefined, {
+			compareV2: true,
+		})
+		if (long.result === "mismatch") expect(long.detail.firstExtraKey).toBe("k".repeat(64))
+		else throw new Error("expected mismatch")
+		const filtered = await runMetasScan(
+			scanner({...live, "geodb-feeder-applied": "200:{}", "feed_signal_run:completed": "300:x"}),
+			PLAN,
+			bothPg(),
+			undefined,
+			{compareV2: true},
+		)
+		expect(filtered).toMatchObject({result: "match", parts: []})
+		if (filtered.result === "match") expect(filtered.detail).not.toHaveProperty("firstExtraKey")
+	})
+
 	it("does NOT flag meta_rows_extra or meta_total_count when query carries meta_filter", async () => {
 		const filteredPlan: MetasPlan = {...PLAN, uncompared: ["meta_filter"]}
 		const pgBody = body([{id: "hermes_pipeline", cursor: "C", blockNumber: "100"}])
