@@ -3,7 +3,7 @@ import {parse} from "graphql"
 import {beforeEach, describe, expect, it, vi} from "vitest"
 import {rowsFromGeoDbOutput} from "../../geodb/card"
 import {APPLIED_BLOCK_KEY, CURSORS_COLLECTION, createAppliedBlockLagSeconds} from "../../geodb/rankedReadsServe"
-import {createEntityShadow, type EntityShadowDeps} from "../entityShadow"
+import {createEntityShadow, type EntityShadowDeps, entityFeederLagDeps} from "../entityShadow"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
 
 const SPACE_A = "41e85161-0e13-a194-41c4-d980f2f2ce6b"
@@ -358,8 +358,43 @@ describe("applied-block feeder lag source", () => {
 		expect(entityStart).toBeGreaterThan(0)
 		expect(pointStart).toBeGreaterThan(entityStart)
 		expect(main).not.toContain(strip("feederLagSeconds: entityShadowFeederLag"))
-		expect(main.slice(entityStart, pointStart)).toContain(strip("feederLagObserve: entityShadowFeederLag"))
+		expect(main.slice(entityStart, pointStart)).toContain(strip("...entityFeederLagDeps(entityShadowFeederLag,"))
+		expect(main.slice(entityStart, pointStart)).toContain(
+			strip('GEODB_ENTITY_FEEDER_LAG_ENFORCE?.trim().toLowerCase()==="on"'),
+		)
 		const pointEnd = main.indexOf(strip("POINT_READ_FIELDS"), pointStart)
 		expect(main.slice(pointStart, pointEnd)).toContain(strip("feederLagObserve: entityShadowFeederLag"))
+	})
+})
+
+describe("entity shadow: enforce flag (GEODB_ENTITY_FEEDER_LAG_ENFORCE)", () => {
+	beforeEach(() => {
+		__resetGatewayMetricsForTests()
+	})
+	const lag = async () => 600
+
+	it("flag off (default): the lag-explained diff stays a mismatch and would_uncompare still counts", async () => {
+		await run({...entityFeederLagDeps(lag, false)})
+		expect(results()).toEqual({mismatch: 1})
+		expect(uncompared().feeder_lag).toBeUndefined()
+		expect(wouldUncompare()).toBe(1)
+	})
+
+	it("flag on: the lag-explained diff is uncompared{feeder_lag}, not a mismatch", async () => {
+		await run({...entityFeederLagDeps(lag, true)})
+		expect(results()).toEqual({match: 1})
+		expect(uncompared().feeder_lag).toBe(1)
+		expect(wouldUncompare()).toBe(0)
+	})
+
+	it("flag on: a geo-db-only statement is still a mismatch", async () => {
+		await run({...entityFeederLagDeps(lag, true), postgresExtra: false, geoExtra: true})
+		expect(results()).toEqual({mismatch: 1})
+		expect(uncompared().feeder_lag).toBeUndefined()
+	})
+
+	it("no lag source: nothing is wired whatever the flag says", () => {
+		expect(entityFeederLagDeps(undefined, true)).toEqual({})
+		expect(entityFeederLagDeps(false, true)).toEqual({})
 	})
 })
