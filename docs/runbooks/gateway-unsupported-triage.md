@@ -129,7 +129,7 @@ Reading a logged `query` (old recipe):
 3. For each column still missing, check the `filter:` in the same text. A `{is: "_"}` or `{in: []}` is shown redacted, so `is` is a pin (one value) and `in` is not. A nested `fromEntity: {typeIds: {anyEqualTo: "_"}}` clause is not a pin on the edge, and the shadow ignores it and marks the answer partial.
 4. A column that is neither selected nor pinned is the leaf the caller is missing. That is why it is refused.
 
-A card on the node rescues the page (`!plan.entity`), but `entity { id }` does not: `planRelation` swallows a card that cannot be planned and leaves `entity` null, so it still refuses (observed in the table test of #2490, `api/src/gateway/__tests__/relationEdgeCheckable.test.ts`, which may not be on `main` yet). Only a plannable card, such as a filtered `valuesList` or `relationsList` on one Space, counts.
+A card on the node rescues the page (`!plan.entity`), but `entity { id }` does not: `planRelation` swallows a card that cannot be planned and leaves `entity` null, so it still refuses (observed in the table test of #2490, `api/src/gateway/__tests__/relationEdgeCheckable.test.ts`). Only a plannable card, such as a filtered `valuesList` or `relationsList` on one Space, counts.
 
 Other refusals with the same `reason="selection"`: a duplicated response key (`:277`), an unknown leaf (the final `else` of the loop), arguments on a leaf or object (`:281-289`), an `edges` and a second `nodes` alias in one connection. Look for these in the query before blaming a missing column.
 
