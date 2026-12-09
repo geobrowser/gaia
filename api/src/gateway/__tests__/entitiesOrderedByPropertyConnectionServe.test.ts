@@ -5,9 +5,12 @@ import {type EntitiesPageRequest, MAX_PAGE} from "../../geodb/client"
 import {readGatewayConfig} from "../config"
 import {
 	createEntitiesOrderedByPropertyConnectionResolver,
+	cursorOf,
+	cursorOffset,
 	planEntitiesOrderedByPropertyConnectionServe,
 } from "../entitiesOrderedByPropertyConnectionServe"
 import type {EntitiesOrderedByPropertyServeDeps} from "../entitiesOrderedByPropertyServe"
+import {Unsupported} from "../entityShadow"
 import type {ResolveContext} from "../gateway"
 import {createGateway} from "../gateway"
 import {__resetServeMetricsForTests, renderServeMetrics} from "../serveMetrics"
@@ -406,5 +409,48 @@ describe("entitiesOrderedByPropertyConnection=on through the gateway", () => {
 		expect(renderServeMetrics()).toContain(
 			'gaia_api_gateway_serve_fallback_total{field="entitiesOrderedByPropertyConnection",reason="selection"} 1',
 		)
+	})
+})
+
+describe("cursorOffset", () => {
+	const b64 = (json: string) => Buffer.from(json).toString("base64")
+	const argsReason = (value: unknown) => {
+		try {
+			cursorOffset(value)
+		} catch (error) {
+			expect(error).toBeInstanceOf(Unsupported)
+			return (error as Unsupported).reason
+		}
+		return "accepted"
+	}
+
+	it.each([0, 1, 999, Number.MAX_SAFE_INTEGER])("accepts the natural cursor for %s", (n) => {
+		expect(cursorOffset(cursorOf(n))).toBe(n)
+	})
+
+	it("round-trips cursorOf over several positions", () => {
+		for (const n of [0, 1, 2, 7, 100, 1000, 123456789, Number.MAX_SAFE_INTEGER - 1]) {
+			expect(cursorOffset(cursorOf(n))).toBe(n)
+		}
+	})
+
+	it.each([
+		["negative", '["natural",-1]'],
+		["fractional", '["natural",1.5]'],
+		["unsafe integer", '["natural",9007199254740993]'],
+		["string position", '["natural","1"]'],
+		["one element", '["natural"]'],
+		["three elements", '["natural",1,2]'],
+		["wrong tag case", '["Natural",1]'],
+		["object shaped like an array", '{"0":"natural","1":1}'],
+		["json null", "null"],
+		["not json", "not json"],
+	])("refuses a %s cursor with reason args", (_name, json) => {
+		expect(argsReason(b64(json))).toBe("args")
+	})
+
+	it("refuses valid base64 that is not JSON, and a non-string after", () => {
+		expect(argsReason("bm90IGpzb24=")).toBe("args")
+		for (const value of [123, null, undefined, ["natural", 1], {}]) expect(argsReason(value)).toBe("args")
 	})
 })
