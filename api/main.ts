@@ -26,7 +26,7 @@ import {createEntitiesOrderedByPropertyConnectionResolver} from "./src/gateway/e
 import {createEntitiesOrderedByPropertyResolver} from "./src/gateway/entitiesOrderedByPropertyServe"
 import {createEntitiesResolver} from "./src/gateway/entitiesServe"
 import {createEntityResolver} from "./src/gateway/entityServe"
-import {createEntityShadow, createHoldersGate, ENTITY_FIELD} from "./src/gateway/entityShadow"
+import {createEntityShadow, createHoldersGate, ENTITY_FIELD, entityFeederLagDeps} from "./src/gateway/entityShadow"
 import type {FieldResolver} from "./src/gateway/gateway"
 import {createGateway, createShadowTracker, fieldModeOf, type GatewayDeps} from "./src/gateway/gateway"
 import {createMetasResolver} from "./src/gateway/metasServe"
@@ -1191,7 +1191,11 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										...sharedGeoDb,
 										log,
 										budget: wideReadBudget,
-										feederLagObserve: entityShadowFeederLag,
+										// Observe-only unless GEODB_ENTITY_FEEDER_LAG_ENFORCE=on (entity field only; default off).
+										...entityFeederLagDeps(
+											entityShadowFeederLag,
+											process.env.GEODB_ENTITY_FEEDER_LAG_ENFORCE?.trim().toLowerCase() === "on",
+										),
 										multiSpace: geoDbCardConfig.multiSpaceReads === true,
 										backlinks: geoDbCardConfig.backlinkReads === true,
 										...(geoDbCardConfig.backlinkReads === true

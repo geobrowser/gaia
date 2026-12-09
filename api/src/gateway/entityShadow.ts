@@ -1699,6 +1699,19 @@ export type EntityShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	feederLagObserve?: () => Promise<number | null>
 }
 
+/**
+ * Wires the shared feeder-lag source into the `entity` shadow only. Default (`enforce` false, i.e. `GEODB_ENTITY_FEEDER_LAG_ENFORCE`
+ * unset): observe-only, a lag-explained diff stays a mismatch and `would_uncompare` counts it. With `enforce` true the same
+ * diff is counted `uncompared{feeder_lag}`. Shadow accounting only; no read or serve path changes.
+ */
+export function entityFeederLagDeps(
+	lag: (() => Promise<number | null>) | false | undefined,
+	enforce: boolean,
+): Pick<EntityShadowDeps, "feederLagSeconds" | "feederLagObserve"> {
+	if (!lag) return {}
+	return enforce ? {feederLagSeconds: lag} : {feederLagObserve: lag}
+}
+
 /** A feeder lag under this is ordinary pipeline delay, not an outage the card diff should excuse. */
 export const FEEDER_LAG_MIN_SECONDS = 60
 
