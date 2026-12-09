@@ -659,7 +659,8 @@ export function relationGroupsDocument(
  *
  * `loaded: false` marks a Space geo-db has founded but whose history has not been backfilled: it holds
  * nothing (or only live edits), so reading it would only report a gap. Such an entry is left out of the
- * map, which makes the Space "not loaded" everywhere (`geoSpaceOf` answers null). An absent field means
+ * map, which makes the Space "not loaded" everywhere (`geoSpaceOf` answers null). Only the boolean `false` drops an entry (`"false"` or `0` do
+ * not), and an entry with a bad id is still refused even when marked `false`. An absent field means
  * loaded, so a map from an older feeder behaves as before.
  */
 export function parseSpaceMap(text: string): Map<string, string> {

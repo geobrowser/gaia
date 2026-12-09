@@ -19,6 +19,7 @@ import {
 	isHoldersUnknownArgument,
 	MAX_TYPE_SCAN,
 	type PoolLoad,
+	parseSpaceMap,
 	poolSaturated,
 	type SpawnPipe,
 	spacesOfDocument,
@@ -1874,6 +1875,55 @@ lines(() => frame("+", "-\\t${ORIGINAL}\\t-\\tstatement:${MAPPED}\\t1\\n-\\t${NA
 		await expect(client.readRelationIds?.({statementIds: ['x" }']})).rejects.toMatchObject({reason: "bad_request"})
 		expect(starts()).toBe(0)
 		client.close()
+	})
+})
+
+describe("parseSpaceMap", () => {
+	const A = "0123456789abcdef0123456789abcdef"
+	const B = "fedcba9876543210fedcba9876543210"
+	const dashed = (hex: string) =>
+		`${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+	const parse = (value: unknown) => parseSpaceMap(JSON.stringify(value))
+
+	it("compacts a dashed, upper-case key and geo to lower-case hex", () => {
+		expect(parse({[dashed(A).toUpperCase()]: {geo: dashed(B).toUpperCase()}})).toEqual(new Map([[A, B]]))
+	})
+
+	it.each(["[]", "null", '"x"', "5"])("refuses a top level of %s", (text) => {
+		expect(() => parseSpaceMap(text)).toThrow("space map is not an object")
+	})
+
+	it.each([
+		["null", null],
+		["empty", {}],
+		["numeric geo", {geo: 5}],
+		["short geo", {geo: "abc"}],
+	])("refuses an entry that is %s, naming the key", (_name, entry) => {
+		expect(() => parse({[A]: entry})).toThrow(`space map entry ${A} is not a pair of space ids`)
+	})
+
+	it("refuses a key one digit short or with a non-hex digit", () => {
+		expect(() => parse({[A.slice(1)]: {geo: B}})).toThrow("is not a pair of space ids")
+		expect(() => parse({[`g${A.slice(1)}`]: {geo: B}})).toThrow("is not a pair of space ids")
+		expect(() => parse({[A]: {geo: `g${B.slice(1)}`}})).toThrow("is not a pair of space ids")
+	})
+
+	it("refuses the whole file for a bad entry, even one marked loaded: false", () => {
+		// A damaged entry is never silently dropped: the hex check runs before the loaded flag.
+		expect(() => parse({[A]: {geo: "abc", loaded: false}})).toThrow("is not a pair of space ids")
+		expect(() => parse({[B]: {geo: A}, [A]: {geo: "abc", loaded: false}})).toThrow("is not a pair of space ids")
+	})
+
+	it("drops only the boolean false for loaded", () => {
+		expect(parse({[A]: {geo: B, loaded: false}}).size).toBe(0)
+		expect(parse({[A]: {geo: B, loaded: "false"}})).toEqual(new Map([[A, B]]))
+		expect(parse({[A]: {geo: B, loaded: 0}})).toEqual(new Map([[A, B]]))
+		expect(parse({[A]: {geo: B, loaded: null}})).toEqual(new Map([[A, B]]))
+	})
+
+	it("collapses keys that differ only by dashes or case; the last one wins", () => {
+		const map = parse({[A]: {geo: A}, [dashed(A).toUpperCase()]: {geo: B}})
+		expect(map).toEqual(new Map([[A, B]]))
 	})
 })
 
