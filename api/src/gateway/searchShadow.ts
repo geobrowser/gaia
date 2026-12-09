@@ -1787,6 +1787,9 @@ function createSearchShadow(
 					class: verdict.class ?? "none",
 					queryClass,
 					tokenCount,
+					// Request shape, so organic misses can be split: `filtered` carried a typeIds filter. A paged request (nonzero
+					// offset or a cursor) is refused as `args` before any comparison, so it never reaches this line.
+					shape: plan.typeFilter ? "filtered" : "plain",
 					top1Verdict: top1MissVerdict(geodbRankOfPostgresTop1),
 					geodbTop1Bm25,
 					geodbLastBm25,
