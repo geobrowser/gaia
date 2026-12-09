@@ -163,6 +163,8 @@ function idsFromFilter(filter: unknown, limit = MAX_BATCH_IDS): string[] {
 /** `count` of `items`, evenly spread from first to last. */
 export function spread<T>(items: T[], count: number): T[] {
 	if (items.length <= count) return items
+	// count 1 would divide by zero below (NaN index), so it is just the first item.
+	if (count <= 1) return items.slice(0, Math.max(count, 0))
 	const picks = new Set<number>()
 	for (let i = 0; i < count; i++) picks.add(Math.floor((i * (items.length - 1)) / (count - 1)))
 	return [...picks].map((at) => items[at] as T)

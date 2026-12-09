@@ -14,7 +14,7 @@ import {
 	renderGatewayMetrics,
 } from "../metrics"
 import {__resetMismatchFirstIdForTests} from "../mismatchFirstId"
-import {analyzePointRead, createPointReadShadows, MAX_BATCH_IDS} from "../pointReadShadows"
+import {analyzePointRead, createPointReadShadows, MAX_BATCH_IDS, spread} from "../pointReadShadows"
 
 const SPACE = "11111111-1111-4111-8111-111111111111"
 const GEO_SPACE = "22222222222242228222222222222222"
@@ -2689,5 +2689,39 @@ describe("relationsConnection shadow: every sampled exit is counted, never dropp
 	it("an unreadable body on the count branch is skipped response_unreadable", async () => {
 		await fire(COUNT, notJson(), {})
 		expect(skipped()).toEqual({response_unreadable: 1})
+	})
+})
+
+describe("spread", () => {
+	const seq = (n: number) => Array.from({length: n}, (_, i) => i)
+	it("returns the same array when it is at or under count", () => {
+		const items = seq(5)
+		expect(spread(items, 5)).toBe(items)
+		expect(spread(items, 20)).toBe(items)
+		const empty: number[] = []
+		expect(spread(empty, 20)).toBe(empty)
+	})
+	it("keeps first and last with no duplicates just over count", () => {
+		const out = spread(seq(21), 20)
+		expect(out).toHaveLength(20)
+		expect(new Set(out).size).toBe(20)
+		expect(out).not.toContain(undefined)
+		expect(out[0]).toBe(0)
+		expect(out[19]).toBe(20)
+		expect(out).toEqual([...out].sort((a, b) => a - b))
+	})
+	it("spreads 100 items to 20 strictly increasing from first to last", () => {
+		const out = spread(seq(100), 20)
+		expect(out).toHaveLength(20)
+		expect(out[0]).toBe(0)
+		expect(out[19]).toBe(99)
+		for (let i = 1; i < out.length; i++) expect(out[i] as number).toBeGreaterThan(out[i - 1] as number)
+	})
+	it("count 2 is first and last", () => {
+		expect(spread(seq(10), 2)).toEqual([0, 9])
+		expect(spread(seq(3), 2)).toEqual([0, 2])
+	})
+	it("count 1 is the first item, not undefined", () => {
+		expect(spread(seq(5), 1)).toEqual([0])
 	})
 })
