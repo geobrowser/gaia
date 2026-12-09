@@ -2,7 +2,7 @@ import type {SelectionSetNode} from "graphql"
 import type {DerivedScanReader} from "../geodb/derived"
 import {argsOf, fieldsOf, parseOperation, responseKeyOf, Unsupported} from "./entityShadow"
 import type {FieldResolver, ResolveResult} from "./gateway"
-import {CURSORS_COLLECTION, METAS_FIELD, parseCursorValue} from "./metasShadow"
+import {CURSORS_COLLECTION, isMetaCursorKey, METAS_FIELD, parseCursorValue} from "./metasShadow"
 
 /**
  * The geo-db resolver for the `metas` root field (GRAPHQL_GATEWAY_FIELDS `metas=on`).
@@ -100,10 +100,12 @@ export function createMetasResolver(deps: MetasServeDeps): FieldResolver {
 		if (page.more) return decline("truncated")
 		const rows: {id: string; cursor: string; blockNumber: string}[] = []
 		for (const row of page.rows) {
+			const id = Buffer.from(row.keyHex, "hex").toString("utf8")
+			if (!isMetaCursorKey(id)) continue
 			const value = parseCursorValue(Buffer.from(row.valueHex, "hex"))
 			if (!value) return decline("error")
 			rows.push({
-				id: Buffer.from(row.keyHex, "hex").toString("utf8"),
+				id,
 				cursor: value.cursor,
 				blockNumber: String(value.block),
 			})

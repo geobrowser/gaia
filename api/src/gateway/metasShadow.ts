@@ -229,6 +229,16 @@ export async function runMetas(reader: DerivedReader, plan: MetasPlan, body: unk
 	}
 }
 
+/**
+ * Keys that share `cursors` group "0" but are not `public.meta` rows: the feeder's applied block (`geodb-feeder-applied`,
+ * live since 11-12) and the ranking mirror's `feed_signal_run:<status>` rows. A scan returns them; they must not count as
+ * metas rows (extra row, totalCount) in the shadow, and the serve resolver must not serve them as nodes.
+ */
+export const NON_META_CURSOR_KEYS: ReadonlySet<string> = new Set(["geodb-feeder-applied"])
+export const NON_META_CURSOR_PREFIXES: readonly string[] = ["feed_signal_run:"]
+export const isMetaCursorKey = (key: string): boolean =>
+	!NON_META_CURSOR_KEYS.has(key) && !NON_META_CURSOR_PREFIXES.some((p) => key.startsWith(p))
+
 /** The writers whose rows the serve resolver requires (metasServe.ts re-exports the same list). */
 const SCAN_EXPECTED_IDS = ["hermes_ipfs_cache", "hermes_pipeline"] as const
 /** Rows one scan reads; the same bound the serve resolver uses. */
@@ -266,9 +276,11 @@ export async function runMetasScan(
 		if (page.more) return {result: "unsupported", reason: "truncated"}
 		const held = new Map<string, {block: bigint; cursor: string}>()
 		for (const row of page.rows) {
+			const key = Buffer.from(row.keyHex, "hex").toString("utf8")
+			if (!isMetaCursorKey(key)) continue
 			const value = parseCursorValue(Buffer.from(row.valueHex, "hex"))
 			if (value === null) return {result: "unsupported", reason: "bad_layout"}
-			held.set(Buffer.from(row.keyHex, "hex").toString("utf8"), value)
+			held.set(key, value)
 		}
 		if (expectedIds.some((id) => !held.has(id))) return {result: "unsupported", reason: "not_mirrored"}
 		let uncompared = [...plan.uncompared]

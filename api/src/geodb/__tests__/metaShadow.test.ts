@@ -601,11 +601,7 @@ describe("metas shadow compare v2 flag (GEODB_METAS_SHADOW_COMPARE_V2)", () => {
 
 	it("flag ON: emits gaia_api_gateway_shadow_mismatch_total{field=metas,part=...} for each closed part and never leaks parts to other fields", async () => {
 		activateGatewayMetrics("entity")
-		const r = makeReader([
-			scanRow(ids[0], "90:c-2"),
-			scanRow(ids[1], "99:c-1"),
-			scanRow("geodb-feeder-applied", "200:{}"),
-		])
+		const r = makeReader([scanRow(ids[0], "90:c-2"), scanRow(ids[1], "99:c-1"), scanRow("rogue_writer", "200:{}")])
 		await createMetaShadow({
 			config: {enabled: true, intervalMs: 1000},
 			db: {} as Database,
