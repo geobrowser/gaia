@@ -1152,13 +1152,14 @@ if (sharedGeoDb) {
 	}
 }
 // Feeder lag in seconds from the applied-block row (GEODB_APPLIED_BLOCK=1) against public.edit_versions:
-// shared by the entity, point-read, space and spaces shadows. Observe-only: a Postgres-only diff during a feeder outage (>= 60 s)
+// shared by the entity, point-read, entitiesConnection, space and spaces shadows. Observe-only: a Postgres-only diff during a feeder outage (>= 60 s)
 // still counts as a mismatch; the `*_feeder_lag_would_uncompare_total` series count those the guard would clear.
 const entityShadowFeederLag =
 	gatewayShadowsAny &&
 	sharedGeoDb &&
 	(gatewayShadowFields.has(ENTITY_FIELD) ||
 		POINT_READ_FIELDS.some((field) => gatewayShadowFields.has(field)) ||
+		gatewayShadowFields.has(ENTITIES_CONNECTION_FIELD) ||
 		gatewayShadowFields.has(SPACES_FIELD) ||
 		gatewayShadowFields.has(SPACE_FIELD))
 		? createAppliedBlockLagSeconds({
@@ -1282,6 +1283,9 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 										...sharedGeoDb,
 										log,
 										budget: wideReadBudget,
+										...(field === ENTITIES_CONNECTION_FIELD
+											? {feederLagObserve: entityShadowFeederLag}
+											: {}),
 										multiSpace: geoDbCardConfig.multiSpaceReads === true,
 										backlinks: geoDbCardConfig.backlinkReads === true,
 										...(geoDbCardConfig.backlinkReads === true

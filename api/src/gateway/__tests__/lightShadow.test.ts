@@ -3391,6 +3391,91 @@ describe("entitiesConnection with the light selection", () => {
 		expect(uncompared()).toMatchObject({total_count: 1})
 	})
 
+	describe("observe-only feeder-lag guard (feederLagObserve)", () => {
+		const wouldUncompare = () =>
+			Number(
+				renderGatewayMetrics().match(
+					/^gaia_api_gateway_shadow_feeder_lag_would_uncompare_total\{field="entitiesConnection"\} (\d+)$/m,
+				)?.[1] ?? 0,
+			)
+		// geo-db lacks a relation Postgres has: a statement only Postgres holds.
+		const missingRelation = (entities: Entity[]) => {
+			const missing = ENTITY.lightRels.nodes[0] as Rel
+			return {
+				[geoSpace(SPACE_A)]: entities
+					.map((e) =>
+						geoOutput(e, {relSpace: (r) => r.toEntity.id !== missing.toEntity.id}).replaceAll(HEX, e.id),
+					)
+					.join(""),
+			}
+		}
+		const runPage = async (
+			outputs: Record<string, string>,
+			entities: Entity[],
+			feederLagObserve?: () => Promise<number | null>,
+		) => {
+			const s = setup(outputs)
+			const shadow = createEntitiesConnectionShadow({
+				...s.deps,
+				derivedFields: false,
+				...(feederLagObserve ? {feederLagObserve} : {}),
+			})
+			await call(shadow as never, connection(args), {}, {data: {entitiesConnection: {nodes: entities}}})
+		}
+
+		it("a Postgres-only statement while the feeder lags keeps mismatch and moves only would_uncompare", async () => {
+			const entities = list(2)
+			await runPage(missingRelation(entities), entities, async () => 600)
+			expect(results()).toEqual({mismatch: 1})
+			expect(uncompared().feeder_lag).toBeUndefined()
+			expect(wouldUncompare()).toBe(1)
+		})
+
+		it("changes nothing without a lag source, under a minute, or when the lag is unknown", async () => {
+			const entities = list(2)
+			const outputs = missingRelation(entities)
+			for (const lag of [
+				undefined,
+				async () => 30,
+				async () => null,
+				async () => {
+					throw new Error("boom")
+				},
+			] as const) {
+				__resetGatewayMetricsForTests()
+				await runPage(outputs, entities, lag)
+				expect(results()).toEqual({mismatch: 1})
+				expect(wouldUncompare()).toBe(0)
+			}
+		})
+
+		it("a card geo-db alone has extra rows for is not counted as would-uncompare", async () => {
+			const entities = list(1)
+			const extra = `${conformingId("entity", "7ed45f2b-c48b-419e-8e46-64d5ff680b0d")}\tabc\tsx\t${(entities[0] as Entity).id}\t-\t-\t1\n`
+			const outputs = outputsFor(entities)
+			outputs[geoSpace(SPACE_A)] += extra
+			await runPage(outputs, entities, async () => 600)
+			expect(results()).toEqual({mismatch: 1})
+			expect(wouldUncompare()).toBe(0)
+		})
+
+		it("a matching page counts nothing", async () => {
+			const entities = list(2)
+			await runPage(outputsFor(entities), entities, async () => 600)
+			expect(results()).toEqual({match: 1})
+			expect(wouldUncompare()).toBe(0)
+		})
+
+		it("main.ts hands feederLagObserve to the entitiesConnection shadow and builds the lag source for it", () => {
+			const strip = (x: string) => x.replace(/\s+/g, "")
+			const main = strip(readFileSync(new URL("../../../main.ts", import.meta.url), "utf8"))
+			expect(main).toContain(strip("gatewayShadowFields.has(ENTITIES_CONNECTION_FIELD) ||"))
+			expect(main).toContain(
+				strip("...(field === ENTITIES_CONNECTION_FIELD ? {feederLagObserve: entityShadowFeederLag} : {}),"),
+			)
+		})
+	})
+
 	describe("totalCount, pageInfo and nodes.length disagreeing", () => {
 		// The shadow judges the nodes on their cards only: totalCount is `total_count` (uncompared) and pageInfo is not
 		// read, so a totalCount that contradicts the page's own nodes is NOT a mismatch. These pin that disclosure.

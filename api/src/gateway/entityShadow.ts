@@ -2455,6 +2455,7 @@ export function countLight(
 	}
 	for (const reason of new Set(outcome.uncompared)) recordGatewayUncompared(field, reason)
 	if (outcome.orderSkip) recordGatewayOrderCheckSkipped(field, outcome.orderSkip)
+	if (outcome.result === "mismatch" && outcome.feederLagWouldUncompare) recordGatewayFeederLagWouldUncompare(field)
 	recordGatewayShadow(field, outcome.result)
 	if (outcome.result === "mismatch") {
 		recordGatewayMismatchParts(field, mismatchPartsOf(outcome.detail))
