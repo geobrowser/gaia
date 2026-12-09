@@ -26,7 +26,8 @@ import {type SpaceRow, spacesInOf} from "./spacesInRead"
  *   seconds (`gt s` is `gte s+1`, `lte s` is `lt s+1`) and a row's createdAt is its instant's whole seconds.
  * - The order is `created_at`, then the id, the primary key PostGraphile appends (ascending unless `ID_DESC` follows). geo-db
  *   breaks a tie by its own entity id, which is not the gaia id, so rows are re-sorted by (seconds, gaia id) and a read
- *   whose last equal-createdAt group may be cut declines `truncated`.
+ *   whose last equal-createdAt group may be cut declines `truncated` (a page whose `offset + first + 1` alone exceeds
+ *   MAX_PAGE declines `truncated_over_max_page`, a request no read could answer).
  * - No `orderBy` is the primary-key order (id ascending), which a createdAt-ordered read cannot give a page of; such a
  *   page is served only when the read is the whole filtered set.
  * - A cursor is `base64(JSON.stringify([<orderBy aliases>, [<created_at text>, <id as uuid>]]))` (graphile-build-pg
@@ -324,7 +325,8 @@ export async function serveCreatedAt(
 	}
 	// The window and its lookahead row: whether anything follows the page.
 	const needed = plan.offset + plan.first + 1
-	if (needed > MAX_PAGE) return decline("truncated", truncatedShape(plan))
+	// The request itself outruns the cap: no read could answer it, so it is told apart from a read that came back possibly partial.
+	if (needed > MAX_PAGE) return decline("truncated_over_max_page", truncatedShape(plan))
 	// The cursor's own second stays in range (rows of it before the cursor's id are dropped below).
 	let gte = plan.gte
 	let lt = plan.lt

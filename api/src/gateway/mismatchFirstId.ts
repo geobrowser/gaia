@@ -58,7 +58,22 @@ export function mismatchIdsOf(detail: Record<string, unknown> | undefined, conte
 			relationIdsOf(detail.rootRelations, add)
 			if (isRecord(detail.rootRelations.first)) relationIdsOf(detail.rootRelations.first, add)
 		}
+		// A grouped relation count or facet mismatch: the first differing root's from entity, relation type and Space.
+		if (
+			(detail.relationsCount === true ||
+				detail.relationsDistinctCount === true ||
+				detail.relationFacets === true) &&
+			Array.isArray(detail.differing) &&
+			isRecord(detail.differing[0])
+		) {
+			add(detail.differing[0].entityId)
+			add(detail.differing[0].typeId)
+			add(detail.differing[0].spaceId)
+		}
+
 		if (Array.isArray(detail.sampledIds)) for (const id of detail.sampledIds) add(id)
+		// createdAt page: the first entity id each side has where the pages part, and each side's end-cursor row id.
+		if (Array.isArray(detail.differingIds)) for (const id of detail.differingIds) add(id)
 	}
 	add(contextId)
 	return out

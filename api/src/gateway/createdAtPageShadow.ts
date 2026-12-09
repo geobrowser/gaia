@@ -15,7 +15,7 @@
  * order is that, and a read that may not hold the whole filtered set is `unsupported_selection` `truncated`, never a guess.
  * A page the serve plan declines (another filter, a node field beyond id/createdAt/spacesIn, `totalCount`, `edges`) is not this form and
  * runs the existing light shadow unchanged. A page the plan accepts and the read declines is `unsupported_selection` with the
- * serve's reason (`truncated`, `no_space`, `many_spaces`, `unmapped_space`, `created_at_legacy_id`, `created_at_refused`,
+ * serve's reason (`truncated`, `truncated_over_max_page`, `no_space`, `many_spaces`, `unmapped_space`, `created_at_legacy_id`, `created_at_refused`,
  * `throttled`); a read that fails any other way is `failed`.
  *
  * geo-db's createdAt is the Space-by-Space time the feeder wrote and a subset of Postgres's until the history is backfilled, so
@@ -32,6 +32,19 @@ import type {MismatchPart, UnsupportedReason} from "./metrics"
 type Json = Record<string, unknown>
 const record = (v: unknown): Json | null => (v && typeof v === "object" && !Array.isArray(v) ? (v as Json) : null)
 const compact = (id: unknown) => (typeof id === "string" ? id.replaceAll("-", "").toLowerCase() : id)
+
+/** The row id inside a PostGraphile cursor (`base64(JSON [aliases..., [createdAt, id]])`), or null when it is not that shape. */
+function cursorIdOf(cursor: unknown): string | null {
+	if (typeof cursor !== "string") return null
+	try {
+		const parsed: unknown = JSON.parse(Buffer.from(cursor, "base64").toString("utf8"))
+		const keys = Array.isArray(parsed) ? parsed[parsed.length - 1] : null
+		const id = Array.isArray(keys) ? keys[keys.length - 1] : null
+		return typeof id === "string" ? id.replaceAll("-", "").toLowerCase() : null
+	} catch {
+		return null
+	}
+}
 
 /** The plan of a createdAt page the shadow compares, or null when the document is not that form (or flag off). */
 export function createdAtPageShadowPlan(
@@ -54,6 +67,7 @@ const UNSUPPORTED_OF: Readonly<Record<string, UnsupportedReason>> = {
 	client_failed: "created_at_refused",
 	legacy_id: "created_at_legacy_id",
 	truncated: "truncated",
+	truncated_over_max_page: "truncated_over_max_page",
 	no_space: "no_space",
 	many_spaces: "many_spaces",
 	unmapped_space: "unmapped_space",
@@ -140,6 +154,11 @@ export async function checkCreatedAtPage(
 				parts.add(leaf.name === "id" ? "ordered_page" : "created_at")
 				const at = wanted.findIndex((v, i) => String(compact(v)) !== String(compact(have[i])))
 				detail[`${leaf.name}At`] = {index: at < 0 ? Math.min(wanted.length, have.length) : at}
+				if (leaf.name === "id") {
+					// The first entity id at which the two pages part, one per side (ids only).
+					const k = at < 0 ? Math.min(wanted.length, have.length) : at
+					detail.differingIds = [...((detail.differingIds as string[] | undefined) ?? []), wanted[k], have[k]]
+				}
 			}
 			// Equal ids with a differing length cannot happen; a length difference with no id selected is still the page.
 			if (want.length !== got.length) parts.add("ordered_page")
@@ -150,6 +169,12 @@ export async function checkCreatedAtPage(
 				if (leaf.name === "__typename") continue
 				if (wantInfo[leaf.key] === gotInfo[leaf.key]) continue
 				parts.add(leaf.name === "hasNextPage" ? "page_info" : "page_cursor")
+				if (leaf.name === "endCursor")
+					detail.differingIds = [
+						...((detail.differingIds as string[] | undefined) ?? []),
+						cursorIdOf(wantInfo[leaf.key]),
+						cursorIdOf(gotInfo[leaf.key]),
+					]
 			}
 		}
 	}

@@ -6,6 +6,7 @@ import {createdAtCursor} from "../entitiesConnectionCreatedAtServe"
 import {createEntitiesConnectionShadow} from "../entitiesConnectionShadow"
 import type {EntityShadowDeps} from "../entityShadow"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
+import {__resetMismatchFirstIdForTests} from "../mismatchFirstId"
 
 const SPACE = "25a8a6b8c33b4b6ab8f3c2e0a2b1c0d9"
 const TYPE = "8f151ba4de204e3c9cb499ddf96f48f1"
@@ -228,5 +229,45 @@ describe("the entitiesConnection shadow with a createdAt range and order page", 
 			await run(partial, page([]), AGENDAS)
 			expect(series("gaia_api_gateway_shadow_unsupported_total", "reason")).toEqual({truncated: 1})
 		})
+	})
+})
+
+describe("the createdAt page names the first differing entity id", () => {
+	beforeEach(() => __resetGatewayMetricsForTests())
+	const firstIdLines = (d: EntityShadowDeps) =>
+		(d.log.warn as ReturnType<typeof vi.fn>).mock.calls.filter((c) => String(c[0]).endsWith("mismatch first id"))
+
+	it("logs one first-id line with the id where the pages differ", async () => {
+		__resetMismatchFirstIdForTests()
+		const d = deps(read())
+		await run(
+			d,
+			answer({
+				nodes: [
+					{id: hex(4), createdAt: String(T0 + 40)},
+					{id: hex(2), createdAt: String(T0 + 20)},
+				],
+			}),
+		)
+		const lines = firstIdLines(d).filter((c) => c[1].part === "ordered_page")
+		expect(lines).toHaveLength(1)
+		expect(lines[0]?.[1]?.entityId).toBe(hex(2))
+		expect(lines[0]?.[1]?.sampledIds).toEqual([hex(2), hex(3)])
+	})
+
+	it("names the cursor row on each side for a page_cursor mismatch", async () => {
+		__resetMismatchFirstIdForTests()
+		const d = deps(read())
+		await run(d, answer({endCursor: createdAtCursor(["created_at_desc"], T0 + 20, hex(2))}))
+		const lines = firstIdLines(d).filter((c) => c[1].part === "page_cursor")
+		expect(lines).toHaveLength(1)
+		expect(lines[0]?.[1]?.sampledIds).toEqual([hex(2), hex(3)])
+	})
+
+	it("logs no first-id line for identical pages", async () => {
+		__resetMismatchFirstIdForTests()
+		const d = deps(read())
+		await run(d, answer())
+		expect(firstIdLines(d)).toHaveLength(0)
 	})
 })

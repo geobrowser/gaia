@@ -534,7 +534,9 @@ export function createGateway<Ctx>(deps: GatewayDeps<Ctx>): Delegate<Ctx> {
 			else if (result.reason !== "circuit_open") breaker.release()
 			observeServe(route.field, seconds, "fallback")
 			recordServeFallback(route.field, result.reason)
-			if (result.reason === "truncated") recordServeTruncated(route.field, result.shape)
+			// The over-max-page split is still a truncation, so GatewayServeTruncatedHigh and the shape panel keep counting it.
+			if (result.reason === "truncated" || result.reason === "truncated_over_max_page")
+				recordServeTruncated(route.field, result.shape)
 			recordServeSource(route.field, "postgres")
 			// The breaker's own skip is not a geo-db failure: counting it would latch the field off for good.
 			if (result.reason !== "circuit_open")

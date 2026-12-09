@@ -32,6 +32,8 @@ export const SERVE_FALLBACK_REASONS = [
 	// The ordering property is derived (written to Postgres by an indexer, never held by geo-db).
 	"derived_property",
 	"truncated",
+	// The createdAt page asked for more than geo-db can read in one page (offset + first + 1 > MAX_PAGE); also counted in serve_truncated_total.
+	"truncated_over_max_page",
 	// A totalCount-only entitiesConnection declined: a reference-term where (COUNT_WHERE_GUARD) or a count walk that did not finish.
 	"count_where_declined",
 	"count_incomplete",
