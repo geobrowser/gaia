@@ -660,6 +660,35 @@ tests:
                 gaia_api_gateway_shadow_requests_total counts only fields with a shadow mounted, so a field in
                 mode off or on does not alert. RUNBOOK section 7.
 
+  # search and searchConnection record comparisons only in shadow_search_total (their shadow_total has no match/mismatch
+  # series), so 12-08 both fired with ~7k compared per 6h. 10 requests/min with 5 compared/min there -> silent.
+  # searchConnection: compared flat, only probe_no_hit (not a comparison) grows -> still fires.
+  - name: shadow compared stall counts search comparisons recorded in shadow_search_total
+    interval: 1m
+    input_series:
+      - series: 'gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api", field="search", pod="api-0"}'
+        values: '0+10x180'
+      - series: 'gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="search", origin="organic", outcome="compared", pod="api-0"}'
+        values: '0+5x180'
+      - series: 'gaia_api_gateway_shadow_requests_total{namespace="gaia", job="api", field="searchConnection", pod="api-0"}'
+        values: '0+10x180'
+      - series: 'gaia_api_gateway_shadow_search_total{namespace="gaia", job="api", field="searchConnection", origin="probe", outcome="probe_no_hit", pod="api-0"}'
+        values: '0+10x180'
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: GatewayShadowComparedStalled
+        exp_alerts:
+          - exp_labels: {severity: warning, service: api, namespace: gaia, field: searchConnection}
+            exp_annotations:
+              summary: Shadow reads for searchConnection keep arriving but none were compared in the last hour
+              description: >-
+                At least 200 operations of searchConnection reached its shadow in the last hour and not one
+                was compared (no match, mismatch, both_empty or postgres_empty). Every sample was skipped, shed,
+                failed or unsupported, so the compared count the Friday 10k bar needs has stopped growing. Break
+                it down with sum by (result) (increase(gaia_api_gateway_shadow_total{field="searchConnection"}[1h])).
+                gaia_api_gateway_shadow_requests_total counts only fields with a shadow mounted, so a field in
+                mode off or on does not alert. RUNBOOK section 7.
+
   # GatewayShadowMismatchRateHigh: per-field mismatch share > 0.1% of compared (match|mismatch|failed) over 6h,
   # with >= 1000 compared, sustained 30m, only for fields staying in shadow (excluded when served_total rises
   # in 15m), annotated with the top mismatch part via a second annotation query.
