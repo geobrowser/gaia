@@ -50,6 +50,8 @@ export const UNSUPPORTED_REASONS = [
 	"selection",
 	"no_space",
 	"truncated",
+	/** The createdAt page: `offset + first + 1` alone exceeds MAX_PAGE, so the request outruns the cap. `truncated` is a read that came back possibly partial. */
+	"truncated_over_max_page",
 	"variables",
 	"filter",
 	"batch_size",

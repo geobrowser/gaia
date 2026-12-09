@@ -938,7 +938,7 @@ data:
         {
           "type": "timeseries",
           "title": "Gateway shadow unsupported shapes by field and reason",
-          "description": "Rate of gaia_api_gateway_shadow_unsupported_shape_total grouped by field and reason (all UNSUPPORTED_REASONS: not_single_root, args, directives, selection, no_space, truncated, variables, filter, batch_size, many_spaces, derived_property, unmapped_space, throttled, type_scan_window, type_scan_refused, type_scan_legacy_ids, no_geodb_home, not_mirrored, bad_layout, count_only, count_only_multi_type, count_only_targets_over_4, count_only_voted_by, count_only_voted_by_multi_root, count_only_edge_space, count_refused, count_where_declined, count_incomplete, definite_refusal, nested_filter, filter_operator, cooling_down, created_at_refused, created_at_legacy_id, read_budget, paged).",
+          "description": "Rate of gaia_api_gateway_shadow_unsupported_shape_total grouped by field and reason (all UNSUPPORTED_REASONS: not_single_root, args, directives, selection, no_space, truncated, truncated_over_max_page, variables, filter, batch_size, many_spaces, derived_property, unmapped_space, throttled, type_scan_window, type_scan_refused, type_scan_legacy_ids, no_geodb_home, not_mirrored, bad_layout, count_only, count_only_multi_type, count_only_targets_over_4, count_only_voted_by, count_only_voted_by_multi_root, count_only_edge_space, count_refused, count_where_declined, count_incomplete, definite_refusal, nested_filter, filter_operator, cooling_down, created_at_refused, created_at_legacy_id, read_budget, paged).",
           "id": 29,
           "gridPos": { "h": 8, "w": 8, "x": 8, "y": 94 },
           "datasource": { "type": "prometheus", "uid": "$datasource" },

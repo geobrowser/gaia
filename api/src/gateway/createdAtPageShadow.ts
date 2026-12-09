@@ -15,7 +15,7 @@
  * order is that, and a read that may not hold the whole filtered set is `unsupported_selection` `truncated`, never a guess.
  * A page the serve plan declines (another filter, a node field beyond id/createdAt/spacesIn, `totalCount`, `edges`) is not this form and
  * runs the existing light shadow unchanged. A page the plan accepts and the read declines is `unsupported_selection` with the
- * serve's reason (`truncated`, `no_space`, `many_spaces`, `unmapped_space`, `created_at_legacy_id`, `created_at_refused`,
+ * serve's reason (`truncated`, `truncated_over_max_page`, `no_space`, `many_spaces`, `unmapped_space`, `created_at_legacy_id`, `created_at_refused`,
  * `throttled`); a read that fails any other way is `failed`.
  *
  * geo-db's createdAt is the Space-by-Space time the feeder wrote and a subset of Postgres's until the history is backfilled, so
@@ -54,6 +54,7 @@ const UNSUPPORTED_OF: Readonly<Record<string, UnsupportedReason>> = {
 	client_failed: "created_at_refused",
 	legacy_id: "created_at_legacy_id",
 	truncated: "truncated",
+	truncated_over_max_page: "truncated_over_max_page",
 	no_space: "no_space",
 	many_spaces: "many_spaces",
 	unmapped_space: "unmapped_space",
