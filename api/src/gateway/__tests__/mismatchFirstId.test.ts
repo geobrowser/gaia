@@ -3,6 +3,8 @@ import {countLight} from "../entityShadow"
 import {__resetGatewayMetricsForTests, activateGatewayMetrics} from "../metrics"
 import {
 	__resetMismatchFirstIdForTests,
+	backlinkDirectionOf,
+	backlinkRowOf,
 	FIRST_ID_LOG_WINDOW_MS,
 	logFirstMismatchIds,
 	mismatchIdsOf,
@@ -310,5 +312,64 @@ describe("grouped relation_count and relation_facets name the first differing ro
 	it("a root without an entity or Space names its type alone; non-id values are dropped", () => {
 		const d = {relationsCount: true, differing: [{root: 0, typeId: T, spaceId: "not an id"}]}
 		expect(mismatchIdsOf(d, undefined)).toEqual([T])
+	})
+})
+
+describe("backlinkDirectionOf", () => {
+	const nested = (levels: number, leaf: Record<string, unknown>): Record<string, unknown> => {
+		let d = leaf
+		for (let i = 0; i < levels; i++) d = {first: d}
+		return d
+	}
+	it.each([
+		["undefined", undefined],
+		["empty record", {}],
+		["both lists empty", {onlyPostgres: [], onlyGeoDb: []}],
+		["both sides non-empty", {onlyPostgres: ["k"], onlyGeoDb: ["k"]}],
+		["sides split across levels", {onlyPostgres: ["k"], first: {onlyGeoDb: ["k"]}}],
+		["non-array onlyPostgres", {onlyPostgres: "k"}],
+		["a non-record first (array) stops the walk", {first: [{onlyPostgres: ["k"]}]}],
+		["a non-record first (string) stops the walk", {first: "onlyPostgres"}],
+		["a non-empty list at depth 4 is ignored", nested(3, {onlyPostgres: ["k"]})],
+	])("is null for %s", (_n, detail) => {
+		expect(backlinkDirectionOf(detail as Record<string, unknown> | undefined)).toBeNull()
+	})
+
+	it("counts a non-empty list at depth 3 (detail.first.first) but not at depth 4", () => {
+		// The walk visits detail, detail.first and detail.first.first only (depth < 3).
+		expect(backlinkDirectionOf(nested(2, {onlyPostgres: ["k"]}))).toBe("pg_extra")
+		expect(backlinkDirectionOf(nested(2, {onlyGeoDb: ["k"]}))).toBe("geodb_extra")
+		expect(backlinkDirectionOf(nested(3, {onlyGeoDb: ["k"]}))).toBeNull()
+		// A depth-4 list on the other side does not cancel a visible one; a depth-3 one does.
+		expect(backlinkDirectionOf({onlyPostgres: ["k"], first: nested(2, {onlyGeoDb: ["k"]})})).toBe("pg_extra")
+		expect(backlinkDirectionOf({onlyPostgres: ["k"], first: nested(1, {onlyGeoDb: ["k"]})})).toBeNull()
+	})
+})
+
+describe("backlinkRowOf", () => {
+	const SPACE = "4582fbbee28a16589154f7e36f1ee3c5"
+	const TYPE = "806d52bc27e94c9193c057978b093351"
+	const FROM = "aaaaaaaabbbbbbbbccccccccdddddddd"
+	it("defaults to the onlyPostgres side when the direction is null", () => {
+		expect(backlinkRowOf({onlyGeoDb: [`${SPACE}:${TYPE}:${FROM}`]}, null)).toEqual({})
+		expect(backlinkRowOf({onlyPostgres: [`${SPACE}:${TYPE}:${FROM}`]}, null)).toEqual({
+			spaceId: SPACE,
+			typeId: TYPE,
+			referrerId: FROM,
+		})
+	})
+	it("returns nothing for undefined detail, an empty list or a non-string first element", () => {
+		expect(backlinkRowOf(undefined, "pg_extra")).toEqual({})
+		expect(backlinkRowOf({onlyPostgres: []}, "pg_extra")).toEqual({})
+		expect(backlinkRowOf({onlyPostgres: [42]}, "pg_extra")).toEqual({})
+	})
+	it("drops a type that is not an id but keeps the valid space and referrer", () => {
+		expect(backlinkRowOf({onlyPostgres: [`${SPACE}:nothex:${FROM}`]}, "pg_extra")).toEqual({
+			spaceId: SPACE,
+			referrerId: FROM,
+		})
+		const out = backlinkRowOf({onlyPostgres: [`${SPACE}:nothex:not an id`]}, "pg_extra")
+		expect(out).toEqual({spaceId: SPACE})
+		expect(out).not.toHaveProperty("typeId")
 	})
 })
