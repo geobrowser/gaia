@@ -1,6 +1,6 @@
 import {parse} from "graphql"
 import {beforeEach, describe, expect, it, vi} from "vitest"
-import type {DerivedScan, DerivedScanReader} from "../../geodb/derived"
+import {type DerivedScan, type DerivedScanReader, MAX_SCAN_ROWS} from "../../geodb/derived"
 import {classifyRequestWithDocument} from "../classify"
 import {readGatewayConfig} from "../config"
 import {createGateway} from "../gateway"
@@ -10,9 +10,11 @@ import {
 	comparePage,
 	compareRows,
 	createRankTypedObserver,
+	MAX_PAGE,
 	rankOps,
 	readRankTypedConfig,
 	renderRankTypedMetrics,
+	SCAN_SLACK,
 } from "../rankTypedShadow"
 
 const TYPE = "11".repeat(16)
@@ -498,5 +500,13 @@ describe("checkOp and the observer", () => {
 			await checkOp(deps, ops(query("first: 1"))[0]!, data(pageOf(1)))
 			expect(r.scan).toHaveBeenCalledWith(0, TYPE, 33)
 		})
+	})
+})
+
+describe("the scan ask stays under the reader's ceiling", () => {
+	it("MAX_PAGE + SCAN_SLACK <= MAX_SCAN_ROWS, so the Math.min arm in checkOp is unreachable", () => {
+		expect(MAX_SCAN_ROWS).toBe(512)
+		expect(MAX_PAGE + SCAN_SLACK).toBe(132)
+		expect(MAX_PAGE + SCAN_SLACK).toBeLessThanOrEqual(MAX_SCAN_ROWS)
 	})
 })

@@ -36,7 +36,7 @@
 
 import {type DocumentNode, type FieldNode, Kind, type SelectionSetNode, valueFromASTUntyped} from "graphql"
 import {GeoDbError} from "../geodb/client"
-import type {DerivedScan, DerivedScanReader} from "../geodb/derived"
+import {type DerivedScan, type DerivedScanReader, MAX_SCAN_ROWS} from "../geodb/derived"
 import {errorLogFields} from "../geodb/failReason"
 import {isValidUuid, normalizeUuid} from "../utils/uuid"
 import type {ClassifiedRequest} from "./classify"
@@ -353,7 +353,7 @@ const sameScore = (a: number, b: number) => Math.abs(a - b) <= TOLERANCE * Math.
 /** The most nodes a compared page may hold; a bigger one is past what one scan page is asked for. */
 export const MAX_PAGE = 100
 /** Rows scanned past the page, so a small tie group at the cut is seen whole. */
-const SCAN_SLACK = 32
+export const SCAN_SLACK = 32
 /** The rows of a `rows` page read by key. */
 export const MAX_ROWS = 10
 
@@ -529,7 +529,9 @@ export async function checkOp(deps: RankTypedDeps, op: RankOp, data: unknown): P
 	let outcome: Outcome
 	try {
 		if (exact) {
-			const asked = Math.min(512, page.length + SCAN_SLACK)
+			// MAX_SCAN_ROWS (512) is the reader's per-scan ceiling. Today the ask is at most MAX_PAGE + SCAN_SLACK = 132, so the
+			// min never binds; it is a safety net, and a test pins MAX_PAGE + SCAN_SLACK <= MAX_SCAN_ROWS.
+			const asked = Math.min(MAX_SCAN_ROWS, page.length + SCAN_SLACK)
 			outcome = comparePage(
 				typeHex,
 				page,
