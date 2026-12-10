@@ -221,7 +221,9 @@ describe("checkPropertyOrder", () => {
 		const d = deps([row(1, "5"), row(2, "1")])
 		await checkPropertyOrder(d.deps, order(), ids(1, 2), "ordered")
 		expect(d.readCards).toHaveBeenCalledTimes(1)
-		expect(d.readCards.mock.calls[0]?.[0]).toMatchObject({property: conformingId("entity", PROP)})
+		expect((d.readCards.mock.calls as unknown as object[][])[0]?.[0]).toMatchObject({
+			property: conformingId("entity", PROP),
+		})
 	})
 
 	it("with Types, reads the sort property and the Types relation, each alone, and judges the union", async () => {
