@@ -6,6 +6,7 @@ import {type Classification, classifyRequestWithDocument, type GraphqlRequestPar
 import {
 	DEFAULT_FIELD_MODE,
 	DEFAULT_FIELD_SHADOW_SAMPLE_RATE,
+	DEFAULT_REVERSE_SHADOW_TIMEOUT_MS,
 	DEFAULT_SHADOW_MAX_IN_FLIGHT,
 	type FieldMode,
 	type GatewayConfig,
@@ -361,53 +362,156 @@ function scheduleShadow<Ctx>(
 			recordGatewayShadowSkipped(field, "pool_busy")
 			return
 		}
-		const caller = callerFromHeaders(requestHeaders)
 		const clone = response.clone()
 		const unsized = response.headers.get("content-length") === null
-		inFlight.count += 1
-		const done = new Promise<void>((resolve) => {
-			setTimeout(() => {
-				const started = performance.now()
-				const timing: {servedReadSeconds?: number; scopedReadSeconds?: number} = {}
-				const store: ShadowStore = {}
-				let oversized = false
-				withFailureScope(async () => {
-					// No content-length (a streamed answer): bound by the bytes actually read, before any parse.
-					const bounded = unsized ? await boundedClone(clone) : clone
-					if (bounded === null) {
-						oversized = true
+		const done = launchShadow(
+			field,
+			shadow,
+			{classification, params, document},
+			probe,
+			requestHeaders,
+			inFlight,
+			async () => ({kind: "ok", response: unsized ? await boundedClone(clone) : clone}),
+		)
+		deps.trackShadow?.(done)
+	} catch {
+		// A shadow must never fail a read.
+	}
+}
+
+/** What a launched shadow gets as its Postgres answer: a readable response, or why there is none. */
+type PostgresAnswer = {kind: "ok"; response: Response | null} | {kind: "unreadable"}
+
+/**
+ * Runs one sampled comparison detached on a later tick: takes the in-flight slot, gets Postgres's answer from
+ * `postgresAnswer`, runs the field's shadow with it, and records the geo-db seconds. Shared by the forward shadow
+ * (mode "shadow") and the reverse shadow (mode "on"), so both go through the same compare code and series.
+ * Resolves when done; never rejects.
+ */
+function launchShadow(
+	field: string,
+	shadow: FieldShadow,
+	classified: {classification: Classification; params: GraphqlRequestParams; document: DocumentNode},
+	probe: boolean,
+	requestHeaders: Headers,
+	inFlight: {count: number},
+	postgresAnswer: () => Promise<PostgresAnswer>,
+): Promise<void> {
+	const {classification, params, document} = classified
+	const caller = callerFromHeaders(requestHeaders)
+	inFlight.count += 1
+	return new Promise<void>((resolve) => {
+		setTimeout(() => {
+			const started = performance.now()
+			const timing: {servedReadSeconds?: number; scopedReadSeconds?: number} = {}
+			const store: ShadowStore = {}
+			let skip: "response_too_large" | "response_unreadable" | null = null
+			withFailureScope(async () => {
+				const answer = await postgresAnswer()
+				if (answer.kind === "unreadable") {
+					skip = "response_unreadable"
+					return
+				}
+				const bounded = answer.response
+				if (bounded === null) {
+					skip = "response_too_large"
+					return
+				}
+				return withReadCaller(readCallerOf(field), () =>
+					shadow({classification, params, document, response: bounded, probe, timing, caller}),
+				)
+			}, store)
+				.catch(() => {})
+				.finally(() => {
+					inFlight.count -= 1
+					if (skip !== null) {
+						if (!probe) recordGatewayShadowSkipped(field, skip)
+						resolve()
 						return
 					}
-					return withReadCaller(readCallerOf(field), () =>
-						shadow({classification, params, document, response: bounded, probe, timing, caller}),
-					)
-				}, store)
-					.catch(() => {})
-					.finally(() => {
-						inFlight.count -= 1
-						if (oversized) {
-							if (!probe) recordGatewayShadowSkipped(field, "response_too_large")
-							resolve()
-							return
-						}
-						if (timing.servedReadSeconds === undefined && timing.scopedReadSeconds !== undefined) {
-							// A scoped read is not what serving does (every Space): kept out of the geodb series the bar compares.
-							observeGatewayShadowStage(
-								field,
-								"scoped_read",
-								timing.scopedReadSeconds,
-								store.readScope ?? "one",
-							)
-						} else {
-							observeGatewayGeoDb(
-								field,
-								timing.servedReadSeconds ?? (performance.now() - started) / 1000,
-								store.readScope ?? "one",
-							)
-						}
-						resolve()
-					})
-			}, 0)
+					if (timing.servedReadSeconds === undefined && timing.scopedReadSeconds !== undefined) {
+						// A scoped read is not what serving does (every Space): kept out of the geodb series the bar compares.
+						observeGatewayShadowStage(
+							field,
+							"scoped_read",
+							timing.scopedReadSeconds,
+							store.readScope ?? "one",
+						)
+					} else {
+						observeGatewayGeoDb(
+							field,
+							timing.servedReadSeconds ?? (performance.now() - started) / 1000,
+							store.readScope ?? "one",
+						)
+					}
+					resolve()
+				})
+		}, 0)
+	})
+}
+
+/**
+ * The reverse shadow: after geo-db has served a field in mode "on", a sampled fraction of those operations ask
+ * Postgres the same question in the background (off the response path, within `reverseShadowTimeoutMs`) and run the
+ * field's own shadow on Postgres's answer. That is the same compare code and the same gaia_api_gateway_shadow_* series
+ * as before the flip, so the shadow alerts and the scorecard keep judging the field. Sampled with the field's own
+ * shadow rates, so the geo-db read it adds is the load the field's shadow added before the flip. Anything that goes
+ * wrong is swallowed: the response was already decided.
+ */
+function scheduleReverseShadow<Ctx>(
+	deps: GatewayDeps<Ctx>,
+	field: string,
+	classified: {classification: Classification; params: GraphqlRequestParams; document: DocumentNode},
+	request: Request,
+	context: Ctx,
+	inFlight: {count: number},
+	requestKey: string | null,
+): void {
+	try {
+		if (deps.config.reverseShadow !== true) return
+		const shadow = deps.shadows?.get(field)
+		if (!shadow) return
+		if (
+			!(
+				(deps.random ?? Math.random)() <
+				(deps.config.shadowSampleRateByField?.get(field) ?? deps.config.shadowSampleRate)
+			)
+		)
+			return
+		const fieldSampleRate = deps.config.shadowFieldSampleRate?.get(field) ?? DEFAULT_FIELD_SHADOW_SAMPLE_RATE
+		if (!shouldSampleFieldShadow(field, fieldSampleRate, requestKey, deps.random)) return
+		if (inFlight.count >= (deps.config.shadowMaxInFlight ?? DEFAULT_SHADOW_MAX_IN_FLIGHT)) {
+			recordGatewayShadowSkipped(field)
+			return
+		}
+		if (deps.shadowShed?.()) {
+			recordGatewayShadowSkipped(field, "pool_busy")
+			return
+		}
+		const probe = request.headers.get("x-gateway-probe") !== null
+		const controller = new AbortController()
+		const pgRequest = new Request(request.clone(), {signal: controller.signal})
+		const timeoutMs = deps.config.reverseShadowTimeoutMs ?? DEFAULT_REVERSE_SHADOW_TIMEOUT_MS
+		const done = launchShadow(field, shadow, classified, probe, request.headers, inFlight, async () => {
+			let timer: ReturnType<typeof setTimeout> | undefined
+			try {
+				const timeout = new Promise<typeof TIMED_OUT>((resolve) => {
+					timer = setTimeout(() => resolve(TIMED_OUT), timeoutMs)
+				})
+				const outcome = await Promise.race([Promise.resolve(deps.delegate(pgRequest, context)), timeout])
+				if (outcome === TIMED_OUT) {
+					controller.abort()
+					return {kind: "unreadable"}
+				}
+				if (!outcome.ok || !(outcome.headers.get("content-type") ?? "").includes("json")) {
+					return {kind: "unreadable"}
+				}
+				return {kind: "ok", response: await boundedClone(outcome)}
+			} catch {
+				return {kind: "unreadable"}
+			} finally {
+				clearTimeout(timer)
+			}
 		})
 		deps.trackShadow?.(done)
 	} catch {
@@ -528,6 +632,15 @@ export function createGateway<Ctx>(deps: GatewayDeps<Ctx>): Delegate<Ctx> {
 				observeServe(route.field, seconds, "served")
 				recordServeSource(route.field, "geodb")
 				deps.readSourceSwitch?.recordOutcome(route.field, {kind: "served", latencyMs: seconds * 1000})
+				scheduleReverseShadow(
+					deps,
+					route.field,
+					{classification, params, document},
+					request,
+					context,
+					shadowsInFlight,
+					extractRequestKey(request.headers, context),
+				)
 				return servedResponse(result.data)
 			}
 			if (isGeoDbErrorReason(result.reason)) breaker.failure(result.reason)

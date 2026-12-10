@@ -75,6 +75,18 @@ const isGatewayFieldsList = (raw: string): boolean => {
 	return true
 }
 
+const isFieldIntList = (raw: string): boolean => {
+	if (raw.trim() === "") return true
+	for (const entry of raw.split(",")) {
+		const parts = entry.split("=")
+		if (parts.length !== 2) return false
+		const [field, count] = parts
+		if (!field || !/^[_A-Za-z][_0-9A-Za-z]*$/.test(field.trim())) return false
+		if (!count || !isIntIn(1, 4_096)(count)) return false
+	}
+	return true
+}
+
 const isSampleByFieldList = (raw: string): boolean => {
 	if (raw.trim() === "") return true
 	for (const entry of raw.split(",")) {
@@ -148,6 +160,20 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 		validate: isIntIn(1, 10_000),
 	},
 	{
+		name: "GRAPHQL_GATEWAY_REVERSE_SHADOW",
+		reader: "gateway/config.ts",
+		kind: "shadow",
+		recognised: '"on" | "off" | "1" | "0" | "true" | "false" (default on; off/0/false disable)',
+		validate: isBoolLike,
+	},
+	{
+		name: "GRAPHQL_GATEWAY_REVERSE_SHADOW_TIMEOUT_MS",
+		reader: "gateway/config.ts",
+		kind: "shadow",
+		recognised: "integer in [100, 30000] (default 3000)",
+		validate: isIntIn(100, 30_000),
+	},
+	{
 		name: "GRAPHQL_GATEWAY_SHADOW_SHED_QUEUE",
 		reader: "gateway/config.ts",
 		kind: "shadow",
@@ -213,6 +239,14 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 		kind: "config",
 		recognised: "integer in [1, 4096] (default 100)",
 		validate: isIntIn(1, 4_096),
+	},
+	{
+		name: "GEODB_READ_SOURCE_MIN_SAMPLES_BY_FIELD",
+		reader: "gateway/readSourceSwitch.ts",
+		kind: "config",
+		recognised:
+			"comma-separated field=integer, each raised to at least 20 and capped at GEODB_READ_SOURCE_MIN_SAMPLES (default empty)",
+		validate: isFieldIntList,
 	},
 	{
 		name: "GEODB_READ_SOURCE_MAX_ERROR_RATE",
@@ -931,7 +965,14 @@ describe("api k8s manifest gateway and shadow flags", () => {
 			minSamples: 100,
 			maxErrorRate: 0.1,
 			maxLatencyMs: 250,
+			minSamplesByField: new Map([
+				["space", 40],
+				["spaces", 40],
+				["entitiesConnection", 40],
+				["metas", 40],
+			]),
 		})
+		expect(readGatewayConfig(v2Env).reverseShadow).toBe(true)
 		expect(rankTyped.mode).toBe("count")
 		expect(probe.enabled).toBe(false)
 		expect(search.timeoutMs).toBe(6_000)

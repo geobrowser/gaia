@@ -395,14 +395,14 @@ tests:
                 RUNBOOK section 7.
 
   # GatewayShadowFailedShareHigh: failed / (match + mismatch + failed) over 1h above 1% (12-04 scorecard bar),
-  # at least 100 compared, for 30m, only for fields staying in shadow (excluded when served_total increases in 15m).
+  # at least 100 compared, for 30m, for every field with comparisons, flipped (mode on, reverse shadow) fields too.
   # entity: 10 compared/m, 0.2 failed (2% > 1%, 12 failed an hour), served_total flat at 0 (shadow) -> fires.
   # small: 6.67 compared/m, 0.1 failed (1.5% > 1%, but only 6 failed an hour, under the floor of 10) -> silent.
   # relation: 0.09 failed of 10 (0.9% < 1%) -> under the bar, silent.
   # entities: 0.1 failed of 10 (exact 1.0%, not > 1%) -> silent.
   # space: all failed but 0.4/m (24/h) -> under the floor of 100, silent.
   # metas: mismatches only, no failed -> silent.
-  # relations: 0.3 failed of 10 (3% > 1%), but served_total is rising (mode on) -> excluded, silent.
+  # relations: 0.3 failed of 10 (3% > 1%) with served_total rising (mode on): the reverse shadow keeps comparing it -> fires too.
   - name: shadow failed share fires per shadow-only field above 1 percent with at least 100 compared
     interval: 1m
     input_series:
@@ -448,9 +448,20 @@ tests:
                 geo-db shadow reads for the field failed (not mismatched) in more than 1% of the comparisons
                 made in the last hour, sustained for 30m, with at least 100 compared and at least 10 failed (at a few
                 hundred compared an hour, 1% is three or four timeouts). 1% is the 12-04 scorecard
-                failed bar; GatewayShadowFailing only fires above 10% of failed plus mismatch. Fields actively
-                serving (mode on) are excluded. Break it down with
+                failed bar; GatewayShadowFailing only fires above 10% of failed plus mismatch. Fields in mode
+                on are included: they keep a reverse shadow. Break it down with
                 sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="entity"}[1h])).
+                RUNBOOK section 7.
+          - exp_labels: {severity: warning, service: api, namespace: gaia, field: relations}
+            exp_annotations:
+              summary: More than 1% of compared relations shadow reads failed (1h, at least 100 compared)
+              description: >-
+                geo-db shadow reads for the field failed (not mismatched) in more than 1% of the comparisons
+                made in the last hour, sustained for 30m, with at least 100 compared and at least 10 failed (at a few
+                hundred compared an hour, 1% is three or four timeouts). 1% is the 12-04 scorecard
+                failed bar; GatewayShadowFailing only fires above 10% of failed plus mismatch. Fields in mode
+                on are included: they keep a reverse shadow. Break it down with
+                sum by (reason) (increase(gaia_api_gateway_shadow_failed_total{field="relations"}[1h])).
                 RUNBOOK section 7.
 
   # for-window shrink (GatewayServeFallbackHigh, GatewayServeLatencyHigh, GatewayShadowTimeoutShareHigh, 8m for over a 15m
@@ -696,14 +707,13 @@ tests:
                 mode off or on does not alert. RUNBOOK section 7.
 
   # GatewayShadowMismatchRateHigh: per-field mismatch share > 0.1% of compared (match|mismatch|failed) over 6h,
-  # with >= 1000 compared, sustained 30m, only for fields staying in shadow (excluded when served_total rises
-  # in 15m), annotated with the top mismatch part via a second annotation query.
+  # with >= 1000 compared, sustained 30m, for every field with comparisons, flipped ones too (reverse shadow), annotated with the top mismatch part via a second annotation query.
   # entity: 5 compared/m across two pods, 0.02 mismatch/m (0.4% > 0.1%, about 7 mismatches in 6h), 1800 compared in 6h, served_total flat at 0 -> fires with top_part statements_missing.
   # relationsConnection: 5 compared/m, 0.0125 mismatch/m (0.25% > 0.1% but about 4.5 mismatches in 6h, under the 5 minimum) -> stays silent.
   # entitiesConnection: 5 compared/m, 0.02 mismatch/m (0.4% > 0.1%) with no mismatch_total parts -> fires with top_part none.
   # relation: 5 compared/m, 0.004 mismatch/m (0.08% <= 0.1%) -> stays silent.
   # metas: 5 compared/m, 0.005 mismatch/m (exact 0.1%, not > 0.1%) -> stays silent.
-  # relations: 5 compared/m, 0.02 mismatch/m (0.4% > 0.1%), but served_total rising (mode on) -> excluded, silent.
+  # relations: 5 compared/m, 0.02 mismatch/m (0.4% > 0.1%) with served_total rising (mode on): wrong answers after a flip -> fires with top_part none.
   # space: 2 compared/m (720 in 6h < 1000), 0.1 mismatch/m (5%), plus 100/m refused_busy and unsupported_selection -> under floor, silent.
   # search: 5 compared/m, 0.5 failed/m (10% failed), 0 mismatch/m -> silent (failures are not mismatches).
   - name: shadow mismatch rate above 0.1 percent over 6h fires for shadow-only fields with top part annotation and ignores low volume, failures, or served fields
@@ -774,7 +784,7 @@ tests:
                 geo-db shadow reads for entity mismatched Postgres in more than 0.1% of
                 compared reads over the last 6h (at least 1000 compared and 5 mismatches, sustained 30m), breaching the
                 12-04 scorecard 0.100% mismatch-rate bar outside GatewayShadowFailing's 10% threshold.
-                Fields actively serving (mode on) are excluded. Top mismatch part:
+                Fields in mode on are included (reverse shadow). Top mismatch part:
                 statements_missing.
                 Break it down with
                 sum by (part) (increase(gaia_api_gateway_shadow_mismatch_total{field="entity"}[6h])) and
@@ -788,11 +798,25 @@ tests:
                 geo-db shadow reads for entitiesConnection mismatched Postgres in more than 0.1% of
                 compared reads over the last 6h (at least 1000 compared and 5 mismatches, sustained 30m), breaching the
                 12-04 scorecard 0.100% mismatch-rate bar outside GatewayShadowFailing's 10% threshold.
-                Fields actively serving (mode on) are excluded. Top mismatch part:
+                Fields in mode on are included (reverse shadow). Top mismatch part:
                 none.
                 Break it down with
                 sum by (part) (increase(gaia_api_gateway_shadow_mismatch_total{field="entitiesConnection"}[6h])) and
                 sum by (result) (increase(gaia_api_gateway_shadow_total{field="entitiesConnection"}[6h])).
+                RUNBOOK section 7.
+          - exp_labels: {severity: warning, service: api, namespace: gaia, field: relations}
+            exp_annotations:
+              top_part: none
+              summary: "More than 0.1% of compared relations shadow reads mismatched over 6h (top part: none)"
+              description: >-
+                geo-db shadow reads for relations mismatched Postgres in more than 0.1% of
+                compared reads over the last 6h (at least 1000 compared and 5 mismatches, sustained 30m), breaching the
+                12-04 scorecard 0.100% mismatch-rate bar outside GatewayShadowFailing's 10% threshold.
+                Fields in mode on are included (reverse shadow). Top mismatch part:
+                none.
+                Break it down with
+                sum by (part) (increase(gaia_api_gateway_shadow_mismatch_total{field="relations"}[6h])) and
+                sum by (result) (increase(gaia_api_gateway_shadow_total{field="relations"}[6h])).
                 RUNBOOK section 7.
 
   # GatewayShadowSlowerThanPostgres: geo-db shadow p99 over 2x the Postgres p99, at least 100 compared in 1h, for 30m.
