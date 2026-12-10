@@ -49,18 +49,19 @@ describe("shipped sample for fields short of the compared bar", () => {
 		GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD: raw,
 	})
 
-	it("pins the second-raise rates (every field forecast >= 10k compared in 48 h)", () => {
+	it("pins the 6 h window rates (every field forecast >= 10k compared in its quietest 6 h, or 1 where it cannot)", () => {
+		// 12-10: scored over 6 h after the last roll, so each rate = old rate x 12k / quietest-6h compares, capped at 1.
 		const want: Record<string, number> = {
-			metas: 0.15,
-			entitiesConnection: 0.15, // 12-04: pool relief (#2404), ~3.3-4k compared per 6h
-			space: 0.04, // 12-08 claim-queue relief, ~1.8k per 6h
-			spaces: 0.05, // 12-08 claim-queue relief, ~1.6k per 6h (>= 10k/48h)
-			relations: 0.1, // 12-08 claim-queue relief, ~2.4k per 6h
-			relation: 0.015, // ~2.1k per 6h
-			relationsConnection: 0.1, // 12-08: ~1.6k per 6h
-			entitiesOrderedByProperty: 0.06, // 12-08: ~1.6k per 6h
-			entity: 0.005, // ~1.6k per 6h
-			entities: 0.015, // ~1.4k per 6h
+			metas: 0.64,
+			entitiesConnection: 0.67,
+			space: 0.8,
+			spaces: 0.77,
+			relations: 1, // needs ~9.3 h for 10k even at 1
+			relation: 0.053,
+			relationsConnection: 1, // needs ~6.2 h for 10k even at 1
+			entitiesOrderedByProperty: 0.61,
+			entity: 0.05,
+			entities: 0.27,
 			entitiesOrderedByPropertyConnection: 1,
 			search: 1,
 			searchConnection: 1,
