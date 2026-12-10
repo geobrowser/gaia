@@ -322,8 +322,12 @@ spec:
             # relations 0.6 -> 0.1 (~2.4k/6h), entity 0.02 -> 0.005 (~1.6k), entities 0.05 -> 0.015 (~1.4k), spaces 0.2 -> 0.05 (~1.6k),
             # space 0.1 -> 0.04 (~1.8k), relation 0.05 -> 0.015 (~2.1k), relationsConnection 0.2 -> 0.1 (~1.6k), entitiesOrderedByProperty
             # 0.1 -> 0.06 (~1.6k). entitiesConnection, entitiesOrderedByPropertyConnection, metas, search, searchConnection unchanged.
+            # 12-10 6 h window: each field is now scored over the 6 h after its last roll (10k compared, mismatch < 0.1%, p99 <= 2x Postgres,
+            # failed < 1%), so every field needs 10k compared in 6 h. Rates = current rate x 12,000 / the quietest 6 h of compares in the last
+            # 48 h (20% headroom), rounded up, capped at 1. relations, relationsConnection and entitiesOrderedByPropertyConnection cannot
+            # reach 10k in 6 h even at 1 (unsupported shapes / thin traffic), and search/searchConnection are already at 1; see the PR.
             - name: GRAPHQL_GATEWAY_SHADOW_SAMPLE_BY_FIELD
-              value: "metas=0.15,entitiesConnection=0.15,space=0.04,spaces=0.05,relations=0.1,relation=0.015,relationsConnection=0.1,entitiesOrderedByProperty=0.06,entitiesOrderedByPropertyConnection=1,search=1,searchConnection=1,entity=0.005,entities=0.015"
+              value: "metas=0.64,entitiesConnection=0.67,space=0.8,spaces=0.77,relations=1,relation=0.053,relationsConnection=1,entitiesOrderedByProperty=0.61,entitiesOrderedByPropertyConnection=1,search=1,searchConnection=1,entity=0.05,entities=0.27"
             # 12-02 (second raise): the 48 h forecast (W-ZAZJ) put these fields under 10k compared at the old rates, so each now
             # samples enough for >= 10k on the lower of two rate estimates. Added load is ~0.9 shadows/s cluster-wide (~5% of
             # geo-db's ~200 req/s). entitiesOrderedByProperty is the largest contributor (~3.2k eligible/h): 0.2 (4x its
