@@ -18,7 +18,9 @@
 //!
 //! The mirror is OFF unless `GEODB_CURSOR_MIRROR` is `1` or `true`.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -204,11 +206,34 @@ impl State {
 }
 
 /// Holds the `derived pipe` child. Cheap to build; the child starts on first use.
+///
+/// Cloning is cheap and shares the child and the re-send state; the re-send task holds a clone.
+#[derive(Clone)]
 pub struct CursorMirror {
     cfg: Config,
     session_refresh: Duration,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
+    resend: Arc<Mutex<Resend>>,
 }
+
+/// The latest write per writer id that failed to reach geo-db, to be sent again on the cool-down.
+/// Guarded by one lock that every [`CursorMirror::mirror`] send and every re-send holds across its
+/// put, so a re-send can never land after a newer write.
+#[derive(Default)]
+struct Resend {
+    /// Highest block handed to `mirror` per id; a write below it is stale.
+    latest: HashMap<String, u64>,
+    /// Failed writes awaiting a re-send: id -> (block, cursor). At most one per id, always the latest.
+    pending: HashMap<String, (u64, String)>,
+    task_running: bool,
+}
+
+/// Rounds the re-send task tries before giving up, leaving the next writer put to heal the row.
+/// Backoff reaches [`COOLDOWN_CAP`] quickly, so this is a few minutes of trying.
+const RESEND_MAX_ROUNDS: u32 = 20;
+
+/// Floor on the pause between re-send rounds, so a zero cool-down cannot spin.
+const RESEND_MIN_PAUSE: Duration = Duration::from_millis(10);
 
 /// Whether a new session can cure `e`: the pipe was closed, or the serve ended it for an idle
 /// bound or an expired grant. Any other refusal is the serve's answer to the request itself.
@@ -227,7 +252,8 @@ impl CursorMirror {
         Self {
             cfg,
             session_refresh: SESSION_REFRESH,
-            state: Mutex::new(State::default()),
+            state: Arc::new(Mutex::new(State::default())),
+            resend: Arc::new(Mutex::new(Resend::default())),
         }
     }
 
@@ -242,39 +268,121 @@ impl CursorMirror {
         Config::from_env().map(Self::new)
     }
 
-    /// Mirrors `(id, cursor, block)`. Never fails the caller: an error is logged and counted.
+    /// Mirrors `(id, cursor, block)`. Never fails the caller: an error is logged and counted. A
+    /// failed put is sent again on the cool-down (see [`Resend`]) until it lands or a newer write
+    /// for the same id supersedes it, so the row does not stay stale until the writer's next put.
     pub async fn mirror(&self, id: &str, cursor: &str, block: u64) {
         metrics::gauge!("geodb_cursor_bytes", "indexer" => id.to_string()).set(cursor.len() as f64);
-        if let Err(e) = self.try_mirror(id, cursor, block).await {
-            if let MirrorError::TooLong(n) = e {
-                metrics::counter!("geodb_cursor_mirror_skipped_total", "indexer" => id.to_string())
+        let mut rs = self.resend.lock().await;
+        let latest = rs.latest.entry(id.to_string()).or_insert(block);
+        if block < *latest {
+            // A newer block was already handed in; sending this one would move the row back.
+            return;
+        }
+        *latest = block;
+        // This write supersedes any pending re-send for the id.
+        rs.pending.remove(id);
+        let result = self.attempt(id, cursor, block).await;
+        if let Err(e) = result
+            && !matches!(e, MirrorError::TooLong(_))
+            && !id.is_empty()
+            && !id.contains(['\t', '\n'])
+        {
+            rs.pending
+                .insert(id.to_string(), (block, cursor.to_string()));
+            if !rs.task_running {
+                rs.task_running = true;
+                let me = self.clone();
+                tokio::spawn(async move { me.resend_loop().await });
+            }
+        }
+    }
+
+    /// One put with its logging and counters. `Err` when the put did not land.
+    async fn attempt(&self, id: &str, cursor: &str, block: u64) -> Result<(), MirrorError> {
+        match self.try_mirror(id, cursor, block).await {
+            Ok(()) => {
+                metrics::counter!("geodb_cursor_mirror_puts_total", "indexer" => id.to_string())
                     .increment(1);
-                warn!(
-                    event = "geodb_cursor.value_too_long",
-                    indexer_id = id,
-                    block_number = block,
-                    cursor_bytes = cursor.len(),
-                    value_bytes = n,
-                    limit = VALUE_MAX,
-                    "cursor value over the geo-db bound; skipped, not truncated"
-                );
+                Ok(())
+            }
+            Err(e) => {
+                if let MirrorError::TooLong(n) = e {
+                    metrics::counter!("geodb_cursor_mirror_skipped_total", "indexer" => id.to_string())
+                        .increment(1);
+                    warn!(
+                        event = "geodb_cursor.value_too_long",
+                        indexer_id = id,
+                        block_number = block,
+                        cursor_bytes = cursor.len(),
+                        value_bytes = n,
+                        limit = VALUE_MAX,
+                        "cursor value over the geo-db bound; skipped, not truncated"
+                    );
+                    return Err(e);
+                }
+                if !matches!(e, MirrorError::CoolingDown) {
+                    warn!(
+                        event = "geodb_cursor.mirror_failed",
+                        indexer_id = id,
+                        block_number = block,
+                        error = %e,
+                        "geo-db cursor mirror failed; Postgres is unaffected"
+                    );
+                }
+                metrics::counter!("geodb_cursor_mirror_errors_total", "indexer" => id.to_string())
+                    .increment(1);
+                Err(e)
+            }
+        }
+    }
+
+    /// Sends the pending writes again, one round per cool-down, until none is left or
+    /// [`RESEND_MAX_ROUNDS`] rounds have passed. Each put runs under the `resend` lock after a
+    /// check that it is still the latest block for its id.
+    async fn resend_loop(self) {
+        for _ in 0..RESEND_MAX_ROUNDS {
+            let pause = {
+                let st = self.state.lock().await;
+                st.backoff_until
+                    .map(|u| u.saturating_duration_since(Instant::now()))
+                    .unwrap_or(self.cfg.cooldown)
+                    .max(RESEND_MIN_PAUSE)
+            };
+            tokio::time::sleep(pause).await;
+            let mut rs = self.resend.lock().await;
+            let ids: Vec<String> = rs.pending.keys().cloned().collect();
+            for id in ids {
+                let Some((block, cursor)) = rs.pending.get(&id).cloned() else {
+                    continue;
+                };
+                if rs.latest.get(&id).is_some_and(|l| *l > block) {
+                    rs.pending.remove(&id);
+                    continue;
+                }
+                if self.attempt(&id, &cursor, block).await.is_ok() {
+                    rs.pending.remove(&id);
+                    info!(
+                        event = "geodb_cursor.resend_landed",
+                        indexer_id = id.as_str(),
+                        block_number = block,
+                        "re-sent mirror put after a failure landed"
+                    );
+                }
+            }
+            if rs.pending.is_empty() {
+                rs.task_running = false;
                 return;
             }
-            if !matches!(e, MirrorError::CoolingDown) {
-                warn!(
-                    event = "geodb_cursor.mirror_failed",
-                    indexer_id = id,
-                    block_number = block,
-                    error = %e,
-                    "geo-db cursor mirror failed; Postgres is unaffected"
-                );
-            }
-            metrics::counter!("geodb_cursor_mirror_errors_total", "indexer" => id.to_string())
-                .increment(1);
-        } else {
-            metrics::counter!("geodb_cursor_mirror_puts_total", "indexer" => id.to_string())
-                .increment(1);
         }
+        let mut rs = self.resend.lock().await;
+        warn!(
+            event = "geodb_cursor.resend_gave_up",
+            pending = rs.pending.len(),
+            "mirror re-send gave up; the next writer put will heal the row"
+        );
+        rs.pending.clear();
+        rs.task_running = false;
     }
 
     /// The fallible form, for tests.
@@ -641,6 +749,34 @@ mod tests {
             m.try_mirror("a", "c", 1).await.unwrap_err(),
             MirrorError::Closed
         ));
+    }
+
+    // A put that fails, then a newer write that is also refused, then the serve recovers: the row
+    // must reach the latest block within a cooldown without the writer calling again, and the
+    // older block must never be sent after the newer one.
+    #[tokio::test]
+    async fn a_failed_put_is_resent_at_the_latest_block_within_a_cooldown() {
+        let (log, flag) = (tmp("resend"), tmp("resend-flag"));
+        // The first child refuses its first request and exits; later children are healthy.
+        let script = format!(
+            "echo ready; if [ ! -e {f} ]; then : > {f}; read -r l; printf -- '-26\\nrefused: DefiniteRefusal X'; exit 1; fi; {ok}",
+            f = flag.display(),
+            ok = ok_script(&log).replacen("echo ready; ", "", 1)
+        );
+        let cooldown = Duration::from_millis(100);
+        let m = fake(&script, cooldown);
+        m.mirror("a", "c", 5).await; // refused
+        m.mirror("a", "c", 6).await; // cooling down: also not sent
+        m.mirror("a", "c", 4).await; // stale: dropped, never sent
+        tokio::time::sleep(cooldown * 3).await;
+        let sent = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(
+            sent,
+            format!("put\t10\t0\t0\ta\thex:{}\n", hex("6:c")),
+            "latest block re-sent once, nothing older"
+        );
+        let _ = std::fs::remove_file(&log);
+        let _ = std::fs::remove_file(&flag);
     }
 
     #[tokio::test]
