@@ -226,6 +226,24 @@ describe("metas shadow compare v2: mismatch parts & serve-parity checks", () => 
 		expect(scanOut).toMatchObject({result: "match", parts: []})
 	})
 
+	it("does not count the geodb-cursor consumer-position:<consumer> rows in group 0 as metas rows", async () => {
+		const scanOut = await runMetasScan(
+			scanner({
+				...live,
+				"consumer-position:ranking": "200:p0@1",
+				"consumer-position:vote": "200:p0@1",
+				"consumer-position:topology": "200:p0@1",
+				"consumer-position:notification": "200:p0@1",
+				"consumer-position:analytics": "200:p0@1",
+			}),
+			PLAN,
+			bothPg(),
+			undefined,
+			{compareV2: true},
+		)
+		expect(scanOut).toMatchObject({result: "match", parts: []})
+	})
+
 	it("detects meta_rows_extra and meta_total_count when scan returns a non-Postgres key in group 0", async () => {
 		const scanOut = await runMetasScan(scanner({...live, rogue_writer: "200:{}"}), PLAN, bothPg(), undefined, {
 			compareV2: true,

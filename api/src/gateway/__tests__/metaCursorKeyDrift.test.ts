@@ -143,3 +143,17 @@ describe("cursors collection keys vs isMetaCursorKey", () => {
 		console.info(`cursors group 0 keys: ${EXPECTED_CURSOR_IDS.length} meta + ${nonMeta.length} non-meta = ${used}`)
 	})
 })
+
+describe("geodb-cursor consumer-position keys vs isMetaCursorKey", () => {
+	// The writer is Rust (geodb-cursor/src/consumer_position.rs), which the TS literal scan above cannot see.
+	it("rejects every key the consumer-position writer can build", () => {
+		const rust = readFileSync(new URL("../../../../geodb-cursor/src/consumer_position.rs", import.meta.url), "utf8")
+		const prefix = /format!\("(consumer-position:)\{\}", self\.name\(\)\)/.exec(rust)?.[1]
+		expect(prefix).toBe("consumer-position:")
+		const names = [...rust.matchAll(/Consumer::\w+ => "([a-z]+)"/g)].map((m) => m[1]!)
+		expect(names).toEqual(expect.arrayContaining(["ranking", "vote", "topology", "notification", "analytics"]))
+		for (const name of [...names, "any-future-consumer"]) {
+			expect(isMetaCursorKey(`${prefix}${name}`), `${prefix}${name}`).toBe(false)
+		}
+	})
+})
