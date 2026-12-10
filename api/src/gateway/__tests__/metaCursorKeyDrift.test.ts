@@ -157,3 +157,17 @@ describe("geodb-cursor consumer-position keys vs isMetaCursorKey", () => {
 		}
 	})
 })
+
+describe("notification-indexer poll-cursor mirror keys vs isMetaCursorKey", () => {
+	it("rejects the notification_poll: keys the mirror writes", () => {
+		const rust = readFileSync(
+			new URL("../../../../notification-service/notification-indexer/src/poll_cursor_mirror.rs", import.meta.url),
+			"utf8",
+		)
+		const prefix = /KEY_PREFIX: &str = "([^"]+)"/.exec(rust)?.[1]
+		expect(prefix).toBe("notification_poll:")
+		for (const name of ["entity_votes_threshold", "proposal_rejected_floor", "any-future-poll"]) {
+			expect(isMetaCursorKey(`${prefix}${name}`), `${prefix}${name}`).toBe(false)
+		}
+	})
+})

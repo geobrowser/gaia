@@ -233,11 +233,12 @@ export async function runMetas(reader: DerivedReader, plan: MetasPlan, body: unk
 /**
  * Keys that share `cursors` group "0" but are not `public.meta` rows: the feeder's applied block (`geodb-feeder-applied`,
  * live since 11-12) the ranking mirror's `feed_signal_run:<status>` rows and geodb-cursor's `consumer-position:<consumer>` rows
- * (ranking-indexer writes `consumer-position:ranking`). A scan returns them; they must not count as
+ * (ranking-indexer writes `consumer-position:ranking`) and notification-indexer's `notification_poll:<name>` mirror rows
+ * (`notification_poll:entity_votes_threshold`, `notification_poll:proposal_rejected_floor`). A scan returns them; they must not count as
  * metas rows (extra row, totalCount) in the shadow, and the serve resolver must not serve them as nodes.
  */
 export const NON_META_CURSOR_KEYS: ReadonlySet<string> = new Set(["geodb-feeder-applied"])
-export const NON_META_CURSOR_PREFIXES: readonly string[] = ["feed_signal_run:", "consumer-position:"]
+export const NON_META_CURSOR_PREFIXES: readonly string[] = ["feed_signal_run:", "consumer-position:", "notification_poll:"]
 export const isMetaCursorKey = (key: string): boolean =>
 	!NON_META_CURSOR_KEYS.has(key) && !NON_META_CURSOR_PREFIXES.some((p) => key.startsWith(p))
 
