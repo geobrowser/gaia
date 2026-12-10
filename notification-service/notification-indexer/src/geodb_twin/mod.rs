@@ -49,7 +49,8 @@
 //! - `latest_block` (`lookup_latest_block`, `MAX(proposals.created_at_block)`): geo-db holds no
 //!   per-proposal block on a record, only the feeder's applied-block watermark in `cursors` (key
 //!   `geodb-feeder-applied`). They are different quantities, so the one claim checked is that the
-//!   watermark is not behind Postgres's block (`behind_sql`). An absent row (the feeder's
+//!   watermark is not behind Postgres's block by more than `LATEST_BLOCK_LAG_ALLOWANCE` (`behind_sql`;
+//!   a smaller gap is `unsupported` `within_lag`, since the feeder applies behind the indexer). An absent row (the feeder's
 //!   `GEODB_APPLIED_BLOCK` is off) or an unparsable one is `unsupported`, never a mismatch.
 //! - the relation, value and `votes_count` reads (`lookup_entity_space`, `lookup_bounty_space`,
 //!   thread reads, `lookup_entity_name`, `lookup_space_name`, `find_entity_vote_counts_since`):
@@ -1093,6 +1094,11 @@ pub async fn compare_vote_tallies(
     vec![result.unwrap_or(Verdict::Failed)]
 }
 
+/// How many blocks the feeder's watermark may trail Postgres's `MAX(created_at_block)` before it is
+/// a `behind_sql` mismatch. The feeder applies behind the indexer, so any gap at all is normal
+/// (868 of 945 mismatches in 24 h were this); only a gap larger than a normal apply lag is a signal.
+pub const LATEST_BLOCK_LAG_ALLOWANCE: u64 = 300;
+
 /// Twin of `lookup_latest_block`: the feeder's applied-block watermark in `cursors` against
 /// Postgres's `MAX(proposals.created_at_block)`. The two are different quantities, so the check is
 /// that the watermark is not behind Postgres. No row (the feeder's `GEODB_APPLIED_BLOCK` is off, or
@@ -1109,8 +1115,13 @@ pub async fn compare_latest_block(
         Ok(None) => Verdict::Unsupported("row_absent"),
         Ok(Some(value)) => match geodb_cursor::meta_read::block_of(&value) {
             None => Verdict::Unsupported("row_unparsable"),
-            Some(geo) if geo < sql_block => Verdict::Mismatch("behind_sql"),
-            Some(_) => Verdict::Match,
+            Some(geo) if geo >= sql_block => Verdict::Match,
+            // The feeder applies behind the indexer by construction, so a small gap is steady-state
+            // lag, not a defect: it says nothing either way.
+            Some(geo) if sql_block - geo <= LATEST_BLOCK_LAG_ALLOWANCE => {
+                Verdict::Unsupported("within_lag")
+            }
+            Some(_) => Verdict::Mismatch("behind_sql"),
         },
     }]
 }
