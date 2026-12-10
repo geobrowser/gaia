@@ -16,7 +16,7 @@ context is not the repo root; otherwise the sources of the Dockerfile's non-stag
 lines), and the manifests deploy-v2 applies for it.
 
 Never selected, whatever changed:
-  geodb-serve  the geodb StatefulSet's image is the pin roll, which stays manual
+  geodb-serve  the geodb StatefulSet's image; deploy-v2-on-merge's serve job rolls it first on a pin roll
   valkey       pinned third-party image
   any service only one of the two workflows knows (chain-keepalive has no deploy arm)
 
@@ -44,7 +44,7 @@ DEPLOY_WF = ".github/workflows/deploy-v2.yml"
 EXCLUDED = {"geodb-serve", "valkey"}
 
 # A line that pins the geodb image (serve, or the geodb-setup init containers in the api and
-# feeder manifests). A push that changes one is a pin roll: auto-deploy stays out of it.
+# feeder manifests). A push that changes one is a pin roll, which deploy-v2-on-merge orders.
 GEODB_PIN_RE = re.compile(r"registry\.digitalocean\.com/geo/geodb:[0-9a-f]")
 
 # Changes that cannot alter what a service runs: tests and prose. A push of only these
