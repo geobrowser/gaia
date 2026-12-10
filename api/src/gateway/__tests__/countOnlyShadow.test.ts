@@ -34,7 +34,7 @@ beforeEach(() => {
 	COUNT_WHERE_GUARD.declined = false
 })
 afterEach(() => {
-	COUNT_WHERE_GUARD.declined = true
+	COUNT_WHERE_GUARD.declined = false
 })
 
 describe("analyzeCountOnly", () => {
@@ -766,7 +766,7 @@ describe("checkCountOnly client_failed lowered-document log", () => {
 		expect(logged).toContain(T1)
 	})
 
-	it("with the where guard declined (the default) a where root logs no document because it never reads", async () => {
+	it("with the where guard declined a where root logs no document because it never reads", async () => {
 		COUNT_WHERE_GUARD.declined = true
 		const read = vi.fn()
 		const shadowDeps = deps(read)

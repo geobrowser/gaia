@@ -33,7 +33,7 @@ beforeEach(() => {
 	COUNT_WHERE_GUARD.declined = false
 })
 afterEach(() => {
-	COUNT_WHERE_GUARD.declined = true
+	COUNT_WHERE_GUARD.declined = false
 })
 
 describe("analyzeRelationsDistinctCount", () => {

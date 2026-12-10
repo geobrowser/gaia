@@ -186,7 +186,7 @@ describe("relationsDistinctCount over several roots", () => {
 		COUNT_WHERE_GUARD.declined = false
 	})
 	afterEach(() => {
-		COUNT_WHERE_GUARD.declined = true
+		COUNT_WHERE_GUARD.declined = false
 	})
 
 	const root = (key: string, typeId: string, excludeId: string | null = null) => ({
