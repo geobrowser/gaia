@@ -14,6 +14,7 @@ import {execFile} from "node:child_process"
 import {STATEMENT_CELL, unescapeText} from "./card"
 import {GeoDbError} from "./client"
 import type {GeoDbCardConfig} from "./config"
+import {BACKING_OFF_MESSAGE} from "./failReason"
 import {recordRowSkipped} from "./metrics"
 
 const HEX32 = /^[0-9a-f]{32}$/
@@ -266,8 +267,19 @@ export function createCliGeoDbSearchClient(
 		maxConcurrent?: number
 		maxQueue?: number
 		queueTimeoutMs?: number
+		/**
+		 * Whether the pooled geo-db client is backing off (its `isCoolingDown`). A search leg is its own CLI process
+		 * with its own session, so it does not go through the pool's backoff; without this check a geo-db restart
+		 * makes every leg of every probe spawn, handshake and wait out the full timeout. While it is true a leg is
+		 * not started: it rejects at once with the pool's own cooling-down error (not a new category).
+		 */
+		coolingDown?: () => boolean
 	} = {},
 ): GeoDbSearchClient {
+	const coolingDown = options.coolingDown ?? (() => false)
+	const skipCoolingDown = (): never => {
+		throw new GeoDbError("client_failed", BACKING_OFF_MESSAGE)
+	}
 	const run = options.run ?? defaultRun
 	const timeoutMs =
 		options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs >= 1
@@ -345,12 +357,16 @@ export function createCliGeoDbSearchClient(
 			throw new GeoDbError("bad_request", "space id must be 32 hex digits")
 		// The tool reads any later argument that looks like a flag as a flag, so text cannot start with `-`.
 		if (text.length === 0 || text.startsWith("-")) throw new GeoDbError("bad_request", "unusable query text")
+		// Nothing is spawned, queued or counted while the pool is backing off; a genuine outage still fails the read.
+		if (coolingDown()) return skipCoolingDown()
 		if (inFlight < maxConcurrent) inFlight++
 		else if (optional === true) {
 			optionalSkipped.set(mode, (optionalSkipped.get(mode) ?? 0) + 1)
 			return []
 		} else await waitForSlot()
 		try {
+			// A leg that waited for a slot may have waited through the drop that started the cooldown.
+			if (coolingDown()) return skipCoolingDown()
 			const n = String(Math.max(1, Math.min(Math.floor(limit), 100)))
 			const output = await run(
 				config,
