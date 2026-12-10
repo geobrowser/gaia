@@ -390,6 +390,8 @@ describe("readSourceSwitch", () => {
 				GRAPHQL_GATEWAY: "on",
 				GRAPHQL_GATEWAY_FIELDS: "entity=shadow",
 				GRAPHQL_GATEWAY_SHADOW_SAMPLE: "1",
+				// This test counts Postgres reads per phase; the reverse shadow has its own tests (reverseShadow.test.ts).
+				GRAPHQL_GATEWAY_REVERSE_SHADOW: "off",
 			}),
 			delegate,
 			resolvers: new Map([["entity", resolver]]),
@@ -1352,5 +1354,92 @@ describe("readSourceSwitch", () => {
 		sw.recordOutcome("entity", {kind: "failure", latencyMs: 10})
 		expect(sw.isReverted("entity")).toBe(true)
 		expect(flipMetric()).toBe(Math.floor(now / 1000))
+	})
+})
+
+describe("per-field auto-revert minimum (thin fields)", () => {
+	let dir: string
+	let filePath: string
+
+	beforeEach(() => {
+		dir = mkdtempSync(path.join(tmpdir(), "read-source-min-"))
+		filePath = path.join(dir, "read-source.json")
+		writeFileSync(filePath, JSON.stringify({fields: {space: "on", entity: "on"}}), "utf8")
+		__resetReadSourceSwitchMetricsForTests()
+	})
+
+	afterEach(() => {
+		rmSync(dir, {recursive: true, force: true})
+	})
+
+	const make = (minSamplesByField?: Map<string, number>) =>
+		createReadSourceSwitch({
+			path: filePath,
+			defaults: new Map(),
+			refreshMs: 1_000,
+			now: () => 10_000,
+			log: {info: vi.fn(), warn: vi.fn()},
+			autoRevert: {
+				windowMs: 60_000,
+				minSamples: 100,
+				maxErrorRate: 0.1,
+				maxLatencyMs: 250,
+				...(minSamplesByField ? {minSamplesByField} : {}),
+			},
+		})
+
+	const feed = (sw: ReturnType<typeof make>, field: string, served: number, failures: number, latencyMs = 10) => {
+		for (let i = 0; i < served; i++) sw.recordOutcome(field, {kind: "served", latencyMs})
+		for (let i = 0; i < failures; i++) sw.recordOutcome(field, {kind: "failure", latencyMs})
+	}
+
+	it("trips a thin field on its own lower minimum, while a field without one still waits for 100", async () => {
+		const sw = make(new Map([["space", 40]]))
+		await sw.refreshIfDue()
+		feed(sw, "space", 32, 8)
+		feed(sw, "entity", 32, 8)
+		expect(sw.isReverted("space")).toBe(true)
+		expect(sw.isReverted("entity")).toBe(false)
+	})
+
+	it("does not trip below the lower minimum", async () => {
+		const sw = make(new Map([["space", 40]]))
+		await sw.refreshIfDue()
+		feed(sw, "space", 30, 8)
+		expect(sw.isReverted("space")).toBe(false)
+	})
+
+	it("needs at least 5 failures on a lowered minimum, so two or three blips never revert a thin field", async () => {
+		const sw = make(new Map([["space", 20]]))
+		await sw.refreshIfDue()
+		feed(sw, "space", 17, 3)
+		expect(sw.isReverted("space")).toBe(false)
+		feed(sw, "space", 0, 2)
+		expect(sw.isReverted("space")).toBe(true)
+	})
+
+	it("leaves the latency leg on the global minimum: 40 slow reads do not revert a thin field", async () => {
+		const sw = make(new Map([["space", 40]]))
+		await sw.refreshIfDue()
+		feed(sw, "space", 40, 0, 5_000)
+		expect(sw.isReverted("space")).toBe(false)
+	})
+
+	it("keeps the default behaviour with no per-field minimum: 99 samples never trip", async () => {
+		const sw = make()
+		await sw.refreshIfDue()
+		feed(sw, "space", 70, 29)
+		expect(sw.isReverted("space")).toBe(false)
+		feed(sw, "space", 0, 1)
+		expect(sw.isReverted("space")).toBe(true)
+	})
+
+	it("parses GEODB_READ_SOURCE_MIN_SAMPLES_BY_FIELD: floor 20, never above the global minimum, bad entries ignored", () => {
+		const cfg = readAutoRevertConfig({
+			GEODB_READ_SOURCE_MIN_SAMPLES: "100",
+			GEODB_READ_SOURCE_MIN_SAMPLES_BY_FIELD: "space=40, spaces=5, metas=500, bad name=30, x=abc, entities",
+		})
+		expect(Object.fromEntries(cfg.minSamplesByField ?? [])).toEqual({space: 40, spaces: 20, metas: 100})
+		expect(readAutoRevertConfig({}).minSamplesByField?.size ?? 0).toBe(0)
 	})
 })

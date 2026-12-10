@@ -21,7 +21,7 @@ import {createHash} from "node:crypto"
  * is that field. The resolver answers only queries it can answer exactly; anything else (an unsupported query,
  * a geo-db error, or no answer within GRAPHQL_GATEWAY_SERVE_TIMEOUT_MS, default 250) is answered by PostGraphile
  * as before and counted in gaia_api_gateway_serve_fallback_total{field,reason}. A field in mode "on" is not
- * shadowed. With no field in mode "on" (the default) nothing is served from geo-db.
+ * shadowed by the forward shadow (see reverseShadow for the post-flip comparison). With no field in mode "on" (the default) nothing is served from geo-db.
  */
 
 export type GatewayMode = "off" | "on"
@@ -57,6 +57,14 @@ export type GatewayConfig = {
 	 * (GRAPHQL_GATEWAY_SHADOW_SHED_QUEUE). 0 turns shedding off. Unset in a literal config means DEFAULT_SHADOW_SHED_QUEUE.
 	 */
 	shadowShedQueue?: number
+	/**
+	 * Reverse shadow (GRAPHQL_GATEWAY_REVERSE_SHADOW, on unless off/0/false): once geo-db has served a field in mode "on", the
+	 * field's usual sample of those operations is also read from Postgres in the background, off the response path, and
+	 * compared through the field's shadow onto the same gaia_api_gateway_shadow_* series. Unset in a literal config means off.
+	 */
+	reverseShadow?: boolean
+	/** Deadline for that background Postgres read (GRAPHQL_GATEWAY_REVERSE_SHADOW_TIMEOUT_MS). Unset means DEFAULT_REVERSE_SHADOW_TIMEOUT_MS. */
+	reverseShadowTimeoutMs?: number
 }
 
 export const DEFAULT_FIELD_MODE: FieldMode = "off"
@@ -65,6 +73,7 @@ export const DEFAULT_FIELD_SHADOW_SAMPLE_RATE = 1
 export const DEFAULT_SERVE_TIMEOUT_MS = 250
 export const DEFAULT_SHADOW_MAX_IN_FLIGHT = 32
 export const DEFAULT_SHADOW_SHED_QUEUE = 4
+export const DEFAULT_REVERSE_SHADOW_TIMEOUT_MS = 3_000
 const MAX_SHADOW_MAX_IN_FLIGHT = 10_000
 const MAX_SERVE_TIMEOUT_MS = 5_000
 
@@ -218,6 +227,18 @@ export function parseFieldModes(raw: string | undefined): Map<string, FieldMode>
 	return modes
 }
 
+export function parseReverseShadow(raw: string | undefined): boolean {
+	const value = raw?.trim().toLowerCase()
+	return !(value === "off" || value === "0" || value === "false")
+}
+
+export function parseReverseShadowTimeoutMs(raw: string | undefined): number {
+	const value = Number(raw)
+	return raw !== undefined && Number.isInteger(value) && value >= 100 && value <= 30_000
+		? value
+		: DEFAULT_REVERSE_SHADOW_TIMEOUT_MS
+}
+
 export function readGatewayConfig(env: Record<string, string | undefined>): GatewayConfig {
 	return {
 		mode: parseGatewayMode(env.GRAPHQL_GATEWAY),
@@ -228,5 +249,7 @@ export function readGatewayConfig(env: Record<string, string | undefined>): Gate
 		serveTimeoutMs: parseServeTimeoutMs(env.GRAPHQL_GATEWAY_SERVE_TIMEOUT_MS),
 		shadowMaxInFlight: parseShadowMaxInFlight(env.GRAPHQL_GATEWAY_SHADOW_MAX_IN_FLIGHT),
 		shadowShedQueue: parseShadowShedQueue(env.GRAPHQL_GATEWAY_SHADOW_SHED_QUEUE),
+		reverseShadow: parseReverseShadow(env.GRAPHQL_GATEWAY_REVERSE_SHADOW),
+		reverseShadowTimeoutMs: parseReverseShadowTimeoutMs(env.GRAPHQL_GATEWAY_REVERSE_SHADOW_TIMEOUT_MS),
 	}
 }

@@ -329,6 +329,11 @@ spec:
             # geo-db's ~200 req/s). entitiesOrderedByProperty is the largest contributor (~3.2k eligible/h): 0.2 (4x its
             # 0.065 need) instead of 1, which would have added ~0.85 shadows/s alone. pool_busy skips are ~1% of shadows.
             # space = spaces' comparison on one Space; metas (indexer cursors) has no geo-db home and is only counted unsupported.
+            # Reverse shadow: once a field is "on" and geo-db serves it, the field's own sample rate above also reads Postgres in
+            # the background (off the response path, 3 s deadline) and compares it through the field's shadow, onto the same
+            # gaia_api_gateway_shadow_* series. "off" turns it off; shadow and off fields are unaffected either way.
+            - name: GRAPHQL_GATEWAY_REVERSE_SHADOW
+              value: "on"
             - name: GRAPHQL_GATEWAY_FIELDS
               value: "entity=shadow,entities=shadow,relation=shadow,relations=shadow,relationsConnection=shadow,search=shadow,searchConnection=shadow,entitiesConnection=shadow,entitiesOrderedByProperty=shadow,entitiesOrderedByPropertyConnection=shadow,spaces=shadow,space=shadow,metas=shadow"
             # Runtime per-field read-source switch watched from ConfigMap geodb-read-source (create-once in
@@ -343,6 +348,11 @@ spec:
               value: "900000"
             - name: GEODB_READ_SOURCE_MIN_SAMPLES
               value: "100"
+            # Thin fields never see 100 operations per pod in 15 min (about 80 to 90 for space, spaces, entitiesConnection and
+            # metas), so with the global minimum alone they could not auto-revert. These trip on 40, only with at least 5
+            # failures; the latency leg keeps 100. Only matters once a field is "on".
+            - name: GEODB_READ_SOURCE_MIN_SAMPLES_BY_FIELD
+              value: "space=40,spaces=40,entitiesConnection=40,metas=40"
             - name: GEODB_READ_SOURCE_MAX_ERROR_RATE
               value: "0.1"
             - name: GEODB_READ_SOURCE_MAX_LATENCY_MS

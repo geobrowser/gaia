@@ -74,6 +74,13 @@ export type AutoRevertConfig = {
 	windowMs: number
 	/** Minimum operations in the window before auto-revert can trip (default 100, per pod). */
 	minSamples: number
+	/**
+	 * Lower minimum for thin fields (`GEODB_READ_SOURCE_MIN_SAMPLES_BY_FIELD`), per field. A field that sees fewer than
+	 * `minSamples` operations per pod in the window could never auto-revert. Applies to the error-rate leg only (the latency
+	 * leg keeps `minSamples`, since a p99 of a few dozen reads is one slow read), and a revert on it needs at least
+	 * MIN_FAILURES_ON_LOWERED_MINIMUM failures, so a couple of blips cannot latch a field off.
+	 */
+	minSamplesByField?: ReadonlyMap<string, number>
 	/** Maximum allowed failure-class fallback fraction over served_total in [0, 1] (default 0.10). */
 	maxErrorRate: number
 	/** Maximum allowed served p99 latency in ms (default 250). */
@@ -86,6 +93,11 @@ export const DEFAULT_AUTO_REVERT_CONFIG: AutoRevertConfig = {
 	maxErrorRate: 0.1,
 	maxLatencyMs: 250,
 }
+
+/** Failures an error-rate revert needs when the field runs on a per-field minimum below the global one. */
+export const MIN_FAILURES_ON_LOWERED_MINIMUM = 5
+/** The lowest per-field minimum accepted; a smaller value is raised to it. */
+export const MIN_SAMPLES_BY_FIELD_FLOOR = 20
 
 const DEFAULT_REFRESH_MS = 2_000
 const MAX_WINDOW_SAMPLES = 4_096
@@ -102,14 +114,34 @@ const unitFraction = (raw: string | undefined, fallback: number): number => {
 	return Number.isFinite(n) && n >= 0 && n <= 1 ? n : fallback
 }
 
+/**
+ * Parses `field=count,field=count`: a count below MIN_SAMPLES_BY_FIELD_FLOOR is raised to it, one above `globalMin` is
+ * lowered to it (the map only ever lowers a minimum), and an entry that is not `<graphql name>=<integer>` is ignored.
+ */
+export function parseMinSamplesByField(raw: string | undefined, globalMin: number): Map<string, number> {
+	const out = new Map<string, number>()
+	for (const entry of (raw ?? "").split(",")) {
+		const [field, count, ...rest] = entry.split("=")
+		const name = field?.trim()
+		const n = Number(count?.trim())
+		if (rest.length > 0 || !name || !/^[_A-Za-z][_0-9A-Za-z]*$/.test(name) || !Number.isInteger(n) || n < 1)
+			continue
+		out.set(name, Math.min(Math.max(n, MIN_SAMPLES_BY_FIELD_FLOOR), globalMin))
+	}
+	return out
+}
+
 export function readAutoRevertConfig(env: Record<string, string | undefined>): AutoRevertConfig {
+	const minSamples = positiveInt(
+		env.GEODB_READ_SOURCE_MIN_SAMPLES,
+		DEFAULT_AUTO_REVERT_CONFIG.minSamples,
+		MAX_WINDOW_SAMPLES,
+	)
+	const byField = parseMinSamplesByField(env.GEODB_READ_SOURCE_MIN_SAMPLES_BY_FIELD, minSamples)
 	return {
+		...(byField.size > 0 ? {minSamplesByField: byField} : {}),
 		windowMs: positiveInt(env.GEODB_READ_SOURCE_WINDOW_MS, DEFAULT_AUTO_REVERT_CONFIG.windowMs, 3_600_000),
-		minSamples: positiveInt(
-			env.GEODB_READ_SOURCE_MIN_SAMPLES,
-			DEFAULT_AUTO_REVERT_CONFIG.minSamples,
-			MAX_WINDOW_SAMPLES,
-		),
+		minSamples,
 		maxErrorRate: unitFraction(env.GEODB_READ_SOURCE_MAX_ERROR_RATE, DEFAULT_AUTO_REVERT_CONFIG.maxErrorRate),
 		maxLatencyMs: positiveInt(
 			env.GEODB_READ_SOURCE_MAX_LATENCY_MS,
@@ -585,7 +617,9 @@ export function createReadSourceSwitch(options: ReadSourceSwitchOptions = {}): R
 		if (list.length > MAX_WINDOW_SAMPLES) list.splice(0, list.length - MAX_WINDOW_SAMPLES)
 		windows.set(field, list)
 
-		if (list.length < cfg.minSamples) return
+		const lowered = cfg.minSamplesByField?.get(field)
+		const fieldMin = lowered !== undefined && lowered < cfg.minSamples ? lowered : cfg.minSamples
+		if (list.length < fieldMin) return
 
 		let failures = 0
 		const servedLatencies: number[] = []
@@ -597,7 +631,8 @@ export function createReadSourceSwitch(options: ReadSourceSwitchOptions = {}): R
 		const p99LatencyMs = p99(servedLatencies)
 
 		let reason: AutoRevertReason | null = null
-		if (errorRate > cfg.maxErrorRate) reason = "error_rate"
+		const minFailures = fieldMin < cfg.minSamples ? MIN_FAILURES_ON_LOWERED_MINIMUM : 0
+		if (errorRate > cfg.maxErrorRate && failures >= minFailures) reason = "error_rate"
 		else if (servedLatencies.length >= cfg.minSamples && p99LatencyMs > cfg.maxLatencyMs) reason = "latency"
 
 		if (!reason) return
