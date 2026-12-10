@@ -297,6 +297,9 @@ spec:
               value: "2"
             - name: GEODB_POOL_DIAL_JITTER_MS
               value: "100"
+            # Shadow reads are skipped, not queued behind a handshake, until one worker is ready (their timeout clock starts at submit).
+            - name: GEODB_SHADOW_MIN_READY
+              value: "1"
             - name: GEODB_ENTITY_CARDS
               value: "shadow"
             # GraphQL gateway. "on" sends /graphql through the field classifier; every field

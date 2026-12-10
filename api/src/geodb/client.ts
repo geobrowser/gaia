@@ -922,6 +922,8 @@ export function createPipeGeoDbClient(
 		backoffCapMs?: number
 		/** Overrides `config.maxConcurrentDials`. */
 		maxConcurrentDials?: number
+		/** Overrides `config.shadowMinReady`. */
+		shadowMinReady?: number
 		/** Overrides `config.dialJitterMs`. */
 		dialJitterMs?: number
 	} = {},
@@ -943,6 +945,9 @@ export function createPipeGeoDbClient(
 	const maxDials = Math.max(1, Math.floor(options.maxConcurrentDials ?? config.maxConcurrentDials ?? 2))
 	const dialJitterMs = Math.max(0, options.dialJitterMs ?? config.dialJitterMs ?? 100)
 	const random = options.random ?? Math.random
+	// Fewer ready workers than this and a shadow read is skipped instead of starting (or waiting on) a worker.
+	const shadowMinReady = Math.max(0, Math.floor(options.shadowMinReady ?? config.shadowMinReady ?? 0))
+	const readyCount = () => slots.reduce((n, s) => (s.ready ? n + 1 : n), 0)
 	const rawDedicated = Math.floor(Number(config.cardDedicatedSlots ?? 0))
 	const dedicatedCount =
 		Number.isFinite(rawDedicated) && rawDedicated > 0 ? Math.min(rawDedicated, totalSlots - 1) : 0
@@ -1274,6 +1279,8 @@ export function createPipeGeoDbClient(
 		while (queued() > 0) {
 			const slot = idleSlot(queue.length === 0)
 			if (!slot) return
+			// Only shadow reads wait: they do not start or wait on a handshake (see submit).
+			if (queue.length === 0 && !slot.ready && readyCount() < shadowMinReady) return
 			if (!slot.child && backoff.remainingMs(now()) > 0) {
 				schedulePump()
 				return
@@ -1386,6 +1393,20 @@ export function createPipeGeoDbClient(
 			}
 			const waiting = request.shadow ? shadowQueue : queue
 			const idle = idleSlot(Boolean(request.shadow))
+			// A shadow read never starts a worker or waits on a handshake: its timeout clock started at submit, so it
+			// would burn it there. With no worker ready it is skipped (the caller counts it as a failed shadow read).
+			if (request.shadow && !(idle?.ready ?? false) && readyCount() < shadowMinReady) {
+				if (readyCount() === 0) {
+					clearTimeout(request.timer)
+					reject(new GeoDbError("overloaded", "no geo-db worker ready for a shadow read"))
+					return
+				}
+				if (waiting.length >= maxQueue) {
+					clearTimeout(request.timer)
+					reject(new GeoDbError("overloaded", `${waiting.length} geo-db reads already waiting`))
+				} else waiting.push(request)
+				return
+			}
 			if (idle && (idle.child || dialing() < maxDials)) assign(idle, request)
 			else if (waiting.length < maxQueue && idle) {
 				// Every dial the pod may have is under way: wait for a worker to free or a dial to finish.

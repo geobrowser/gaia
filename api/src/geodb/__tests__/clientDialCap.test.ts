@@ -1,6 +1,7 @@
 import {EventEmitter} from "node:events"
 import {PassThrough, Writable} from "node:stream"
 import {describe, expect, it} from "vitest"
+import {withReadCaller} from "../caller"
 import {createPipeGeoDbClient, type SpawnPipe} from "../client"
 
 const SPACE = "22222222222242228222222222222222"
@@ -10,7 +11,7 @@ const ROW = `${["98012398829d48b083738f2589675894", "Golden", "stmt", ENTITY, "1
 const settle = (ms = 5) => new Promise<void>((r) => setTimeout(r, ms))
 
 /** A pool whose workers handshake only when the test lets them, counting how many are dialing at once. */
-function dialingPool(poolSize: number, options: {maxConcurrentDials?: number} = {}) {
+function dialingPool(poolSize: number, options: {maxConcurrentDials?: number; shadowMinReady?: number} = {}) {
 	type Worker = {stdout: PassThrough; emitter: EventEmitter; ready: boolean; gone: boolean}
 	const workers: Worker[] = []
 	let maxDialing = 0
@@ -91,6 +92,25 @@ describe("geodb pipe pool dials", () => {
 		await pool.handshakeAll(8)
 		expect(pool.maxDialing()).toBeGreaterThan(2)
 		expect(pool.maxDialing()).toBeLessThanOrEqual(4)
+		pool.client.close()
+	})
+
+	it("skips a shadow read rather than demand-starting a worker while none is ready", async () => {
+		const pool = dialingPool(4, {shadowMinReady: 1})
+		const shadow = withReadCaller("governance_shadow", () =>
+			pool.client.readCard({geoSpaceId: SPACE, entityId: ENTITY}),
+		)
+		await expect(shadow).rejects.toMatchObject({reason: "overloaded"})
+		expect(pool.workers).toHaveLength(0)
+		pool.client.close()
+	})
+
+	it("still demand-starts a worker for a served read on a cold pool", async () => {
+		const pool = dialingPool(4, {shadowMinReady: 1})
+		const served = withReadCaller("serve", () => pool.client.readCard({geoSpaceId: SPACE, entityId: ENTITY}))
+		await pool.handshakeAll(1)
+		await served
+		expect(pool.workers).toHaveLength(1)
 		pool.client.close()
 	})
 })
