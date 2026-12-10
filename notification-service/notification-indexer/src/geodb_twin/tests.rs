@@ -977,6 +977,14 @@ async fn latest_block_checks_the_watermark_is_not_behind() {
     );
     assert_eq!(
         compare_latest_block(&applied(json), Some(4001)).await,
+        vec![Verdict::Unsupported("within_lag")]
+    );
+    assert_eq!(
+        compare_latest_block(&applied(json), Some(4000 + LATEST_BLOCK_LAG_ALLOWANCE)).await,
+        vec![Verdict::Unsupported("within_lag")]
+    );
+    assert_eq!(
+        compare_latest_block(&applied(json), Some(4001 + LATEST_BLOCK_LAG_ALLOWANCE)).await,
         vec![Verdict::Mismatch("behind_sql")]
     );
 }
