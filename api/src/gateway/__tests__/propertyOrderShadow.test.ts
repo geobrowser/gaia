@@ -217,6 +217,35 @@ describe("checkPropertyOrder", () => {
 		expect(d.readCards).toHaveBeenCalledTimes(1)
 	})
 
+	it("reads only the sort property's statements, never the whole card of each entity", async () => {
+		const d = deps([row(1, "5"), row(2, "1")])
+		await checkPropertyOrder(d.deps, order(), ids(1, 2), "ordered")
+		expect(d.readCards).toHaveBeenCalledTimes(1)
+		expect((d.readCards.mock.calls as unknown as object[][])[0]?.[0]).toMatchObject({
+			property: conformingId("entity", PROP),
+		})
+	})
+
+	it("with Types, reads the sort property and the Types relation, each alone, and judges the union", async () => {
+		const typed = (n: number): GeoCardRow => ({
+			prop: conformingId("entity", TYPES),
+			raw: conformingId("entity", T1),
+			entity: conformingId("entity", eid(n)),
+		})
+		const readCards = vi.fn(async ({property}: {property?: string}) =>
+			property === conformingId("entity", TYPES) ? [typed(1), typed(2)] : [row(1, "5"), row(2, "1")],
+		)
+		const deps = {
+			geoDb: {readCards},
+			geoSpaceOf: async () => "a".repeat(32),
+			log: {info: vi.fn(), warn: vi.fn()},
+		} as never
+		const r = await checkPropertyOrder(deps, order({typeIds: [T1]}), ids(1, 2), "ordered")
+		expect(r).toMatchObject({result: "match", complete: true})
+		const properties = readCards.mock.calls.map(([a]) => a.property).sort()
+		expect(properties).toEqual([conformingId("entity", PROP), conformingId("entity", TYPES)].sort())
+	})
+
 	it("skips a short page, an unknown Space and an unknown data type without reading, each with its cause", async () => {
 		const d = deps([])
 		expect(await checkPropertyOrder(d.deps, order(), ids(1), "o")).toEqual({

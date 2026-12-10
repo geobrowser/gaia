@@ -223,7 +223,7 @@ export async function checkPropertyOrder(
 	if (order.spaceIds.length > MAX_LINE_SPACES) return {result: "skip", cause: "too_many_spaces"}
 	if (DERIVED_PROPERTIES.has(conformingId("entity", order.propertyId)))
 		return {result: "skip", cause: "derived_property"}
-	if (deps.budget && !deps.budget.tryAcquire(1)) return {result: "skip", cause: "budget"}
+	if (deps.budget && !deps.budget.tryAcquire(order.typeIds ? 2 : 1)) return {result: "skip", cause: "budget"}
 	const started = performance.now()
 	let rows: Awaited<ReturnType<typeof readCards>>
 	try {
@@ -234,11 +234,20 @@ export async function checkPropertyOrder(
 			if (!geo) return {result: "skip", cause: "space_not_loaded"}
 			geoSpaceIds.push(geo)
 		}
-		rows = await readCards({
-			geoSpaceIds,
-			entityIds: ids.map((id) => conformingId("entity", id)),
-			...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
-		})
+		const entityIds = ids.map((id) => conformingId("entity", id))
+		// Only the sort property's statements, and with Types the Types relation, are judged. Reading each entity's whole
+		// card made the store fetch every property's detached value of up to 32 entities; those reads were the shadow's
+		// timeouts (the 1.5 s read passed, `property order read failed`, 12-10).
+		const read = (property: string) =>
+			readCards({
+				geoSpaceIds,
+				entityIds,
+				property,
+				...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
+			})
+		const properties = [conformingId("entity", order.propertyId)]
+		if (order.typeIds) properties.push(TYPES_RELATION)
+		rows = (await Promise.all(properties.map(read))).flat()
 		observeGeoDbRead((performance.now() - started) / 1000, "ok")
 		// One Space's read carries no per-row Space; with several, a row without one cannot be placed.
 		if (geoSpaceIds.length > 1 && rows.some((row) => !row.space))
