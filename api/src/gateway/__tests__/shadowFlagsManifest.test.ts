@@ -365,6 +365,27 @@ const GATEWAY_ENV_FLAGS: readonly FlagSpec[] = [
 		validate: isIntIn(1, 64),
 	},
 	{
+		name: "GEODB_POOL_MAX_DIALS",
+		reader: "geodb/config.ts",
+		kind: "config",
+		recognised: "integer in [1, 64] (default 2)",
+		validate: isIntIn(1, 64),
+	},
+	{
+		name: "GEODB_POOL_DIAL_JITTER_MS",
+		reader: "geodb/config.ts",
+		kind: "config",
+		recognised: "integer in [1, 5000] (default 100)",
+		validate: isIntIn(1, 5000),
+	},
+	{
+		name: "GEODB_SHADOW_MIN_READY",
+		reader: "geodb/config.ts",
+		kind: "shadow",
+		recognised: "integer in [0, 64] (default 0, off)",
+		validate: isIntIn(0, 64),
+	},
+	{
 		name: "GEODB_CARD_DEDICATED_SLOTS",
 		reader: "geodb/config.ts",
 		kind: "config",
