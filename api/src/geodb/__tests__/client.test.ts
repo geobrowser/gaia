@@ -83,6 +83,8 @@ ${body}
 			starts++
 			return nodeSpawn(process.execPath, [script, String(starts)], {stdio: ["pipe", "pipe", "pipe"]}) as never
 		},
+		// These tests dial a cold pool in one burst; the dial cap has its own tests (clientDialCap.test.ts).
+		maxConcurrentDials: 64,
 		...(options.keepWarmMs ? {keepWarmMs: options.keepWarmMs} : {}),
 		...(options.grantTtlMs ? {grantTtlMs: options.grantTtlMs} : {}),
 		// The default backoff is full jitter from 250 ms, as little as 1 ms: a slow runner outlasts it mid-test.
@@ -1059,7 +1061,7 @@ lines((line) => {
 					timeoutMs: options.timeoutMs ?? 10_000,
 					poolSize: options.poolSize,
 				},
-				{spawn, keepWarmMs: 60_000},
+				{spawn, keepWarmMs: 60_000, maxConcurrentDials: 64},
 			)
 
 			const reply = (worker: (typeof workers)[number]) => {
@@ -2774,8 +2776,13 @@ describe("GEODB_CARD_DEDICATED_SLOTS reserved served/card pool slots", () => {
 				.filter((line) => line.length > 0 && !line.startsWith("#"))
 				.map((line) => line.split(" ")[0])
 
-		const configOff = {...readGeoDbCardConfig({}), poolSize: 3, timeoutMs: 2000}
-		const configZero = {...readGeoDbCardConfig({GEODB_CARD_DEDICATED_SLOTS: "0"}), poolSize: 3, timeoutMs: 2000}
+		const configOff = {...readGeoDbCardConfig({}), maxConcurrentDials: 64, poolSize: 3, timeoutMs: 2000}
+		const configZero = {
+			...readGeoDbCardConfig({GEODB_CARD_DEDICATED_SLOTS: "0"}),
+			maxConcurrentDials: 64,
+			poolSize: 3,
+			timeoutMs: 2000,
+		}
 		expect(configOff.cardDedicatedSlots).toBe(0)
 		expect(configZero.cardDedicatedSlots).toBe(0)
 
