@@ -81,9 +81,11 @@ jobs:
               services="$(echo "$services" | jq -c 'map(select(. != "api"))')"
             fi
           fi
-          echo "services=$services" >> "$GITHUB_OUTPUT"
-          echo "pin_roll=$pin_roll" >> "$GITHUB_OUTPUT"
-          echo "api=$api" >> "$GITHUB_OUTPUT"
+          {
+            echo "services=$services"
+            echo "pin_roll=$pin_roll"
+            echo "api=$api"
+          } >> "$GITHUB_OUTPUT"
           {
             echo "## Auto deploy ${GITHUB_SHA:0:8}"
             echo "geodb pin roll: \`$pin_roll\` (api last: \`$api\`)"
