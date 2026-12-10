@@ -150,6 +150,17 @@ spec:
         app: geodb
     spec:
       serviceAccountName: geodb
+      # Never share a node with the geo-chat media worker (ns geo-chat, 4-CPU requests, bursts of 3-4 cores
+      # 16:30-22:30Z). Required anti-affinity is enforced both ways by the scheduler, so it also keeps new media
+      # worker pods off geodb's node. If every node ever carries a media worker, a restarted geodb-0 stays Pending.
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              namespaces: ["geo-chat"]
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: geo-chat-media-worker
       # The Service `geodb` would inject GEODB_PORT=tcp://<ip>:7447, which the supervisor reads as its
       # listen port, so serve refuses its binding. Off for every geodb pod.
       enableServiceLinks: false
@@ -279,9 +290,10 @@ spec:
           resources:
             # The medium profile alone holds ~4 GiB resident (it sat at the old 4Gi limit with no data
             # growth). Plan 10.14 §10 Stage A: 5Gi/7Gi covers the 604 MB derived carve plus the backfill.
+            # CPU 4: at 500m the CFS share was ~6% of a busy node, so serve's 8 workers starved at 1-2 cores.
             requests:
               memory: "5Gi"
-              cpu: "500m"
+              cpu: "4"
             limits:
               memory: "7Gi"
           securityContext:
