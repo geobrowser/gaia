@@ -238,7 +238,11 @@ export async function runMetas(reader: DerivedReader, plan: MetasPlan, body: unk
  * metas rows (extra row, totalCount) in the shadow, and the serve resolver must not serve them as nodes.
  */
 export const NON_META_CURSOR_KEYS: ReadonlySet<string> = new Set(["geodb-feeder-applied"])
-export const NON_META_CURSOR_PREFIXES: readonly string[] = ["feed_signal_run:", "consumer-position:", "notification_poll:"]
+export const NON_META_CURSOR_PREFIXES: readonly string[] = [
+	"feed_signal_run:",
+	"consumer-position:",
+	"notification_poll:",
+]
 export const isMetaCursorKey = (key: string): boolean =>
 	!NON_META_CURSOR_KEYS.has(key) && !NON_META_CURSOR_PREFIXES.some((p) => key.startsWith(p))
 
