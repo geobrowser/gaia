@@ -206,7 +206,11 @@ type AppEnv = {
 let searchClientShared: ReturnType<typeof createCliGeoDbSearchClient> | undefined
 function sharedSearchClient() {
 	if (!searchClientShared) {
-		const client = createCliGeoDbSearchClient(geoDbCardConfig, readGeoDbSearchConfig(process.env))
+		const client = createCliGeoDbSearchClient(geoDbCardConfig, {
+			...readGeoDbSearchConfig(process.env),
+			// The legs are CLI sessions, outside the pool: honor its cooldown so a geo-db restart is one fast skip per leg.
+			coolingDown: () => sharedGeoDb?.geoDb.isCoolingDown() ?? false,
+		})
 		const cache = readSearchCacheConfig(process.env)
 		searchClientShared = cache ? cacheSearchClient(client, cache) : client
 	}

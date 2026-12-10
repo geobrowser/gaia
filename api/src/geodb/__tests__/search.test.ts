@@ -2,7 +2,9 @@ import {chmodSync, mkdtempSync, rmSync, writeFileSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 import {beforeEach, describe, expect, it, vi} from "vitest"
+import {GeoDbError} from "../client"
 import type {GeoDbCardConfig} from "../config"
+import {errorCode, failReason} from "../failReason"
 import {__resetGeoDbMetricsForTests, activateGeoDbMetrics, renderGeoDbCardMetrics} from "../metrics"
 import {
 	__resetSearchOptionalSkippedForTests,
@@ -380,5 +382,63 @@ describe("parseSearchHits edge cases", () => {
 		)
 		expect(hits.map((h) => h.entity)).toEqual([ENTITY_1])
 		expect(statementSkips() - before).toBe(1)
+	})
+})
+
+describe("createCliGeoDbSearchClient honors the pool's cooldown", () => {
+	const legs = (client: ReturnType<typeof createCliGeoDbSearchClient>, n: number) =>
+		Array.from({length: n}, (_, i) =>
+			client.searchLexical({geoSpaceIds: [GEO_SPACE], text: `leg${i}`, mode: "bm25", limit: 5}),
+		)
+
+	it("skips every leg fast, spawning nothing, while the pool is cooling down after a restart", async () => {
+		// A real run would sit for the 6 s CLI timeout; if the guard is missing this never resolves in time.
+		const run = vi.fn(() => new Promise<string>(() => {}))
+		const client = createCliGeoDbSearchClient(config, {run, coolingDown: () => true})
+		const started = Date.now()
+		const results = await Promise.allSettled(legs(client, 6))
+		expect(Date.now() - started).toBeLessThan(500)
+		expect(run).not.toHaveBeenCalled()
+		for (const r of results) {
+			expect(r.status).toBe("rejected")
+			const error = (r as PromiseRejectedResult).reason
+			expect(error).toBeInstanceOf(GeoDbError)
+			// The pool's own cooling-down rejection, so the gateway records it as other fields' pool skips are.
+			expect(failReason(error)).toBe("cooling_down")
+			expect(errorCode(error)).toBe("backing_off")
+		}
+	})
+
+	it("stops spawning for legs queued behind a slot once the pool starts cooling down", async () => {
+		let cooling = false
+		const releases: ((output: string) => void)[] = []
+		const run = vi.fn(() => new Promise<string>((resolve) => releases.push(resolve)))
+		const client = createCliGeoDbSearchClient(config, {
+			run,
+			coolingDown: () => cooling,
+			maxConcurrent: 1,
+			maxQueue: 8,
+			queueTimeoutMs: 5000,
+		})
+		const [first, ...queued] = legs(client, 4)
+		const settled = Promise.allSettled(queued)
+		expect(run).toHaveBeenCalledTimes(1)
+		cooling = true // geo-db restarts mid-probe
+		releases[0]?.("")
+		await first
+		const results = await settled
+		expect(run).toHaveBeenCalledTimes(1)
+		expect(results.every((r) => r.status === "rejected")).toBe(true)
+		expect(failReason((results[0] as PromiseRejectedResult).reason)).toBe("cooling_down")
+	})
+
+	it("still runs legs, and still fails a genuinely down geo-db as client_failed, when the pool is not cooling", async () => {
+		const run = vi.fn(async () => {
+			throw new GeoDbError("client_failed", "connection refused")
+		})
+		const client = createCliGeoDbSearchClient(config, {run, coolingDown: () => false})
+		const results = await Promise.allSettled(legs(client, 2))
+		expect(run).toHaveBeenCalledTimes(2)
+		expect(failReason((results[0] as PromiseRejectedResult).reason)).toBe("client_failed")
 	})
 })

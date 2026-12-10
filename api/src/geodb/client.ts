@@ -906,6 +906,8 @@ export type PipeGeoDbClient = GeoDbCardClient & {
 	warmUp(): void
 	/** Whether at least one worker has handshaken. */
 	isReady(): boolean
+	/** Whether the pool is backing off after a worker that dropped or never started: reads are not tried until it ends. */
+	isCoolingDown(): boolean
 	/** Stop every worker. */
 	close(): void
 }
@@ -2045,6 +2047,9 @@ export function createPipeGeoDbClient(
 		warmUp,
 		isReady() {
 			return slots.some((slot) => slot.ready)
+		},
+		isCoolingDown() {
+			return backoff.remainingMs(now()) > 0
 		},
 		close() {
 			clearInterval(warmTimer)
