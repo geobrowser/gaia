@@ -24,6 +24,18 @@ export type GeoDbCardConfig = {
 	/** Long-lived `geodb-client pipe` workers, each one connection and one request at a time. */
 	poolSize: number
 	/**
+	 * Most workers one pod may have mid-handshake at once, so a rolling deploy (or a geo-db restart) does not make
+	 * every pod dial its whole pool together. Default 2. GEODB_POOL_MAX_DIALS.
+	 */
+	maxConcurrentDials?: number
+	/** Upper bound of the random wait, in ms, before a deferred dial is tried again. Default 100. GEODB_POOL_DIAL_JITTER_MS. */
+	dialJitterMs?: number
+	/**
+	 * Ready workers a pool needs before a shadow-class read may start a worker or wait on a handshake (its timeout clock
+	 * starts at submit, so a handshake burns it). Below it the shadow read is skipped. Default 0 (off). GEODB_SHADOW_MIN_READY.
+	 */
+	shadowMinReady?: number
+	/**
 	 * Pool slots reserved exclusively for served/card callers (`serve`, `card_route`): shadow-class callers never
 	 * claim them, so served reads do not queue behind shadow bursts or hit cold worker respawns from shadow timeouts.
 	 * Default `0` (off: all slots shared). Clamped to `[0, poolSize - 1]` so at least one shared slot remains for
@@ -231,6 +243,11 @@ const DEFAULT_POOL_SIZE = 4
 const MAX_POOL_SIZE = 64
 const DEFAULT_GRANT_TTL_S = 300
 
+function positiveInt(raw: string | undefined, fallback: number, max: number): number {
+	const n = Math.floor(Number(raw))
+	return Number.isFinite(n) && n > 0 ? Math.min(n, max) : fallback
+}
+
 export function parseMode(raw: string | undefined): GeoDbCardMode {
 	const value = raw?.trim().toLowerCase()
 	return value === "on" || value === "shadow" ? value : "off"
@@ -288,6 +305,9 @@ export function readGeoDbCardConfig(env: Record<string, string | undefined>): Ge
 		relationsMembership: env.GEODB_RELATIONS_MEMBERSHIP_SHADOW?.trim().toLowerCase() === "on",
 		holdersLookup: env.GEODB_HOLDERS_LOOKUP?.trim().toLowerCase() === "on",
 		poolSize,
+		maxConcurrentDials: positiveInt(env.GEODB_POOL_MAX_DIALS, 2, 64),
+		shadowMinReady: Math.max(0, Math.floor(Number(env.GEODB_SHADOW_MIN_READY)) || 0),
+		dialJitterMs: positiveInt(env.GEODB_POOL_DIAL_JITTER_MS, 100, 5000),
 		cardDedicatedSlots,
 		grantTtlS: Number.isFinite(grantTtl) && grantTtl > 0 ? grantTtl : DEFAULT_GRANT_TTL_S,
 		pipeTimed: pipeTimed === "1" || pipeTimed === "on" || pipeTimed === "true",

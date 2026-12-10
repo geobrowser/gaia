@@ -922,6 +922,12 @@ export function createPipeGeoDbClient(
 		random?: BackoffOptions["random"]
 		backoffBaseMs?: number
 		backoffCapMs?: number
+		/** Overrides `config.maxConcurrentDials`. */
+		maxConcurrentDials?: number
+		/** Overrides `config.shadowMinReady`. */
+		shadowMinReady?: number
+		/** Overrides `config.dialJitterMs`. */
+		dialJitterMs?: number
 	} = {},
 ): PipeGeoDbClient {
 	const spawn = options.spawn ?? defaultSpawn
@@ -936,6 +942,14 @@ export function createPipeGeoDbClient(
 		random: options.random,
 	})
 	const totalSlots = Math.max(1, config.poolSize)
+	// One pod never dials its whole pool at once: a rolling deploy starts many pods together, and every pod's
+	// handshakes land on geo-db's one handshake lane. Past the cap a dial waits a jittered moment and tries again.
+	const maxDials = Math.max(1, Math.floor(options.maxConcurrentDials ?? config.maxConcurrentDials ?? 2))
+	const dialJitterMs = Math.max(0, options.dialJitterMs ?? config.dialJitterMs ?? 100)
+	const random = options.random ?? Math.random
+	// Fewer ready workers than this and a shadow read is skipped instead of starting (or waiting on) a worker.
+	const shadowMinReady = Math.max(0, Math.floor(options.shadowMinReady ?? config.shadowMinReady ?? 0))
+	const readyCount = () => slots.reduce((n, s) => (s.ready ? n + 1 : n), 0)
 	const rawDedicated = Math.floor(Number(config.cardDedicatedSlots ?? 0))
 	const dedicatedCount =
 		Number.isFinite(rawDedicated) && rawDedicated > 0 ? Math.min(rawDedicated, totalSlots - 1) : 0
@@ -974,6 +988,25 @@ export function createPipeGeoDbClient(
 	let retryTimes: number[] = []
 	/** The Space of the pool's last read, which a worker that has read nothing yet warms with. */
 	let lastSpace: string | null = null
+
+	/** Workers started and not yet handshaken. */
+	const dialing = () => slots.reduce((n, s) => (s.child !== null && !s.ready ? n + 1 : n), 0)
+	let dialTimer: ReturnType<typeof setTimeout> | null = null
+	let warmPending = false
+
+	/** Try again after a jittered wait: 1 ms to `dialJitterMs`, so pods that were held together do not retry together. */
+	function scheduleDial() {
+		if (dialTimer !== null) return
+		dialTimer = setTimeout(
+			() => {
+				dialTimer = null
+				if (warmPending) warmUp()
+				pump()
+			},
+			Math.max(1, Math.ceil(random() * dialJitterMs)),
+		)
+		dialTimer.unref?.()
+	}
 
 	function schedulePump() {
 		if (backoffTimer !== null) return
@@ -1099,6 +1132,7 @@ export function createPipeGeoDbClient(
 			slot.readyAt = slot.activeAt
 			slot.buffer = slot.buffer.subarray(end + 1)
 			if (slot.request) send(slot, slot.request)
+			else pump()
 		}
 		// Frames: `+<n>[ rt_us=<micros>]\n<n bytes>` or `-<n>\n<n bytes>`, one per request sent.
 		for (;;) {
@@ -1247,8 +1281,14 @@ export function createPipeGeoDbClient(
 		while (queued() > 0) {
 			const slot = idleSlot(queue.length === 0)
 			if (!slot) return
+			// Only shadow reads wait: they do not start or wait on a handshake (see submit).
+			if (queue.length === 0 && !slot.ready && readyCount() < shadowMinReady) return
 			if (!slot.child && backoff.remainingMs(now()) > 0) {
 				schedulePump()
+				return
+			}
+			if (!slot.child && dialing() >= maxDials) {
+				scheduleDial()
 				return
 			}
 			const request = slot.dedicated ? queue.shift() : nextQueued()
@@ -1355,8 +1395,26 @@ export function createPipeGeoDbClient(
 			}
 			const waiting = request.shadow ? shadowQueue : queue
 			const idle = idleSlot(Boolean(request.shadow))
-			if (idle) assign(idle, request)
-			else if (waiting.length >= maxQueue) {
+			// A shadow read never starts a worker or waits on a handshake: its timeout clock started at submit, so it
+			// would burn it there. With no worker ready it is skipped (the caller counts it as a failed shadow read).
+			if (request.shadow && !(idle?.ready ?? false) && readyCount() < shadowMinReady) {
+				if (readyCount() === 0) {
+					clearTimeout(request.timer)
+					reject(new GeoDbError("overloaded", "no geo-db worker ready for a shadow read"))
+					return
+				}
+				if (waiting.length >= maxQueue) {
+					clearTimeout(request.timer)
+					reject(new GeoDbError("overloaded", `${waiting.length} geo-db reads already waiting`))
+				} else waiting.push(request)
+				return
+			}
+			if (idle && (idle.child || dialing() < maxDials)) assign(idle, request)
+			else if (waiting.length < maxQueue && idle) {
+				// Every dial the pod may have is under way: wait for a worker to free or a dial to finish.
+				waiting.push(request)
+				scheduleDial()
+			} else if (waiting.length >= maxQueue) {
 				clearTimeout(request.timer)
 				reject(new GeoDbError("overloaded", `${waiting.length} geo-db reads already waiting`))
 			} else waiting.push(request)
@@ -1412,7 +1470,16 @@ export function createPipeGeoDbClient(
 	}
 
 	function warmUp() {
-		for (const slot of slots) if (slot.child === null && slot.request === null) start(slot, "ahead")
+		warmPending = false
+		for (const slot of slots) {
+			if (slot.child !== null || slot.request !== null) continue
+			if (dialing() >= maxDials) {
+				warmPending = true
+				scheduleDial()
+				return
+			}
+			start(slot, "ahead")
+		}
 	}
 
 	/**
@@ -1422,7 +1489,7 @@ export function createPipeGeoDbClient(
 	 */
 	function maintain() {
 		if (lastSpace === null || backoff.remainingMs(now()) > 0) return
-		let started = false
+		let started = dialing() >= maxDials
 		for (const slot of slots) {
 			if (slot.request !== null) continue
 			if (slot.child === null) {
