@@ -1345,8 +1345,9 @@ tests:
               description: >-
                 geodb_requests_refused_by_reason_total{reason="owner_room"} rose
                 (any increase in 15m for owner_room and claim_queue_expiry; more than 10 in 1h for
-                frame_or_outbox_bound and no_figures).
-                owner_room is a commit refused for its owner's room; frame_or_outbox_bound is a frame,
+                frame_or_outbox_bound and no_figures; more than 1000 in 1h for exceeds_capacity).
+                owner_room is a commit refused for its owner's room; exceeds_capacity is a read whose pin floor
+                passes the whole page budget (permanent for that request shape, so only a high rate fires); frame_or_outbox_bound is a frame,
                 outbox, or authors-list bound; claim_queue_expiry is a read whose turn in the query
                 region's FIFO timed out at claim_timeout_ns; no_figures is any other ResourceExhausted
                 without figures (e.g. no thread for the deadline). Inspect serve logs and capacity metrics
@@ -1360,8 +1361,9 @@ tests:
               description: >-
                 geodb_requests_refused_by_reason_total{reason="owner_room"} rose
                 (any increase in 15m for owner_room and claim_queue_expiry; more than 10 in 1h for
-                frame_or_outbox_bound and no_figures).
-                owner_room is a commit refused for its owner's room; frame_or_outbox_bound is a frame,
+                frame_or_outbox_bound and no_figures; more than 1000 in 1h for exceeds_capacity).
+                owner_room is a commit refused for its owner's room; exceeds_capacity is a read whose pin floor
+                passes the whole page budget (permanent for that request shape, so only a high rate fires); frame_or_outbox_bound is a frame,
                 outbox, or authors-list bound; claim_queue_expiry is a read whose turn in the query
                 region's FIFO timed out at claim_timeout_ns; no_figures is any other ResourceExhausted
                 without figures (e.g. no thread for the deadline). Inspect serve logs and capacity metrics
@@ -1372,8 +1374,9 @@ tests:
               description: >-
                 geodb_requests_refused_by_reason_total{reason="claim_queue_expiry"} rose
                 (any increase in 15m for owner_room and claim_queue_expiry; more than 10 in 1h for
-                frame_or_outbox_bound and no_figures).
-                owner_room is a commit refused for its owner's room; frame_or_outbox_bound is a frame,
+                frame_or_outbox_bound and no_figures; more than 1000 in 1h for exceeds_capacity).
+                owner_room is a commit refused for its owner's room; exceeds_capacity is a read whose pin floor
+                passes the whole page budget (permanent for that request shape, so only a high rate fires); frame_or_outbox_bound is a frame,
                 outbox, or authors-list bound; claim_queue_expiry is a read whose turn in the query
                 region's FIFO timed out at claim_timeout_ns; no_figures is any other ResourceExhausted
                 without figures (e.g. no thread for the deadline). Inspect serve logs and capacity metrics
@@ -1388,13 +1391,46 @@ tests:
               description: >-
                 geodb_requests_refused_by_reason_total{reason="frame_or_outbox_bound"} rose
                 (any increase in 15m for owner_room and claim_queue_expiry; more than 10 in 1h for
-                frame_or_outbox_bound and no_figures).
-                owner_room is a commit refused for its owner's room; frame_or_outbox_bound is a frame,
+                frame_or_outbox_bound and no_figures; more than 1000 in 1h for exceeds_capacity).
+                owner_room is a commit refused for its owner's room; exceeds_capacity is a read whose pin floor
+                passes the whole page budget (permanent for that request shape, so only a high rate fires); frame_or_outbox_bound is a frame,
                 outbox, or authors-list bound; claim_queue_expiry is a read whose turn in the query
                 region's FIFO timed out at claim_timeout_ns; no_figures is any other ResourceExhausted
                 without figures (e.g. no thread for the deadline). Inspect serve logs and capacity metrics
                 for the named reason.
       - {eval_time: 2h, alertname: GeoDbResourceExhaustedByReason, exp_alerts: []}
+
+  - name: exceeds_capacity refusals stay silent at the ~380/h shadow baseline and when the series is absent, and fire on a sustained high rate
+    interval: 1m
+    input_series:
+      # 6 per minute = 360/h, the every-Space createdAt shadow baseline: silent.
+      - series: 'geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason="exceeds_capacity", pod="a"}'
+        values: '0+6x180'
+      # 30 per minute = 1800/h: fires once the 1h increase passes 1000 and "for: 5m" is met.
+      - series: 'geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason="exceeds_capacity", pod="b"}'
+        values: '0x20 0+30x160'
+      # An older pin never emits the label value; only owner_room, flat at 0.
+      - series: 'geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason="owner_room", pod="c"}'
+        values: '0x180'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: GeoDbResourceExhaustedByReason, exp_alerts: []}
+      - eval_time: 120m
+        alertname: GeoDbResourceExhaustedByReason
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb, namespace: gaia, reason: exceeds_capacity}
+            exp_annotations:
+              summary: geo-db refused a request with ResourceExhausted (exceeds_capacity)
+              description: >-
+                geodb_requests_refused_by_reason_total{reason="exceeds_capacity"} rose
+                (any increase in 15m for owner_room and claim_queue_expiry; more than 10 in 1h for
+                frame_or_outbox_bound and no_figures; more than 1000 in 1h for exceeds_capacity).
+                owner_room is a commit refused for its owner's room; exceeds_capacity is a read whose pin floor
+                passes the whole page budget (permanent for that request shape, so only a high rate fires);
+                frame_or_outbox_bound is a frame,
+                outbox, or authors-list bound; claim_queue_expiry is a read whose turn in the query
+                region's FIFO timed out at claim_timeout_ns; no_figures is any other ResourceExhausted
+                without figures (e.g. no thread for the deadline). Inspect serve logs and capacity metrics
+                for the named reason.
 
   - name: already-alerted or baseline by-reason labels, flat counters, and other namespaces stay silent
     interval: 1m
@@ -1513,8 +1549,9 @@ tests:
               description: >-
                 geodb_requests_refused_by_reason_total{reason="claim_queue_expiry"} rose
                 (any increase in 15m for owner_room and claim_queue_expiry; more than 10 in 1h for
-                frame_or_outbox_bound and no_figures).
-                owner_room is a commit refused for its owner's room; frame_or_outbox_bound is a frame,
+                frame_or_outbox_bound and no_figures; more than 1000 in 1h for exceeds_capacity).
+                owner_room is a commit refused for its owner's room; exceeds_capacity is a read whose pin floor
+                passes the whole page budget (permanent for that request shape, so only a high rate fires); frame_or_outbox_bound is a frame,
                 outbox, or authors-list bound; claim_queue_expiry is a read whose turn in the query
                 region's FIFO timed out at claim_timeout_ns; no_figures is any other ResourceExhausted
                 without figures (e.g. no thread for the deadline). Inspect serve logs and capacity metrics
@@ -1525,8 +1562,9 @@ tests:
               description: >-
                 geodb_requests_refused_by_reason_total{reason="frame_or_outbox_bound"} rose
                 (any increase in 15m for owner_room and claim_queue_expiry; more than 10 in 1h for
-                frame_or_outbox_bound and no_figures).
-                owner_room is a commit refused for its owner's room; frame_or_outbox_bound is a frame,
+                frame_or_outbox_bound and no_figures; more than 1000 in 1h for exceeds_capacity).
+                owner_room is a commit refused for its owner's room; exceeds_capacity is a read whose pin floor
+                passes the whole page budget (permanent for that request shape, so only a high rate fires); frame_or_outbox_bound is a frame,
                 outbox, or authors-list bound; claim_queue_expiry is a read whose turn in the query
                 region's FIFO timed out at claim_timeout_ns; no_figures is any other ResourceExhausted
                 without figures (e.g. no thread for the deadline). Inspect serve logs and capacity metrics
@@ -1537,8 +1575,9 @@ tests:
               description: >-
                 geodb_requests_refused_by_reason_total{reason="owner_room"} rose
                 (any increase in 15m for owner_room and claim_queue_expiry; more than 10 in 1h for
-                frame_or_outbox_bound and no_figures).
-                owner_room is a commit refused for its owner's room; frame_or_outbox_bound is a frame,
+                frame_or_outbox_bound and no_figures; more than 1000 in 1h for exceeds_capacity).
+                owner_room is a commit refused for its owner's room; exceeds_capacity is a read whose pin floor
+                passes the whole page budget (permanent for that request shape, so only a high rate fires); frame_or_outbox_bound is a frame,
                 outbox, or authors-list bound; claim_queue_expiry is a read whose turn in the query
                 region's FIFO timed out at claim_timeout_ns; no_figures is any other ResourceExhausted
                 without figures (e.g. no thread for the deadline). Inspect serve logs and capacity metrics
@@ -1553,8 +1592,9 @@ tests:
               description: >-
                 geodb_requests_refused_by_reason_total{reason="frame_or_outbox_bound"} rose
                 (any increase in 15m for owner_room and claim_queue_expiry; more than 10 in 1h for
-                frame_or_outbox_bound and no_figures).
-                owner_room is a commit refused for its owner's room; frame_or_outbox_bound is a frame,
+                frame_or_outbox_bound and no_figures; more than 1000 in 1h for exceeds_capacity).
+                owner_room is a commit refused for its owner's room; exceeds_capacity is a read whose pin floor
+                passes the whole page budget (permanent for that request shape, so only a high rate fires); frame_or_outbox_bound is a frame,
                 outbox, or authors-list bound; claim_queue_expiry is a read whose turn in the query
                 region's FIFO timed out at claim_timeout_ns; no_figures is any other ResourceExhausted
                 without figures (e.g. no thread for the deadline). Inspect serve logs and capacity metrics

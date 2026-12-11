@@ -843,7 +843,7 @@ data:
         {
           "type": "timeseries",
           "title": "Request refusals by reason",
-          "description": "Increase of geodb_requests_refused_by_reason_total per interval, by reason (scan_limit_exceeded, every_typeahead_share, claim_short, claim_over_clamp, claim_ceiling, owner_room, frame_or_outbox_bound, claim_queue_expiry, no_figures). Alert: GeoDbResourceExhaustedByReason.",
+          "description": "Increase of geodb_requests_refused_by_reason_total per interval, by reason (scan_limit_exceeded, every_typeahead_share, claim_short, claim_over_clamp, claim_ceiling, owner_room, exceeds_capacity, frame_or_outbox_bound, claim_queue_expiry, no_figures). Alert: GeoDbResourceExhaustedByReason.",
           "id": 17,
           "gridPos": {
             "h": 8,
