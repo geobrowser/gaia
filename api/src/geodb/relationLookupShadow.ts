@@ -240,7 +240,7 @@ export function createRelationLookupShadow(deps: {
 					const geoSpaceId = await geoSpaceFor(spaces.get(id))
 					if (geoSpaceId) geoSpaceOfRelation.set(id, geoSpaceId)
 					const rows = await readRelationEntityScoped(geoDb, {
-						relationId: conformingId("entity", id),
+						relationId: conformingId("statement", id),
 						geoSpaceId,
 					})
 					geoOf.set(id, rows[0]?.entity ?? null)
@@ -334,7 +334,7 @@ export function createRelationLookupShadow(deps: {
 					while (next < relationIds.length) {
 						const id = relationIds[next++] as string
 						const rows = await readRelationEntityScoped(geoDb, {
-							relationId: conformingId("entity", id),
+							relationId: conformingId("statement", id),
 							geoSpaceId: knownSpace.get(id),
 						})
 						const from = rows[0]?.entity

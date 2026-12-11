@@ -95,7 +95,7 @@ export function createRelationResolver(deps: RelationServeDeps): FieldResolver {
 
 		// `relation(id)` carries no Space (its only argument is the id), so this reads every Space; the scope counter says so.
 		const rows = await readRelationEntityScoped(deps.geoDb, {
-			relationId: conformingId("entity", plan.id),
+			relationId: conformingId("statement", plan.id),
 			...(deps.timeoutMs ? {timeoutMs: deps.timeoutMs} : {}),
 		})
 		if (signal.aborted) return decline("timeout")
