@@ -121,21 +121,24 @@ describe("checkEmptyOrderedPage", () => {
 		expect(readEntitiesPage.mock.calls[0]?.[0]).toMatchObject({first: 8})
 	})
 
-	it("returns null for a bad cursor, `after` with offset, or `after` on a non-connection", async () => {
+	it("serves no page for a bad cursor, `after` with offset, or `after` on a non-connection: only the empty-set proof applies", async () => {
 		const {deps, readEntitiesPage} = makeDeps()
+		readEntitiesPage.mockResolvedValue(rowsOf(1))
 		const bad = {after: "not-a-cursor", wholeSet: false, connection: true, narrowed: false}
 		expect(await checkEmptyOrderedPage(deps, plan({orderedServe: bad}), "t")).toBeNull()
 		const good = {after: cursorOf(1), wholeSet: false, connection: true, narrowed: false}
 		expect(await checkEmptyOrderedPage(deps, plan({offset: 1, orderedServe: good}), "t")).toBeNull()
 		expect(await checkEmptyOrderedPage(deps, plan({orderedServe: {...good, connection: false}}), "t")).toBeNull()
-		expect(readEntitiesPage).not.toHaveBeenCalled()
+		// each read is the one-row existence proof, never a page
+		for (const call of readEntitiesPage.mock.calls) expect(call[0]).toMatchObject({first: 1})
 	})
 
-	it("returns null when a connection asks past the pagination cap", async () => {
+	it("returns null past the pagination cap when geo-db holds rows (no page is served)", async () => {
 		const {deps, readEntitiesPage} = makeDeps()
+		readEntitiesPage.mockResolvedValue(rowsOf(1))
 		const served = {after: null, wholeSet: false, connection: true, narrowed: false}
 		expect(await checkEmptyOrderedPage(deps, plan({first: 1001, orderedServe: served}), "t")).toBeNull()
-		expect(readEntitiesPage).not.toHaveBeenCalled()
+		expect(readEntitiesPage.mock.calls[0]?.[0]).toMatchObject({first: 1})
 	})
 
 	it("reads the whole set when the selection asks for it", async () => {
@@ -181,5 +184,90 @@ describe("checkEmptyOrderedPage", () => {
 		const {deps, readEntitiesPage} = makeDeps({log: throwing})
 		readEntitiesPage.mockRejectedValue(new Error("boom"))
 		expect(await checkEmptyOrderedPage(deps, plan(), "t")).toEqual({result: "failed"})
+	})
+})
+
+describe("checkEmptyOrderedPage: a request serving declines, proven empty by the unnarrowed set", () => {
+	const narrowedServe = {after: null, wholeSet: false, connection: true, narrowed: true}
+	const SPACE2 = "d9f267dcb0d270718c2a3c45a64afd33"
+	const TYPE2 = "7e3503fab974460ea3dbab8af9a41428"
+
+	it("matches a filtered or id-narrowed empty page when geo-db holds no entity of the Space and Type", async () => {
+		const {deps, readEntitiesPage} = makeDeps()
+		const out = await checkEmptyOrderedPage(deps, plan({orderedServe: narrowedServe}), "t")
+		expect(out).toEqual({result: "match", uncompared: ["other"], detail: {entities: 0, emptyPage: true}})
+		// an existence check: one row is enough to refuse the proof
+		expect(readEntitiesPage).toHaveBeenCalledTimes(1)
+		expect(readEntitiesPage.mock.calls[0]?.[0]).toMatchObject({first: 1, field: FIELD})
+	})
+
+	it("stays skipped (null) when geo-db holds an entity, since the narrowing may account for the empty page", async () => {
+		const {deps, readEntitiesPage} = makeDeps()
+		readEntitiesPage.mockResolvedValue(rowsOf(1))
+		expect(await checkEmptyOrderedPage(deps, plan({orderedServe: narrowedServe}), "t")).toBeNull()
+	})
+
+	it("proves several Spaces and Types by reading each pair, and refuses if any holds an entity", async () => {
+		const many = plan({
+			orderedServe: narrowedServe,
+			propertyOrder: {
+				propertyId: PROP,
+				dataType: "integer",
+				direction: "desc",
+				spaceIds: [SPACE, SPACE2],
+				typeIds: [TYPE, TYPE2],
+			},
+		} as never)
+		const ok = makeDeps()
+		expect((await checkEmptyOrderedPage(ok.deps, many, "t"))?.result).toBe("match")
+		expect(ok.readEntitiesPage).toHaveBeenCalledTimes(4)
+		const held = makeDeps()
+		held.readEntitiesPage.mockResolvedValueOnce([]).mockResolvedValueOnce(rowsOf(1))
+		expect(await checkEmptyOrderedPage(held.deps, many, "t")).toBeNull()
+	})
+
+	it("returns null without a read for includeWithoutValue, a non-exact type, no Type or no Space", async () => {
+		const {deps, readEntitiesPage} = makeDeps()
+		const base = {propertyId: PROP, dataType: "integer", direction: "desc", spaceIds: [SPACE], typeIds: [TYPE]}
+		for (const order of [
+			{...base, includeWithoutValue: true},
+			{...base, dataType: "text"},
+			{...base, typeIds: null},
+			{...base, spaceIds: []},
+		])
+			expect(
+				await checkEmptyOrderedPage(
+					deps,
+					plan({orderedServe: narrowedServe, propertyOrder: order} as never),
+					"t",
+				),
+			).toBeNull()
+		expect(readEntitiesPage).not.toHaveBeenCalled()
+	})
+
+	it("returns null past the read cap, and null when the budget denies the reads", async () => {
+		const denied = makeDeps({budget: {tryAcquire: () => false}})
+		expect(await checkEmptyOrderedPage(denied.deps, plan({orderedServe: narrowedServe}), "t")).toBeNull()
+		const spaces = Array.from({length: 5}, (_, i) => `${i}`.repeat(32))
+		const wide = plan({
+			orderedServe: narrowedServe,
+			propertyOrder: {
+				propertyId: PROP,
+				dataType: "integer",
+				direction: "desc",
+				spaceIds: spaces,
+				typeIds: [TYPE],
+			},
+		} as never)
+		const w = makeDeps()
+		expect(await checkEmptyOrderedPage(w.deps, wide, "t")).toBeNull()
+		expect(denied.readEntitiesPage).not.toHaveBeenCalled()
+		expect(w.readEntitiesPage).not.toHaveBeenCalled()
+	})
+
+	it("returns failed when a proof read throws", async () => {
+		const {deps, readEntitiesPage} = makeDeps()
+		readEntitiesPage.mockRejectedValue(new Error("boom"))
+		expect(await checkEmptyOrderedPage(deps, plan({orderedServe: narrowedServe}), "t")).toEqual({result: "failed"})
 	})
 })
