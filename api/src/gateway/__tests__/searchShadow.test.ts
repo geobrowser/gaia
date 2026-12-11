@@ -286,6 +286,33 @@ describe("top1-miss replay log", () => {
 		expect([...geoIds.map((id) => nameOf.get(id))]).toEqual(["Ada Lovelace", `${"x".repeat(80)}…`, null])
 	})
 
+	it("fills postgresTop1Name from the rerank's Names read when the PostGraphile selection has no name, at geo-db rank 3", async () => {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const geoIds = [pg[5], pg[1], pg[0]].map((id) => geo(id as string))
+		const searchLexicalScored = vi.fn(async () =>
+			geoIds.map((entity, i) => ({entity, score: 3 - i, texts: ["ada lovelace"]})),
+		)
+		const readCards = vi.fn(async () => [
+			{prop: NAME_PROPERTY, raw: "Other", entity: geoIds[0] as string},
+			{prop: NAME_PROPERTY, raw: "Second", entity: geoIds[1] as string},
+			{prop: NAME_PROPERTY, raw: "Postgres Top", entity: geoIds[2] as string},
+		])
+		const shadows = createSearchShadows({
+			search: {searchLexical: vi.fn(async () => []), searchLexicalScored},
+			allGeoSpaces: async () => [GEO_SPACE],
+			geoSpaceOf: async (space) => (space === SPACE.replaceAll("-", "") ? GEO_SPACE : null),
+			log,
+			tieKeys: async (ids) => new Map(ids.map((id) => [id, {id, score: 10 - geoIds.indexOf(id)}])),
+			readCards,
+		})
+		// The body carries ids only: PostGraphile's own selection has no name.
+		await run(shadows, "search", SEARCH, body, {q: "ada", spaceId: SPACE})
+		expect(missLines(log)[0]?.[1]).toMatchObject({
+			postgresTop1Name: "Postgres Top",
+			postgresTop1Scores: {id: geo(pg[0] as string)},
+		})
+	})
+
 	it("reports rank -1 when the other side does not rank the entity, and scope every when unscoped", async () => {
 		const {shadows, log} = setup(ids(60).slice(40, 50).map(geo))
 		await run(shadows, "search", SEARCH, body, {q: "ada", spaceId: null})

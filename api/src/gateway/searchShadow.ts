@@ -1820,7 +1820,10 @@ function createSearchShadow(
 					// For refitting the non-exact weights: PostGraphile's top1 name (capped) and its scores here (null when it is
 					// outside geo-db's scored or key-read hits), and geo-db's final top five with the scores and (capped) Names the code already held.
 					postgresTop1Name: capMissName(
-						names?.postgresName ?? extractTop1Name(body, plan, analysis.nodesKey, analysis.edges),
+						names?.postgresName ??
+							extractTop1Name(body, plan, analysis.nodesKey, analysis.edges) ??
+							// The selection often has no name: the rerank's Names read already holds it when that hit was reranked (no read of its own).
+							rankedNames.get(postgres[0] as string),
 					),
 					postgresTop1Scores: scoresOf(postgres[0] as string),
 					geodbTop5: geodb.slice(0, MISS_TOP_HITS).map(withName),
