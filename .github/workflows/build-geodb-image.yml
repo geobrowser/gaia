@@ -97,7 +97,12 @@ jobs:
           path="$(find .zig-cache/o -name migrate -type f -perm -u+x -print0 | xargs -0 ls -t | head -n 1)"
           [ -n "$path" ] || { echo "::error::migrate was not built"; exit 1; }
           cp "$path" "$GITHUB_WORKSPACE/geodb/geodb-migrate"
-          file "$GITHUB_WORKSPACE/geodb/geodb-serve" "$GITHUB_WORKSPACE/geodb/geodb-client" "$GITHUB_WORKSPACE/geodb/geodb-migrate"
+          # The search node's consumer (zig build search-consumer). It needs a geo-db final that has tools/search_consumer.zig.
+          zig build search-consumer -Doptimize=ReleaseSafe -Dcpu=x86_64_v2 -Dbuild-hash="$GEODB_SHA" -- --help || true
+          path="$(find .zig-cache/o -name geodb-search-consumer -type f -perm -u+x -print0 | xargs -0 ls -t | head -n 1)"
+          [ -n "$path" ] || { echo "::error::geodb-search-consumer was not built"; exit 1; }
+          cp "$path" "$GITHUB_WORKSPACE/geodb/geodb-search-consumer"
+          file "$GITHUB_WORKSPACE/geodb/geodb-serve" "$GITHUB_WORKSPACE/geodb/geodb-client" "$GITHUB_WORKSPACE/geodb/geodb-migrate" "$GITHUB_WORKSPACE/geodb/geodb-search-consumer"
 
       - name: Smoke test the binaries
         working-directory: geodb
