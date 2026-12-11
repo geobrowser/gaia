@@ -38,6 +38,8 @@ pub enum ChangeType {
 pub struct ParsedDiff {
     pub root_id: Uuid,
     pub changes: Vec<TopologyChange>,
+    /// Chain block of the event that produced the diff; `0` when the message carries no metadata.
+    pub block_number: u64,
 }
 
 /// Kafka consumer for topology events.
@@ -180,7 +182,13 @@ pub fn parse_diff(payload: &[u8]) -> Result<Option<ParsedDiff>, IndexerError> {
         return Ok(None);
     }
 
-    Ok(Some(ParsedDiff { root_id, changes }))
+    let block_number = diff.meta.as_ref().map_or(0, |m| m.block_number);
+
+    Ok(Some(ParsedDiff {
+        root_id,
+        changes,
+        block_number,
+    }))
 }
 
 #[cfg(test)]
@@ -352,5 +360,28 @@ mod tests {
         assert_eq!(parsed.changes[0].change_type, ChangeType::Added);
         assert_eq!(parsed.changes[1].change_type, ChangeType::Moved);
         assert_eq!(parsed.changes[2].change_type, ChangeType::Removed);
+    }
+
+    #[test]
+    fn parse_diff_reads_the_block_from_the_metadata_and_zero_without_it() {
+        use hermes_schema::pb::blockchain_metadata::BlockchainMetadata;
+        let mut diff = CanonicalGraphDiff {
+            root_id: make_uuid_bytes(1),
+            changes: vec![NodeChange {
+                space_id: make_uuid_bytes(2),
+                change_type: ProtoChangeType::Added as i32,
+                distance: Some(1),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let parsed = parse_diff(&diff.encode_to_vec()).unwrap().unwrap();
+        assert_eq!(parsed.block_number, 0);
+        diff.meta = Some(BlockchainMetadata {
+            block_number: 812,
+            ..Default::default()
+        });
+        let parsed = parse_diff(&diff.encode_to_vec()).unwrap().unwrap();
+        assert_eq!(parsed.block_number, 812);
     }
 }

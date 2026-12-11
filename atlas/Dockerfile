@@ -15,6 +15,7 @@ WORKDIR /app
 # Copy only required crates (no workspace Cargo.toml - build standalone)
 COPY atlas ./atlas
 COPY blob-store ./blob-store
+COPY geodb-cursor ./geodb-cursor
 COPY hermes-instrumentation ./hermes-instrumentation
 COPY hermes-kafka ./hermes-kafka
 COPY hermes-relay ./hermes-relay
