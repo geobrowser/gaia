@@ -81,7 +81,7 @@ export function createMetrics(nowMs = Date.now()) {
 		intents: counter("geodb_feeder_intents_total", "Intents applied to geo-db."),
 		chunks: counter(
 			"geodb_feeder_chunks_total",
-			"geodb-client apply calls, by result (ok, retry, dead_letter, pool_refused: a host-pool refusal repeated, the slice is then split; skipped_known: a positioned add of a bound statement refused as a conflicting body, skipped at info).",
+			"geodb-client apply calls, by result (ok, retry, dead_letter, pool_refused: a host-pool refusal repeated, the slice is then split; boundary_moved: a chunk end moved forward so one statement's intents stay in one chunk; skipped_known: a positioned add of a bound statement refused as a conflicting body, skipped at info).",
 		),
 		deadLetters: counter(
 			"geodb_feeder_dead_letters_total",

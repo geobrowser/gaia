@@ -85,6 +85,42 @@ export function chunkKey(meta: Meta, lo: number, hi: number, slice: readonly str
 	return h.toString("hex")
 }
 
+/**
+ * The statement an intent creates (an `add` with an `.entity`) or touches (`.statement = "..."`: a facet or map claim,
+ * `set`, `unset`, `set_active`), or null for any other intent.
+ */
+export function statementOf(intent: string): string | null {
+	const touched = /\.statement = "([^"]+)"/.exec(intent)
+	if (touched) return touched[1] ?? null
+	if (!intent.startsWith(".{ .add = ")) return null
+	return /\.id = "([^"]+)", \.entity = /.exec(intent)?.[1] ?? null
+}
+
+/**
+ * Where the chunk starting at `lo` ends. Plain `lo + chunk` can fall between a statement's create and a later intent
+ * on the same statement (its claims, its close), and geo-db then commits the two halves as separate versions (edit
+ * 158c9861 landed as 14696 and 14697 with statement 62bd162f in both). The end is moved forward to the first point
+ * with no statement still open, never past `lo + 2 * chunk`; when there is none the plain boundary stands.
+ */
+function chunkEnds(intents: readonly string[], chunk: number): (lo: number) => number {
+	const ids = intents.map(statementOf)
+	const last = new Map<string, number>()
+	ids.forEach((s, i) => {
+		if (s) last.set(s, i)
+	})
+	return (lo) => {
+		const plain = Math.min(lo + chunk, intents.length)
+		const cap = Math.min(lo + 2 * chunk, intents.length)
+		let reach = -1
+		for (let i = lo; i < cap; i++) {
+			const s = ids[i]
+			if (s) reach = Math.max(reach, last.get(s) ?? i)
+			if (i + 1 >= plain && reach <= i) return i + 1
+		}
+		return plain
+	}
+}
+
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
 /**
@@ -159,7 +195,13 @@ export async function applyIntents(
 		progress(hi)
 	}
 
-	for (let lo = from; lo < intents.length; lo += chunk) await range(lo, Math.min(lo + chunk, intents.length))
+	const ends = chunkEnds(intents, chunk)
+	for (let lo = from; lo < intents.length; ) {
+		const hi = ends(lo)
+		if (hi !== Math.min(lo + chunk, intents.length)) deps.metrics.chunks.inc({result: "boundary_moved"})
+		await range(lo, hi)
+		lo = hi
+	}
 	return {applied, deadLettered}
 }
 
