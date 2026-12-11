@@ -244,6 +244,12 @@ spec:
             # OFF until the ranks backfill Job (geodb-ranks-backfill-job.yaml) has run with the feeder at 0.
             - name: GEODB_RANKS
               value: "1"
+            # Sweep recently updated ranks.ranking_blocks rows into keyed records (late-TYPES blocks the
+            # stream cannot classify). 0 turns it off. Window covers rows updated in the last N seconds.
+            - name: GEODB_RANKS_BLOCK_SWEEP_MS
+              value: "600000"
+            - name: GEODB_RANKS_BLOCK_SWEEP_WINDOW_S
+              value: "10800"
             # Relation positions (`.position` on a relation's add). On since 2026-11-12: the geodb image (67b6974a5e)
             # carries a geodb-client with ISS-587-318, and the relation-seed Job wrote the existing positions with the
             # feeder at 0. Write-side only. Rollback: "0".

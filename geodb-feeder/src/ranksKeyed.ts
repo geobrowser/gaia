@@ -547,3 +547,14 @@ export async function backfillRanks(
 	await run(src.items, rankingItemFromRow)
 	return total
 }
+
+/**
+ * Write the keyed record of each Postgres `ranks.ranking_blocks` row given, rerunnable. The stream cannot: a block
+ * whose `TYPES` relation arrives in an edit after its `CreateEntity` is never classified by detectRanks (detect.rs
+ * is same-edit only), and ranking-indexer's hourly `backfill_blocks` registers it in Postgres alone. Run on the
+ * rows updated within a window (pgSource.readRecentRankingBlockRows), so a recovered block gets its record within
+ * one sweep of being registered. Same snapshot writer as the backfill; the values are Postgres' current ones.
+ */
+export function sweepRankingBlocks(deps: KeyedRecordDeps, rows: Rows<RankingBlockRow>): Promise<KeyedBackfillResult> {
+	return backfillKeyedRows(deps, rows, {topic: "ranks", fromRow: rankingBlockFromRow, apply: applySnapshot})
+}

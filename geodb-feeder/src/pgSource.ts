@@ -680,6 +680,19 @@ export const readRankingBlockRows = (db: ReadOnlyPg, pageSize = 5000): AsyncGene
 		pageSize,
 	)
 
+/**
+ * The `ranks.ranking_blocks` rows written (inserted or updated; every upsert sets updated_at = now()) in the last
+ * `windowSeconds`. A block ranking-indexer's backfill_blocks recovers is such a row. Few rows, so one read.
+ */
+export const readRecentRankingBlockRows = (db: ReadOnlyPg, windowSeconds: number): Promise<RankingBlockRow[]> =>
+	db.read<RankingBlockRow>(
+		`SELECT t.id::text AS id, t.space_id::text AS space_id, t.name AS name, t.filter AS filter,
+		 ${micros("t.start_date")} AS start_date, ${micros("t.end_date")} AS end_date,
+		 t.restriction_id::text AS restriction_id, t.ranking_type::text AS ranking_type, t.submission_frequency AS submission_frequency
+		 FROM ranks.ranking_blocks t WHERE t.updated_at >= now() - make_interval(secs => $1::int) ORDER BY t.id, t.space_id`,
+		[Math.max(1, Math.floor(windowSeconds))],
+	)
+
 /** Every `ranks.rankings` row (keyset-paged on (id, space_id)), `submitted_at` as microseconds. */
 export const readRankingRows = (db: ReadOnlyPg, pageSize = 5000): AsyncGenerator<RankingRow> =>
 	pageByKey<RankingRow>(

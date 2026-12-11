@@ -1,6 +1,6 @@
 /**
  * The feeder Deployment is meant to run with no DATABASE_URL (zero-Postgres plan 22 section 20): Postgres is needed only
- * by the membership shadow compare, which fails closed, and by the backfill and replay entrypoints.
+ * by the membership shadow compare and the keyed ranking block sweep (ranksBlockSweep.ts; both fail closed), and by the backfill and replay entrypoints.
  */
 import {readdirSync, readFileSync} from "node:fs"
 import {dirname, join} from "node:path"
@@ -77,13 +77,13 @@ describe("feeder without DATABASE_URL", () => {
 		expect(shadowComparePg({DATABASE_URL: "postgres://u:p@h:5432/d"})).not.toBeNull()
 	})
 
-	it("only the compare reads DATABASE_URL on the feeder's own path; the rest is backfill and replay entrypoints", () => {
+	it("only the compare and the block sweep read DATABASE_URL on the feeder's own path; the rest is backfill and replay entrypoints", () => {
 		const readers = readdirSync(src)
 			.filter((f) => f.endsWith(".ts"))
 			.filter((f) => /env\.DATABASE_URL|\["DATABASE_URL"\]/.test(readFileSync(join(src, f), "utf8")))
 			.sort()
 		const nonFeeder = (f: string) => f.endsWith("-main.ts") && f !== "main.ts"
 		const feederPath = readers.filter((f) => !nonFeeder(f) && f !== "keyedBackfillJob.ts")
-		expect(feederPath).toEqual(["shadowComparePg.ts"])
+		expect(feederPath).toEqual(["ranksBlockSweep.ts", "shadowComparePg.ts"])
 	})
 })
