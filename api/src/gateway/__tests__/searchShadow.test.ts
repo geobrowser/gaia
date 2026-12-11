@@ -313,6 +313,45 @@ describe("top1-miss replay log", () => {
 		})
 	})
 
+	it("reads postgresTop1Name on the sampled miss line when PostGraphile's top1 is outside geo-db's hits, and logs null when that read fails", async () => {
+		const run1 = async (readCards: ReturnType<typeof vi.fn>) => {
+			const log = {info: vi.fn(), warn: vi.fn()}
+			const geoIds = [pg[5], pg[1], pg[2]].map((id) => geo(id as string))
+			const shadows = createSearchShadows({
+				search: {
+					searchLexical: vi.fn(async () => []),
+					searchLexicalScored: vi.fn(async () =>
+						geoIds.map((entity, i) => ({entity, score: 3 - i, texts: ["ada lovelace"]})),
+					),
+				},
+				allGeoSpaces: async () => [GEO_SPACE],
+				geoSpaceOf: async (space) => (space === SPACE.replaceAll("-", "") ? GEO_SPACE : null),
+				log,
+				tieKeys: async (ids) => new Map(ids.map((id) => [id, {id, score: 10 - geoIds.indexOf(id)}])),
+				readCards,
+			})
+			__resetSearchMetricsForTests()
+			await run(shadows, "search", SEARCH, body, {q: "ada", spaceId: SPACE})
+			return missLines(log)[0]?.[1]
+		}
+		const pgTop = geo(pg[0] as string)
+		// The rerank's read answers only for the geo-db hits; the miss line's own read answers for PostGraphile's top1.
+		const reads = vi.fn(async (args: {entityIds: string[]}) =>
+			args.entityIds.map((entity) => ({
+				prop: NAME_PROPERTY,
+				raw: entity === pgTop ? "Outside Top" : "Hit",
+				entity,
+			})),
+		)
+		expect(await run1(reads)).toMatchObject({postgresTop1Name: "Outside Top", geodbRankOfPostgresTop1: -1})
+		expect(reads.mock.calls.some((c) => c[0].entityIds.length === 1 && c[0].entityIds[0] === pgTop)).toBe(true)
+		const failing = vi.fn(async (args: {entityIds: string[]}) => {
+			if (args.entityIds.includes(pgTop) && args.entityIds.length === 1) throw new Error("boom")
+			return args.entityIds.map((entity) => ({prop: NAME_PROPERTY, raw: "Hit", entity}))
+		})
+		expect(await run1(failing)).toMatchObject({postgresTop1Name: null})
+	})
+
 	it("reports rank -1 when the other side does not rank the entity, and scope every when unscoped", async () => {
 		const {shadows, log} = setup(ids(60).slice(40, 50).map(geo))
 		await run(shadows, "search", SEARCH, body, {q: "ada", spaceId: null})

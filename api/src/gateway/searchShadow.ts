@@ -1802,6 +1802,18 @@ function createSearchShadow(
 				})
 				// A top-five hit's Name, capped like the PostGraphile one; null when the rerank did not read it.
 				const withName = (id: string) => ({...scoresOf(id), name: capMissName(rankedNames.get(id))})
+				// PostGraphile's top1 Name: its own selection, then the rerank's Names read. When geo-db's hits do not include it
+				// (every "absent from geo-db" miss) neither has it, so this sampled line (about 1 a minute a pod) reads it once.
+				// A failed or empty read leaves null and never touches the response, which is already sent.
+				const pgTop1Id = postgres[0] as string
+				let postgresTop1Name =
+					names?.postgresName ??
+					extractTop1Name(body, plan, analysis.nodesKey, analysis.edges) ??
+					rankedNames.get(pgTop1Id)
+				if (postgresTop1Name === undefined && readCards)
+					postgresTop1Name = (
+						await timedRead(() => readTop1Names(readCards, searched, [pgTop1Id], deps.everySpaceTimeoutMs))
+					)?.get(pgTop1Id)
 				deps.log.warn(`${label} top1 miss (sampled about 1 a minute)`, {
 					query: plan.query,
 					candidateOverlap: postgres.filter((id) => geodbSet.has(id)).length,
@@ -1819,12 +1831,7 @@ function createSearchShadow(
 					postgresTop1AbsentTied,
 					// For refitting the non-exact weights: PostGraphile's top1 name (capped) and its scores here (null when it is
 					// outside geo-db's scored or key-read hits), and geo-db's final top five with the scores and (capped) Names the code already held.
-					postgresTop1Name: capMissName(
-						names?.postgresName ??
-							extractTop1Name(body, plan, analysis.nodesKey, analysis.edges) ??
-							// The selection often has no name: the rerank's Names read already holds it when that hit was reranked (no read of its own).
-							rankedNames.get(postgres[0] as string),
-					),
+					postgresTop1Name: capMissName(postgresTop1Name),
 					postgresTop1Scores: scoresOf(postgres[0] as string),
 					geodbTop5: geodb.slice(0, MISS_TOP_HITS).map(withName),
 					scope: plan.spaceId ? "one" : "every",
