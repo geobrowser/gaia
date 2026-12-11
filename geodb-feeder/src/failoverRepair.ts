@@ -19,7 +19,11 @@
  * - `pg-differs`: Postgres's relation names another entity, type or target than the refused add. Not touched.
  * - `active-same`: geo-db shows the id on the same cell with the same target. Already repaired (a rerun lands here).
  * - `active-other-body`: geo-db shows the id with another property or target. Not touched; reported for a decision.
- * - `target-held-other-id`: the cell already holds the Postgres target under another id. Not touched.
+ * - `target-held-other-id`: the cell already holds the Postgres target under another id (for example a Postgres
+ *   duplicate of the same from, type and to). Not touched.
+ * - `move-copy`: the held id is the feeder's `set_position` copy of the statement, conformingId('relation-position',
+ *   sid + position). The relation was moved, the feeder closed the id and opened the copy. Not touched: reactivating
+ *   the id would put two statements on the cell.
  * - `closed`: no active row of the id. The refusal proves geo-db retained a lifespan for it, so this is a closed
  *   statement; planned `set_active true`. If geo-db has since purged it (a finite retention window), the apply is
  *   refused `StatementNotFound`/`ReactivationBelowFloorRefused`, the id is `absent`, and the Postgres body is written
@@ -33,7 +37,7 @@
  */
 import {createHash} from "node:crypto"
 import {classify, type RunResult} from "./geodb.js"
-import {cid} from "./ids.js"
+import {cid, conformingId} from "./ids.js"
 import {zonDoc} from "./translate.js"
 
 export type DeadAdd = {
@@ -138,6 +142,7 @@ export type Klass =
 	| "active-same"
 	| "active-other-body"
 	| "target-held-other-id"
+	| "move-copy"
 	| "pg-missing"
 	| "pg-differs"
 	| "unmapped-space"
@@ -147,6 +152,7 @@ export const KLASSES: readonly Klass[] = [
 	"active-same",
 	"active-other-body",
 	"target-held-other-id",
+	"move-copy",
 	"pg-missing",
 	"pg-differs",
 	"unmapped-space",
@@ -173,7 +179,16 @@ export function classifyStatement(
 		return same ? {klass: "active-same"} : {klass: "active-other-body", held: own}
 	}
 	const cell = card.filter((r) => r.entity === add.entity && r.prop === add.property && r.value.includes(add.target))
-	if (cell.length > 0) return {klass: "target-held-other-id", held: cell}
+	if (cell.length > 0) {
+		const copy = pg.position === null ? undefined : conformingId("relation-position", `${add.sid}${pg.position}`)
+		return {
+			klass:
+				copy !== undefined && cell.some((r) => stmtOf(r.statement) === copy)
+					? "move-copy"
+					: "target-held-other-id",
+			held: cell,
+		}
+	}
 	return {klass: "closed"}
 }
 
