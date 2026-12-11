@@ -75,10 +75,10 @@ metadata:
   namespace: gaia
 data:
   # serve.cfg takes no comments (a "#" line fails the open as malformed_line), so they live here.
-  # The Space cap. Raising it on an existing store must be done in steps, each a clean
-  # open and close (256 -> 384 -> 512 -> 640 -> 768 -> 896 -> 1024): an open refuses with
-  # ResourceExhausted when the last close kept more resident versions than the new cap
-  # can load. Lowering it below a founded ordinal fails the open. See RUNBOOK §2d.
+  # The Space cap. Raising it is one restart: when a raised cap cannot load the kept version
+  # window, the open bridges through the least covering cap and reopens at the target
+  # (2048 -> 2560 rehearsed in one step at 7710e8bf61). Medium at 7Gi opens at most 2839
+  # (geodb_spaces_openable_max). Lowering it below a founded ordinal fails the open.
   # derived_rows_max turns on the derived class (plan 10.14; hermes cursors in collection 10, vote
   # cells and tallies, ranking_scores in 11): 12,582,912 rows x 144 B, about 1.81 GB carved at open.
   # Sized by plan 10.14 "Headroom rule": everything except entity_ranking_scores (Stage A 0, 1, 8, 9,
@@ -100,7 +100,7 @@ data:
     server_rooms_carving = 67108864
     session_requests_in_flight = 8
     request_deadline_ms = 30000
-    spaces = 2048
+    spaces = 2560
     derived_rows_max = 12582912
     work_rows_max = 4000000
     listen_before_open = true
