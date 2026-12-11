@@ -793,6 +793,7 @@ dependencies = [
  "blob-store",
  "criterion",
  "dotenvy",
+ "geodb-cursor",
  "hermes-instrumentation",
  "hermes-kafka",
  "hermes-relay",

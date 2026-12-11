@@ -6,12 +6,14 @@
 use std::env;
 
 use futures::StreamExt;
+use geodb_cursor::consumer_position::PositionTracker;
 use hermes_instrumentation::{debug, error, info, info_span, warn, Instrument};
 use rdkafka::message::Message;
 
 use topology_indexer::consumer::{parse_diff, KafkaConsumer, ParsedDiff};
 use topology_indexer::error::IndexerError;
 use topology_indexer::metrics;
+use topology_indexer::position;
 use topology_indexer::storage::Storage;
 use topology_indexer::write_retry::{self, BatchOutcome, RetryPolicy, SkipGuard};
 
@@ -125,6 +127,8 @@ async fn async_main() -> Result<(), IndexerError> {
     let mut commit_info: Vec<PendingOffset> = Vec::with_capacity(batch_size);
     let policy = RetryPolicy::from_env();
     let mut skip_guard = SkipGuard::from_env();
+    // `GEODB_CONSUMER_POSITION`: None (the default) leaves the loop exactly as it was.
+    let position = position::from_env();
     let mut batch_timer =
         tokio::time::interval(tokio::time::Duration::from_millis(batch_timeout_ms));
     let mut processed_count: u64 = 0;
@@ -156,6 +160,7 @@ async fn async_main() -> Result<(), IndexerError> {
                         &commit_info,
                         &storage,
                         &consumer,
+                        position.as_ref(),
                         &policy,
                         &mut skip_guard,
                         &mut processed_count,
@@ -174,6 +179,7 @@ async fn async_main() -> Result<(), IndexerError> {
                         &commit_info,
                         &storage,
                         &consumer,
+                        position.as_ref(),
                         &policy,
                         &mut skip_guard,
                         &mut processed_count,
@@ -223,6 +229,7 @@ async fn async_main() -> Result<(), IndexerError> {
                                         &commit_info,
                                         &storage,
                                         &consumer,
+                                        position.as_ref(),
                                         &policy,
                                         &mut skip_guard,
                                         &mut processed_count,
@@ -293,6 +300,7 @@ async fn flush_batch(
     commit_info: &[PendingOffset],
     storage: &Storage,
     consumer: &KafkaConsumer,
+    position: Option<&PositionTracker>,
     policy: &RetryPolicy,
     skip_guard: &mut SkipGuard,
     processed_count: &mut u64,
@@ -333,6 +341,18 @@ async fn flush_batch(
             *error_count += report.skipped.len() as u64;
             metrics::diffs_dropped(report.skipped.len() as u64);
             commit_offsets(consumer, commit_info);
+            if let Some(last) = commit_info.last() {
+                let skipped: Vec<usize> = report.skipped.iter().map(|(i, _)| *i).collect();
+                position::after_apply(
+                    position,
+                    diffs,
+                    diffs.len(),
+                    &skipped,
+                    last.partition,
+                    last.offset,
+                )
+                .await;
+            }
         }
         BatchOutcome::Halt {
             index,
@@ -347,6 +367,19 @@ async fn flush_batch(
                 .position(|p| p.diff == Some(index))
                 .unwrap_or(0);
             commit_offsets(consumer, &commit_info[..finished]);
+            // Only the diffs before the one that failed were applied.
+            if let Some(last) = commit_info[..finished].last() {
+                let skipped: Vec<usize> = report.skipped.iter().map(|(i, _)| *i).collect();
+                position::after_apply(
+                    position,
+                    diffs,
+                    index,
+                    &skipped,
+                    last.partition,
+                    last.offset,
+                )
+                .await;
+            }
             error!(
                 event = "topology_indexer.halting",
                 error = %error,

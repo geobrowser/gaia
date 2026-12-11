@@ -18,6 +18,67 @@ spec:
       restartPolicy: Always
       imagePullSecrets:
         - name: geo
+      volumes:
+        - name: geodb-bin
+          emptyDir: {}
+        - name: geodb-space-map
+          configMap:
+            # Written by the geodb-feeder / serve. Not shipped in these manifests.
+            name: geodb-space-map
+            optional: true
+        - name: geodb-key
+          secret:
+            secretName: geodb-scores-key
+            optional: true
+            defaultMode: 0440
+            items:
+              - key: key
+                path: scores.key
+        # The CURSOR key (derived=10 only) for the consumer-position write: the scores key does not grant collection 10
+        # (see ranking-indexer, gaia#2421). Optional, so an absent Secret blocks nothing.
+        - name: geodb-cursor-key
+          secret:
+            secretName: geodb-cursor-key
+            optional: true
+            defaultMode: 0440
+            items:
+              - key: key
+                path: cursor.key
+      initContainers:
+        - name: geodb-setup
+          # Pinned, never :latest: deploy-v2 rewrites every :latest in this file to this service's tag.
+          image: registry.digitalocean.com/geo/geodb:7710e8bf61
+          imagePullPolicy: IfNotPresent
+          # Always exits 0. With no node id yet (geodb never started) or no Service, it writes no
+          # binding and the mirror stays disabled even if the flag is turned on.
+          command:
+            - sh
+            - -c
+            - |
+              cp /usr/local/bin/geodb-client /geodb/geodb-client || exit 0
+              node=$(cat /etc/geodb/space-map/node-id 2>/dev/null) || node=
+              ip=$(getent hosts geodb.gaia.svc.cluster.local | cut -d' ' -f1)
+              if [ -n "$node" ] && [ -n "$ip" ]; then
+                printf 'version = 1\nlisten = tcp:%s:7447\nnode = %s\n' "$ip" "$node" > /geodb/binding.txt
+              else
+                echo "geodb-setup: no node id or no geodb Service; derived mirror stays off"
+              fi
+              exit 0
+          volumeMounts:
+            - name: geodb-bin
+              mountPath: /geodb
+            - name: geodb-space-map
+              mountPath: /etc/geodb/space-map
+              readOnly: true
+          resources:
+            requests:
+              memory: "16Mi"
+              cpu: "10m"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
       containers:
         - name: atlas
           image: registry.digitalocean.com/geo/atlas:latest
@@ -26,7 +87,34 @@ spec:
             - name: metrics
               containerPort: 9464
               protocol: TCP
+          volumeMounts:
+            - name: geodb-bin
+              mountPath: /geodb
+              readOnly: true
+            - name: geodb-space-map
+              mountPath: /etc/geodb/space-map
+              readOnly: true
+            - name: geodb-key
+              mountPath: /etc/geodb/key
+              readOnly: true
+            - name: geodb-cursor-key
+              mountPath: /etc/geodb/cursor-key
+              readOnly: true
           env:
+            # Write `consumer-position:atlas` to geo-db after each block's atlas_checkpoints save, and compare it with the
+            # feeder's applied position (stage 5, same shape as ranking-indexer's gaia#2416). OFF: "1" turns it on; write
+            # errors are logged and counted, never returned. Written with the cursor key (collection 10); the checkpoint
+            # stays the only resume source. Dormant while "0": every geodb reference below is optional or fails soft.
+            - name: GEODB_CONSUMER_POSITION
+              value: "0"
+            - name: GEODB_CLIENT_BIN
+              value: /geodb/geodb-client
+            - name: GEODB_KEY_PATH
+              value: /etc/geodb/key/scores.key
+            - name: GEODB_CURSOR_KEY_PATH
+              value: /etc/geodb/cursor-key/cursor.key
+            - name: GEODB_BINDING_PATH
+              value: /geodb/binding.txt
             # Explicit since the cutover-day flip is a one-value diff: unset already reads as on (see the parser); "1" is today's behaviour.
             - name: ATLAS_PG_WRITES
               value: "1"

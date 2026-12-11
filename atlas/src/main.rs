@@ -76,6 +76,8 @@ struct AtlasSink {
     /// Last block the substream delivered, watched by the stall detector.
     /// Lock-free so the block handler pays almost nothing to update it.
     progress: StreamProgress,
+    /// `GEODB_CONSUMER_POSITION`: None (the default) leaves the block handler exactly as it was.
+    position: Option<geodb_cursor::consumer_position::PositionTracker>,
 }
 
 impl AtlasSink {
@@ -157,6 +159,7 @@ impl AtlasSink {
                 None => StreamProgress::new(),
             },
             checkpoint_manager,
+            position: atlas::position::from_env(),
         };
 
         // Force-write on startup: if there's no baseline on disk yet but we
@@ -566,6 +569,14 @@ impl Sink for AtlasSink {
             // actually persisted a baseline there's nothing further to do.
             // On failure we leave the flag set so a subsequent quiet block
             // (handled below) or the next eventful block can retry.
+            // The position row follows the checkpoint: written only once this block's checkpoint was saved.
+            atlas::position::after_checkpoint(
+                self.position.as_ref(),
+                persist_result.is_ok() && self.checkpoint_manager.has_store(),
+                block_number,
+            )
+            .await;
+
             if persist_result.is_ok() {
                 if let Some(baseline) = emission_baseline.as_ref() {
                     let mut state = self.state.lock().unwrap();

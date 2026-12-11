@@ -487,6 +487,11 @@ impl CheckpointManager {
         )?))
     }
 
+    /// True when a checkpoint store is configured, so a successful `persist_block_checkpoint` saved something.
+    pub fn has_store(&self) -> bool {
+        self.config.store.is_some()
+    }
+
     pub fn restored_cursor(&self) -> Option<String> {
         self.restored_cursor.clone()
     }

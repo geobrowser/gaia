@@ -24,6 +24,8 @@ pub enum Consumer {
     Ranking,
     Vote,
     Topology,
+    /// The atlas process (it writes the checkpoint topology-indexer's diffs come from).
+    Atlas,
     Notification,
     Analytics,
 }
@@ -34,6 +36,7 @@ impl Consumer {
             Consumer::Ranking => "ranking",
             Consumer::Vote => "vote",
             Consumer::Topology => "topology",
+            Consumer::Atlas => "atlas",
             Consumer::Notification => "notification",
             Consumer::Analytics => "analytics",
         }
@@ -286,6 +289,7 @@ mod tests {
     fn keys_are_per_consumer() {
         assert_eq!(Consumer::Ranking.key(), "consumer-position:ranking");
         assert_eq!(Consumer::Analytics.key(), "consumer-position:analytics");
+        assert_eq!(Consumer::Atlas.key(), "consumer-position:atlas");
         assert_ne!(Consumer::Vote.key(), Consumer::Topology.key());
     }
 
