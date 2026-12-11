@@ -329,7 +329,7 @@ describe("geodb read caller attribution", () => {
 			execute: async () => ({rows: []}),
 		} as unknown as Parameters<typeof createUserVotesShadow>[0]["db"]
 		const shadow = createUserVotesShadow({
-			config: {enabled: true, maxInFlight: 2, intervalMs: 1, sample: 2},
+			config: {enabled: true, maxInFlight: 2, intervalMs: 1, sample: 2, pollMs: 60_000},
 			db: fakeDb,
 			geoDb: recordingClient(seen),
 			systemSpaceOf: async () => HEX_A,

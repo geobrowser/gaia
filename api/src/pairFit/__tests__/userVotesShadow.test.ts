@@ -6,6 +6,7 @@ import {USER_VOTE_COLUMNS} from "../../geodb/keyedRecordsShadow"
 import {entityRef} from "../../proposals/governance/recordKey"
 import {
 	__resetUserVotesTwinMetricsForTests,
+	createUserVotesSampler,
 	createUserVotesShadow,
 	readUserVotesShadowConfig,
 	renderUserVotesTwinMetrics,
@@ -202,7 +203,7 @@ describe("config", () => {
 })
 
 describe("the shadow", () => {
-	const config: UserVotesShadowConfig = {enabled: true, maxInFlight: 1, intervalMs: 1000, sample: 5}
+	const config: UserVotesShadowConfig = {enabled: true, maxInFlight: 1, intervalMs: 1000, sample: 5, pollMs: 60_000}
 	const log = {warn: vi.fn()}
 	const settle = () => new Promise((r) => setTimeout(r, 10))
 	const count = (read: string, result: string) =>
@@ -292,5 +293,56 @@ describe("the shadow", () => {
 		shadow({config: {...config, enabled: false}, geoDb: g}).compare(U, [C1], served)
 		await settle()
 		expect(g.backlinkCalls).toBe(0)
+	})
+})
+
+describe("the sampler (pair-fit has no live traffic to feed the twin)", () => {
+	const config: UserVotesShadowConfig = {enabled: true, maxInFlight: 1, intervalMs: 1000, sample: 5, pollMs: 60_000}
+	const log = {warn: vi.fn()}
+	const dashed = (hex: string) =>
+		`${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+	const fakeDb = (...answers: Record<string, unknown>[][]) => {
+		const execute = vi.fn()
+		for (const rows of answers) execute.mockResolvedValueOnce({rows})
+		return {execute}
+	}
+
+	it("picks a voter and the users who voted on the same claims, reads what pair-fit would serve and hands it to the twin", async () => {
+		const shadow = {compare: vi.fn()}
+		const db = fakeDb(
+			[{user_id: dashed(U)}],
+			[{user_id: dashed(C1)}, {user_id: dashed(C2)}],
+			[{candidate_id: dashed(C1), claim_id: dashed(CLAIM1), opposite: false, topic_ids: "{}"}],
+		)
+		await createUserVotesSampler({config, db: db as never, shadow, log, random: () => dashed(C2)}).runOnce()
+		expect(db.execute).toHaveBeenCalledTimes(3)
+		expect(shadow.compare).toHaveBeenCalledTimes(1)
+		const [user, candidates, served] = shadow.compare.mock.calls[0] as [string, string[], Map<string, unknown[]>]
+		expect(user).toBe(U)
+		expect(candidates).toEqual([C1, C2])
+		expect(served.get(C1)).toHaveLength(1)
+	})
+
+	it("does nothing when no voter exists or the voter has no co-voters", async () => {
+		const shadow = {compare: vi.fn()}
+		await createUserVotesSampler({config, db: fakeDb([], []) as never, shadow, log}).runOnce()
+		await createUserVotesSampler({config, db: fakeDb([{user_id: dashed(U)}], []) as never, shadow, log}).runOnce()
+		expect(shadow.compare).not.toHaveBeenCalled()
+	})
+
+	it("swallows a Postgres failure", async () => {
+		const shadow = {compare: vi.fn()}
+		const down = {execute: vi.fn().mockRejectedValue(new Error("pg down"))}
+		await createUserVotesSampler({config, db: down as never, shadow, log}).runOnce()
+		expect(log.warn).toHaveBeenCalled()
+		expect(shadow.compare).not.toHaveBeenCalled()
+	})
+
+	it("is inert while the flag is off, and reads its period from GEODB_USER_VOTES_TWIN_POLL_MS", () => {
+		const shadow = {compare: vi.fn()}
+		createUserVotesSampler({config: {...config, enabled: false}, db: fakeDb() as never, shadow, log}).start()()
+		expect(shadow.compare).not.toHaveBeenCalled()
+		expect(readUserVotesShadowConfig({}).pollMs).toBe(60_000)
+		expect(readUserVotesShadowConfig({GEODB_USER_VOTES_TWIN_POLL_MS: "30000"}).pollMs).toBe(30_000)
 	})
 })

@@ -145,3 +145,33 @@ export async function readVotedByIds(
 	`)
 	return rowsOf(result).map((r) => String(r.object_id))
 }
+
+/** The first voter (claim stance, as `readSharedClaims` reads them) at or after the user-id position `pivot`, wrapping to the start; null when there are none. */
+export async function sampleVoterId(db: Database, pivot: string): Promise<string | null> {
+	const read = async (from: string | null): Promise<string | null> => {
+		const result = await db.execute(
+			from === null
+				? sql`SELECT uv.user_id::text AS user_id FROM public.user_votes uv WHERE uv.object_type = 0 AND uv.vote_kind = 1 AND uv.vote_type IN (0, 1) ORDER BY uv.user_id LIMIT 1`
+				: sql`SELECT uv.user_id::text AS user_id FROM public.user_votes uv WHERE uv.user_id >= ${from}::uuid AND uv.object_type = 0 AND uv.vote_kind = 1 AND uv.vote_type IN (0, 1) ORDER BY uv.user_id LIMIT 1`,
+		)
+		const row = rowsOf(result)[0]
+		return row ? String(row.user_id) : null
+	}
+	return (await read(pivot)) ?? (await read(null))
+}
+
+/** Up to `limit` other users who hold a claim stance on one of `userId`'s (the users pair-fit would score against them). */
+export async function sampleCoVoterIds(db: Database, userId: string, limit: number): Promise<string[]> {
+	const result = await db.execute(sql`
+		SELECT DISTINCT c.user_id::text AS user_id
+		FROM (
+		  SELECT uv.object_id FROM public.user_votes uv
+		  WHERE uv.user_id = ${userId}::uuid AND uv.object_type = 0 AND uv.vote_kind = 1 AND uv.vote_type IN (0, 1)
+		  LIMIT 20
+		) mine
+		JOIN public.user_votes c ON c.object_id = mine.object_id AND c.object_type = 0 AND c.vote_kind = 1
+		  AND c.vote_type IN (0, 1) AND c.user_id <> ${userId}::uuid
+		LIMIT ${limit}
+	`)
+	return rowsOf(result).map((r) => String(r.user_id))
+}
