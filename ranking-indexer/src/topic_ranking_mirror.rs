@@ -14,9 +14,10 @@
 //! sent after the commit. Key layout (the vote-indexer's, the one-shot snapshot's): group the topic
 //! id, key topic, type, entity ids (48 bytes), score `ranking_score`, no value.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use geodb_cursor::derived::{DerivedMirror, DerivedRow};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 /// `entity_topic_ranking` in geo-db's collection registry.
@@ -98,6 +99,119 @@ pub async fn mirror(mirror: &DerivedMirror, puts: &[DerivedRow], deletes: &[Vec<
     }
 }
 
+/// The table's rows for a set of entities, by the `entity_id` index.
+pub const ROWS_BY_ENTITY_SQL: &str = "SELECT topic_id, type_id, entity_id, ranking_score::float8 \
+     FROM public.entity_topic_ranking WHERE entity_id = ANY($1)";
+
+/// Entity ids per read of [`ROWS_BY_ENTITY_SQL`].
+pub const ID_CHUNK: usize = 5000;
+
+/// One row of the table: topic, type, entity, score.
+pub type TableRow = (Uuid, Uuid, Uuid, f64);
+
+/// The rows the table held for a set of entities, read before a bin's refresh.
+#[derive(Debug, Default)]
+pub struct Touched {
+    ids: HashSet<Uuid>,
+    rows: Vec<TableRow>,
+}
+
+async fn read_rows(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<TableRow>, sqlx::Error> {
+    let mut out = Vec::new();
+    for chunk in ids.chunks(ID_CHUNK) {
+        let rows: Vec<TableRow> = sqlx::query_as(ROWS_BY_ENTITY_SQL)
+            .bind(chunk)
+            .fetch_all(pool)
+            .await?;
+        out.extend(rows);
+    }
+    Ok(out)
+}
+
+/// The plan for the rows of the entities a refresh touched: `before` and `after` are the rows of
+/// those entities in the table before and after it, so a put is a new or re-scored row and a delete
+/// a row the entity lost. Rows of other entities are never in either list, so never sent.
+pub fn plan_touched(before: &[TableRow], after: &[TableRow]) -> (Vec<DerivedRow>, Vec<Vec<u8>>) {
+    let mut d = Diff::default();
+    for r in before {
+        d.before(r.0, r.1, r.2, r.3);
+    }
+    for r in after {
+        d.after(r.0, r.1, r.2, r.3);
+    }
+    d.finish()
+}
+
+/// Reads, before a bin's refresh, the table rows of the entities `ids_sql` selects. `None` when the
+/// mirror does not take this table or a read fails (then nothing is sent for the run).
+pub async fn touched_before(
+    mirror: &DerivedMirror,
+    pool: &PgPool,
+    ids_sql: &str,
+) -> Option<Touched> {
+    if !mirror.allows(TABLE) {
+        return None;
+    }
+    read_before(pool, ids_sql).await
+}
+
+/// [`touched_before`] without the mirror gate.
+pub async fn read_before(pool: &PgPool, ids_sql: &str) -> Option<Touched> {
+    let read = async {
+        let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(ids_sql.to_owned()))
+            .fetch_all(pool)
+            .await?;
+        let rows = read_rows(pool, &ids).await?;
+        Ok::<_, sqlx::Error>(Touched {
+            ids: ids.into_iter().collect(),
+            rows,
+        })
+    };
+    match read.await {
+        Ok(t) => Some(t),
+        Err(e) => {
+            tracing::warn!(error = %e, "topic ranking mirror skipped: before-state read failed");
+            None
+        }
+    }
+}
+
+/// After the refresh committed: reads the rows of the entities before and now selected and returns the plan.
+/// `Err` when a read failed, so a failed read is never mistaken for a delete of every row.
+pub async fn plan_after(
+    pool: &PgPool,
+    before: &Touched,
+    ids_sql: &str,
+) -> Result<(Vec<DerivedRow>, Vec<Vec<u8>>), sqlx::Error> {
+    let now: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(ids_sql.to_owned()))
+        .fetch_all(pool)
+        .await?;
+    let mut ids: Vec<Uuid> = before.ids.iter().copied().chain(now).collect();
+    ids.sort();
+    ids.dedup();
+    let after = read_rows(pool, &ids).await?;
+    Ok(plan_touched(&before.rows, &after))
+}
+
+/// [`plan_after`] and send. Returns (puts, deletes) offered. Never fails the job.
+pub async fn mirror_touched(
+    mirror_to: &DerivedMirror,
+    pool: &PgPool,
+    before: &Touched,
+    ids_sql: &str,
+) -> (usize, usize) {
+    match plan_after(pool, before, ids_sql).await {
+        Ok((puts, deletes)) => {
+            mirror(mirror_to, &puts, &deletes).await;
+            (puts.len(), deletes.len())
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "topic ranking mirror skipped: after-state read failed");
+            (0, 0)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,6 +246,16 @@ mod tests {
         assert_eq!(puts[0].collection, 1);
         assert_eq!(puts[0].group, u(1).as_u128());
         assert_eq!(deletes, vec![key(u(1), u(2), u(5))]);
+    }
+
+    #[test]
+    fn touched_rows_plan_puts_for_new_and_moved_and_deletes_for_lost() {
+        let before = vec![(u(1), u(2), u(3), 1.0), (u(1), u(2), u(4), 1.0)];
+        let after = vec![(u(1), u(2), u(3), 1.0), (u(1), u(2), u(5), 2.0)];
+        let (puts, deletes) = plan_touched(&before, &after);
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].key, key(u(1), u(2), u(5)));
+        assert_eq!(deletes, vec![key(u(1), u(2), u(4))]);
     }
 
     #[test]

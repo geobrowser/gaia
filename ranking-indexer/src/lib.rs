@@ -22,6 +22,7 @@ pub mod detect;
 pub mod eligibility;
 pub mod entity_ranking_score_compute;
 pub mod entity_scores_mirror;
+pub mod entity_topic_ranking_reconcile;
 pub mod error;
 pub mod external_interest_mirror;
 pub mod featured_topic_claims;

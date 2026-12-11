@@ -531,6 +531,19 @@ async fn run() -> Result<(), IndexerError> {
         None => None,
     };
 
+    // The same ids' rows in `entity_topic_ranking` (collection 1), which the refresh re-scores with them.
+    let topic_before = match &mirror {
+        Some(m) => {
+            ranking_indexer::topic_ranking_mirror::touched_before(
+                m,
+                &pool,
+                ranking_indexer::entity_scores_mirror::TRENDING_IDS_SQL,
+            )
+            .await
+        }
+        None => None,
+    };
+
     // Read before the refresh changes them, only with the flag on.
     let rescore_state = if rescore_compute_enabled() {
         match rescore_before(&pool).await {
@@ -657,6 +670,17 @@ async fn run() -> Result<(), IndexerError> {
         let (puts, deletes) =
             ranking_indexer::entity_scores_mirror::mirror(mirror, &pool, before).await;
         info!(puts, deletes, "entity scores offered to geo-db");
+    }
+    // The topic ranking rows of those entities into collection 1, after the commit.
+    if let (Some(mirror), Some(before)) = (&mirror, &topic_before) {
+        let (puts, deletes) = ranking_indexer::topic_ranking_mirror::mirror_touched(
+            mirror,
+            &pool,
+            before,
+            ranking_indexer::entity_scores_mirror::TRENDING_IDS_SQL,
+        )
+        .await;
+        info!(puts, deletes, "topic ranking rows offered to geo-db");
     }
     // The `last_full_pass_on` watermark the refresh just moved (collection 7). Own flag, default off.
     if let Some(state) = ranking_indexer::state_mirror::from_env() {

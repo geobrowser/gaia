@@ -136,7 +136,7 @@ jobs:
           cargo test -p ranking-indexer \
             --test e2e --test topic_interest_e2e --test user_interest_shadow_e2e \
             --test ranking_property_keys_e2e \
-            --test featured_topic_claims_e2e \
+            --test featured_topic_claims_e2e --test topic_ranking_touched_e2e \
             -- --nocapture 2>&1 | tee e2e-output.log
           if grep -qi 'skipping' e2e-output.log; then
             echo "::error::an e2e case printed a skip message, so it did not execute"
