@@ -5,7 +5,6 @@ import type {DerivedReader, DerivedRow, DerivedScanReader, DerivedScoresReader, 
 import {
 	__resetRankingScoresShadowMetricsForTests,
 	compareDefault,
-	rowAgeBucket,
 	compareRow,
 	createRankingScoresShadow,
 	defaultMismatchReason,
@@ -13,6 +12,7 @@ import {
 	overlayCounts,
 	readRankingScoresShadowConfig,
 	renderRankingScoresShadowMetrics,
+	rowAgeBucket,
 	toPgRow,
 } from "../rankingScoresShadow"
 
