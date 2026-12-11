@@ -1421,6 +1421,8 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							...(geoDbCardConfig.everySpaceTimeoutMs
 								? {everySpaceTimeoutMs: geoDbCardConfig.everySpaceTimeoutMs}
 								: {}),
+							// Off unless GEODB_SEARCH_SHADOW_TIE_PRIOR=on: the shadow's bm25 leg asks geo-db's tie mode (needs a serve that decodes wire_search flags bit 3).
+							tiePrior: process.env.GEODB_SEARCH_SHADOW_TIE_PRIOR?.trim().toLowerCase() === "on",
 						},
 						SEARCH_FIELDS.filter((field) => gatewayShadowFields.has(field)),
 					),
