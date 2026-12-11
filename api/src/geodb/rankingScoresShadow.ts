@@ -231,7 +231,23 @@ export function mismatchReason(pg: PgRow, held: DerivedRow): {fields: string; de
 }
 
 /** The four scores a default row is held to, from a Postgres row, as text. */
-export type PgScores = {quality: number; intrinsic: number; typeWeight: number; ranking: number}
+export type PgScores = {
+	quality: number
+	intrinsic: number
+	typeWeight: number
+	ranking: number
+	/** Seconds since the Postgres row's updated_at (the database's own clock); absent when unread. */
+	ageSeconds?: number
+}
+
+/**
+ * How old the Postgres row is, as a label: a default mismatch on an intrinsic-only gap is a stale snapshot when the row is
+ * older than the card edit, so the age lets the scorecard show whether the mismatches sit on old rows. Pure.
+ */
+export function rowAgeBucket(ageSeconds: number | undefined): "le_1h" | "le_24h" | "gt_24h" | "unknown" {
+	if (ageSeconds === undefined || !Number.isFinite(ageSeconds)) return "unknown"
+	return ageSeconds <= 3600 ? "le_1h" : ageSeconds <= 86_400 ? "le_24h" : "gt_24h"
+}
 
 /** Whether geo-db's served row has the Postgres row's four scores, within tolerance. Pure. */
 export function compareDefault(pg: PgScores, served: ScoreRow): "match" | "mismatch" | "engaged" {
@@ -308,7 +324,7 @@ export function renderRankingScoresShadowMetrics(): string {
 	for (const r of DEFAULT_RESULTS)
 		lines.push(`gaia_api_ranking_scores_default_shadow_total{result="${r}"} ${defaults.get(r) ?? 0}`)
 	lines.push(
-		"# HELP gaia_api_ranking_scores_default_shadow_mismatch_total Default rows counted mismatch, by the scores that differ (quality, intrinsic, type_weight, ranking; joined with +, many past three) and the ranking-score gap bucket. Counts, not distinct rows: the sample repeats entities.",
+		"# HELP gaia_api_ranking_scores_default_shadow_mismatch_total Default rows counted mismatch, by the scores that differ (quality, intrinsic, type_weight, ranking; joined with +, many past three), the ranking-score gap bucket and the age of the Postgres row (le_1h, le_24h, gt_24h, unknown; a mismatch on an old row is a stale snapshot). Counts, not distinct rows: the sample repeats entities.",
 		"# TYPE gaia_api_ranking_scores_default_shadow_mismatch_total counter",
 	)
 	for (const [key, n] of [...defaultMismatchReasons].sort())
@@ -373,7 +389,7 @@ const TYPES_PROPERTY = "8f151ba4-de20-4e3c-9cb4-99ddf96f48f1"
 export async function readUnengagedRows(db: Database, ids: string[]): Promise<Map<string, PgScores>> {
 	const rows = rowsOf(
 		await db.execute(
-			sql`SELECT entity_id::text AS entity_id, quality_score::text AS quality_score, intrinsic_score::text AS intrinsic_score, type_weight::text AS type_weight, ${COLUMNS} FROM entity_ranking_scores WHERE entity_id IN (${idList(ids)})`,
+			sql`SELECT entity_id::text AS entity_id, quality_score::text AS quality_score, intrinsic_score::text AS intrinsic_score, type_weight::text AS type_weight, extract(epoch FROM (now() - updated_at))::text AS age_seconds, ${COLUMNS} FROM entity_ranking_scores WHERE entity_id IN (${idList(ids)})`,
 		),
 	)
 	const out = new Map<string, PgScores>()
@@ -389,7 +405,14 @@ export async function readUnengagedRows(db: Database, ids: string[]): Promise<Ma
 			![quality, intrinsic, typeWeight].every(Number.isFinite)
 		)
 			continue
-		out.set(hex(row.entity_id), {quality, intrinsic, typeWeight, ranking: pg.rankingScore})
+		const age = row.age_seconds === undefined || row.age_seconds === null ? Number.NaN : Number(row.age_seconds)
+		out.set(hex(row.entity_id), {
+			quality,
+			intrinsic,
+			typeWeight,
+			ranking: pg.rankingScore,
+			...(Number.isFinite(age) ? {ageSeconds: age} : {}),
+		})
 	}
 	return out
 }
@@ -559,7 +582,7 @@ export function createRankingScoresShadow(deps: {
 				bumpDefault(outcome)
 				if (outcome === "mismatch") {
 					const why = defaultMismatchReason(expected, row)
-					const key = `fields="${why.fields}",delta="${why.delta}"`
+					const key = `fields="${why.fields}",delta="${why.delta}",age="${rowAgeBucket(expected.ageSeconds)}"`
 					defaultMismatchReasons.set(key, (defaultMismatchReasons.get(key) ?? 0) + 1)
 				}
 			})
