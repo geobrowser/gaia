@@ -179,7 +179,7 @@ spec:
       initContainers:
         - name: geodb-setup
           # Pinned, never :latest: deploy-v2 rewrites every :latest in this file to the api tag.
-          image: registry.digitalocean.com/geo/geodb:7200c6697b
+          image: registry.digitalocean.com/geo/geodb:d34a229671
           imagePullPolicy: IfNotPresent
           # Always exits 0. With no node id yet (geodb never started) or no Service, it writes no
           # binding and the api reads the flag as unusable and answers from Postgres.
@@ -289,7 +289,7 @@ spec:
             # The geodb image tag the geodb-setup init container above pins (the geodb-client the api runs comes from it).
             # Labels the shadow counters as geodb_build. Keep it equal to that tag: the pin roll's sed rewrites both.
             - name: GEODB_BUILD
-              value: "3a602af7ac"
+              value: "d34a229671"
             # geo-db entity cards. OFF: the route is not mounted and none of the GEODB_* values
             # below is read. Turn on in two steps (geodb/RUNBOOK.md): "shadow", then "on".
             # At most this many pool dials in flight per pod, retried after a random wait up to the jitter, so a rolling deploy does not storm the handshake lane (12-10 20:21Z).
