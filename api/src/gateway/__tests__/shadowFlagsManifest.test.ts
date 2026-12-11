@@ -994,7 +994,7 @@ describe("api k8s manifest gateway and shadow flags", () => {
 			]),
 		})
 		expect(readGatewayConfig(v2Env).reverseShadow).toBe(true)
-		expect(rankTyped.mode).toBe("count")
+		expect(rankTyped.mode).toBe("on")
 		expect(probe.enabled).toBe(false)
 		expect(search.timeoutMs).toBe(6_000)
 	})
