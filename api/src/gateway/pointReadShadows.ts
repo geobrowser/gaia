@@ -256,6 +256,11 @@ export type RelationPlan = {
 	/** The relation's own entity, when it is selected as a card. */
 	entity: {key: string; card: EntityCardPlan} | null
 	uncompared: UncomparedReason[]
+	/**
+	 * Only the Space is missing (neither selected nor in the filter) while the other three edge columns are known: each
+	 * row is judged as "geo-db holds this edge in some Space" (an every-Space read), not as an edge of one Space.
+	 */
+	anySpace?: true
 }
 
 const RELATION_COLUMNS = ["id", "spaceId", "entityId", "fromEntityId", "toEntityId", "typeId"] as const
@@ -345,6 +350,10 @@ const edgeCheckable = (plan: RelationPlan) =>
 	(plan.fromEntityId !== null || plan.fixed.fromEntityId !== undefined) &&
 	(plan.typeId !== null || plan.fixed.typeId !== undefined) &&
 	(plan.toEntityId !== null || plan.fixed.toEntityId !== undefined)
+
+/** Every edge column but the Space is selected or pinned: the edge can be judged in whichever Space holds it. */
+const edgeCheckableAnySpace = (plan: RelationPlan) =>
+	missingEdgeColumns(plan).length === 1 && plan.spaceId === null && plan.fixed.spaceId === undefined
 
 const uuidOrRefuse = (v: unknown): string =>
 	typeof v === "string" && isValidUuid(v) ? normalizeUuid(v) : refuse("filter")
@@ -505,12 +514,14 @@ function planRelationList(args: Args, filter: RelationFilter, connection = false
 }
 
 /** A relation selection must be checkable in at least one way, else it has nothing geo-db can settle. */
-function finishRelationPlan(plan: RelationPlan): RelationPlan {
+function finishRelationPlan(plan: RelationPlan, anySpaceOk = false): RelationPlan {
 	// Edge-checkable = all four of spaceId, fromEntityId, typeId, toEntityId are each selected (as the column, or as
 	// `fromEntity { id }` / `toEntity { id }` / `type { id }`) or pinned to one value by the filter. `id`, `position`,
 	// `__typename`, `toSpaceId`, `verified`, `entityId` and other nested fields do not count; a filter `in` of two or more
 	// values does not pin. A plannable `entity { .. }` card rescues the page (relation_edge is then uncompared).
 	// Pinned by relationEdgeCheckable.test.ts.
+	if (anySpaceOk && !plan.entity && !edgeCheckable(plan) && edgeCheckableAnySpace(plan))
+		return {...plan, anySpace: true}
 	if (!edgeCheckable(plan) && !plan.entity)
 		throw new Unsupported("selection", `edge_missing=${missingEdgeColumns(plan).join(",")}`)
 	if (!edgeCheckable(plan) && !plan.uncompared.includes("relation_edge"))
@@ -630,7 +641,8 @@ function planRelationsRoot(
 		const values = filter[column]
 		if (values?.length === 1) fixed[column] = values[0]
 	}
-	const relation = finishRelationPlan({...planned, fixed})
+	// A filter naming Spaces bounds the answer to them; only a filter with no Space is judged across every Space.
+	const relation = finishRelationPlan({...planned, fixed}, !connection && filter.spaceId === undefined)
 	// The answer of a filtered list is checked row by row: geo-db cannot say what Postgres left out.
 	if (list && !list.slice)
 		relation.uncompared = [...new Set([...relation.uncompared, "filter_completeness" as const])]
@@ -755,6 +767,8 @@ type Item =
 			/** What Postgres holds for the relation's facets, where the answer selected them. */
 			facets: EdgeFacets | null
 	  }
+	/** A row with no Space: geo-db holds this (from, type, to) edge in at least one Space. */
+	| {kind: "edge_any_space"; fromEntityId: string; typeId: string; toEntityId: string}
 	/** Every relation of `typeIds` from one entity in one space, as Postgres answered them. */
 	| {
 			kind: "slice"
@@ -802,7 +816,15 @@ function itemsOfRelation(raw: unknown, plan: RelationPlan): {items: Item[]; trun
 	if (!node) return null
 	const items: Item[] = []
 	let truncated = false
-	if (edgeCheckable(plan)) {
+	if (plan.anySpace) {
+		const column = (c: "fromEntityId" | "typeId" | "toEntityId") =>
+			pathValue(node, plan[c]) ?? plan.fixed[c] ?? null
+		const fromEntityId = column("fromEntityId")
+		const typeId = column("typeId")
+		const toEntityId = column("toEntityId")
+		if (!fromEntityId || !typeId || !toEntityId) return null
+		items.push({kind: "edge_any_space", fromEntityId, typeId, toEntityId})
+	} else if (edgeCheckable(plan)) {
 		// A selected column wins over the filter's value; they agree on any row the filter returned.
 		const column = (c: EdgeColumn) =>
 			pathValue(node, c === "spaceId" ? (plan.spaceId ? {object: null, key: plan.spaceId} : null) : plan[c]) ??
@@ -1354,6 +1376,42 @@ async function timeServedRead(
 	return {result: "match", uncompared: []}
 }
 
+/** A Space-less edge: geo-db must hold the from entity's statement of that type to that target in some Space. */
+async function judgeEdgeAnySpace(
+	deps: EntityShadowDeps,
+	item: Extract<Item, {kind: "edge_any_space"}>,
+	reads: CardReads,
+): Promise<Judged> {
+	// A derived relation type (ranking position) is written straight to Postgres and never held by geo-db.
+	if (DERIVED_PROPERTIES.has(conformingId("entity", item.typeId)))
+		return {result: "match", uncompared: ["relation_edge"]}
+	const readCards = deps.geoDb.readCards?.bind(deps.geoDb)
+	const scope = readCards ? await resolveProbeScope(deps, null) : null
+	if (!readCards || !scope) return {result: "unsupported", uncompared: [], reason: "no_space"}
+	const key = `any\t${item.fromEntityId}\t${item.typeId}`
+	let read = reads.get(key)
+	if (!read) {
+		if (scope.everySpace) noteEverySpaceRead()
+		read = readCards({
+			geoSpaceIds: scope.geoSpaceIds,
+			entityIds: [conformingId("entity", item.fromEntityId)],
+			property: conformingId("entity", item.typeId),
+			...(scope.timeoutMs ? {timeoutMs: scope.timeoutMs} : {}),
+		})
+		reads.set(key, read)
+	}
+	const type = conformingId("entity", item.typeId)
+	const to = conformingId("entity", item.toEntityId)
+	const found = (await read).some((row) => row.prop === type && row.raw === to)
+	return found
+		? {result: "match", uncompared: []}
+		: {
+				result: "mismatch",
+				uncompared: [],
+				detail: {edge: {fromEntityId: item.fromEntityId, typeId: item.typeId, toEntityId: item.toEntityId}},
+			}
+}
+
 async function judge(
 	deps: EntityShadowDeps,
 	item: Item,
@@ -1372,6 +1430,18 @@ async function judge(
 			uncompared: check.uncompared,
 			detail: check.detail,
 			...(check.feederLagWouldUncompare ? {feederLagWouldUncompare: true as const} : {}),
+		}
+	}
+	if (item.kind === "edge_any_space") {
+		try {
+			return await judgeEdgeAnySpace(deps, item, reads)
+		} catch (error) {
+			deps.log.warn(`${label} read failed`, {
+				entityId: item.fromEntityId,
+				reason: error instanceof GeoDbError ? error.reason : "error",
+				error: String(error),
+			})
+			return {result: "failed", uncompared: []}
 		}
 	}
 	if (item.kind === "slice") {
