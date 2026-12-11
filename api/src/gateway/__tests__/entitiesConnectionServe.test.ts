@@ -49,7 +49,7 @@ beforeEach(() => {
 	COUNT_WHERE_GUARD.declined = false
 })
 afterEach(() => {
-	COUNT_WHERE_GUARD.declined = false
+	COUNT_WHERE_GUARD.declined = true
 })
 
 describe("planEntitiesConnectionServe", () => {
