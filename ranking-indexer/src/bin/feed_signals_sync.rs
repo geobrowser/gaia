@@ -240,6 +240,18 @@ async fn sync(pool: &PgPool, options: &Options, cutoff: &Cutoff) -> Result<(), I
         Some(m) => ranking_indexer::entity_scores_mirror::debate_watch_prior(m, pool).await,
         None => None,
     };
+    // The same debates' rows in `entity_topic_ranking` (collection 1): the refresh re-scores those too.
+    let topic_before = match &mirror {
+        Some(m) => {
+            ranking_indexer::topic_ranking_mirror::touched_before(
+                m,
+                pool,
+                ranking_indexer::entity_scores_mirror::DEBATE_WATCH_IDS_SQL,
+            )
+            .await
+        }
+        None => None,
+    };
     // Off: the replace and the debate-watch refresh are skipped as one write (they share a
     // transaction); the mirrors below still run.
     let applied = pg_bin_writes::run(
@@ -295,6 +307,20 @@ async fn sync(pool: &PgPool, options: &Options, cutoff: &Cutoff) -> Result<(), I
         let (puts, deletes) =
             ranking_indexer::entity_scores_mirror::mirror_debate_watch(mirror, pool, before).await;
         info!(puts, deletes, "debate watch scores offered to geo-db");
+    }
+    // The same re-scored debates' topic ranking rows into collection 1.
+    if let (Some(mirror), Some(before)) = (&mirror, &topic_before) {
+        let (puts, deletes) = ranking_indexer::topic_ranking_mirror::mirror_touched(
+            mirror,
+            pool,
+            before,
+            ranking_indexer::entity_scores_mirror::DEBATE_WATCH_IDS_SQL,
+        )
+        .await;
+        info!(
+            puts,
+            deletes, "debate watch topic ranking rows offered to geo-db"
+        );
     }
     if let Some(mirror) = &seen_mirror {
         // Read after the replace and the retention prune committed; a read error skips the mirror.

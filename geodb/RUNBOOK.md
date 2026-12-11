@@ -1962,6 +1962,36 @@ not part of any deploy, same init containers, scores key and `GEODB_*` wiring as
 4. Verify: delete the Job and run the dry run again. It must exit 0 with `delete_stale=0`. Deletes are not individually
    acknowledged by the pipe, so this re-run is the check.
 
+### 2f-reconcile-topics. Stale and missing rows in collection 1 (one-shot reconcile Job)
+
+Collection 1 (`entity_topic_ranking`) drifted from Postgres. Keys Postgres dropped before gaia#1368 mirrored the reconcile's
+deletes (a removed Debate tag) stayed in geo-db, and rows the mirror missed were never put; the shadow's type counts mismatch is
+that drift (W-ZDMJ, 12-11: 3 sampled topics, 147 stale keys and 26 missing rows). `feed_signals_sync` and
+`agenda_listings_refresh` re-score entities and rewrite their `entity_topic_ranking` rows in SQL; they now read those entities'
+rows before and after and mirror the change into collection 1 (`topic_ranking_mirror::touched_before` / `mirror_touched`, the
+same entity sets as their collection 21 mirror), so no new drift arrives from them. The old drift needs
+`entity_topic_ranking_reconcile`: for every topic with rows in Postgres it scans the topic's group in collection 1, plans a delete
+for each key only geo-db holds and a put for each row it lacks or holds with another score. A key that is not a 48-byte key of that
+topic is left alone. Counts only are logged, never an id. A topic Postgres has no rows for at all is not found.
+
+Run it as a Job, by hand, not part of any deploy (`ranking-indexer/k8s/v2/entity-topic-ranking-reconcile-job.yaml`, same init
+containers, scores key and `GEODB_*` wiring as the signals reconcile Job above):
+
+1. Needs a ranking-indexer image that contains the binary (the Dockerfile copies it).
+2. Dry run (the manifest's default, no write possible): `sed -e "s|ranking-indexer:IMAGE_TAG|ranking-indexer:<tag>|" ranking-indexer/k8s/v2/entity-topic-ranking-reconcile-job.yaml | kubectl apply -f -`,
+   then `kubectl -n gaia logs -f job/ranking-indexer-topic-reconcile`. Read the `reconcile: counts` line: `delete_stale` is the
+   keys to remove, `put_missing` and `put_drifted` the rows to write, `partial_topics` topics with over 8,192 rows (not fully judged).
+   Exit 0 means nothing to change, 2 means it found changes, 1 means it could not read. It reads at most `--topics-per-s` (5) topics
+   a second.
+3. Apply: delete the finished Job, change the container args to `["--apply", "--expect-max", "<N>", "--topics-per-s", "5"]` with N
+   a little above the dry run's `put_missing + put_drifted + delete_stale` (`--apply` without `--expect-max` is refused). It plans
+   the whole table first and refuses (exit 1) if the plan changes more than N rows, Postgres returned nothing, or it deletes over 20%
+   of geo-db's rows (`--max-delete-fraction`). Then it walks again, per page scanning geo-db before reading Postgres, applies each
+   page at once and stops if the running total passes N. Last write wins, so re-running is safe after any stop.
+4. Verify: delete the Job and run the dry run again. It must exit 0 with `delete_stale=0`. Deletes are not individually
+   acknowledged by the pipe, so this re-run is the check; a few rows from writes in flight are expected, a repeat of the same
+   count is not.
+
 ### 2f-state-and-loud. Watermark collections 6 and 7, the collection 11 backfill, and loud mirror failures
 
 - **Collections 6 `interest_sweep_state` and 7 `trending_refresh_state`** are one-row watermarks written inside plpgsql

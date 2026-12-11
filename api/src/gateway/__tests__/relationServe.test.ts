@@ -73,7 +73,7 @@ describe("createRelationResolver", () => {
 	it("reads with the serve budget as its explicit timeout, not the pool default", async () => {
 		const {deps, readRelationEntity} = make([{prop: PROP, raw: "", entity: FROM}], {timeoutMs: 250})
 		await createRelationResolver(deps)(context(Q))
-		expect(readRelationEntity).toHaveBeenCalledWith({relationId: conformingId("entity", REL), timeoutMs: 250})
+		expect(readRelationEntity).toHaveBeenCalledWith({relationId: conformingId("statement", REL), timeoutMs: 250})
 	})
 
 	it("serves relation(id) from geo-db's readRelationEntity in PostGraphile's shape", async () => {
@@ -88,7 +88,7 @@ describe("createRelationResolver", () => {
 				},
 			},
 		})
-		expect(readRelationEntity).toHaveBeenCalledWith({relationId: conformingId("entity", REL)})
+		expect(readRelationEntity).toHaveBeenCalledWith({relationId: conformingId("statement", REL)})
 	})
 
 	it("maps a legacy fromEntityId back through the reverse id map and preserves aliases", async () => {
