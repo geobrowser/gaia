@@ -17,10 +17,12 @@ import {
 	ranksIntentGroups,
 	ranksKeyedEnabled,
 	ranksOffsetsDir,
+	sweepRankingBlocks,
 	rankingBlockRecordId,
 	rankingItemRecordId,
 	rankingRecordId,
 } from "../ranksKeyed.js"
+import {runRankingBlockSweep} from "../ranksBlockSweep.js"
 import {deadLetters, fixture, ModelStore} from "./keyedHarness.js"
 
 const hexBytes = (h: string) => Uint8Array.from(Buffer.from(h, "hex"))
@@ -401,5 +403,63 @@ describe("flag and group", () => {
 		expect(ranksOffsetsDir("/d")).toBe("/d/feeder/ranks-keyed")
 		expect(typeof keyedBackfillGate).toBe("function")
 		expect(new ProposalOffsets(ranksOffsetsDir(fixture().store.dir))).toBeTruthy()
+	})
+})
+
+describe("recovered blocks (the TYPES relation arrives in a later edit than the CreateEntity)", () => {
+	const dashed = (h: string) =>
+		`${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
+	// ranking-indexer's hourly backfill_blocks registers this row in Postgres; the stream never gave a classifiable edit.
+	const recovered: RankingBlockRow = {
+		id: dashed(BLOCK),
+		space_id: dashed(SPACE),
+		name: "Community topics",
+		filter: null,
+		start_date: null,
+		end_date: null,
+		restriction_id: null,
+		ranking_type: null,
+		submission_frequency: null,
+	}
+	const createOnly = [ent(BLOCK, [text(NAME, "Community topics")])]
+	const typesOnly = [rel("77777777777747778777777777777777", TYPE_REL, BLOCK, BLOCK_TYPE)]
+
+	it("the stream alone writes no block record for either half (the gap)", async () => {
+		for (const ops of [createOnly, typesOnly]) {
+			const {deps, model} = rfixture(ops)
+			expect(await handleRanksMessage(deps, 0, msg())).toBe("ignored")
+			expect(model.cell(rankingBlockRecordId(BLOCK, SPACE), CB.name)).toEqual([])
+		}
+	})
+	it("sweepRankingBlocks writes the recovered block's keyed record, and again is a no-op", async () => {
+		const {deps, model} = rfixture(createOnly)
+		const r = await sweepRankingBlocks(deps, [recovered])
+		expect(r).toEqual({rows: 1, applied: 1, deadLetter: 0})
+		expect(model.cell(rankingBlockRecordId(BLOCK, SPACE), CB.name)).toEqual([`.{ .text = "Community topics" }`])
+		expect(model.cell(rankingBlockRecordId(BLOCK, SPACE), CB.block)).toEqual([
+			`.{ .reference = "${cid("entity", BLOCK)}" }`,
+		])
+		const once = model.snapshot()
+		await sweepRankingBlocks(deps, [recovered])
+		expect(model.snapshot()).toBe(once)
+	})
+	it("the timer pass reads the recent rows and writes their records; a failed read is logged, not thrown", async () => {
+		const {deps, model} = rfixture(createOnly)
+		const reads: unknown[][] = []
+		const db = {
+			read: async (_sql: string, params: unknown[] = []) => {
+				reads.push(params)
+				return [recovered] as never
+			},
+		}
+		expect(await runRankingBlockSweep({deps, db, windowSeconds: 10_800})).toBe(1)
+		expect(reads).toEqual([[10_800]])
+		expect(model.cell(rankingBlockRecordId(BLOCK, SPACE), CB.name)).toEqual([`.{ .text = "Community topics" }`])
+		const warns: string[] = []
+		const bad = {read: async () => Promise.reject(new Error("boom"))}
+		expect(
+			await runRankingBlockSweep({deps, db: bad, windowSeconds: 1, logger: (_l, m) => void warns.push(m)}),
+		).toBeNull()
+		expect(warns).toEqual(["ranking block sweep failed"])
 	})
 })

@@ -44,7 +44,7 @@ export type Config = {
 	/** GEODB_PROPOSAL_STATUS (with GEODB_RECORD_KEYS): keyed executed_at / unexecutable_at facts from `space.governance` (proposalStatusKeyed.ts). */
 	proposalStatus: {enabled: boolean; topic: string; groupId: string}
 	/** GEODB_RANKS (with GEODB_RECORD_KEYS): keyed ranking blocks, rankings and ranking items from `knowledge.edits` (ranksKeyed.ts). */
-	ranks: {enabled: boolean; topic: string; groupId: string}
+	ranks: {enabled: boolean; topic: string; groupId: string; blockSweepMs: number; blockSweepWindowS: number}
 	/** GEODB_EDIT_META (with GEODB_RECORD_KEYS): one keyed `edit_meta` record per edit (block, sequence, name) from `knowledge.edits` (editMetaKeyed.ts). */
 	editMeta: {enabled: boolean; topic: string; groupId: string}
 	/** GEODB_SPACE_TOPICS (with GEODB_RECORD_KEYS): keyed `spaces.topic_id` from `space.topics` (spaceTopicsKeyed.ts). */
@@ -312,6 +312,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: {kafka?: 
 			enabled: flag(env.GEODB_RANKS),
 			topic: env.KAFKA_RANKS_TOPIC ?? `${environment}.knowledge.edits`,
 			groupId: env.KAFKA_RANKS_GROUP_ID ?? `geodb-feeder-ranks-keyed-v1-${environment}`,
+			/**
+			 * GEODB_RANKS_BLOCK_SWEEP_MS (default 10 min, 0 = off): how often the keyed block sweep (ranksBlockSweep.ts)
+			 * writes the records of `ranks.ranking_blocks` rows written within GEODB_RANKS_BLOCK_SWEEP_WINDOW_S (default
+			 * 3 h, past ranking-indexer's hourly backfill_blocks). Needs DATABASE_URL.
+			 */
+			blockSweepMs: Number(env.GEODB_RANKS_BLOCK_SWEEP_MS ?? 600_000) || 0,
+			blockSweepWindowS: Number(env.GEODB_RANKS_BLOCK_SWEEP_WINDOW_S ?? 10_800) || 10_800,
 		},
 		editMeta: {
 			/**

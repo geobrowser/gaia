@@ -48,6 +48,7 @@ import {startSpaceEntityConsumer} from "./spaceEntitiesConsumer.js"
 import {createMetrics} from "./metrics.js"
 import {PipeReader} from "./geodbPipe.js"
 import {ReadOnlyPg, readMembershipIds} from "./pgSource.js"
+import {rankingBlockSweepPg, startRankingBlockSweep} from "./ranksBlockSweep.js"
 import {shadowComparePg} from "./shadowComparePg.js"
 import {SpaceMapPublisher, kubeConfigMapPut} from "./publish.js"
 import {SYSTEM_SPACE_MAP_KEY, SystemSpaces} from "./systemSpaces.js"
@@ -536,26 +537,32 @@ async function main(config: Config): Promise<void> {
 
 	// Keyed ranking blocks, rankings and items (ranksKeyed.ts): GEODB_RANKS with GEODB_RECORD_KEYS, after their backfill.
 	let ranks: Awaited<ReturnType<typeof startRanksConsumer>> | null = null
+	let stopBlockSweep: (() => void) | null = null
 	if (config.ranks.enabled && !config.recordKeys)
 		log("warn", "GEODB_RANKS is set without GEODB_RECORD_KEYS; ranks consumer not started")
 	if (ranksKeyedEnabled(config)) {
+		const ranksDeps = {
+			...spaceDeps,
+			lock,
+			beat: async () => {},
+			allowPut: true,
+			systemSpaces,
+			publishSystem: (t: string) => systemPublisher.publish(t),
+			offsets: new ProposalOffsets(ranksOffsetsDir(config.dataDir)),
+			decode,
+		}
 		ranks = await startOptionalConsumer("ranks", metrics.consumerStartFailed, () =>
-			startRanksConsumer({
-				kafka,
-				config,
-				abort,
-				deps: {
-					...spaceDeps,
-					lock,
-					beat: async () => {},
-					allowPut: true,
-					systemSpaces,
-					publishSystem: (t: string) => systemPublisher.publish(t),
-					offsets: new ProposalOffsets(ranksOffsetsDir(config.dataDir)),
-					decode,
-				},
-			}),
+			startRanksConsumer({kafka, config, abort, deps: ranksDeps}),
 		)
+		// Blocks ranking-indexer registers from a later-edit TYPES relation never reach the stream (ranksBlockSweep.ts).
+		const sweepDb = ranks && config.ranks.blockSweepMs > 0 ? rankingBlockSweepPg() : null
+		if (sweepDb)
+			stopBlockSweep = startRankingBlockSweep({
+				deps: ranksDeps,
+				db: sweepDb,
+				intervalMs: config.ranks.blockSweepMs,
+				windowSeconds: config.ranks.blockSweepWindowS,
+			})
 	}
 
 	let spaceEntities: Awaited<ReturnType<typeof startSpaceEntityConsumer>> | null = null
@@ -678,6 +685,7 @@ async function main(config: Config): Promise<void> {
 		await spaceAddresses?.stop()
 		await proposalVersions?.stop()
 		await proposalStatus?.stop()
+		stopBlockSweep?.()
 		await ranks?.stop()
 		await editMeta?.stop()
 		await spaceEntities?.stop()
