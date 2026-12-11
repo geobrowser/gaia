@@ -193,7 +193,11 @@ fn intent_shadow_golden_fixture_schema_and_coverage() {
                 assert_eq!(key.len(), 32, "case {name}: 32-hex UUIDv4 chunk key");
                 cursor = hi;
             }
-            assert_eq!(cursor, intents.len(), "case {name}: chunks cover all intents");
+            assert_eq!(
+                cursor,
+                intents.len(),
+                "case {name}: chunks cover all intents"
+            );
         }
     }
 
@@ -236,15 +240,8 @@ fn intent_shadow_golden_chunk_keys_match_ts_formula() {
             let lo = chunk["lo"].as_u64().expect("lo") as usize;
             let hi = chunk["hi"].as_u64().expect("hi") as usize;
             let expected = chunk["key"].as_str().expect("key");
-            let actual = recompute_chunk_key(
-                space,
-                edit,
-                partition,
-                offset,
-                lo,
-                hi,
-                &intents[lo..hi],
-            );
+            let actual =
+                recompute_chunk_key(space, edit, partition, offset, lo, hi, &intents[lo..hi]);
             assert_eq!(
                 actual, expected,
                 "case {name} chunk [{lo}, {hi}) chunkKey mismatch"
