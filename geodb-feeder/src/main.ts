@@ -10,6 +10,7 @@ import * as grc from "@geoprotocol/grc-20"
 import kafkajs from "kafkajs"
 import {createLock} from "./apply.js"
 import {type Config, loadConfig} from "./config.js"
+import {logLedgerPartials} from "./appliedEdits.js"
 import {createAppliedBlockWriter} from "./appliedBlock.js"
 import {GeoDb, spawnRunner} from "./geodb.js"
 import {type Decode, editsBatchHandler} from "./handle.js"
@@ -118,6 +119,7 @@ async function main(config: Config): Promise<void> {
 		group: config.kafka.groupId,
 	})
 
+	void logLedgerPartials(store.dir, (msg, fields) => log("info", msg, fields))
 	log("info", "waiting for geodb-serve")
 	await db.waitReady()
 	serveUp = true

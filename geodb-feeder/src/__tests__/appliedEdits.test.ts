@@ -1,8 +1,8 @@
-import {existsSync, mkdtempSync, readFileSync} from "node:fs"
+import {existsSync, mkdtempSync, readFileSync, writeFileSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 import {describe, expect, it} from "vitest"
-import {ledgerLine, noteAppliedEdit} from "../appliedEdits.js"
+import {ledgerLine, noteAppliedEdit, summariseLedgerFile, summarisePartials} from "../appliedEdits.js"
 
 describe("applied-edits ledger", () => {
 	it("writes compact ids, block, position and status", () => {
@@ -64,5 +64,62 @@ describe("applied-edits ledger", () => {
 				partial: false,
 			}),
 		).not.toThrow()
+	})
+})
+
+describe("summarisePartials", () => {
+	const ok = (n: number) => `s|e${n}|${n}|0:${n}|ok`
+	const part = (n: number) => `s|e${n}|${n}|0:${n}|partial`
+	it("handles empty input", () => {
+		expect(summarisePartials([])).toEqual({partials: 0, newest: []})
+	})
+	it("counts nothing when every line is ok", () => {
+		expect(summarisePartials([ok(1), ok(2)])).toEqual({partials: 0, newest: []})
+	})
+	it("counts partials among ok lines and keeps the newest 5, newest first", () => {
+		const lines = [ok(1), part(2), part(3), ok(4), part(5), part(6), part(7), part(8), part(9)]
+		const r = summarisePartials(lines)
+		expect(r.partials).toBe(7)
+		expect(r.newest).toEqual([
+			{edit: "e9", block: "9"},
+			{edit: "e8", block: "8"},
+			{edit: "e7", block: "7"},
+			{edit: "e6", block: "6"},
+			{edit: "e5", block: "5"},
+		])
+	})
+	it("ignores a truncated last line", () => {
+		expect(summarisePartials([part(1), "s|e2|2|0:2|part"]).partials).toBe(1)
+		expect(summarisePartials([part(1), "s|e2|2"]).partials).toBe(1)
+	})
+	it("handles CRLF", () => {
+		expect(summarisePartials([`${part(1)}\r`, `${ok(2)}\r`]).partials).toBe(1)
+	})
+	it("handles 100k lines quickly", () => {
+		const lines = Array.from({length: 100_000}, (_, i) => (i % 10 === 0 ? part(i) : ok(i)))
+		const t = Date.now()
+		expect(summarisePartials(lines).partials).toBe(10_000)
+		expect(Date.now() - t).toBeLessThan(1000)
+	})
+})
+
+describe("summariseLedgerFile", () => {
+	it("reports a missing file", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "ledger-sum-"))
+		expect(await summariseLedgerFile(dir)).toEqual({path: `${dir}/applied-edits.log`, missing: true})
+	})
+	it("summarises a file with CRLF and a truncated tail", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "ledger-sum-"))
+		writeFileSync(`${dir}/applied-edits.log`, "a|e1|1|0:1|partial\r\na|e2|2|0:2|ok\na|e3|3|0:3|par")
+		const r = await summariseLedgerFile(dir)
+		expect(r).toMatchObject({missing: false, partials: 1, newest: [{edit: "e1", block: "1"}]})
+	})
+	it("reads only the last maxBytes and drops the cut first line", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "ledger-sum-"))
+		const old = "a|e1|1|0:1|partial\n"
+		const recent = "a|e2|2|0:2|partial\n"
+		writeFileSync(`${dir}/applied-edits.log`, old + recent)
+		const r = await summariseLedgerFile(dir, recent.length + 3)
+		expect(r).toMatchObject({partials: 1, newest: [{edit: "e2", block: "2"}]})
 	})
 })
