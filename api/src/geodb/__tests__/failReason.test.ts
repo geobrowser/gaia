@@ -407,7 +407,7 @@ describe("failReason and errorCode boundary message shapes", () => {
 				"refused: ResourceExhausted ResourceExhausted requested 358768 limit 326176",
 			),
 			expectedReason: "client_failed",
-			expectedCode: "refused",
+			expectedCode: "resource_exhausted_over_limit",
 		},
 		{
 			label: "ResourceExhausted oversize with fits",
@@ -415,6 +415,21 @@ describe("failReason and errorCode boundary message shapes", () => {
 				"client_failed",
 				"refused: ResourceExhausted ResourceExhausted requested 358768 limit 326176 fits 12",
 			),
+			expectedReason: "client_failed",
+			expectedCode: "resource_exhausted_over_limit",
+		},
+		{
+			label: "ResourceExhausted figures within the limit stay refused",
+			error: new GeoDbError(
+				"client_failed",
+				"refused: ResourceExhausted ResourceExhausted requested 100 limit 326176 fits 1",
+			),
+			expectedReason: "client_failed",
+			expectedCode: "refused",
+		},
+		{
+			label: "ResourceExhausted requested equal to limit stays refused",
+			error: new GeoDbError("client_failed", "refused: ResourceExhausted ResourceExhausted requested 5 limit 5"),
 			expectedReason: "client_failed",
 			expectedCode: "refused",
 		},

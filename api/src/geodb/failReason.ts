@@ -50,6 +50,7 @@ export const ERROR_CODES = [
 	"poison_request",
 	"backing_off",
 	"refused",
+	"resource_exhausted_over_limit",
 	"start_failed",
 	"framing",
 	"malformed",
@@ -60,6 +61,12 @@ export const ERROR_CODES = [
 	"other_client",
 ] as const
 export type ErrorCode = (typeof ERROR_CODES)[number]
+
+/**
+ * geo-db's refusal of a read that can never fit (`ResourceExhausted`, frame figures `requested` > `limit`, fits 0): retrying
+ * is useless, unlike a busy or lost-connection refusal. The same shape as client.ts' `ENTITY_VERSIONS_BOUND_REFUSAL`.
+ */
+const OVER_LIMIT_REFUSAL = /^refused: ResourceExhausted ResourceExhausted requested (\d+) limit (\d+)\b/
 
 export function errorCode(error: unknown): ErrorCode {
 	if (!(error instanceof Error) || error.name !== "GeoDbError") return "none"
@@ -73,6 +80,8 @@ export function errorCode(error: unknown): ErrorCode {
 	if (/framing|malformed frame|no request owed/.test(m)) return "framing"
 	if (/malformed|not a number|short scores|no served row|unrequested|answered \d+ rows/.test(m)) return "malformed"
 	if (/closed$/.test(m)) return "closed"
+	const over = OVER_LIMIT_REFUSAL.exec(m)
+	if (over !== null && Number(over[1]) > Number(over[2])) return "resource_exhausted_over_limit"
 	if (/refused/.test(m)) return "refused"
 	if (/^(geodb-client|derived pipe)/.test(m)) return "worker_exit"
 	return "other_client"
