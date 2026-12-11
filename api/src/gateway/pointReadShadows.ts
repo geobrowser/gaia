@@ -1343,7 +1343,7 @@ async function timeServedRead(
 	if (read) {
 		try {
 			await read({
-				relationId: conformingId("entity", relationId),
+				relationId: conformingId("statement", relationId),
 				...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
 			})
 		} catch {}
@@ -1402,7 +1402,7 @@ async function judge(
 			const rows = await readRelationEntityScoped(
 				{readRelationEntity},
 				{
-					relationId: conformingId("entity", item.relationId),
+					relationId: conformingId("statement", item.relationId),
 					geoSpaceId,
 					...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
 				},

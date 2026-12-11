@@ -276,6 +276,28 @@ export async function fetchPgRelations(
 	return out
 }
 
+/**
+ * Postgres's relations by their own relation id (not the statement id): the pre-write re-read of a scan selection.
+ * A relation whose gaia id is not a v4 UUID is stored under cid("statement", id), so a lookup by statement id or by
+ * the conformed cell finds nothing and the chunk would drop it as raced. Keyed by statement id.
+ */
+export async function fetchPgByRelationIds(
+	post: GraphQLPost,
+	space: string,
+	relationIds: readonly string[],
+	opts: {batch: number; pace?: () => Promise<void>},
+): Promise<Map<string, PgRelation>> {
+	const out = new Map<string, PgRelation>()
+	const want = new Set(relationIds)
+	const ids = [...want]
+	for (let i = 0; i < ids.length; i += opts.batch) {
+		await opts.pace?.()
+		for (const r of rowsOf(await post(BY_ID, {ids: ids.slice(i, i + opts.batch).map(dash), space: dash(space)})))
+			if (want.has(r.id) && r.spaceId === space) out.set(cid("statement", r.id), r)
+	}
+	return out
+}
+
 export const SCAN_PAGE = 1000
 
 /** One id-ordered page (up to SCAN_PAGE) of a gaia Space's relations after `after`, optionally of one type. */
@@ -444,6 +466,8 @@ export type FailoverRepairDeps = {
 	geoSpaceOf: (space: string) => string | undefined
 	/** Postgres relations by statement id for the adds of one gaia Space (fetchPgRelations over the api). */
 	pg: (space: string, adds: readonly DeadAdd[]) => Promise<Map<string, PgRelation>>
+	/** Postgres relations by relation id, keyed by statement id (fetchPgByRelationIds). Scan selection's pre-write re-read. */
+	pgByRelation?: (space: string, relationIds: readonly string[]) => Promise<Map<string, PgRelation>>
 	/** One id-ordered page of a gaia Space's relations after an id (fetchPgPage over the api). Scan selection only. */
 	pgPage?: (space: string, after: string, type?: string) => Promise<PgRelation[]>
 	/** geo-db's card of one entity, relation rows included. Read only (the api's reader key). */
@@ -674,10 +698,16 @@ export async function runFailoverRepair(
 				let chunk = items.slice(lo, lo + args.chunk)
 				// Postgres again, just before the write: a relation deleted since the plan is not restored.
 				const space = (chunk[0] as Planned).space
-				const now = await deps.pg(
-					space,
-					chunk.map((p) => addOf.get(p.sid) as DeadAdd),
-				)
+				const now =
+					scan && deps.pgByRelation
+						? await deps.pgByRelation(
+								space,
+								chunk.map((p) => (pgOf.get(p.sid) as PgRelation).id),
+							)
+						: await deps.pg(
+								space,
+								chunk.map((p) => addOf.get(p.sid) as DeadAdd),
+							)
 				const still = chunk.filter((p) => now.has(p.sid))
 				raced += chunk.length - still.length
 				chunk = still

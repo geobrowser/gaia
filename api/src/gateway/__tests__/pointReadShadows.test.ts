@@ -1,7 +1,7 @@
 import {createHash} from "node:crypto"
 import {parse} from "graphql"
 import {beforeEach, describe, expect, it, vi} from "vitest"
-import {facetDiff, RELATION_FACET_PROPERTIES, relationFacetsOf, rowsFromGeoDbOutput} from "../../geodb/card"
+import {conformingId, facetDiff, RELATION_FACET_PROPERTIES, relationFacetsOf, rowsFromGeoDbOutput} from "../../geodb/card"
 import {cardDocument, GeoDbError} from "../../geodb/client"
 import {__resetRelationReadScopeMetricsForTests, renderRelationReadScopeMetrics} from "../../geodb/relationScope"
 import {readGatewayConfig} from "../config"
@@ -524,6 +524,22 @@ describe("relation shadow", () => {
 		])
 		await run(shadows, "relation", RELATION, {data: {relation: node(cardOf(A, "Ada"))}}, vars)
 		expect(firstIdLines()).toHaveLength(1)
+	})
+
+	it("looks a non-v4 (UUIDv5) relation up under its statement id, not its entity id", async () => {
+		const q = `query Q($id: UUID!) { relation(id: $id) { id fromEntityId __typename } }`
+		const V5 = "0c7c426d-6238-5672-9751-4e6104cc1f2a"
+		const readRelationEntity = vi.fn(async () => [{prop: REL_TYPE, raw: "", entity: hex(B)}])
+		const shadows = createPointReadShadows({
+			geoDb: {readCard: vi.fn(async () => []), readRelationEntity},
+			geoSpaceOf: async () => GEO_SPACE,
+			log: {info: vi.fn(), warn: vi.fn()},
+		})
+		await run(shadows, "relation", q, {data: {relation: {id: V5, fromEntityId: B, __typename: "Relation"}}}, {id: V5})
+		expect(readRelationEntity).toHaveBeenCalled()
+		for (const [arg] of readRelationEntity.mock.calls as unknown as [{relationId: string}][])
+			expect(arg.relationId).toBe(conformingId("statement", V5))
+		expect(conformingId("statement", V5)).not.toBe(conformingId("entity", V5))
 	})
 
 	it("logs one first-id line for a relation_from_entity mismatch, and none for a second in the window", async () => {
