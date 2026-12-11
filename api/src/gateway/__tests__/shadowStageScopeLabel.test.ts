@@ -56,6 +56,8 @@ describe("gaia_api_gateway_shadow_stage_seconds scope label", () => {
 		for (const scope of ["every", "one"] as const) observeGatewayShadowStage("entity", "read", 0.1, scope)
 		const scopes = new Set(series().map((l) => /scope="([^"]*)"/.exec(l)?.[1]))
 		expect([...scopes].sort()).toEqual([...READ_SCOPES].sort())
-		expect(series()).toHaveLength(2 * READ_SCOPES.length)
+		// Every gateway field also renders the geodb_read stage (one series per scope), counted apart.
+		expect(series().filter((l) => l.includes('stage="geodb_read"'))).toHaveLength(2 * READ_SCOPES.length)
+		expect(series().filter((l) => !l.includes('stage="geodb_read"'))).toHaveLength(2 * READ_SCOPES.length)
 	})
 })

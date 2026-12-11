@@ -10,11 +10,15 @@ const timed = <T>(read: Promise<T>) => {
 	return read.finally(end)
 }
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-const cumulative = (name: string, le: string) =>
-	renderGatewayMetrics()
+const STAGE = "gaia_api_gateway_shadow_stage_seconds"
+const READ = "geodb_read"
+const cumulative = (name: string, le: string) => {
+	const prefix = name === READ ? `${STAGE}_bucket{field="entity",stage="geodb_read"` : `${name}_bucket{field="entity"`
+	return renderGatewayMetrics()
 		.split("\n")
-		.filter((l) => l.startsWith(`${name}_bucket{field="entity"`) && l.includes(`le="${le}"`))
+		.filter((l) => l.startsWith(prefix) && l.includes(`le="${le}"`))
 		.reduce((n, l) => n + Number(l.split(" ").pop()), 0)
+}
 
 async function runShadow(shadow: () => Promise<void>) {
 	const gateway = createGateway({
@@ -38,15 +42,15 @@ async function runShadow(shadow: () => Promise<void>) {
 	await sleep(400)
 }
 
-describe("gaia_api_gateway_shadow_geodb_read_seconds", () => {
+describe("shadow_stage_seconds stage=geodb_read", () => {
 	beforeEach(() => __resetGatewayMetricsForTests())
 
 	it("stays fast when the read is fast and the comparison is slow, while the existing series includes the compare", async () => {
 		activateGatewayMetrics("entity")
 		// Rendered at zero before the first observation.
-		expect(cumulative("gaia_api_gateway_shadow_geodb_read_seconds", "+Inf")).toBe(0)
+		expect(cumulative(READ, "+Inf")).toBe(0)
 		expect(renderGatewayMetrics()).toContain(
-			'gaia_api_gateway_shadow_geodb_read_seconds_count{field="entity",scope="one"} 0',
+			'gaia_api_gateway_shadow_stage_seconds_count{field="entity",stage="geodb_read",scope="one"} 0',
 		)
 		await runShadow(async () => {
 			await timed(sleep(10)) // the geo-db read
@@ -55,8 +59,8 @@ describe("gaia_api_gateway_shadow_geodb_read_seconds", () => {
 		// Existing series: read plus compare, over 0.1 s.
 		expect(cumulative("gaia_api_gateway_shadow_geodb_seconds", "0.1")).toBe(0)
 		// Read-only series: one observation, at or under 0.1 s.
-		expect(cumulative("gaia_api_gateway_shadow_geodb_read_seconds", "0.1")).toBe(1)
-		expect(cumulative("gaia_api_gateway_shadow_geodb_read_seconds", "+Inf")).toBe(1)
+		expect(cumulative(READ, "0.1")).toBe(1)
+		expect(cumulative(READ, "+Inf")).toBe(1)
 	})
 
 	it("merges overlapping reads into wall time, not their sum", async () => {
@@ -64,7 +68,7 @@ describe("gaia_api_gateway_shadow_geodb_read_seconds", () => {
 		await runShadow(async () => {
 			await Promise.all([timed(sleep(60)), timed(sleep(60))])
 		})
-		expect(cumulative("gaia_api_gateway_shadow_geodb_read_seconds", "0.1")).toBe(1)
+		expect(cumulative(READ, "0.1")).toBe(1)
 	})
 
 	it("records nothing for a shadow that made no pool read, rather than guessing", async () => {
@@ -72,7 +76,7 @@ describe("gaia_api_gateway_shadow_geodb_read_seconds", () => {
 		await runShadow(async () => {
 			await sleep(5)
 		})
-		expect(cumulative("gaia_api_gateway_shadow_geodb_read_seconds", "+Inf")).toBe(0)
+		expect(cumulative(READ, "+Inf")).toBe(0)
 		expect(cumulative("gaia_api_gateway_shadow_geodb_seconds", "+Inf")).toBeGreaterThan(0)
 	})
 })

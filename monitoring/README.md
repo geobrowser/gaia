@@ -169,7 +169,7 @@ api's own comparison. It cannot say which side got slower. `gaia_api_gateway_sha
 Per-stage p50: `histogram_quantile(0.5, sum by (le, stage) (rate(gaia_api_gateway_shadow_stage_seconds_bucket{field="search"}[15m])))`.
 Both stages stretch when the api is CPU saturated (the read includes event-loop wait), so read it next to api CPU and
 geo-db's own server-side latency. The existing `shadow_geodb_seconds` series keeps its buckets.
-`gaia_api_gateway_shadow_geodb_read_seconds{field,scope}` is the read-only series for every field (the pool's read wall time, no comparison); compare it with `shadow_postgres_seconds` for the p99 within 2x bar.
+`gaia_api_gateway_shadow_stage_seconds{field,stage="geodb_read",scope}` is the read-only series for every field (the pool's read wall time, no comparison); compare it with `shadow_postgres_seconds` for the p99 within 2x bar.
 
 ## Shadow read scope: one vs every
 
