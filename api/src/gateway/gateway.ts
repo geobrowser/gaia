@@ -1,6 +1,6 @@
 import type {DocumentNode} from "graphql"
 import {readCallerOf, withReadCaller} from "../geodb/caller"
-import {type ShadowStore, withFailureScope} from "../geodb/failReason"
+import {type ShadowStore, shadowReadSeconds, withFailureScope} from "../geodb/failReason"
 import {extractClientIp} from "../utils/clientIp"
 import {type Classification, classifyRequestWithDocument, type GraphqlRequestParams} from "./classify"
 import {
@@ -15,6 +15,7 @@ import {
 import {
 	activateGatewayRequests,
 	observeGatewayGeoDb,
+	observeGatewayGeoDbRead,
 	observeGatewayPostgres,
 	observeGatewayShadowStage,
 	recordGatewayFieldRequest,
@@ -443,6 +444,9 @@ function launchShadow(
 							timing.servedReadSeconds ?? (performance.now() - started) / 1000,
 							store.readScope ?? "one",
 						)
+						const readSeconds = timing.servedReadSeconds ?? shadowReadSeconds(store)
+						if (readSeconds !== undefined)
+							observeGatewayGeoDbRead(field, readSeconds, store.readScope ?? "one")
 					}
 					resolve()
 				})

@@ -315,6 +315,7 @@ const fieldRequestFields = new Set<string>()
 const fieldRequests = new Map<string, number>()
 const postgresLatency = new Map<string, Histogram>()
 const geodbLatency = new Map<string, Histogram>()
+const geodbReadLatency = new Map<string, Histogram>()
 const stageLatency = new Map<string, Histogram>()
 const DEFAULT_SHADOW_STAGES: readonly ShadowStage[] = ["read", "compare", "scoped_read"]
 const stageFields = new Map<string, readonly ShadowStage[]>()
@@ -445,6 +446,14 @@ export function observeGatewayPostgres(field: string, seconds: number): void {
 /** Time one sampled shadow run took: the geo-db read plus the comparison. Observed even when the shadow throws. */
 export function observeGatewayGeoDb(field: string, seconds: number, scope: ReadScope = "one"): void {
 	observe(geodbLatency, `${field}\t${scope}`, seconds)
+}
+
+/**
+ * The geo-db wait alone of one sampled shadow run (no comparison), same buckets, field and scope labels as
+ * `gaia_api_gateway_shadow_geodb_seconds`, which stays read plus compare for fields that do not time the served read.
+ */
+export function observeGatewayGeoDbRead(field: string, seconds: number, scope: ReadScope = "one"): void {
+	observe(geodbReadLatency, `${field}\t${scope}`, seconds)
 }
 
 /** Registers the per-stage shadow time series for a field, so it renders at zero before the first observation. */
@@ -616,11 +625,16 @@ export function renderGatewayMetrics(): string {
 			"Time a sampled shadow run took (the geo-db read plus the comparison, a failed or timed-out read included), by root field scope (one: the request or answer named the Spaces read; every: some read of the shadow covered every loaded Space; sum without (scope) for the field's whole series). Compare with the PostgreSQL series of the same field for the p99 within 2x test.",
 			geodbLatency,
 		],
+		[
+			"gaia_api_gateway_shadow_geodb_read_seconds",
+			"Time a sampled shadow run spent waiting on geo-db alone, no comparison (the union of its pool reads, a failed or timed-out read included; for a field whose shadow times the one served read, that read), by root field and scope. Same buckets as gaia_api_gateway_shadow_geodb_seconds, which is read plus compare for most fields. A run that made no timed read adds no observation. Compare with gaia_api_gateway_shadow_postgres_seconds for the serve-only p99 within 2x test.",
+			geodbReadLatency,
+		],
 	] as const) {
 		lines.push(`# HELP ${name} ${help}`, `# TYPE ${name} histogram`)
 		// The geo-db series carries `scope`; the PostgreSQL one has none, so its keys are the bare field.
 		for (const field of fields)
-			for (const scope of map === geodbLatency ? READ_SCOPES : [null]) {
+			for (const scope of map === postgresLatency ? [null] : READ_SCOPES) {
 				const histogram = map.get(scope === null ? field : `${field}\t${scope}`) ?? {
 					counts: new Array<number>(SHADOW_LATENCY_BUCKETS_SECONDS.length + 1).fill(0),
 					sum: 0,
@@ -771,6 +785,7 @@ export function __resetGatewayMetricsForTests(): void {
 	fieldRequests.clear()
 	postgresLatency.clear()
 	geodbLatency.clear()
+	geodbReadLatency.clear()
 	stageLatency.clear()
 	stageFields.clear()
 	stageShapes.clear()

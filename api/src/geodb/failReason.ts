@@ -91,7 +91,14 @@ export function errorCode(error: unknown): ErrorCode {
 export const READ_SCOPES = ["one", "every"] as const
 export type ReadScope = (typeof READ_SCOPES)[number]
 
-export type ShadowStore = {reason?: FailReason; error?: unknown; readScope?: ReadScope; shape?: string}
+export type ShadowStore = {
+	reason?: FailReason
+	error?: unknown
+	readScope?: ReadScope
+	shape?: string
+	/** [start, end] in performance.now() ms of each pool read the shadow made, a failed one included. */
+	readSpans?: [number, number][]
+}
 
 const scope = new AsyncLocalStorage<ShadowStore>()
 
@@ -130,6 +137,38 @@ export function noteShadowShape(shape: string): void {
 /** The shape the running shadow noted, or undefined (no shape label). */
 export function notedShadowShape(): string | undefined {
 	return scope.getStore()?.shape
+}
+
+/**
+ * Starts timing one pool read for the running shadow; call the returned function when the read settles (a failed read
+ * included). A no-op outside a `withFailureScope`. The gateway turns the spans into the read-only latency series.
+ */
+export function beginShadowRead(): () => void {
+	const store = scope.getStore()
+	if (!store) return () => {}
+	const start = performance.now()
+	return () => {
+		const spans = store.readSpans ?? []
+		spans.push([start, performance.now()])
+		store.readSpans = spans
+	}
+}
+
+/** Seconds the shadow spent waiting on geo-db: the union of its read spans (parallel reads count once), or undefined with none. */
+export function shadowReadSeconds(store: ShadowStore): number | undefined {
+	const spans = [...(store.readSpans ?? [])].sort((a, b) => a[0] - b[0])
+	const first = spans[0]
+	if (!first) return undefined
+	let total = 0
+	let [from, to] = first
+	for (const [start, end] of spans) {
+		if (start > to) {
+			total += to - from
+			from = start
+			to = end
+		} else to = Math.max(to, end)
+	}
+	return (total + (to - from)) / 1000
 }
 
 /** Called by the pool when a read rejects; a no-op outside a `withFailureScope`. */
