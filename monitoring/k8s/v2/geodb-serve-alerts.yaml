@@ -694,11 +694,17 @@ spec:
           # without this series.
           # owner_room and claim_queue_expiry should be zero, so any refusal in 15m fires. frame_or_outbox_bound
           # and no_figures have a non-zero baseline (worst observed hour: 7), so they fire on more than 10 in 1h.
+          # exceeds_capacity (geo-db 24c99912ae) is a read whose pin floor passes the whole page budget, which no
+          # retry can fix; the every-Space createdAt shadow produces ~380/h of them (previously counted as
+          # owner_room), so it fires only above 1000 in 1h. Pins before that commit never emit the value, so the
+          # clause stays silent there, and owner_room goes back to meaning a real commit-room refusal.
           # The 5m "for" lets the 1h window confirm a sustained rate before paging.
           expr: |
             sum by (reason) (increase(geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason=~"owner_room|claim_queue_expiry"}[15m])) > 0
               or
             sum by (reason) (increase(geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason=~"frame_or_outbox_bound|no_figures"}[1h])) > 10
+              or
+            sum by (reason) (increase(geodb_requests_refused_by_reason_total{namespace="gaia", job="geodb", reason="exceeds_capacity"}[1h])) > 1000
           for: 5m
           labels:
             severity: warning
@@ -709,8 +715,9 @@ spec:
             description: >-
               geodb_requests_refused_by_reason_total{reason="{{ $labels.reason }}"} rose
               (any increase in 15m for owner_room and claim_queue_expiry; more than 10 in 1h for
-              frame_or_outbox_bound and no_figures).
-              owner_room is a commit refused for its owner's room; frame_or_outbox_bound is a frame,
+              frame_or_outbox_bound and no_figures; more than 1000 in 1h for exceeds_capacity).
+              owner_room is a commit refused for its owner's room; exceeds_capacity is a read whose pin floor
+              passes the whole page budget (permanent for that request shape, so only a high rate fires); frame_or_outbox_bound is a frame,
               outbox, or authors-list bound; claim_queue_expiry is a read whose turn in the query
               region's FIFO timed out at claim_timeout_ns; no_figures is any other ResourceExhausted
               without figures (e.g. no thread for the deadline). Inspect serve logs and capacity metrics
