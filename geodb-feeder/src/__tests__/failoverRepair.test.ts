@@ -11,6 +11,7 @@ import {
 	type PgRelation,
 	parseAddIntent,
 	parseArgs,
+	parseIdsFile,
 	repairKey,
 	runFailoverRepair,
 	scanSpace,
@@ -487,7 +488,7 @@ describe("parseArgs: scan", () => {
 		expect(() => parseArgs(["--select=scan"])).toThrow(/exactly one --space/)
 		expect(() => parseArgs(["--select=scan", "--space", SPACE, "--expect", "5"])).toThrow(/--expect-max/)
 		expect(() => parseArgs(["--select=scan", "--space", SPACE, "--apply"])).toThrow(/--expect-max/)
-		expect(() => parseArgs(["--select=other"])).toThrow(/errors or scan/)
+		expect(() => parseArgs(["--select=other"])).toThrow(/errors, scan or ids/)
 		expect(() => parseArgs(["--type", TOPICS])).toThrow(/--select=scan/)
 	})
 })
@@ -615,5 +616,82 @@ describe("runFailoverRepair: scan", () => {
 		const r = await runFailoverRepair(d, SCAN)
 		expect(r.outcome).toBe("failed")
 		expect(r.reason).toMatch(/scan failed/)
+	})
+})
+
+// --- ids selection ----------------------------------------------------------------------------------------------------
+
+const IDS = parseArgs(["--select=ids", "--space", SPACE, "--ids-file", "ids.txt", "--read-rps", "0"])
+
+/** Ids deps over a world: Postgres by relation id (statement id for a v4 id), geo-db cards from `active`. */
+function idsDeps(w: World, opts: {apply?: boolean} = {}): FailoverRepairDeps {
+	const d = deps(w, "", opts)
+	d.pgByRelation = async (_space, ids) =>
+		new Map([...w.pg.entries()].filter(([, r]) => ids.includes(r.id)).map(([_k, r]) => [cid("statement", r.id), r]))
+	return d
+}
+
+describe("parseIdsFile and parseArgs: ids", () => {
+	it("reads one id a line, drops comments, blanks and duplicates, and names a bad line", () => {
+		expect(parseIdsFile(`# audit\n${sid(1)}\n\n${dashed(sid(2))} # two\n${sid(1).toUpperCase()}\n`)).toEqual([
+			sid(1),
+			sid(2),
+		])
+		expect(parseIdsFile("")).toEqual([])
+		expect(() => parseIdsFile(`${sid(1)}\nnot-an-id\n`)).toThrow(/line 2/)
+	})
+	it("needs one space and a file, and --expect with --apply", () => {
+		expect(IDS).toMatchObject({select: "ids", spaces: [SPACE], idsFile: "ids.txt"})
+		expect(() => parseArgs(["--select=ids", "--ids-file", "f"])).toThrow(/exactly one --space/)
+		expect(() => parseArgs(["--select=ids", "--space", SPACE])).toThrow(/--ids-file/)
+		expect(() => parseArgs(["--select=ids", "--space", SPACE, "--ids-file", "f", "--apply"])).toThrow(/--expect/)
+		expect(() => parseArgs(["--select=ids", "--space", SPACE, "--ids-file", "f", "--type", TOPICS])).toThrow(
+			/--select=scan/,
+		)
+		expect(() => parseArgs(["--ids-file", "f", "--offsets", "1-2"])).toThrow(/--select=ids/)
+	})
+})
+
+describe("runFailoverRepair: ids", () => {
+	it("dry run plans only the named ids, reads nothing else, and applies nothing", async () => {
+		const w = world([1, 2, 3])
+		const r = await runFailoverRepair(idsDeps(w), {...IDS, ids: [sid(1), sid(3)]})
+		expect(r.outcome).toBe("dry-run")
+		expect(r.selected).toBe(2)
+		expect(r.planned.map((p) => p.sid)).toEqual([sid(1), sid(3)])
+		expect(w.applied).toEqual([])
+	})
+	it("refuses when --expect differs, and reports an id Postgres no longer holds", async () => {
+		const w = world([1, 2])
+		const a = {...IDS, ids: [sid(1), sid(2), sid(9)]}
+		expect((await runFailoverRepair(idsDeps(w), {...a, expect: 3})).outcome).toBe("refused")
+		const r = await runFailoverRepair(idsDeps(w), a)
+		expect(r.skipped).toEqual({"pg-missing": 1})
+		expect(r.selected).toBe(2)
+	})
+	it("applies closed ids and writes the Postgres body of an absent one; a rerun plans nothing to send", async () => {
+		const w = world([1, 2])
+		w.closed.delete(sid(2)) // geo-db never held id 2 (or purged it)
+		const a = {...IDS, ids: [sid(1), sid(2)], apply: true, expect: 2}
+		const r = await runFailoverRepair(idsDeps(w, {apply: true}), a)
+		expect(r.outcome).toBe("applied")
+		expect(r.sent).toBe(2)
+		expect(r.absent).toBe(1)
+		expect(w.active.has(sid(1))).toBe(true)
+		expect(w.active.has(sid(2))).toBe(true)
+		const again = await runFailoverRepair(idsDeps(w, {apply: true}), a)
+		expect(again.sent).toBe(0)
+		expect(again.classes["active-same"]).toBe(2)
+	})
+	it("re-reads a remapped (non-v4) relation by its own id before the write", async () => {
+		const relId = "5c7c426d6238567297514e6104cc1f2a"
+		const stmt = cid("statement", relId)
+		const w = world([])
+		w.pg.set(stmt, pgOf(7, {id: relId}))
+		w.closed.set(stmt, row(7, {statement: stmt}))
+		const r = await runFailoverRepair(idsDeps(w, {apply: true}), {...IDS, ids: [relId], apply: true, expect: 1})
+		expect(r.raced).toBe(0)
+		expect(r.sent).toBe(1)
+		expect(w.active.has(stmt)).toBe(true)
 	})
 })
