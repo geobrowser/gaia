@@ -1,0 +1,894 @@
+{
+	"schema": "geodb-intent-shadow-golden/v1",
+	"chunkKeyDomain": "geodb-feeder:chunk:v1",
+	"caseCount": 35,
+	"cases": [
+		{
+			"name": "create-entity-minimal",
+			"category": "create",
+			"description": "Minimal createEntity with a v4 UUID and no property values",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-create-entity-minimal",
+			"partition": 0,
+			"offset": "1001",
+			"chunkSize": 200,
+			"intents": [".{ .create_entity = \"11111111111141118111111111111111\" }"],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 1,
+					"key": "ce1edeb898c64346809ecb784e6bd69e"
+				}
+			]
+		},
+		{
+			"name": "create-entity-legacy-id-map",
+			"category": "create",
+			"description": "createEntity with non-v4 legacy ID and legacyMap enabled",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-create-entity-legacy-id-map",
+			"partition": 0,
+			"offset": "1002",
+			"chunkSize": 200,
+			"options": {
+				"legacyMap": true
+			},
+			"intents": [
+				".{ .create_entity = \"5e53cd6f1a844c489dd6720f98cd0dd5\" }",
+				".{ .add = .{ .id = \"c7a0358da3da457bb97abaedc3246732\", .entity = \"5e53cd6f1a844c489dd6720f98cd0dd5\", .property = \"735016d93bbc4127b128a98e725c0762\", .value = .{ .bytes = \"000000000000000000000000000000ab\" } } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 2,
+					"key": "7d05a2b9054547fd94772cc46ab74929"
+				}
+			]
+		},
+		{
+			"name": "create-entity-text-plain",
+			"category": "create",
+			"description": "createEntity with an untagged text value (emits unset + set)",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-create-entity-text-plain",
+			"partition": 0,
+			"offset": "1003",
+			"chunkSize": 200,
+			"intents": [
+				".{ .create_entity = \"11111111111141118111111111111111\" }",
+				".{ .unset = .{ .entity = \"11111111111141118111111111111111\", .property = \"44444444444444448444444444444444\" } }",
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"44444444444444448444444444444444\", .value = .{ .text = \"Geo Protocol\" } } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 3,
+					"key": "bf5699bc57f94f99a6ae27620edc31c4"
+				}
+			]
+		},
+		{
+			"name": "create-entity-text-escaped",
+			"category": "create",
+			"description": "createEntity text with quotes, backslashes, newlines, tabs, control byte, and UTF-8",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-create-entity-text-escaped",
+			"partition": 0,
+			"offset": "1004",
+			"chunkSize": 200,
+			"intents": [
+				".{ .create_entity = \"11111111111141118111111111111111\" }",
+				".{ .unset = .{ .entity = \"11111111111141118111111111111111\", .property = \"55555555555545558555555555555555\" } }",
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"55555555555545558555555555555555\", .value = .{ .text = \"Line1 \\\"q\\\" \\\\ slash\\nLine2\\t\\r\\x01café\" } } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 3,
+					"key": "1cde0c81c66a4eb6bcf5b5257e4756f3"
+				}
+			]
+		},
+		{
+			"name": "create-entity-text-language-en",
+			"category": "create",
+			"description": "createEntity text carrying the Geo genesis English language id",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-create-entity-text-language-en",
+			"partition": 0,
+			"offset": "1005",
+			"chunkSize": 200,
+			"intents": [
+				".{ .create_entity = \"11111111111141118111111111111111\" }",
+				".{ .unset = .{ .entity = \"11111111111141118111111111111111\", .property = \"44444444444444448444444444444444\" } }",
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"44444444444444448444444444444444\", .value = .{ .text = \"Hello\" }, .language = \"en\" } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 3,
+					"key": "75977eb0b95c4457a2b401cea5ba402b"
+				}
+			]
+		},
+		{
+			"name": "create-entity-text-language-unknown",
+			"category": "create",
+			"description": "createEntity text with an unknown language id (falls back to untagged)",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-create-entity-text-language-unknown",
+			"partition": 0,
+			"offset": "1006",
+			"chunkSize": 200,
+			"intents": [
+				".{ .create_entity = \"11111111111141118111111111111111\" }",
+				".{ .unset = .{ .entity = \"11111111111141118111111111111111\", .property = \"44444444444444448444444444444444\" } }",
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"44444444444444448444444444444444\", .value = .{ .text = \"Fallback\" } } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 3,
+					"key": "9bd673084a0a49d4b025624a89ff75cb"
+				}
+			]
+		},
+		{
+			"name": "create-entity-primitives",
+			"category": "create",
+			"description": "createEntity with integer, boolean, float, and normalized decimal values",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-create-entity-primitives",
+			"partition": 0,
+			"offset": "1007",
+			"chunkSize": 200,
+			"intents": [
+				".{ .create_entity = \"11111111111141118111111111111111\" }",
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"66666666666646668666666666666666\", .value = .{ .number = 42 } } }",
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"77777777777747778777777777777777\", .value = .{ .boolean = true } } }",
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"88888888888848888888888888888888\", .value = .{ .decimal = \"314,-2\" } } }",
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"99999999999949998999999999999999\", .value = .{ .decimal = \"15,-1\" } } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 5,
+					"key": "4fbc729a38d64d3cb6a127bb6a6d0682"
+				}
+			]
+		},
+		{
+			"name": "create-entity-temporal-and-point",
+			"category": "create",
+			"description": "createEntity with datetime, day/month/year date, and 3D point values",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-create-entity-temporal-and-point",
+			"partition": 0,
+			"offset": "1008",
+			"chunkSize": 200,
+			"intents": [
+				".{ .create_entity = \"11111111111141118111111111111111\" }",
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa\", .value = .{ .instant = \"1796992496789000\" } } }",
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"bbbbbbbbbbbb4bbb8bbbbbbbbbbbbbbb\", .value = .{ .date = \"2,2026,12,11\" } } }",
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"cccccccccccc4ccc8ccccccccccccccc\", .value = .{ .point = \"-122.4194, 37.7749, 16.5\" } } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 4,
+					"key": "681cf511942240f4b67eef48b458ee59"
+				}
+			]
+		},
+		{
+			"name": "create-entity-with-times",
+			"category": "create",
+			"description": "createEntity with entityTimes (blockSeconds) emitting createdAt and updatedAt",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-create-entity-with-times",
+			"partition": 0,
+			"offset": "1009",
+			"chunkSize": 200,
+			"options": {
+				"blockSeconds": 1765456789
+			},
+			"intents": [
+				".{ .create_entity = \"11111111111141118111111111111111\" }",
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"66666666666646668666666666666666\", .value = .{ .number = 1 } } }",
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"74d9c34835444345969a3c9d70362ea5\", .value = .{ .instant = \"1765456789000000\" } } }",
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"c5f5b46a774442acb138c3cba948acec\", .value = .{ .instant = \"1765456789000000\" } } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 4,
+					"key": "bd85b1e0a7804400b0bb88d8e3f9aaea"
+				}
+			]
+		},
+		{
+			"name": "create-entity-known-entity-update",
+			"category": "create",
+			"description": "createEntity on an already-known entity skips create_entity and emits only updatedAt",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-create-entity-known-entity-update",
+			"partition": 0,
+			"offset": "1010",
+			"chunkSize": 200,
+			"options": {
+				"blockSeconds": 1765456800
+			},
+			"contextSeed": {
+				"knownEntities": ["11111111111141118111111111111111"]
+			},
+			"intents": [
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"66666666666646668666666666666666\", .value = .{ .number = 2 } } }",
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"c5f5b46a774442acb138c3cba948acec\", .value = .{ .instant = \"1765456800000000\" } } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 2,
+					"key": "36442b6fdbb34ffcb25cfc190b749ccc"
+				}
+			]
+		},
+		{
+			"name": "create-entity-duplicate-property-supersede",
+			"category": "create",
+			"description": "Duplicate property in one createEntity op: only the last value is emitted",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-create-entity-duplicate-property-supersede",
+			"partition": 0,
+			"offset": "1011",
+			"chunkSize": 200,
+			"intents": [
+				".{ .create_entity = \"11111111111141118111111111111111\" }",
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"66666666666646668666666666666666\", .value = .{ .number = 20 } } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 2,
+					"key": "a400b1481be5441fb3182f4934aeef48"
+				}
+			]
+		},
+		{
+			"name": "value-claim-float-with-unit",
+			"category": "value_claim",
+			"description": "Float value with unit and valueClaims=true emits .unit and .kind = float",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-value-claim-float-with-unit",
+			"partition": 0,
+			"offset": "2001",
+			"chunkSize": 200,
+			"options": {
+				"valueClaims": true
+			},
+			"intents": [
+				".{ .create_entity = \"11111111111141118111111111111111\" }",
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"88888888888848888888888888888888\", .value = .{ .decimal = \"986,-1\" }, .unit = \"f1f1f1f1f1f14f1f8f1f1f1f1f1f1f1f\", .kind = \"float\" } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 2,
+					"key": "45e45212d802484abc0eae97a06ccbd3"
+				}
+			]
+		},
+		{
+			"name": "value-claim-decimal-trailing-zeros",
+			"category": "value_claim",
+			"description": "Decimal 15.00 with unit and valueClaims=true preserves .original text",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-value-claim-decimal-trailing-zeros",
+			"partition": 0,
+			"offset": "2002",
+			"chunkSize": 200,
+			"options": {
+				"valueClaims": true
+			},
+			"intents": [
+				".{ .create_entity = \"11111111111141118111111111111111\" }",
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"99999999999949998999999999999999\", .value = .{ .decimal = \"15,0\" }, .unit = \"f1f1f1f1f1f14f1f8f1f1f1f1f1f1f1f\", .original = \"15.00\" } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 2,
+					"key": "29cd8e28eaa54c0e9699d2194d4dec63"
+				}
+			]
+		},
+		{
+			"name": "value-claim-datetime-original",
+			"category": "value_claim",
+			"description": "Datetime with valueClaims=true carries .original ISO text",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-value-claim-datetime-original",
+			"partition": 0,
+			"offset": "2003",
+			"chunkSize": 200,
+			"options": {
+				"valueClaims": true
+			},
+			"intents": [
+				".{ .create_entity = \"11111111111141118111111111111111\" }",
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa\", .value = .{ .instant = \"1796940000000000\" }, .original = \"2026-12-11T00:00:00+02:00\" } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 2,
+					"key": "52eb5c7463f8454880a058ddac8d27c6"
+				}
+			]
+		},
+		{
+			"name": "value-claim-date-original",
+			"category": "value_claim",
+			"description": "Month-precision date with valueClaims=true carries .original text",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-value-claim-date-original",
+			"partition": 0,
+			"offset": "2004",
+			"chunkSize": 200,
+			"options": {
+				"valueClaims": true
+			},
+			"intents": [
+				".{ .create_entity = \"11111111111141118111111111111111\" }",
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"bbbbbbbbbbbb4bbb8bbbbbbbbbbbbbbb\", .value = .{ .date = \"1,2026,12,0\" }, .original = \"2026-12\" } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 2,
+					"key": "cf72b69f88bd4139bb09bed723315c83"
+				}
+			]
+		},
+		{
+			"name": "value-claim-point-precision-original",
+			"category": "value_claim",
+			"description": "Point with extra fractional digits carries rounded .point and .original text",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-value-claim-point-precision-original",
+			"partition": 0,
+			"offset": "2005",
+			"chunkSize": 200,
+			"options": {
+				"valueClaims": true
+			},
+			"intents": [
+				".{ .create_entity = \"11111111111141118111111111111111\" }",
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"cccccccccccc4ccc8ccccccccccccccc\", .value = .{ .point = \"1.12345679, 2\" }, .original = \"1.1234567895, 2.0000000000\" } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 2,
+					"key": "ee1d9bba010e4823bbaa0a586b325077"
+				}
+			]
+		},
+		{
+			"name": "value-claim-time-kind",
+			"category": "value_claim",
+			"description": "Time value with valueClaims=true emits unset + text with .kind = time",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-value-claim-time-kind",
+			"partition": 0,
+			"offset": "2006",
+			"chunkSize": 200,
+			"options": {
+				"valueClaims": true
+			},
+			"intents": [
+				".{ .create_entity = \"11111111111141118111111111111111\" }",
+				".{ .unset = .{ .entity = \"11111111111141118111111111111111\", .property = \"dddddddddddd4ddd8ddddddddddddddd\" } }",
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"dddddddddddd4ddd8ddddddddddddddd\", .value = .{ .text = \"14:30:00Z\" }, .kind = \"time\" } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 3,
+					"key": "f6dbf2486e344943ac72eac801bd47b4"
+				}
+			]
+		},
+		{
+			"name": "value-claim-schedule-kind",
+			"category": "value_claim",
+			"description": "Schedule value with valueClaims=true emits unset + text with .kind = schedule",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-value-claim-schedule-kind",
+			"partition": 0,
+			"offset": "2007",
+			"chunkSize": 200,
+			"options": {
+				"valueClaims": true
+			},
+			"intents": [
+				".{ .create_entity = \"11111111111141118111111111111111\" }",
+				".{ .unset = .{ .entity = \"11111111111141118111111111111111\", .property = \"eeeeeeeeeeee4eee8eeeeeeeeeeeeeee\" } }",
+				".{ .set = .{ .entity = \"11111111111141118111111111111111\", .property = \"eeeeeeeeeeee4eee8eeeeeeeeeeeeeee\", .value = .{ .text = \"FREQ=WEEKLY;BYDAY=MO,WE,FR\" }, .kind = \"schedule\" } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 3,
+					"key": "ebedd7f1ee9f449ba351664a9cdb5868"
+				}
+			]
+		},
+		{
+			"name": "close-update-entity-unset",
+			"category": "close",
+			"description": "updateEntity unsetting properties in both string and {property} forms",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-close-update-entity-unset",
+			"partition": 0,
+			"offset": "3001",
+			"chunkSize": 200,
+			"contextSeed": {
+				"knownEntities": ["11111111111141118111111111111111"]
+			},
+			"intents": [
+				".{ .unset = .{ .entity = \"11111111111141118111111111111111\", .property = \"44444444444444448444444444444444\" } }",
+				".{ .unset = .{ .entity = \"11111111111141118111111111111111\", .property = \"55555555555545558555555555555555\" } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 2,
+					"key": "b3ecfddf085144bab9d7554cf6d773c7"
+				}
+			]
+		},
+		{
+			"name": "close-delete-entity",
+			"category": "close",
+			"description": "deleteEntity on a known entity emits delete_entity and suppresses entity times",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-close-delete-entity",
+			"partition": 0,
+			"offset": "3002",
+			"chunkSize": 200,
+			"options": {
+				"blockSeconds": 1765456900
+			},
+			"contextSeed": {
+				"knownEntities": ["11111111111141118111111111111111"]
+			},
+			"intents": [".{ .delete_entity = \"11111111111141118111111111111111\" }"],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 1,
+					"key": "3c4e0d8d0b2149809c5bd5afa19b2bf5"
+				}
+			]
+		},
+		{
+			"name": "close-delete-entity-predates-window",
+			"category": "close",
+			"description": "deleteEntity on an unknown entity emits zero intents and zero chunks",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-close-delete-entity-predates-window",
+			"partition": 0,
+			"offset": "3003",
+			"chunkSize": 200,
+			"intents": [],
+			"chunkKeys": []
+		},
+		{
+			"name": "close-delete-relation",
+			"category": "close",
+			"description": "deleteRelation on a known relation emits set_active false",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-close-delete-relation",
+			"partition": 0,
+			"offset": "3004",
+			"chunkSize": 200,
+			"contextSeed": {
+				"knownStatements": ["34343434343443438343434343434343"]
+			},
+			"intents": [".{ .set_active = .{ .statement = \"34343434343443438343434343434343\", .active = false } }"],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 1,
+					"key": "be18b1ce9d85438e99c2290f4dae0451"
+				}
+			]
+		},
+		{
+			"name": "close-delete-moved-relation",
+			"category": "close",
+			"description": "deleteRelation on a moved relation closes its replacement statement id",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-close-delete-moved-relation",
+			"partition": 0,
+			"offset": "3005",
+			"chunkSize": 200,
+			"contextSeed": {
+				"knownStatements": ["34343434343443438343434343434343"],
+				"relations": {
+					"34343434343443438343434343434343": {
+						"from": "11111111111141118111111111111111",
+						"prop": "12121212121241218121212121212121",
+						"current": "78787878787847878787878787878787"
+					}
+				}
+			},
+			"intents": [".{ .set_active = .{ .statement = \"78787878787847878787878787878787\", .active = false } }"],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 1,
+					"key": "3f3d28fd30ec4412a53a76f4be923d8f"
+				}
+			]
+		},
+		{
+			"name": "relation-create-basic",
+			"category": "relation",
+			"description": "createRelation ensures from-entity and emits reference add",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-relation-create-basic",
+			"partition": 0,
+			"offset": "4001",
+			"chunkSize": 200,
+			"intents": [
+				".{ .create_entity = \"11111111111141118111111111111111\" }",
+				".{ .add = .{ .id = \"34343434343443438343434343434343\", .entity = \"11111111111141118111111111111111\", .property = \"12121212121241218121212121212121\", .value = .{ .reference = \"22222222222242228222222222222222\" } } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 2,
+					"key": "6378f6f11dd34bc894b4de98f295f77f"
+				}
+			]
+		},
+		{
+			"name": "relation-create-positioned-and-legacy",
+			"category": "relation",
+			"description": "createRelation with non-v4 id, position, positions=true, and legacyMap=true",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-relation-create-positioned-and-legacy",
+			"partition": 0,
+			"offset": "4002",
+			"chunkSize": 200,
+			"options": {
+				"positions": true,
+				"legacyMap": true
+			},
+			"contextSeed": {
+				"knownEntities": ["11111111111141118111111111111111"]
+			},
+			"intents": [
+				".{ .add = .{ .id = \"ccf639ecb0224f47ba9c4753a9f4f7a0\", .entity = \"11111111111141118111111111111111\", .property = \"12121212121241218121212121212121\", .value = .{ .reference = \"22222222222242228222222222222222\" }, .position = \"a0\" } }",
+				".{ .add = .{ .id = \"9c43104f7d34497d91fc2eee74e1ecfd\", .statement = \"ccf639ecb0224f47ba9c4753a9f4f7a0\", .property = \"735016d93bbc4127b128a98e725c0762\", .value = .{ .bytes = \"deadbeefdeadbeefdeadbeefdeadbeef\" } } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 2,
+					"key": "3cd650b98bf1477fa2f3731ffa0ee110"
+				}
+			]
+		},
+		{
+			"name": "relation-create-full-facets-and-entity",
+			"category": "relation",
+			"description": "createRelation with all four space/version pins, verified=true, and relation entity",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-relation-create-full-facets-and-entity",
+			"partition": 0,
+			"offset": "4003",
+			"chunkSize": 200,
+			"options": {
+				"positions": true,
+				"facets": true
+			},
+			"contextSeed": {
+				"knownEntities": ["11111111111141118111111111111111"]
+			},
+			"intents": [
+				".{ .add = .{ .id = \"34343434343443438343434343434343\", .entity = \"11111111111141118111111111111111\", .property = \"12121212121241218121212121212121\", .value = .{ .reference = \"22222222222242228222222222222222\" }, .position = \"a1\" } }",
+				".{ .add = .{ .id = \"8857c49e98e240c48246612b386a52f6\", .statement = \"34343434343443438343434343434343\", .property = \"2a324bcf175f40f598e0022a89c08de0\", .value = .{ .text = \"10101010101040108010101010101010\" } } }",
+				".{ .add = .{ .id = \"8a55b5cc507c4b919379ede9e175f1a5\", .statement = \"34343434343443438343434343434343\", .property = \"ffda43ded53b47b5ae35b9177d9371d2\", .value = .{ .text = \"20202020202040208020202020202020\" } } }",
+				".{ .add = .{ .id = \"f8127e0ac5414f97b801e899a85eda6f\", .statement = \"34343434343443438343434343434343\", .property = \"5ade81839b2f481fbbd8a69f7294529b\", .value = .{ .text = \"30303030303040308030303030303030\" } } }",
+				".{ .add = .{ .id = \"6380f9d314794fcc9ec27450e013f788\", .statement = \"34343434343443438343434343434343\", .property = \"b44e0bce9de247b7bc55103a56b60109\", .value = .{ .text = \"40404040404040408040404040404040\" } } }",
+				".{ .add = .{ .id = \"7883e02d3c114668803b8e11c02a84f9\", .statement = \"34343434343443438343434343434343\", .property = \"b815142b724d42d8b25a32626db3bf8f\", .value = .{ .boolean = true } } }",
+				".{ .add = .{ .id = \"44a35391f9b741f18045db9b9bba460c\", .statement = \"34343434343443438343434343434343\", .property = \"a55c470ca7674af3b4d2d70329446cdf\", .value = .{ .reference = \"9a9a9a9a9a9a49a989a9a9a9a9a9a9a9\" } } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 7,
+					"key": "6151d5b496c641e6b5eab3c44bbe7d5f"
+				}
+			]
+		},
+		{
+			"name": "relation-update-position-move",
+			"category": "relation",
+			"description": "updateRelation moves a known relation with held facets via set_position + carried claims",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-relation-update-position-move",
+			"partition": 0,
+			"offset": "4004",
+			"chunkSize": 200,
+			"options": {
+				"positions": true,
+				"facets": true
+			},
+			"contextSeed": {
+				"knownStatements": ["34343434343443438343434343434343"],
+				"relations": {
+					"34343434343443438343434343434343": {
+						"from": "11111111111141118111111111111111",
+						"prop": "12121212121241218121212121212121",
+						"current": "34343434343443438343434343434343",
+						"facets": {
+							"toSpace": "10101010101040108010101010101010",
+							"verified": "true",
+							"entity": "9a9a9a9a9a9a49a989a9a9a9a9a9a9a9"
+						}
+					}
+				}
+			},
+			"intents": [
+				".{ .set_position = .{ .entity = \"11111111111141118111111111111111\", .property = \"12121212121241218121212121212121\", .id = \"34343434343443438343434343434343\", .replacement = \"76609daeb4844fe3bae215d39f11bd25\", .position = \"b2\" } }",
+				".{ .add = .{ .id = \"8d6c7224e01e4c3eb29ee28f9130a91a\", .statement = \"76609daeb4844fe3bae215d39f11bd25\", .property = \"2a324bcf175f40f598e0022a89c08de0\", .value = .{ .text = \"10101010101040108010101010101010\" } } }",
+				".{ .add = .{ .id = \"7904f8f055af41d19481f5182548c2d8\", .statement = \"76609daeb4844fe3bae215d39f11bd25\", .property = \"b815142b724d42d8b25a32626db3bf8f\", .value = .{ .boolean = true } } }",
+				".{ .add = .{ .id = \"dc8a85bf050944a684043001b6b1ba2c\", .statement = \"76609daeb4844fe3bae215d39f11bd25\", .property = \"a55c470ca7674af3b4d2d70329446cdf\", .value = .{ .reference = \"9a9a9a9a9a9a49a989a9a9a9a9a9a9a9\" } } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 4,
+					"key": "3e47281688554630969185dbf70f30a2"
+				}
+			]
+		},
+		{
+			"name": "relation-update-facets-set-and-unset",
+			"category": "relation",
+			"description": "updateRelation sets toSpace and unsets fromVersion on a known relation",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-relation-update-facets-set-and-unset",
+			"partition": 0,
+			"offset": "4005",
+			"chunkSize": 200,
+			"options": {
+				"facets": true
+			},
+			"contextSeed": {
+				"knownStatements": ["34343434343443438343434343434343"],
+				"relations": {
+					"34343434343443438343434343434343": {
+						"from": "11111111111141118111111111111111",
+						"prop": "12121212121241218121212121212121",
+						"current": "34343434343443438343434343434343",
+						"facets": {
+							"fromVersion": "40404040404040408040404040404040"
+						}
+					}
+				}
+			},
+			"intents": [
+				".{ .set = .{ .statement = \"34343434343443438343434343434343\", .property = \"2a324bcf175f40f598e0022a89c08de0\", .value = .{ .text = \"10101010101040108010101010101010\" } } }",
+				".{ .unset = .{ .statement = \"34343434343443438343434343434343\", .property = \"b44e0bce9de247b7bc55103a56b60109\" } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 2,
+					"key": "67a4619014094c8099d51599f0a87b29"
+				}
+			]
+		},
+		{
+			"name": "relation-update-position-in-same-edit",
+			"category": "relation",
+			"description": "createRelation followed by updateRelation position change in the same edit rewrites add",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-relation-update-position-in-same-edit",
+			"partition": 0,
+			"offset": "4006",
+			"chunkSize": 200,
+			"options": {
+				"positions": true
+			},
+			"contextSeed": {
+				"knownEntities": ["11111111111141118111111111111111"]
+			},
+			"intents": [
+				".{ .add = .{ .id = \"34343434343443438343434343434343\", .entity = \"11111111111141118111111111111111\", .property = \"12121212121241218121212121212121\", .value = .{ .reference = \"22222222222242228222222222222222\" }, .position = \"z9\" } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 1,
+					"key": "9e1c6a31d3d04ed596be99a36ad531ed"
+				}
+			]
+		},
+		{
+			"name": "set-active-reopen-same-edit",
+			"category": "set_active",
+			"description": "createRelation -> deleteRelation -> createRelation in one edit emits set_active true",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-set-active-reopen-same-edit",
+			"partition": 0,
+			"offset": "5001",
+			"chunkSize": 200,
+			"options": {
+				"positions": true
+			},
+			"contextSeed": {
+				"knownEntities": ["11111111111141118111111111111111"]
+			},
+			"intents": [
+				".{ .add = .{ .id = \"34343434343443438343434343434343\", .entity = \"11111111111141118111111111111111\", .property = \"12121212121241218121212121212121\", .value = .{ .reference = \"22222222222242228222222222222222\" }, .position = \"a5\" } }",
+				".{ .set_active = .{ .statement = \"34343434343443438343434343434343\", .active = false } }",
+				".{ .set_active = .{ .statement = \"34343434343443438343434343434343\", .active = true } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 3,
+					"key": "a354e2692a82486d8ccaa0e244ff752f"
+				}
+			]
+		},
+		{
+			"name": "set-active-reopen-after-earlier-edit",
+			"category": "set_active",
+			"description": "createRelation on a journaled closed statement emits set_active true + set_position + carried facets",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-set-active-reopen-after-earlier-edit",
+			"partition": 0,
+			"offset": "5002",
+			"chunkSize": 200,
+			"options": {
+				"positions": true,
+				"facets": true
+			},
+			"contextSeed": {
+				"knownEntities": ["11111111111141118111111111111111"],
+				"knownStatements": ["34343434343443438343434343434343"],
+				"closedStatements": ["34343434343443438343434343434343"],
+				"relations": {
+					"34343434343443438343434343434343": {
+						"from": "11111111111141118111111111111111",
+						"prop": "12121212121241218121212121212121",
+						"current": "34343434343443438343434343434343",
+						"facets": {
+							"verified": "true"
+						}
+					}
+				}
+			},
+			"intents": [
+				".{ .set_active = .{ .statement = \"34343434343443438343434343434343\", .active = true } }",
+				".{ .set_position = .{ .entity = \"11111111111141118111111111111111\", .property = \"12121212121241218121212121212121\", .id = \"34343434343443438343434343434343\", .replacement = \"1fd9ea3e044c4dc1822a198b36766aea\", .position = \"c3\" } }",
+				".{ .add = .{ .id = \"8f2f7f8ac5834f39bca5c093721cd7aa\", .statement = \"1fd9ea3e044c4dc1822a198b36766aea\", .property = \"b815142b724d42d8b25a32626db3bf8f\", .value = .{ .boolean = true } } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 3,
+					"key": "b8064e507f4143c286357a5ec7cff7de"
+				}
+			]
+		},
+		{
+			"name": "topic-reage-declare-and-redeclare",
+			"category": "topic_reage",
+			"description": "Declaring a Space topic then re-aging it to a newer topic via spaceTopicIntents (put + set_active)",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-topic-reage-declare-and-redeclare",
+			"partition": 0,
+			"offset": "6001",
+			"chunkSize": 200,
+			"intents": [
+				".{ .create_entity = \"da61033dbc2a4828b6bc2a5492fd6323\" }",
+				".{ .add = .{ .id = \"43110f873ee340baa1298d91abc20ca9\", .entity = \"da61033dbc2a4828b6bc2a5492fd6323\", .property = \"0249560173894904a354428215129068\", .value = .{ .reference = \"a19c345ab9864679b001d7d2138d88a1\" } } }",
+				".{ .set_active = .{ .statement = \"43110f873ee340baa1298d91abc20ca9\", .active = true } }",
+				".{ .put = .{ .id = \"8dfff1acb3814697b2ff447b2bb9df6b\", .entity = \"da61033dbc2a4828b6bc2a5492fd6323\", .property = \"02b0149f64744e4d9ba1574e36e066ad\", .value = .{ .reference = \"50505050505040508050505050505050\" } } }",
+				".{ .create_entity = \"da61033dbc2a4828b6bc2a5492fd6323\" }",
+				".{ .add = .{ .id = \"43110f873ee340baa1298d91abc20ca9\", .entity = \"da61033dbc2a4828b6bc2a5492fd6323\", .property = \"0249560173894904a354428215129068\", .value = .{ .reference = \"a19c345ab9864679b001d7d2138d88a1\" } } }",
+				".{ .set_active = .{ .statement = \"43110f873ee340baa1298d91abc20ca9\", .active = true } }",
+				".{ .put = .{ .id = \"d65c086629ae444883a95303d2b08e71\", .entity = \"da61033dbc2a4828b6bc2a5492fd6323\", .property = \"02b0149f64744e4d9ba1574e36e066ad\", .value = .{ .reference = \"60606060606040608060606060606060\" } } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 8,
+					"key": "6753751e5ee74f878bc1563ef4086e5f"
+				}
+			]
+		},
+		{
+			"name": "topic-reage-remove",
+			"category": "topic_reage",
+			"description": "Removing a Space topic via spaceTopicIntents (set_active false)",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-topic-reage-remove",
+			"partition": 0,
+			"offset": "6002",
+			"chunkSize": 200,
+			"intents": [".{ .set_active = .{ .statement = \"d65c086629ae444883a95303d2b08e71\", .active = false } }"],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 1,
+					"key": "10c181fafe7244f3a86b79c7b4a4b3a6"
+				}
+			]
+		},
+		{
+			"name": "failover-repair-reactivate-and-deactivate",
+			"category": "failover_repair",
+			"description": "Failover repair intents: reactivate closed relation statement and revert mismatched body",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": "edit-failover-repair-reactivate-and-deactivate",
+			"partition": 0,
+			"offset": "7001",
+			"chunkSize": 200,
+			"intents": [
+				".{ .set_active = .{ .statement = \"34343434343443438343434343434343\", .active = true } }",
+				".{ .set_active = .{ .statement = \"56565656565645658565656565656565\", .active = false } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 2,
+					"key": "faa48b02e44b4c6893a8252c0bf0dfac"
+				}
+			]
+		},
+		{
+			"name": "edge-idless-edit-offset-fallback-and-multichunk",
+			"category": "edge",
+			"description": "Edit with no edit id (partition:offset chunkKey fallback) and chunk boundary moved to keep facets with add",
+			"space": "a19c345ab9864679b001d7d2138d88a1",
+			"edit": null,
+			"partition": 1,
+			"offset": "8001",
+			"chunkSize": 2,
+			"options": {
+				"positions": true,
+				"facets": true
+			},
+			"contextSeed": {
+				"knownEntities": ["11111111111141118111111111111111", "22222222222242228222222222222222"]
+			},
+			"intents": [
+				".{ .add = .{ .id = \"34343434343443438343434343434343\", .entity = \"11111111111141118111111111111111\", .property = \"12121212121241218121212121212121\", .value = .{ .reference = \"22222222222242228222222222222222\" }, .position = \"a1\" } }",
+				".{ .add = .{ .id = \"8857c49e98e240c48246612b386a52f6\", .statement = \"34343434343443438343434343434343\", .property = \"2a324bcf175f40f598e0022a89c08de0\", .value = .{ .text = \"10101010101040108010101010101010\" } } }",
+				".{ .add = .{ .id = \"7883e02d3c114668803b8e11c02a84f9\", .statement = \"34343434343443438343434343434343\", .property = \"b815142b724d42d8b25a32626db3bf8f\", .value = .{ .boolean = true } } }",
+				".{ .add = .{ .id = \"56565656565645658565656565656565\", .entity = \"22222222222242228222222222222222\", .property = \"12121212121241218121212121212121\", .value = .{ .reference = \"33333333333343338333333333333333\" }, .position = \"a2\" } }"
+			],
+			"chunkKeys": [
+				{
+					"lo": 0,
+					"hi": 3,
+					"key": "5dfc557839be49f4be812bd06f30c41b"
+				},
+				{
+					"lo": 3,
+					"hi": 4,
+					"key": "25487526cd7144378cc58a30bd7726e6"
+				}
+			]
+		}
+	]
+}

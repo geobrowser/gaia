@@ -99,6 +99,11 @@ export type Config = {
 	 */
 	recordKeys: boolean
 	/**
+	 * GEODB_RECORD_CHUNK_KEYS: log/record each applied edit's chunk idempotency keys (`[lo, hi)` + `chunkKey`) for
+	 * stage-6 intent shadow comparison. Default off.
+	 */
+	recordChunkKeys: boolean
+	/**
 	 * The publisher's copy of the `system-spaces.json` ConfigMap value. Not the durable record: that is
 	 * `<DATA_DIR>/feeder/system-spaces.json` (systemSpaces.ts), which this is rendered from and can be rebuilt from.
 	 */
@@ -191,6 +196,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: {kafka?: 
 			? {enabled: true, keyPath: required(env, "GEODB_APPLIED_BLOCK_KEY_PATH")}
 			: {enabled: false, keyPath: ""},
 		recordKeys: flag(env.GEODB_RECORD_KEYS),
+		recordChunkKeys: flag(env.GEODB_RECORD_CHUNK_KEYS),
 		systemSpaceMapPath: env.GEODB_SYSTEM_SPACE_MAP_PATH ?? `${dataDir}/feeder/system-spaces.published.json`,
 		membership: {
 			dualWrite: flag(env.GEODB_MEMBERSHIP_DUAL_WRITE),

@@ -198,6 +198,7 @@ async function main(config: Config): Promise<void> {
 				entityTimes: config.entityTimes,
 				legacyMap: config.legacyIdMap,
 				valueClaims: config.valueClaims,
+				recordChunkKeys: config.recordChunkKeys,
 				appliedBlock,
 			},
 			abort,

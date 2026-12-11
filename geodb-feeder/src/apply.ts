@@ -31,6 +31,28 @@ export type ApplyDeps = {
 	 * `GEODB_RECORD_KEYS` path, which is turned on after serve is rolled, sets it.
 	 */
 	allowPut?: boolean
+	/**
+	 * GEODB_RECORD_CHUNK_KEYS: when true, record and log each applied idempotent edit's ordered list of chunk keys
+	 * (`[lo, hi)` + idempotency key) for intent shadow comparison. Default off.
+	 */
+	recordChunkKeys?: boolean
+	/** Optional sink invoked alongside the structured log when `recordChunkKeys` is true. */
+	onChunkKeys?: (record: ChunkKeyRecord) => void
+}
+
+export type ChunkKeyEntry = {
+	lo: number
+	hi: number
+	key: string
+}
+
+export type ChunkKeyRecord = {
+	space: string
+	geoSpace: string
+	edit?: string
+	partition: number
+	offset: string
+	chunks: ChunkKeyEntry[]
 }
 
 /** True for a ZON intent whose tag is `put`. */
@@ -146,12 +168,15 @@ export async function applyIntents(
 	assertPutAllowed(deps, intents)
 	let applied = 0
 	let deadLettered = 0
+	const recordedChunks: ChunkKeyEntry[] = []
 
 	const range = async (lo: number, hi: number): Promise<void> => {
 		const slice = intents.slice(lo, hi)
-		const outcome = await tryApply(deps, space, slice, meta.idempotent ? chunkKey(meta, lo, hi, slice) : null)
+		const key = meta.idempotent ? chunkKey(meta, lo, hi, slice) : null
+		const outcome = await tryApply(deps, space, slice, key)
 		if (outcome === "ok") {
 			applied += slice.length
+			if (deps.recordChunkKeys && key !== null) recordedChunks.push({lo, hi, key})
 			progress(hi)
 			return
 		}
@@ -201,6 +226,18 @@ export async function applyIntents(
 		if (hi !== Math.min(lo + chunk, intents.length)) deps.metrics.chunks.inc({result: "boundary_moved"})
 		await range(lo, hi)
 		lo = hi
+	}
+	if (deps.recordChunkKeys && meta.idempotent && recordedChunks.length > 0) {
+		const record: ChunkKeyRecord = {
+			space: meta.space,
+			geoSpace: space.geo,
+			...(meta.edit !== undefined ? {edit: meta.edit} : {}),
+			partition: meta.partition,
+			offset: meta.offset,
+			chunks: recordedChunks,
+		}
+		log("info", "edit chunk keys", record)
+		deps.onChunkKeys?.(record)
 	}
 	return {applied, deadLettered}
 }
