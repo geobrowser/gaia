@@ -19,7 +19,9 @@
  * - `pg-differs`: Postgres's relation names another entity, type or target than the refused add. Not touched.
  * - `active-same`: geo-db shows the id on the same cell with the same target. Already repaired (a rerun lands here).
  * - `active-other-body`: geo-db shows the id with another property or target. Not touched; reported for a decision.
- * - `target-held-other-id`: the cell already holds the Postgres target under another id. Not touched.
+ * - `target-held-other-id`: the cell already holds the Postgres target under another id. Not touched, unless Postgres
+ *   holds more relations on the cell than geo-db holds rows (two relations from one entity to one target, one of them
+ *   closed by a delete and re-create the feeder could not see): then the missing one is `closed` and re-activated.
  * - `closed`: no active row of the id. The refusal proves geo-db retained a lifespan for it, so this is a closed
  *   statement; planned `set_active true`. If geo-db has since purged it (a finite retention window), the apply is
  *   refused `StatementNotFound`/`ReactivationBelowFloorRefused`, the id is `absent`, and the Postgres body is written
@@ -159,6 +161,7 @@ export function classifyStatement(
 	add: ParsedAdd,
 	pg: PgRelation | undefined,
 	card: readonly CardRow[],
+	pgCell?: number,
 ): {klass: Klass; held?: CardRow[]} {
 	if (!pg) return {klass: "pg-missing"}
 	if (
@@ -173,7 +176,12 @@ export function classifyStatement(
 		return same ? {klass: "active-same"} : {klass: "active-other-body", held: own}
 	}
 	const cell = card.filter((r) => r.entity === add.entity && r.prop === add.property && r.value.includes(add.target))
-	if (cell.length > 0) return {klass: "target-held-other-id", held: cell}
+	// `pgCell`: how many Postgres relations sit on this (from, type, to). A move leaves one Postgres relation and one
+	// copy on the cell, so equal counts mean the cell is complete; more in Postgres means one of them is missing.
+	if (cell.length > 0) {
+		if (pgCell !== undefined && pgCell > cell.length) return {klass: "closed", held: cell}
+		return {klass: "target-held-other-id", held: cell}
+	}
 	return {klass: "closed"}
 }
 
@@ -332,6 +340,8 @@ export type ScanResult = {
 	entities: number
 	relations: number
 	activeSame: number
+	/** Per statement id: how many Postgres relations the scan saw on its (from, type, to). */
+	cellCounts: Map<string, number>
 }
 
 /**
@@ -385,6 +395,7 @@ export async function scanSpace(
 	const adds: DeadAdd[] = []
 	const pg = new Map<string, PgRelation>()
 	const cards = new Map<string, CardRow[]>()
+	const cellCounts = new Map<string, number>()
 	let activeSame = 0
 	let idx = 0
 	let done = 0
@@ -396,7 +407,13 @@ export async function scanSpace(
 			await pace()
 			const card = await deps.card(o.geo, f)
 			let kept = false
-			for (const r of byFrom.get(f) as PgRelation[]) {
+			const mine = byFrom.get(f) as PgRelation[]
+			const perCell = new Map<string, number>()
+			for (const r of mine) {
+				const k = `${r.type}|${r.to}`
+				perCell.set(k, (perCell.get(k) ?? 0) + 1)
+			}
+			for (const r of mine) {
 				const add: ParsedAdd = {
 					sid: cid("statement", r.id),
 					entity: f,
@@ -410,6 +427,7 @@ export async function scanSpace(
 				}
 				kept = true
 				pg.set(add.sid, r)
+				cellCounts.set(add.sid, perCell.get(`${r.type}|${r.to}`) ?? 1)
 				adds.push({
 					line: 0,
 					partition: -1,
@@ -434,7 +452,7 @@ export async function scanSpace(
 	}
 	await Promise.all(Array.from({length: Math.max(1, o.concurrency)}, worker))
 	adds.sort((a, b) => (a.sid < b.sid ? -1 : a.sid > b.sid ? 1 : 0))
-	return {adds, pg, cards, entities: keys.length, relations, activeSame}
+	return {adds, pg, cards, entities: keys.length, relations, activeSame, cellCounts}
 }
 
 export type FailoverRepairArgs = Window & {
@@ -588,6 +606,7 @@ export async function runFailoverRepair(
 		}
 		const pg = scan ? scan.pg : await deps.pg(space, adds)
 		const cards = scan ? scan.cards : new Map<string, CardRow[]>()
+		const cellBudget = new Map<string, number>()
 		for (const a of adds) {
 			const p = pg.get(a.sid)
 			let card: CardRow[] = []
@@ -600,7 +619,15 @@ export async function runFailoverRepair(
 				}
 				card = c
 			}
-			const k = classifyStatement(a, p, card)
+			const cellN = scan?.cellCounts.get(a.sid)
+			let k = classifyStatement(a, p, card, cellN)
+			// A cell short by n rows can take n re-activations, however many Postgres relations name it.
+			if (k.klass === "closed" && k.held) {
+				const key = `${a.entity}|${a.property}|${a.target}`
+				const left = cellBudget.get(key) ?? (cellN as number) - k.held.length
+				if (left <= 0) k = {klass: "target-held-other-id", held: k.held}
+				else cellBudget.set(key, left - 1)
+			}
 			count(a, k.klass)
 			if (k.klass === "closed" && p) {
 				pgOf.set(a.sid, p)
