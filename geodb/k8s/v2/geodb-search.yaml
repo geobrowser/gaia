@@ -8,6 +8,14 @@
 #   consumer   geodb-search-consumer: opens one card view per public Space on svc/geodb (the reader key, read only) and
 #              applies the cards to the index Space over loopback with the writer key. --max-opens bounds the opens in flight.
 #
+# The consumer names the index Space "Geo search index" (sys.Name) when it creates it, and again on open if the name is
+# missing, so the node lists it with a name and the web node path finds it; nothing here sets a name by hand. Its first
+# Edit takes the founding nonce (--found-nonce), used only while the node lists the Space with no head. Each session is
+# minted a grant of grant_ttl_s (300 below); the consumer dials the sink again, and retires and reopens each source
+# link, three quarters into the grant's life, so the 300 s TTL does not end the process. A scoped search over the
+# public Spaces themselves takes at most 4096 Spaces (MAX_SOURCES); the web node path searches the one index Space.
+# A source for a full run needs the geodb large profile (about 26 GiB of views budget), not the medium one.
+#
 # Nothing reads this node until the web app is told to: GEODB_SEARCH_STORE is unset everywhere, and the node is not
 # a configured store of any service. The consumer only reads geodb-0 (a view on the live serve), so the node can be
 # deleted at any time without touching geodb-0, the feeder or their volumes.
@@ -89,7 +97,8 @@ data:
       "$ip" "$src" "$GEODB_READER_KEYID" > /tmp/source.txt
     exec geodb-search-consumer --sink-binding /tmp/sink.txt --sink-key /etc/geodb/writer-key/key \
       --source-binding /tmp/source.txt --source-key /etc/geodb/reader-key/key \
-      --index-space "$(cat "$DATA/ctl/index-space")" --max-opens "$GEODB_SEARCH_MAX_OPENS" \
+      --index-space "$(cat "$DATA/ctl/index-space")" --found-nonce "$(cat "$DATA/ctl/nonce")" \
+      --max-opens "$GEODB_SEARCH_MAX_OPENS" \
       --seconds 31536000 --report 0
 ---
 apiVersion: v1
