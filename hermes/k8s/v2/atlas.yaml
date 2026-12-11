@@ -14,6 +14,8 @@ spec:
     metadata:
       labels:
         app: atlas
+        # geodb-ingress admits port 7447 only from pods carrying this label (scripts/check-geodb-ingress.py).
+        geodb-client: "true"
     spec:
       restartPolicy: Always
       imagePullSecrets:
