@@ -60,13 +60,87 @@ function servedPlan(plan: LightEntitiesPlan): {ordered: OrderedPlan; start: numb
 	return {ordered, start, ask: serve.wholeSet ? MAX_PAGE : start + plan.first}
 }
 
+/** The most (Space, Type) pairs one proof reads; a request naming more stays skipped. */
+const MAX_PROOF_READS = 4
+
+/**
+ * The (Space, Type) pairs whose unnarrowed ordered set bounds the answer, or null when it cannot be bounded. Any
+ * filter, vote or id narrowing, and any Space or Type list, only removes rows from the set of entities holding the
+ * property in that Space with that Type, so geo-db holding none of them proves every such page empty. Not provable:
+ * `includeWithoutValue` (adds rows without a value), a derived property, a key order geo-db cannot read exactly, or
+ * more than MAX_PROOF_READS pairs.
+ */
+function proofPairs(plan: LightEntitiesPlan): {ordered: OrderedPlan}[] | null {
+	const order = plan.propertyOrder
+	if (!plan.orderedServe || !order) return null
+	if (!EXACT_DATA_TYPES.has(order.dataType) || order.includeWithoutValue) return null
+	if (DERIVED_PROPERTIES.has(conformingId("entity", order.propertyId))) return null
+	if (!order.typeIds || order.typeIds.length === 0 || order.spaceIds.length === 0) return null
+	if (order.typeIds.length * order.spaceIds.length > MAX_PROOF_READS) return null
+	const pairs: {ordered: OrderedPlan}[] = []
+	for (const spaceId of order.spaceIds)
+		for (const typeId of order.typeIds)
+			pairs.push({
+				ordered: {
+					propertyId: order.propertyId,
+					spaceId,
+					typeId,
+					dataType: order.dataType,
+					direction: order.direction,
+					first: 1,
+					offset: 0,
+				},
+			})
+	return pairs
+}
+
+/**
+ * A request serving would not answer (narrowed, several Spaces or Types, a window it cannot cut): when geo-db holds no
+ * entity of any named Space and Type with the property, Postgres's empty page agrees with geo-db. One row found, a
+ * truncated or refused read, or no proof leaves it skipped (null); a failed read counts failed.
+ */
+async function checkEmptySet(
+	deps: EntityShadowDeps,
+	plan: LightEntitiesPlan,
+	label: string,
+): Promise<LightOutcome | null> {
+	const pairs = proofPairs(plan)
+	if (!pairs) return null
+	if (deps.budget && !deps.budget.tryAcquire(pairs.length)) return null
+	const started = performance.now()
+	try {
+		const signal = AbortSignal.timeout(deps.shadowPointReadTimeoutMs ?? 5000)
+		for (const {ordered} of pairs) {
+			// ask 1: a set holding any entity reads back `truncated`, which proves nothing and stays skipped.
+			const read = await readOrderedSet({...deps, orderPick: deps.orderPick === true}, ordered, signal, 1)
+			if (!read.ok || read.scored.length > 0) {
+				observeGeoDbRead((performance.now() - started) / 1000, "ok")
+				return null
+			}
+		}
+		observeGeoDbRead((performance.now() - started) / 1000, "ok")
+		const uncompared = plan.uncompared.filter((r) => r !== "order_completeness" && r !== "sampled_rows")
+		return {result: "match", uncompared, detail: {entities: 0, emptyPage: true}}
+	} catch (error) {
+		observeGeoDbRead((performance.now() - started) / 1000, "error")
+		try {
+			deps.log.warn(`${label} empty ordered set read failed`, {
+				reason: error instanceof GeoDbError ? error.reason : "error",
+				error: String(error),
+			})
+		} catch {}
+		if (isReadExhausted(error)) recordShadowWouldBeReadBudget(label, "empty_ordered_page")
+		return {result: "failed"}
+	}
+}
+
 export async function checkEmptyOrderedPage(
 	deps: EntityShadowDeps,
 	plan: LightEntitiesPlan,
 	label: string,
 ): Promise<LightOutcome | null> {
 	const served = servedPlan(plan)
-	if (!served) return null
+	if (!served) return checkEmptySet(deps, plan, label)
 	if (deps.budget && !deps.budget.tryAcquire(1)) return null
 	const started = performance.now()
 	try {

@@ -4307,9 +4307,18 @@ describe("entitiesOrderedByPropertyConnection shadow", () => {
 			const s = emptySetup([pageRow(1)])
 			const two = `${args}, typeIds: ["${TYPE}", "${HEX}"]`
 			await call(s.shadow as never, connection(two), {}, {data: {[ROOT]: {nodes: []}}})
-			expect(s.readEntitiesPage).not.toHaveBeenCalled()
+			// No page is served for it; the one-row existence proof finds an entity, so nothing is proved.
+			for (const c of s.readEntitiesPage.mock.calls) expect(c[0]).toMatchObject({first: 1})
 			expect(results()).toEqual({})
 			expect(skipped()).toEqual({empty_answer: 1})
+		})
+
+		it("counts a match where serving would decline the request (two Types) and geo-db holds none of them", async () => {
+			const s = emptySetup([])
+			const two = `${args}, typeIds: ["${TYPE}", "${HEX}"]`
+			await call(s.shadow as never, connection(two), {}, {data: {[ROOT]: {nodes: []}}})
+			expect(results()).toEqual({match: 1})
+			expect(skipped()).toEqual({})
 		})
 
 		it("stays skipped empty_answer when the geo-db read is truncated (proves nothing)", async () => {
