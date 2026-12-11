@@ -1,0 +1,327 @@
+# Search node, flag off (design doc "geo-db search node", rollout step 4). NOT applied by any deploy-v2 service: this file
+# is not named in deploy-v2.yml, so merging it deploys nothing. Apply it by hand, once, after the image tag below is set
+# (see the PR body for the order).
+#
+# One pod, two containers from the same geodb image:
+#   serve      geodb-serve on a fresh store of its own. It founds one Space (the index Space) at its first start and holds
+#              the search cards of every public Space there. Its own store secret and writer key, none shared with geodb-0.
+#   consumer   geodb-search-consumer: opens one card view per public Space on svc/geodb (the reader key, read only) and
+#              applies the cards to the index Space over loopback with the writer key. --max-opens bounds the opens in flight.
+#
+# Nothing reads this node until the web app is told to: GEODB_SEARCH_STORE is unset everywhere, and the node is not
+# a configured store of any service. The consumer only reads geodb-0 (a view on the live serve), so the node can be
+# deleted at any time without touching geodb-0, the feeder or their volumes.
+#
+# Secrets (created by hand, never in git):
+#   geodb-search-store-secret   secret.hex: 64 hex digits, this node's own store secret
+#   geodb-search-writer-key     key, keyid: the consumer's write key on this node
+#   geodb-reader-key            (existing) the consumer reads geodb-0 with it
+# ConfigMap geodb-space-map (existing, written by geodb-0's supervisor) gives geodb-0's node id for the pin.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: geodb-search-config
+  namespace: gaia
+data:
+  # serve.cfg takes no comments. This node holds one Space; spaces = 64 leaves room. No derived or work class.
+  serve.cfg: |
+    version = 1
+    server_rooms_carving = 67108864
+    session_requests_in_flight = 8
+    request_deadline_ms = 30000
+    spaces = 64
+    listen_before_open = true
+  # Writes the binding, founds the index Space at the first start (the nonce is kept on the volume, so a restart
+  # founds the same Space) and runs serve. The ws listener is the read carrier for the web app (anonymous reads of
+  # public Spaces, as a root Public Space is read); the tcp one is loopback, for the consumer. Only the consumer's
+  # writer key may write. The nonce is a version-4 uuid, which serve requires.
+  serve.sh: |
+    set -eu
+    DATA=/data
+    mkdir -p "$DATA/run" "$DATA/ctl" "$DATA/store"
+    cd "$DATA/run"
+    rm -f "$DATA/ctl/serving"
+    if [ ! -s "$DATA/ctl/nonce" ]; then
+      h=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+      v=$(printf '%x' $((8 + 0x$(printf %s "$h" | cut -c17) % 4)))
+      printf '%s4%s%s%s\n' "$(printf %s "$h" | cut -c1-12)" "$(printf %s "$h" | cut -c14-16)" "$v" "$(printf %s "$h" | cut -c18-32)" > "$DATA/ctl/nonce"
+    fi
+    cat > binding.txt <<BINDING
+    version = 1
+    listen = tcp:127.0.0.1:7447
+    listen = ws:0.0.0.0:7446 admits=anonymous
+    listen = http:0.0.0.0:9091 admits=anonymous routes=metrics,version
+    principal = $GEODB_WRITER_KEYID read=* write=* publish=*
+    grant_ttl_s = 300
+    BINDING
+    : > serve.log
+    geodb-serve --binding binding.txt --root "$DATA/store" --config /etc/geodb/serve.cfg \
+      --profile "$GEODB_PROFILE" --secret-file /etc/geodb/store-secret/secret.hex \
+      --allow-plaintext --found "$(cat "$DATA/ctl/nonce")" > serve.log 2>&1 &
+    pid=$!
+    trap 'kill -INT $pid 2>/dev/null; wait $pid; exit 0' TERM INT
+    tail -n +1 -F serve.log &
+    n=
+    while [ -z "$n" ]; do
+      kill -0 "$pid" 2>/dev/null || { wait "$pid"; exit 1; }
+      n=$(sed -n 's/^node: \([0-9a-f]\{64\}\).*/\1/p' serve.log | head -n 1)
+      [ -n "$n" ] || sleep 1
+    done
+    # A restart prints no founded line; the store keeps the pair in founded.txt (<space id> <nonce>).
+    f=$(awk 'NR==1{print $1}' "$DATA/store/founded.txt" 2>/dev/null || true)
+    [ -n "$f" ] || f=$(sed -n 's/^founded: \([0-9a-f]\{32\}\).*/\1/p' serve.log | head -n 1)
+    printf '%s\n' "$n" > "$DATA/ctl/node-id"
+    printf '%s\n' "$f" > "$DATA/ctl/index-space"
+    : > "$DATA/ctl/serving"
+    wait "$pid"
+  # The consumer's client bindings: serve over loopback (pinned to this node's own id) and geodb-0 at the Service's
+  # ClusterIP (pinned to the id geodb-0's supervisor published). Waits until both are known.
+  consumer.sh: |
+    set -eu
+    DATA=/data
+    until [ -e "$DATA/ctl/serving" ] && [ -s "$DATA/ctl/index-space" ]; do sleep 1; done
+    src=$(cat /etc/geodb/space-map/node-id 2>/dev/null) || src=
+    ip=$(getent hosts geodb.gaia.svc.cluster.local | cut -d' ' -f1) || ip=
+    [ -n "$src" ] && [ -n "$ip" ] || { echo "consumer: geodb-0 node id or Service address unknown"; exit 1; }
+    printf 'version = 1\nlisten = tcp:127.0.0.1:7447\nnode = %s\nprincipal = %s read=* write=* publish=*\n' \
+      "$(cat "$DATA/ctl/node-id")" "$GEODB_WRITER_KEYID" > /tmp/sink.txt
+    printf 'version = 1\nlisten = tcp:%s:7447\nnode = %s\nprincipal = %s read=* write=- publish=-\n' \
+      "$ip" "$src" "$GEODB_READER_KEYID" > /tmp/source.txt
+    exec geodb-search-consumer --sink-binding /tmp/sink.txt --sink-key /etc/geodb/writer-key/key \
+      --source-binding /tmp/source.txt --source-key /etc/geodb/reader-key/key \
+      --index-space "$(cat "$DATA/ctl/index-space")" --max-opens "$GEODB_SEARCH_MAX_OPENS" \
+      --seconds 31536000 --report 0
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: geodb-search
+  namespace: gaia
+  labels:
+    app: geodb-search
+spec:
+  type: ClusterIP
+  selector:
+    app: geodb-search
+  ports:
+    - name: ws
+      port: 7446
+      targetPort: ws
+      protocol: TCP
+    - name: metrics
+      port: 9091
+      targetPort: metrics
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: geodb-search
+  namespace: gaia
+  labels:
+    app: geodb-search
+spec:
+  # replicas 0 is the off state: the volume and the secrets stay, no pod runs. Scale to 1 to start it.
+  replicas: 1
+  serviceName: geodb-search
+  selector:
+    matchLabels:
+      app: geodb-search
+  podManagementPolicy: OrderedReady
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: geodb-search
+        # The consumer dials svc/geodb:7447, which geodb-ingress opens to gaia pods with this label only.
+        geodb-client: "true"
+    spec:
+      # No cluster API use: the pod publishes nothing to a ConfigMap.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 300
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001
+      imagePullSecrets:
+        - name: geo
+      # Same rule as geodb-0: never on a node with the geo-chat media worker.
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              namespaces: ["geo-chat"]
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: geo-chat-media-worker
+      volumes:
+        - name: config
+          configMap:
+            name: geodb-search-config
+        - name: store-secret
+          secret:
+            secretName: geodb-search-store-secret
+            defaultMode: 0440
+        - name: writer-key
+          secret:
+            secretName: geodb-search-writer-key
+            defaultMode: 0440
+        - name: reader-key
+          secret:
+            secretName: geodb-reader-key
+            defaultMode: 0440
+        - name: space-map
+          configMap:
+            name: geodb-space-map
+        - name: tmp
+          emptyDir: {}
+      containers:
+        - name: serve
+          # The same pin as geodb-0 (geodb-image-tag-lint requires it), and the pin roll moves it with the rest. This
+          # tag, 7200c6697b, has no geodb-search-consumer in its image and no LAND-SN commits: do NOT apply this file
+          # until a pin roll has moved every pin to a final build that has both (build-geodb-image.yml in this PR ships
+          # the consumer binary).
+          image: registry.digitalocean.com/geo/geodb:7200c6697b
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "/etc/geodb-search/serve.sh"]
+          terminationMessagePolicy: FallbackToLogsOnError
+          ports:
+            - name: ws
+              containerPort: 7446
+              protocol: TCP
+            - name: metrics
+              containerPort: 9091
+              protocol: TCP
+          env:
+            # Medium: the node holds one Space of cards, not the corpus. The 2,050 views are the SOURCE's cost
+            # (geodb-0), not this node's.
+            - name: GEODB_PROFILE
+              value: medium
+            - name: GEODB_WRITER_KEYID
+              valueFrom:
+                secretKeyRef:
+                  name: geodb-search-writer-key
+                  key: keyid
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: config
+              mountPath: /etc/geodb/serve.cfg
+              subPath: serve.cfg
+              readOnly: true
+            - name: config
+              mountPath: /etc/geodb-search
+              readOnly: true
+            - name: store-secret
+              mountPath: /etc/geodb/store-secret
+              readOnly: true
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "test -e /data/ctl/serving"]
+            periodSeconds: 2
+            failureThreshold: 30
+          startupProbe:
+            exec:
+              command: ["sh", "-c", "test -e /data/ctl/serving"]
+            periodSeconds: 2
+            failureThreshold: 600
+          resources:
+            requests:
+              memory: "5Gi"
+              cpu: "2"
+            limits:
+              memory: "7Gi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+        - name: consumer
+          image: registry.digitalocean.com/geo/geodb:7200c6697b
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "/etc/geodb-search/consumer.sh"]
+          terminationMessagePolicy: FallbackToLogsOnError
+          env:
+            - name: GEODB_SEARCH_MAX_OPENS
+              value: "16"
+            - name: GEODB_WRITER_KEYID
+              valueFrom:
+                secretKeyRef:
+                  name: geodb-search-writer-key
+                  key: keyid
+            - name: GEODB_READER_KEYID
+              valueFrom:
+                secretKeyRef:
+                  name: geodb-reader-key
+                  key: keyid
+          volumeMounts:
+            - name: data
+              mountPath: /data
+              readOnly: true
+            - name: config
+              mountPath: /etc/geodb-search
+              readOnly: true
+            - name: writer-key
+              mountPath: /etc/geodb/writer-key
+              readOnly: true
+            - name: reader-key
+              mountPath: /etc/geodb/reader-key
+              readOnly: true
+            - name: space-map
+              mountPath: /etc/geodb/space-map
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              memory: "1Gi"
+              cpu: "500m"
+            limits:
+              memory: "2Gi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: do-block-storage
+        resources:
+          requests:
+            storage: 20Gi
+---
+# Who may reach the node. 7446 (the ws carrier the web app reads) is open to the gaia namespace only; the web app's
+# own route into the cluster is not in this file (see the PR body). 9091 (metrics) is open to the monitoring namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: geodb-search-ingress
+  namespace: gaia
+spec:
+  podSelector:
+    matchLabels:
+      app: geodb-search
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gaia
+      ports:
+        - port: 7446
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - port: 9091
+          protocol: TCP
