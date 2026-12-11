@@ -118,6 +118,8 @@ export const POINT_READ_FIELDS = [ENTITIES_FIELD, RELATION_FIELD, RELATIONS_FIEL
 
 /** Most ids (or relation rows) one operation may ask geo-db about; a larger batch is not shadowed. */
 export const MAX_BATCH_IDS = 20
+/** Slice reads of one operation the shadow makes: each is a geo-db read that costs about the deadline in a huge Space. */
+export const MAX_SLICE_ROOTS_PER_OP = 8
 
 const refuse = (reason: UnsupportedReason): never => {
 	throw new Unsupported(reason)
@@ -1376,6 +1378,16 @@ async function judge(
 		try {
 			return await judgeSlice(deps, item, reads)
 		} catch (error) {
+			// A deadline on a slice read is a cost cliff (blob reads in a huge Space), not a wrong answer: unsupported, not failed.
+			if (error instanceof GeoDbError && error.reason === "timeout") {
+				deps.log.warn(`${label} read timed out`, {
+					entityId: item.fromEntityId,
+					spaceId: item.spaceId,
+					reason: error.reason,
+					error: String(error),
+				})
+				return {result: "unsupported", uncompared: [], reason: "timeout"}
+			}
 			deps.log.warn(`${label} read failed`, {
 				entityId: item.fromEntityId,
 				spaceId: item.spaceId,
@@ -1914,8 +1926,20 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 				}
 				return
 			}
-			const {reads, cardReads} = prefetchSpaceCards(deps, collected.items)
-			const judging = collected.items.map((item) => judge(deps, item, label, reads, cardReads, timing))
+			// Stopgap: one operation fans out a geo-db read per slice root; in a huge Space each costs about the 1500 ms
+			// deadline, so cap the slice reads of an operation and say the rest were sampled. Shadow only.
+			const sliceItems = collected.items.filter((item) => item.kind === "slice")
+			const items =
+				sliceItems.length > MAX_SLICE_ROOTS_PER_OP
+					? [
+							...collected.items.filter((item) => item.kind !== "slice"),
+							...spread(sliceItems, MAX_SLICE_ROOTS_PER_OP),
+						]
+					: collected.items
+			if (items.length < collected.items.length)
+				collected.uncompared = [...(collected.uncompared ?? []), "sampled_rows"]
+			const {reads, cardReads} = prefetchSpaceCards(deps, items)
+			const judging = items.map((item) => judge(deps, item, label, reads, cardReads, timing))
 			// Bar L times the read serving makes: one every-Space `readRelationEntity` by statement id. A selection that
 			// serving would decline (it reads the edge) gets that read too, for timing only; its answer is not compared.
 			if (plan.field === RELATION_FIELD && !plan.fromEntityLookup && timing)

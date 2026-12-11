@@ -1452,6 +1452,52 @@ describe("relationsConnection shadow", () => {
 		expect(totals("relationsConnection")).toEqual({mismatch: 1})
 	})
 
+	describe("slice fan-out stopgap", () => {
+		const sliceQuery = (n: number) =>
+			`query S {${Array.from({length: n}, (_, i) => ` r${i}: relationsConnection(filter: {fromEntityId: {is: "${uuidOf(i)}"}, typeId: {is: "${REL_TYPE}"}, spaceId: {is: "${SPACE}"}}) { nodes { toEntityId } }`).join("")} }`
+		const uuidOf = (i: number) => `66666666-6666-4666-8666-${String(i).padStart(12, "0")}`
+		const body = (n: number) => ({
+			data: Object.fromEntries(
+				Array.from({length: n}, (_, i) => [
+					`r${i}`,
+					{nodes: [{toEntityId: TARGET}], pageInfo: {hasNextPage: false, endCursor: null}},
+				]),
+			),
+		})
+
+		it("reads at most 8 slices of one operation and says the rest were sampled", async () => {
+			const {shadows, readCard} = setup({})
+			await go(shadows, sliceQuery(18), body(18), {})
+			expect(readCard.mock.calls.length).toBeLessThanOrEqual(8)
+			expect(readCard.mock.calls.length).toBeGreaterThan(0)
+			expect(totals("relationsConnection", "gaia_api_gateway_shadow_uncompared_total")).toMatchObject({
+				sampled_rows: 1,
+			})
+		})
+
+		it("counts a geo-db timeout on a slice read as unsupported, not failed", async () => {
+			const {shadows} = setup({fail: []})
+			await go(shadows, sliceQuery(3), body(3), {})
+			expect(totals("relationsConnection")).toEqual({unsupported_selection: 1})
+			expect(unsupported()).toEqual({timeout: 1})
+		})
+
+		it("still counts a non-timeout slice read error as failed", async () => {
+			const log = {info: vi.fn(), warn: vi.fn()}
+			const shadows = createPointReadShadows({
+				geoDb: {
+					readCard: vi.fn(async () => {
+						throw new GeoDbError("client_failed", "boom")
+					}),
+				},
+				geoSpaceOf: async (space) => (space === hex(SPACE) ? GEO_SPACE : null),
+				log,
+			})
+			await go(shadows, sliceQuery(2), body(2), {})
+			expect(totals("relationsConnection")).toEqual({failed: 1})
+		})
+	})
+
 	describe("slice totalCount and hasNextPage comparison", () => {
 		const SLICE_PAGE = `query S($f: UUID!, $t: UUID!, $s: UUID!, $first: Int!) {
   relationsConnection(first: $first, filter: {fromEntityId: {is: $f}, typeId: {is: $t}, spaceId: {is: $s}}) {
@@ -1974,10 +2020,11 @@ fragment R on Query {
 		expect(totals("relationsConnection")).toEqual({})
 	})
 
-	it("counts failed, and never throws, when geo-db fails", async () => {
+	it("counts unsupported (timeout), and never throws, when geo-db times out", async () => {
 		const {shadows} = setup({fail: ["x"]})
 		await expect(go(shadows, TARGETS, conn([row()]), vars)).resolves.toBeUndefined()
-		expect(totals("relationsConnection")).toEqual({failed: 1})
+		expect(totals("relationsConnection")).toEqual({unsupported_selection: 1})
+		expect(unsupported()).toEqual({timeout: 1})
 	})
 
 	describe("through the gateway", () => {
@@ -2011,13 +2058,13 @@ fragment R on Query {
 		}
 
 		it.each([
-			["throws", async () => Promise.reject(new GeoDbError("client_failed", "boom"))],
-			["times out", async () => Promise.reject(new GeoDbError("timeout", "slow"))],
-		])("returns PostGraphile's answer unchanged when geo-db %s", async (_, readCard) => {
+			["throws", async () => Promise.reject(new GeoDbError("client_failed", "boom")), {failed: 1}],
+			["times out", async () => Promise.reject(new GeoDbError("timeout", "slow")), {unsupported_selection: 1}],
+		])("returns PostGraphile's answer unchanged when geo-db %s", async (_, readCard, result) => {
 			const {response, answer} = await viaGateway(readCard)
 			expect(response.status).toBe(200)
 			expect(await response.json()).toEqual(answer)
-			expect(totals("relationsConnection")).toEqual({failed: 1})
+			expect(totals("relationsConnection")).toEqual(result)
 		})
 
 		it("matches through the gateway when geo-db agrees", async () => {

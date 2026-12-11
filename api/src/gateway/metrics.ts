@@ -106,6 +106,8 @@ export const UNSUPPORTED_REASONS = [
 	"read_budget",
 	/** A search page past the first (nonzero `offset`, or a non-empty `after` / `before` cursor): geo-db answers page one only. Split out of `args` so paging is visible by itself. */
 	"paged",
+	/** A slice read that hit the shadow read deadline (GEODB_SHADOW_POINT_READ_TIMEOUT_MS): a cost cliff on a big Space, not a geo-db answer, so neither `failed` nor compared. */
+	"timeout",
 ] as const
 
 /** Why a sampled shadow was not run at all: the gateway's own cap on shadows at once, the geo-db pool already saturated, or the per-pod every-Space typeahead concurrency cap reached. */
