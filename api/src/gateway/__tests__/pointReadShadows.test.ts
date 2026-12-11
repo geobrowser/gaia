@@ -1,7 +1,13 @@
 import {createHash} from "node:crypto"
 import {parse} from "graphql"
 import {beforeEach, describe, expect, it, vi} from "vitest"
-import {conformingId, facetDiff, RELATION_FACET_PROPERTIES, relationFacetsOf, rowsFromGeoDbOutput} from "../../geodb/card"
+import {
+	conformingId,
+	facetDiff,
+	RELATION_FACET_PROPERTIES,
+	relationFacetsOf,
+	rowsFromGeoDbOutput,
+} from "../../geodb/card"
 import {cardDocument, GeoDbError} from "../../geodb/client"
 import {__resetRelationReadScopeMetricsForTests, renderRelationReadScopeMetrics} from "../../geodb/relationScope"
 import {readGatewayConfig} from "../config"
@@ -535,7 +541,13 @@ describe("relation shadow", () => {
 			geoSpaceOf: async () => GEO_SPACE,
 			log: {info: vi.fn(), warn: vi.fn()},
 		})
-		await run(shadows, "relation", q, {data: {relation: {id: V5, fromEntityId: B, __typename: "Relation"}}}, {id: V5})
+		await run(
+			shadows,
+			"relation",
+			q,
+			{data: {relation: {id: V5, fromEntityId: B, __typename: "Relation"}}},
+			{id: V5},
+		)
 		expect(readRelationEntity).toHaveBeenCalled()
 		for (const [arg] of readRelationEntity.mock.calls as unknown as [{relationId: string}][])
 			expect(arg.relationId).toBe(conformingId("statement", V5))
