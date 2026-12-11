@@ -17,7 +17,7 @@ import {
 	selectFailoverAdds,
 } from "../failoverRepair.js"
 import type {RunResult} from "../geodb.js"
-import {cid} from "../ids.js"
+import {cid, conformingId} from "../ids.js"
 
 const SPACE = "52c7ae14000040008000000000000001"
 const GEO = "98cfeecc000040008000000000000002"
@@ -151,6 +151,21 @@ describe("classifyStatement", () => {
 		expect(classifyStatement(add, pgOf(1), [row(1, {statement: sid(8)})], 2).klass).toBe("closed")
 		// Counts match (a moved relation's copy holds its one cell): still not touched.
 		expect(classifyStatement(add, pgOf(1), [row(1, {statement: sid(8)})], 1).klass).toBe("target-held-other-id")
+	})
+	it("move-copy: the held statement is the set_position copy of the Postgres relation", () => {
+		const copy = conformingId("relation-position", `${sid(1)}a0`)
+		const held = classifyStatement(add, pgOf(1, {position: "a0"}), [row(1, {statement: copy})])
+		expect(held.klass).toBe("move-copy")
+		expect(held.held?.map((r) => r.statement)).toEqual([copy])
+	})
+	it("target-held-other-id: a Postgres duplicate holds a statement that is not the move copy", () => {
+		// No position, or another id: a duplicate (from, to) pair, not a move.
+		expect(classifyStatement(add, pgOf(1, {position: null}), [row(1, {statement: sid(8)})]).klass).toBe(
+			"target-held-other-id",
+		)
+		expect(classifyStatement(add, pgOf(1, {position: "a0"}), [row(1, {statement: sid(8)})]).klass).toBe(
+			"target-held-other-id",
+		)
 	})
 	it("pg-missing and pg-differs: Postgres is the truth, so no repair is planned against it", () => {
 		expect(classifyStatement(add, undefined, []).klass).toBe("pg-missing")
@@ -534,6 +549,28 @@ describe("scanSpace", () => {
 		expect(r.planned.map((p) => p.sid)).toEqual([sid(2)])
 		expect(r.classes["target-held-other-id"]).toBe(1)
 		expect(r.classes.closed).toBe(1)
+	})
+
+	it("classifies a duplicate pair, a move copy and a true other-id apart in one scan", async () => {
+		const w = world([1, 2, 3, 4])
+		// 1 and 2: two Postgres relations from one entity to one target, geo-db holds 1 only.
+		w.pg.set(sid(1), pgOf(1, {position: null}))
+		w.pg.set(sid(2), pgOf(2, {from: ent(1), to: target(1), position: null}))
+		w.closed.set(sid(2), row(2, {entity: ent(1), value: target(1)}))
+		w.active.set(sid(1), row(1))
+		// 3: moved, its cell holds the set_position copy.
+		w.pg.set(sid(3), pgOf(3, {position: "a0"}))
+		w.closed.delete(sid(3))
+		const copy = conformingId("relation-position", `${sid(3)}a0`)
+		w.active.set(copy, row(3, {statement: copy}))
+		// 4: one Postgres relation, the cell held by an unrelated id.
+		w.closed.delete(sid(4))
+		w.active.set(sid(44), row(4, {statement: sid(44)}))
+		const r = await runFailoverRepair(scanDeps(w), SCAN)
+		expect(r.classes.closed).toBe(1)
+		expect(r.classes["move-copy"]).toBe(1)
+		expect(r.classes["target-held-other-id"]).toBe(1)
+		expect(r.planned.map((p) => p.sid)).toEqual([sid(2)])
 	})
 
 	it("reports progress every N entities", async () => {

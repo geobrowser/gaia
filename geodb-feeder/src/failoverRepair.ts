@@ -19,9 +19,14 @@
  * - `pg-differs`: Postgres's relation names another entity, type or target than the refused add. Not touched.
  * - `active-same`: geo-db shows the id on the same cell with the same target. Already repaired (a rerun lands here).
  * - `active-other-body`: geo-db shows the id with another property or target. Not touched; reported for a decision.
- * - `target-held-other-id`: the cell already holds the Postgres target under another id. Not touched, unless Postgres
- *   holds more relations on the cell than geo-db holds rows (two relations from one entity to one target, one of them
- *   closed by a delete and re-create the feeder could not see): then the missing one is `closed` and re-activated.
+ * - `target-held-other-id`: the cell already holds the Postgres target under another id (for example a Postgres
+ *   duplicate of the same from, type and to). Not touched.
+ * - `move-copy`: the held id is the feeder's `set_position` copy of the statement, conformingId('relation-position',
+ *   sid + position). The relation was moved, the feeder closed the id and opened the copy. Not touched: reactivating
+ *   the id would put two statements on the cell.
+ *   Unless Postgres holds more relations on the cell than geo-db holds rows (two relations from one entity to one
+ *   target, one closed by a delete and re-create the feeder could not see): then the missing one is `closed` and
+ *   re-activated, capped at the shortfall.
  * - `closed`: no active row of the id. The refusal proves geo-db retained a lifespan for it, so this is a closed
  *   statement; planned `set_active true`. If geo-db has since purged it (a finite retention window), the apply is
  *   refused `StatementNotFound`/`ReactivationBelowFloorRefused`, the id is `absent`, and the Postgres body is written
@@ -35,7 +40,7 @@
  */
 import {createHash} from "node:crypto"
 import {classify, type RunResult} from "./geodb.js"
-import {cid} from "./ids.js"
+import {cid, conformingId} from "./ids.js"
 import {zonDoc} from "./translate.js"
 
 export type DeadAdd = {
@@ -140,6 +145,7 @@ export type Klass =
 	| "active-same"
 	| "active-other-body"
 	| "target-held-other-id"
+	| "move-copy"
 	| "pg-missing"
 	| "pg-differs"
 	| "unmapped-space"
@@ -149,6 +155,7 @@ export const KLASSES: readonly Klass[] = [
 	"active-same",
 	"active-other-body",
 	"target-held-other-id",
+	"move-copy",
 	"pg-missing",
 	"pg-differs",
 	"unmapped-space",
@@ -176,9 +183,12 @@ export function classifyStatement(
 		return same ? {klass: "active-same"} : {klass: "active-other-body", held: own}
 	}
 	const cell = card.filter((r) => r.entity === add.entity && r.prop === add.property && r.value.includes(add.target))
-	// `pgCell`: how many Postgres relations sit on this (from, type, to). A move leaves one Postgres relation and one
-	// copy on the cell, so equal counts mean the cell is complete; more in Postgres means one of them is missing.
 	if (cell.length > 0) {
+		const copy = pg.position === null ? undefined : conformingId("relation-position", `${add.sid}${pg.position}`)
+		if (copy !== undefined && cell.some((r) => stmtOf(r.statement) === copy))
+			return {klass: "move-copy", held: cell}
+		// `pgCell`: how many Postgres relations sit on this (from, type, to). More in Postgres than rows on the cell
+		// means one of them is missing from geo-db.
 		if (pgCell !== undefined && pgCell > cell.length) return {klass: "closed", held: cell}
 		return {klass: "target-held-other-id", held: cell}
 	}
