@@ -3,7 +3,7 @@ import {conformingId, type GeoCardRow} from "../../geodb/card"
 import {cardsDocument, type GeoDbCardClient} from "../../geodb/client"
 import {type EntityShadowDeps, NAME_PROPERTY, readNames, TYPES_PROPERTY} from "../entityShadow"
 import {checkNestedEntities} from "../nestedEntity"
-import {typeFilterScopeOf, withoutExcludedTypes} from "../searchShadow"
+import {TYPE_FILTER_EVERY_SPACE_TIMEOUT_MS, typeFilterScopeOf, withoutExcludedTypes} from "../searchShadow"
 
 // The shadow reads that only inspect one property must say which, so geo-db does not read_blob every unrelated detached
 // text of every entity across every Space; the nested read names the Spaces PostGraphile listed when it listed them.
@@ -42,6 +42,22 @@ describe("withoutExcludedTypes", () => {
 		const readCards = vi.fn(async (_args: Args): Promise<GeoCardRow[]> => [])
 		await withoutExcludedTypes(readCards, [GEO_SPACE], [HEX], 5)
 		expect(readCards.mock.calls[0]?.[0].property).toBe(TYPES_PROPERTY)
+	})
+})
+
+describe("withoutExcludedTypes every-Space deadline", () => {
+	// Live 12-11: GEODB_EVERY_SPACE_TIMEOUT_MS=1500 cut 2,539 of 2,719 failed type-filter reads (a 43-id read ran 1.5-2.0 s),
+	// which the shadow counted as type_filter_failed skips. The shadow is not on the user path, so it may wait longer.
+	it("gives an every-Space card read at least the type-filter floor, even when the Space timeout is shorter", async () => {
+		const readCards = vi.fn(async (_args: Args): Promise<GeoCardRow[]> => [])
+		await withoutExcludedTypes(readCards, [GEO_SPACE], [HEX], 5, 1500)
+		expect(readCards.mock.calls[0]?.[0].timeoutMs).toBeUndefined()
+		const many = Array.from({length: 51}, (_, i) => `${i}`.padStart(32, "a"))
+		const spaces = Array.from({length: 1100}, (_, i) => `${i}`.padStart(32, "b"))
+		await withoutExcludedTypes(readCards, spaces, many, 5, 1500, {typeIds: [HEX], all: false})
+		expect(readCards.mock.calls[1]?.[0].timeoutMs).toBe(TYPE_FILTER_EVERY_SPACE_TIMEOUT_MS)
+		await withoutExcludedTypes(readCards, spaces, many, 5, 9000, {typeIds: [HEX], all: false})
+		expect(readCards.mock.calls[2]?.[0].timeoutMs).toBe(9000)
 	})
 })
 

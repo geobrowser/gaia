@@ -1074,6 +1074,13 @@ export function typeFilterScopeOf(geoSpaceIds: string[]): TypeFilterScope {
 const typeFilterFailure = (error: unknown): TypeFilterResult =>
 	error instanceof GeoDbError && error.reason === "bad_request" ? "unavailable" : "error"
 
+/**
+ * The least an every-Space type-exclusion card read may wait. GEODB_EVERY_SPACE_TIMEOUT_MS (1500 ms live) timed out about 10%
+ * of them (a 43-id read took 1.5-2.0 s), each counted as a `type_filter_failed` skip, ~1,100 a day. The read is a shadow's,
+ * off the user path, and the search read itself is allowed 6 s, so it waits longer than the other every-Space reads.
+ */
+export const TYPE_FILTER_EVERY_SPACE_TIMEOUT_MS = 4000
+
 /** Ids read past `limit` in the first card read of an unfiltered exclude. */
 const EXCLUDE_READ_MARGIN = 10
 
@@ -1108,7 +1115,9 @@ export async function withoutExcludedTypes(
 			geoSpaceIds: scope,
 			entityIds: ids,
 			property: TYPES_PROPERTY,
-			...(scope === "every" && everySpaceTimeoutMs ? {timeoutMs: everySpaceTimeoutMs} : {}),
+			...(scope === "every" && everySpaceTimeoutMs
+				? {timeoutMs: Math.max(everySpaceTimeoutMs, TYPE_FILTER_EVERY_SPACE_TIMEOUT_MS)}
+				: {}),
 		})
 		for (const row of answer) {
 			if (row.prop !== TYPES_PROPERTY || row.entity === undefined) continue
