@@ -1378,16 +1378,6 @@ async function judge(
 		try {
 			return await judgeSlice(deps, item, reads)
 		} catch (error) {
-			// A deadline on a slice read is a cost cliff (blob reads in a huge Space), not a wrong answer: unsupported, not failed.
-			if (error instanceof GeoDbError && error.reason === "timeout") {
-				deps.log.warn(`${label} read timed out`, {
-					entityId: item.fromEntityId,
-					spaceId: item.spaceId,
-					reason: error.reason,
-					error: String(error),
-				})
-				return {result: "unsupported", uncompared: [], reason: "timeout"}
-			}
 			deps.log.warn(`${label} read failed`, {
 				entityId: item.fromEntityId,
 				spaceId: item.spaceId,

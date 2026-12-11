@@ -1475,11 +1475,10 @@ describe("relationsConnection shadow", () => {
 			})
 		})
 
-		it("counts a geo-db timeout on a slice read as unsupported, not failed", async () => {
+		it("still counts a geo-db timeout on a slice read as failed", async () => {
 			const {shadows} = setup({fail: []})
 			await go(shadows, sliceQuery(3), body(3), {})
-			expect(totals("relationsConnection")).toEqual({unsupported_selection: 1})
-			expect(unsupported()).toEqual({timeout: 1})
+			expect(totals("relationsConnection")).toEqual({failed: 1})
 		})
 
 		it("still counts a non-timeout slice read error as failed", async () => {
@@ -2020,11 +2019,10 @@ fragment R on Query {
 		expect(totals("relationsConnection")).toEqual({})
 	})
 
-	it("counts unsupported (timeout), and never throws, when geo-db times out", async () => {
+	it("counts failed, and never throws, when geo-db fails", async () => {
 		const {shadows} = setup({fail: ["x"]})
 		await expect(go(shadows, TARGETS, conn([row()]), vars)).resolves.toBeUndefined()
-		expect(totals("relationsConnection")).toEqual({unsupported_selection: 1})
-		expect(unsupported()).toEqual({timeout: 1})
+		expect(totals("relationsConnection")).toEqual({failed: 1})
 	})
 
 	describe("through the gateway", () => {
@@ -2059,7 +2057,7 @@ fragment R on Query {
 
 		it.each([
 			["throws", async () => Promise.reject(new GeoDbError("client_failed", "boom")), {failed: 1}],
-			["times out", async () => Promise.reject(new GeoDbError("timeout", "slow")), {unsupported_selection: 1}],
+			["times out", async () => Promise.reject(new GeoDbError("timeout", "slow")), {failed: 1}],
 		])("returns PostGraphile's answer unchanged when geo-db %s", async (_, readCard, result) => {
 			const {response, answer} = await viaGateway(readCard)
 			expect(response.status).toBe(200)
