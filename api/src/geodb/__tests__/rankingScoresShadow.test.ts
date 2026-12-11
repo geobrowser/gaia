@@ -12,6 +12,7 @@ import {
 	overlayCounts,
 	readRankingScoresShadowConfig,
 	renderRankingScoresShadowMetrics,
+	rowAgeBucket,
 	toPgRow,
 } from "../rankingScoresShadow"
 
@@ -285,6 +286,18 @@ describe("defaultMismatchReason", () => {
 	})
 })
 
+describe("rowAgeBucket", () => {
+	it("cuts at one hour and one day, and says unknown without an age", () => {
+		expect(rowAgeBucket(0)).toBe("le_1h")
+		expect(rowAgeBucket(3600)).toBe("le_1h")
+		expect(rowAgeBucket(3601)).toBe("le_24h")
+		expect(rowAgeBucket(86400)).toBe("le_24h")
+		expect(rowAgeBucket(86401)).toBe("gt_24h")
+		expect(rowAgeBucket(undefined)).toBe("unknown")
+		expect(rowAgeBucket(Number.NaN)).toBe("unknown")
+	})
+})
+
 describe("compareDefault", () => {
 	const pg = {quality: 0.25, intrinsic: 0.3, typeWeight: 1.4, ranking: 12.5}
 	it("matches four equal scores within tolerance and mismatches any one that differs", () => {
@@ -349,8 +362,29 @@ describe("the default pass", () => {
 			log,
 		}).runOnce()
 		expect(renderRankingScoresShadowMetrics()).toContain(
-			'gaia_api_ranking_scores_default_shadow_mismatch_total{fields="ranking",delta="lt_100"} 1',
+			'gaia_api_ranking_scores_default_shadow_mismatch_total{fields="ranking",delta="lt_100",age="unknown"} 1',
 		)
+	})
+	it("labels a default mismatch with the Postgres row's age bucket", async () => {
+		const scores = vi.fn(async (_config: unknown, cards: unknown[]) =>
+			cards.map(() => served({intrinsic: 0.4, ranking: 12.9})),
+		)
+		const rows = [
+			{entity_id: A, ...scoresOf({age_seconds: "600"})},
+			{entity_id: B, ...scoresOf({age_seconds: "7200.5"})},
+			{entity_id: C, ...scoresOf({age_seconds: "172800"})},
+		]
+		await createRankingScoresShadow({
+			config,
+			db: db(rows, [card(A), card(B), card(C)]),
+			reader: reader(scores as never),
+			log,
+		}).runOnce()
+		const text = renderRankingScoresShadowMetrics()
+		for (const age of ["le_1h", "le_24h", "gt_24h"])
+			expect(text).toContain(
+				`gaia_api_ranking_scores_default_shadow_mismatch_total{fields="intrinsic+ranking",delta="lt_1",age="${age}"} 1`,
+			)
 	})
 	it("sends the un-engaged rows' cards and counts each served row, leaving engaged Postgres rows out", async () => {
 		const scores = vi.fn(async (_config: unknown, cards: {entityHex: string}[]) =>
