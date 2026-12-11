@@ -1,5 +1,6 @@
 import {describe, expect, it, vi} from "vitest"
 import {conformingId, DERIVED_PROPERTIES, type GeoCardRow} from "../../geodb/card"
+import {GeoDbError} from "../../geodb/client"
 import type {PropertyOrder} from "../lightShadow"
 import {checkPropertyOrder, compareKeys, judgePage, judgePairs, keyOfRow} from "../propertyOrderShadow"
 
@@ -274,6 +275,22 @@ describe("checkPropertyOrder", () => {
 		const d = deps(new Error("boom"))
 		expect(await checkPropertyOrder(d.deps, order(), ids(1, 2), "o")).toEqual({result: "failed"})
 		expect(d.warn).toHaveBeenCalled()
+	})
+
+	it("leaves the order unchecked, not failed, when the read passes its deadline", async () => {
+		// The order check is an addition to the cards' own checks: a deadline cut says geo-db did not answer in time, not that
+		// the page differs, so the read stays inconclusive and is counted as a skip (as a createdAt page's deadline cut is).
+		const d = deps(new GeoDbError("timeout", "geo-db read exceeded 1500 ms"))
+		expect(await checkPropertyOrder(d.deps, order(), ids(1, 2), "o")).toEqual({
+			result: "skip",
+			cause: "read_timeout",
+		})
+		expect(d.warn).toHaveBeenCalled()
+	})
+
+	it("still reports any other read error as failed", async () => {
+		const d = deps(new GeoDbError("client_failed", "framing"))
+		expect(await checkPropertyOrder(d.deps, order(), ids(1, 2), "o")).toEqual({result: "failed"})
 	})
 
 	it("skips every member of DERIVED_PROPERTIES without reading cards", async () => {
