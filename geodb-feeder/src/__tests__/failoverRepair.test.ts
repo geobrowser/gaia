@@ -17,6 +17,7 @@ import {
 	selectFailoverAdds,
 } from "../failoverRepair.js"
 import type {RunResult} from "../geodb.js"
+import {cid} from "../ids.js"
 
 const SPACE = "52c7ae14000040008000000000000001"
 const GEO = "98cfeecc000040008000000000000002"
@@ -575,6 +576,25 @@ describe("runFailoverRepair: scan", () => {
 		const again = await runFailoverRepair(scanDeps(w, {apply: true}), a)
 		expect(again.outcome).toBe("nothing")
 		expect(again.scan?.activeSame).toBe(3)
+	})
+
+	it("re-reads a remapped (non-v4 id) relation by its own id, so the pre-write re-read does not drop it as raced", async () => {
+		const w = world([1, 2])
+		// Relation 2 is stored in Postgres under a UUIDv5 id; its geo-db statement id is cid("statement", id).
+		const relId = "5c7c426d6238567297514e6104cc1f2a"
+		const stmt = cid("statement", relId)
+		w.pg.delete(sid(2))
+		w.closed.delete(sid(2))
+		w.pg.set(stmt, pgOf(2, {id: relId}))
+		w.closed.set(stmt, row(2, {statement: stmt}))
+		const d = scanDeps(w, {apply: true})
+		// The api cannot find it by statement id or by the conformed cell: the by-statement re-read answers only relation 1.
+		d.pg = async (_space, adds) => new Map(adds.filter((a) => a.sid === sid(1)).map((a) => [a.sid, pgOf(1)]))
+		d.pgByRelation = async (_space, ids) => new Map([...w.pg.entries()].filter(([, r]) => ids.includes(r.id)))
+		const r = await runFailoverRepair(d, {...SCAN, apply: true, expectMax: 10})
+		expect(r.raced).toBe(0)
+		expect(r.sent).toBe(2)
+		expect(w.active.has(stmt)).toBe(true)
 	})
 
 	it("falls back to the Postgres body for an id geo-db no longer retains", async () => {
