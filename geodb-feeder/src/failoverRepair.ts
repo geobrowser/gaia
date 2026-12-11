@@ -440,7 +440,7 @@ export async function scanSpace(
 export type FailoverRepairArgs = Window & {
 	apply: boolean
 	/** `errors`: the dead-letter record's window (default). `scan`: every Postgres relation of --space not active in geo-db. */
-	select: "errors" | "scan"
+	select: "errors" | "scan" | "ids"
 	/** Scan only: restrict to one relation type (property id). */
 	type?: string
 	/** Scan only: refuse unless the selection holds at most this many statements. Required with --apply. */
@@ -448,6 +448,10 @@ export type FailoverRepairArgs = Window & {
 	/** Scan only: concurrent card reads, and progress line every N entities. */
 	concurrency: number
 	progressEvery: number
+	/** Ids only: the gaia relation ids to repair (read from --ids-file by the entry point). One Space, `--expect` applies. */
+	ids?: readonly string[]
+	/** Ids only: the file the entry point reads `ids` from. */
+	idsFile?: string
 	/** Refuse unless the selection holds exactly this many statements (the lead's count: 1357). */
 	expect?: number
 	chunk: number
@@ -533,7 +537,43 @@ export async function runFailoverRepair(
 		raced: 0,
 		...extra,
 	})
+	let idsPg: Map<string, PgRelation> | undefined
 	const scanGeo = args.select === "scan" ? deps.geoSpaceOf(args.spaces?.[0] ?? "") : undefined
+	if (args.select === "ids") {
+		if (args.spaces?.length !== 1) throw new Error("--select=ids needs exactly one --space")
+		if (!deps.pgByRelation) throw new Error("ids selection needs a Postgres by-relation-id reader")
+		const ids = [...new Set(args.ids ?? [])]
+		try {
+			idsPg = await deps.pgByRelation(args.spaces[0] as string, ids)
+		} catch (e) {
+			return result("failed", {reason: `Postgres read failed: ${e instanceof Error ? e.message : String(e)}`})
+		}
+		const adds: DeadAdd[] = []
+		for (const [sid, r] of idsPg) {
+			const add: ParsedAdd = {
+				sid,
+				entity: cid("entity", r.from),
+				property: cid("entity", r.type),
+				target: cid("entity", r.to),
+				position: r.position,
+			}
+			adds.push({
+				line: 0,
+				partition: -1,
+				offset: "ids",
+				space: args.spaces[0] as string,
+				edit: null,
+				...add,
+				intent: pgBodyAdd(add, r),
+			})
+		}
+		adds.sort((a, b) => (a.sid < b.sid ? -1 : a.sid > b.sid ? 1 : 0))
+		sel = {
+			adds,
+			lines: ids.length,
+			skipped: ids.length > adds.length ? {"pg-missing": ids.length - adds.length} : {},
+		}
+	}
 	if (args.select === "scan") {
 		if (args.spaces?.length !== 1) throw new Error("--select=scan needs exactly one --space")
 		if (args.apply && args.expectMax === undefined) throw new Error("--select=scan --apply needs --expect-max")
@@ -551,7 +591,7 @@ export async function runFailoverRepair(
 			return result("failed", {reason: `scan failed: ${e instanceof Error ? e.message : String(e)}`})
 		}
 		sel = {adds: scan.adds, lines: scan.relations, skipped: {}}
-	} else sel = selectFailoverAdds(deps.record, args)
+	} else if (args.select === "errors") sel = selectFailoverAdds(deps.record, args)
 	log("info", "failover-repair selection", {lines: sel.lines, selected: sel.adds.length, skipped: sel.skipped})
 	if (args.select === "scan") {
 		if (args.expectMax !== undefined && sel.adds.length > args.expectMax)
@@ -586,7 +626,7 @@ export async function runFailoverRepair(
 			log("error", "failover-repair space unmapped", {space, statements: adds.length})
 			continue
 		}
-		const pg = scan ? scan.pg : await deps.pg(space, adds)
+		const pg = scan ? scan.pg : (idsPg ?? (await deps.pg(space, adds)))
 		const cards = scan ? scan.cards : new Map<string, CardRow[]>()
 		for (const a of adds) {
 			const p = pg.get(a.sid)
@@ -699,7 +739,7 @@ export async function runFailoverRepair(
 				// Postgres again, just before the write: a relation deleted since the plan is not restored.
 				const space = (chunk[0] as Planned).space
 				const now =
-					scan && deps.pgByRelation
+					(scan || idsPg) && deps.pgByRelation
 						? await deps.pgByRelation(
 								space,
 								chunk.map((p) => (pgOf.get(p.sid) as PgRelation).id),
@@ -778,13 +818,31 @@ const VALUE_FLAGS = [
 	"--expect-max",
 	"--concurrency",
 	"--progress-every",
+	"--ids-file",
 ]
+
+/** One gaia relation id a line (dashes accepted); `#` comments and blank lines ignored; duplicates dropped. */
+export function parseIdsFile(text: string): string[] {
+	const out = new Set<string>()
+	text.split("\n").forEach((raw, i) => {
+		const line = raw.replace(/#[^\n]*/, "").trim()
+		if (line === "") return
+		const id = line.replaceAll("-", "").toLowerCase()
+		if (!/^[0-9a-f]{32}$/.test(id))
+			throw new Error(`ids file line ${i + 1} is not a relation id: ${line.slice(0, 60)}`)
+		out.add(id)
+	})
+	return [...out]
+}
 
 /**
  * Arguments: [--select=errors] --offsets N-M [--partition 0] [--space <gaia space>]... [--expect <n>] [--chunk 25] [--read-rps 10]
  *            [--chunk-pause-ms 1000] [--attempts 5] [--dry-run|--apply]. Dry run unless --apply. `-` means not given.
  *            Scan: --select=scan --space <gaia space> [--type <prop>] [--expect-max N] [--concurrency 4]
  *            [--progress-every 1000] (--expect-max is required with --apply).
+ *            Ids: --select=ids --space <gaia space> --ids-file <file> [--expect N] (--expect is required with --apply). One gaia
+ *            relation id a line (`#` comments and blank lines ignored). Postgres is read by relation id, each from-entity's card
+ *            once; the classes, the re-read before each chunk and the read-back are the scan selection's.
  */
 export function parseArgs(argv: string[]): FailoverRepairArgs {
 	if (argv.some((a) => a.includes("__"))) throw new Error("an argument still holds a manifest placeholder (__X__)")
@@ -828,9 +886,11 @@ export function parseArgs(argv: string[]): FailoverRepairArgs {
 		else if (flag === "--read-rps") out.readRps = uintArg(raw, flag)
 		else if (flag === "--chunk-pause-ms") out.chunkPauseMs = uintArg(raw, flag)
 		else if (flag === "--select") {
-			if (raw !== "errors" && raw !== "scan") throw new Error("--select must be errors or scan")
+			if (raw !== "errors" && raw !== "scan" && raw !== "ids")
+				throw new Error("--select must be errors, scan or ids")
 			out.select = raw
-		} else if (flag === "--type") out.type = hexArg(raw, flag)
+		} else if (flag === "--ids-file") out.idsFile = raw
+		else if (flag === "--type") out.type = hexArg(raw, flag)
 		else if (flag === "--expect-max") out.expectMax = uintArg(raw, flag)
 		else if (flag === "--concurrency") out.concurrency = Math.max(1, uintArg(raw, flag))
 		else if (flag === "--progress-every") out.progressEvery = Math.max(1, uintArg(raw, flag))
@@ -841,7 +901,14 @@ export function parseArgs(argv: string[]): FailoverRepairArgs {
 		if (spaces.length !== 1) throw new Error("--select=scan needs exactly one --space")
 		if (out.expect !== undefined) throw new Error("--expect is for --select=errors; use --expect-max with scan")
 		if (out.apply && out.expectMax === undefined) throw new Error("--select=scan --apply needs --expect-max")
+	} else if (out.select === "ids") {
+		if (spaces.length !== 1) throw new Error("--select=ids needs exactly one --space")
+		if (!out.idsFile) throw new Error("--select=ids needs --ids-file")
+		if (out.type !== undefined || out.expectMax !== undefined)
+			throw new Error("--type and --expect-max need --select=scan")
+		if (out.apply && out.expect === undefined) throw new Error("--select=ids --apply needs --expect")
 	} else if (out.type !== undefined || out.expectMax !== undefined)
 		throw new Error("--type and --expect-max need --select=scan")
+	if (out.select !== "ids" && out.idsFile !== undefined) throw new Error("--ids-file needs --select=ids")
 	return out
 }

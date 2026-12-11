@@ -1,0 +1,186 @@
+# geodb-retract-statements: a one-shot Job that closes named statements in geo-db (`set_active false` on a relation
+# statement, `unset` of a value) where Postgres has already closed them but the Edit's intents were dead-lettered
+# (edit 742e60d9, Crypto lot B: 48 `set_active false` + 8 `unset` refused `connect: Refused`). It reads the closure list
+# from ConfigMap geodb-retract-statements-input (key closures.txt), reads each card with the api's reader key and plans an
+# intent only for a statement or value geo-db still shows. It writes nothing on the volume (mounted READ ONLY); a rerun
+# re-reads the cards, finds the closures done and sends nothing. The rule is in geodb-feeder/src/retractStatements.ts.
+#
+# NOT in deploy-v2: it runs by hand, DRY RUN FIRST, and the feeder stays up. The apply is a decision for the operator.
+#
+# No new image; the two built files are mounted from ConfigMap geodb-retract-statements into the feeder image's /app/dist:
+#   (cd geodb-feeder && npm ci && npm run build)
+#   kubectl -n gaia create configmap geodb-retract-statements \
+#     --from-file=geodb-feeder/dist/retractStatements.js --from-file=geodb-feeder/dist/retract-statements-main.js
+#   kubectl -n gaia create configmap geodb-retract-statements-input --from-file=closures.txt=<closure file>
+#
+# Placeholders as in geodb-failover-repair-job.yaml (GEODB_TAG, FEEDER_TAG, NODE). ARGS:
+#   # dry run (the default):
+#   ARGS='"--retract-statements-file","/input/closures.txt","--space","<gaia space id>","--expect","56","--dry-run"'
+#   # apply (only after the dry run's plan is read and Patrick says so):
+#   ARGS='"--retract-statements-file","/input/closures.txt","--space","<gaia space id>","--expect","56","--chunk","25","--apply"'
+#   sed -e "s|geodb-feeder:latest|geodb-feeder:$FEEDER_TAG|" -e "s|geodb:GEODB_TAG|geodb:$GEODB_TAG|" \
+#       -e "s|__NODE__|$NODE|" -e "s|\"__ARGS__\"|$ARGS|" geodb-retract-statements-job.yaml | kubectl apply -f -
+# --expect is the number of lines in the closure file (a guard against a wrong file); --apply refuses on a mismatch.
+# Delete the Job before applying it again: a Job's pod template is immutable.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: geodb-retract-statements
+  namespace: gaia
+  labels:
+    app: geodb-retract-statements
+spec:
+  # A failure stops here and is read from the logs; a rerun is a deliberate, fresh apply.
+  backoffLimit: 0
+  # Bounds how long the Job holds the feeder's volume on this node (a feeder restart elsewhere waits for it).
+  activeDeadlineSeconds: 14400
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        geodb-client: "true"
+        app: geodb-retract-statements
+    spec:
+      # The feeder's node: a ReadWriteOnce volume attaches to one node at a time.
+      nodeName: __NODE__
+      serviceAccountName: geodb
+      enableServiceLinks: false
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001
+        # The volume is the feeder's (already group 1001) and mounted read only: never walk it to change ownership.
+        fsGroupChangePolicy: OnRootMismatch
+      imagePullSecrets:
+        - name: geo
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: geodb-feeder-state
+            readOnly: true
+        - name: work
+          emptyDir: {}
+        - name: repair-code
+          configMap:
+            name: geodb-retract-statements
+        # The closure list (one `relation <id> <from>` or `unset <entity> <property>` a line).
+        - name: closures
+          configMap:
+            name: geodb-retract-statements-input
+        - name: geodb-bin
+          emptyDir: {}
+        - name: space-map
+          configMap:
+            name: geodb-space-map
+            optional: true
+        # Used only under --apply; a dry run constructs no writer.
+        - name: writer-key
+          secret:
+            secretName: geodb-writer-key
+            defaultMode: 0440
+            items:
+              - key: key
+                path: writer.key
+        # Card reads use the api's read-only key: the same grant the card route reads with.
+        - name: reader-key
+          secret:
+            secretName: geodb-reader-key
+            defaultMode: 0440
+            items:
+              - key: key
+                path: reader.key
+      initContainers:
+        # Same as the feeder's: the pinned geodb-client and a binding to serve's node id.
+        - name: geodb-setup
+          image: registry.digitalocean.com/geo/geodb:GEODB_TAG
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              cp /usr/local/bin/geodb-client /geodb/geodb-client
+              node=$(cat /etc/geodb/space-map/node-id 2>/dev/null) || node=
+              ip=$(getent hosts geodb.gaia.svc.cluster.local | cut -d' ' -f1)
+              if [ -z "$node" ] || [ -z "$ip" ]; then
+                echo "geodb-setup: serve has not published node-id yet, or no geodb Service"
+                exit 1
+              fi
+              printf 'version = 1\nlisten = tcp:%s:7447\nnode = %s\n' "$ip" "$node" > /geodb/binding.txt
+          volumeMounts:
+            - name: geodb-bin
+              mountPath: /geodb
+            - name: space-map
+              mountPath: /etc/geodb/space-map
+              readOnly: true
+          resources:
+            requests:
+              memory: "16Mi"
+              cpu: "10m"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+      containers:
+        - name: retract-statements
+          image: registry.digitalocean.com/geo/geodb-feeder:latest
+          imagePullPolicy: IfNotPresent
+          command: ["node", "dist/retract-statements-main.js"]
+          args: ["__ARGS__"]
+          env:
+            - name: DATA_DIR
+              value: /data
+            # GeoDb.apply writes each Edit to a temp file here (under --apply only); never on the state volume.
+            - name: RUN_DIR
+              value: /work/run
+            - name: GEODB_CLIENT_BIN
+              value: /geodb/geodb-client
+            - name: GEODB_KEY_PATH
+              value: /etc/geodb/writer-key/writer.key
+            - name: GEODB_READER_KEY_PATH
+              value: /etc/geodb/reader-key/reader.key
+            - name: GEODB_BINDING_PATH
+              value: /geodb/binding.txt
+          volumeMounts:
+            - name: state
+              mountPath: /data
+              readOnly: true
+            - name: work
+              mountPath: /work
+            - name: repair-code
+              mountPath: /app/dist/retractStatements.js
+              subPath: retractStatements.js
+              readOnly: true
+            - name: repair-code
+              mountPath: /app/dist/retract-statements-main.js
+              subPath: retract-statements-main.js
+              readOnly: true
+            - name: closures
+              mountPath: /input
+              readOnly: true
+            - name: geodb-bin
+              mountPath: /geodb
+              readOnly: true
+            - name: space-map
+              mountPath: /etc/geodb/space-map
+              readOnly: true
+            - name: writer-key
+              mountPath: /etc/geodb/writer-key
+              readOnly: true
+            - name: reader-key
+              mountPath: /etc/geodb/reader-key
+              readOnly: true
+          resources:
+            requests:
+              memory: "512Mi"
+              cpu: "200m"
+            limits:
+              memory: "3Gi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL

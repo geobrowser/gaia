@@ -21,6 +21,7 @@ import {
 	fetchPgRelations,
 	type GraphQLPost,
 	parseArgs,
+	parseIdsFile,
 	runFailoverRepair,
 } from "./failoverRepair.js"
 import {GeoDb, spawnRunner} from "./geodb.js"
@@ -61,6 +62,7 @@ function graphqlPost(url: string, sleep: (ms: number) => Promise<void>): GraphQL
 async function main(): Promise<void> {
 	const env = process.env
 	const args = parseArgs(process.argv.slice(2))
+	if (args.select === "ids") args.ids = parseIdsFile(readFileSync(args.idsFile as string, "utf8"))
 	const dir = `${env.DATA_DIR ?? "/data"}/feeder`
 	const errorsPath = `${dir}/errors.jsonl`
 	let record = ""
