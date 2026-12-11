@@ -33,6 +33,9 @@ export type ValueRow = {
 	date: string | null
 	/** kg-indexer text form `lat,lon[,alt]`. Absent where the caller cannot read it (the gateway shadow). */
 	point?: string | null
+	/** The `time` and `schedule` columns, which geo-db carries as text of their kind (the feeder's value claims). Absent where the caller does not read them. */
+	time?: string | null
+	schedule?: unknown
 }
 
 export type RelationRow = {
@@ -102,7 +105,7 @@ const POINT_SHAPED = /^-?\d+(\.\d+)?, -?\d+(\.\d+)?(, -?\d+(\.\d+)?)?$/
 
 /**
  * A Postgres value row as a canonical statement key, or null when geo-db's mapping cannot carry it (a
- * row of bytes, time, schedule, rect or embedding only, or with more than one column set).
+ * row of bytes, rect or embedding only, or with more than one column set).
  */
 export function valueKey(v: ValueRow): {kind: StatementKind; norm: string} | null {
 	const candidates: {kind: StatementKind; norm: string}[] = []
@@ -118,6 +121,10 @@ export function valueKey(v: ValueRow): {kind: StatementKind; norm: string} | nul
 		const norm = pointNorm(v.point)
 		if (norm !== null) candidates.push({kind: "text", norm})
 	}
+	if (v.time != null) candidates.push({kind: "text", norm: String(v.time)})
+	if (typeof v.schedule === "string") candidates.push({kind: "text", norm: v.schedule})
+	else if (v.schedule != null && typeof v.schedule === "object")
+		candidates.push({kind: "text", norm: JSON.stringify(v.schedule)})
 	if (v.decimal != null) candidates.push({kind: "num", norm: normNumber(v.decimal)})
 	else if (v.float != null) candidates.push({kind: "num", norm: normNumber(v.float)})
 	return candidates.length === 1 ? (candidates[0] ?? null) : null
