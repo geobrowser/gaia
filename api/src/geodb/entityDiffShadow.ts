@@ -235,7 +235,7 @@ export function afterStatements(served: ServedEntityDiff): AfterStatements {
 			})),
 		removedRelations: served.relations
 			.filter((r) => r.before && !r.after && r.spaceId === served.spaceId)
-			.map((r) => conformingId("entity", r.relationId))
+			.map((r) => conformingId("statement", r.relationId))
 			.slice(0, MAX_REMOVED),
 	}
 }

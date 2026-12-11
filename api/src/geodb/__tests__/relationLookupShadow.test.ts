@@ -65,6 +65,24 @@ beforeEach(() => {
 	__resetRelationReadScopeMetricsForTests()
 })
 
+describe("legacy (non-v4) relation ids", () => {
+	// geo-db holds a non-v4 relation under sha256("geo:legacy-statement:v1\0<id>"), not the entity-kind hash
+	// (see legacyRelations.ts). Live 12-10: a proposal whose relation ids were all UUIDv5 compared 64 of 64 missing_in_geodb.
+	const LEGACY_REL = "2a73dc22-fed0-5764-8fc0-8fd0686116b1"
+	const FROM = "6835e934-36de-4b31-82cc-66a22a1f089a"
+
+	it("reads a non-v4 relation by its statement-kind id and matches when geo-db holds it", async () => {
+		const held = conformingId("statement", LEGACY_REL)
+		const read = vi.fn(async ({relationId}: {relationId: string}) => (relationId === held ? fromRow(FROM) : []))
+		const {shadow, warn} = make({readRelationEntity: read})
+		shadow.lookup([LEGACY_REL], new Map([[LEGACY_REL, FROM]]))
+		await settle()
+		expect(read).toHaveBeenCalledWith({relationId: held})
+		expect(result("match")).toBe(1)
+		expect(warn).not.toHaveBeenCalled()
+	})
+})
+
 describe("one-Space scope", () => {
 	const scopeCount = (s: string) =>
 		Number(renderRelationReadScopeMetrics().match(new RegExp(`scope="${s}"\\} (\\d+)`))?.[1] ?? 0)
@@ -101,7 +119,7 @@ describe("one-Space scope", () => {
 		shadow.lookup([REL_A], new Map([[REL_A, FROM_A]]), new Map([[REL_A, GAIA_SPACE]]))
 		await settle()
 		expect(read).toHaveBeenCalledTimes(1)
-		expect(read).toHaveBeenCalledWith({relationId: conformingId("entity", REL_A), geoSpaceId: GEO_SPACE})
+		expect(read).toHaveBeenCalledWith({relationId: conformingId("statement", REL_A), geoSpaceId: GEO_SPACE})
 		expect(result("match")).toBe(1)
 	})
 
@@ -166,7 +184,7 @@ describe("one-Space scope", () => {
 		shadow.lookup([REL_A], new Map([[REL_A, FROM_B]]), new Map([[REL_A, GAIA_SPACE_B]]))
 		await settle()
 		expect(read).toHaveBeenCalledTimes(1)
-		expect(read).toHaveBeenCalledWith({relationId: conformingId("entity", REL_A), geoSpaceId: GEO_SPACE_B})
+		expect(read).toHaveBeenCalledWith({relationId: conformingId("statement", REL_A), geoSpaceId: GEO_SPACE_B})
 		expect(result("match")).toBe(1)
 		expect(relations("mismatch")).toBe(0)
 	})
@@ -216,8 +234,8 @@ describe("one-Space scope", () => {
 		expect(read).toHaveBeenCalledTimes(2)
 		expect(read.mock.calls.map(([a]) => a)).toEqual(
 			expect.arrayContaining([
-				{relationId: conformingId("entity", REL_A), geoSpaceId: GEO_SPACE},
-				{relationId: conformingId("entity", REL_B), geoSpaceId: GEO_SPACE_B},
+				{relationId: conformingId("statement", REL_A), geoSpaceId: GEO_SPACE},
+				{relationId: conformingId("statement", REL_B), geoSpaceId: GEO_SPACE_B},
 			]),
 		)
 		expect(read.mock.calls.every(([a]) => a.geoSpaceId !== undefined)).toBe(true)
@@ -230,7 +248,7 @@ describe("one-Space scope", () => {
 		shadow.lookup([REL_A], new Map([[REL_A, FROM_B]]), new Map([[REL_A, GAIA_SPACE]]))
 		await settle()
 		expect(read).toHaveBeenCalledTimes(1)
-		expect(read).toHaveBeenCalledWith({relationId: conformingId("entity", REL_A), geoSpaceId: GEO_SPACE})
+		expect(read).toHaveBeenCalledWith({relationId: conformingId("statement", REL_A), geoSpaceId: GEO_SPACE})
 		expect([scopeCount("one"), scopeCount("star"), scopeCount("fallback")]).toEqual([1, 0, 0])
 		expect(result("mismatch")).toBe(1)
 	})
@@ -263,7 +281,7 @@ describe("createRelationLookupShadow", () => {
 		)
 		await settle()
 		expect(readRelationEntity).toHaveBeenCalledTimes(2)
-		expect(readRelationEntity).toHaveBeenCalledWith({relationId: conformingId("entity", REL_A)})
+		expect(readRelationEntity).toHaveBeenCalledWith({relationId: conformingId("statement", REL_A)})
 		expect(result("match")).toBe(1)
 		expect(relations("match")).toBe(2)
 		expect(warn).not.toHaveBeenCalled()
