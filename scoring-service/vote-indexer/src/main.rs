@@ -9,12 +9,14 @@ use futures::StreamExt;
 use hermes_instrumentation::{debug, error, info, warn};
 use rdkafka::message::Message;
 
+use geodb_cursor::consumer_position::PositionTracker;
 use vote_indexer::batch::process_vote_batch;
 use vote_indexer::consumer::{parse_vote, KafkaConsumer};
 use vote_indexer::error::IndexerError;
 use vote_indexer::handlers::voting::handle_vote_cast;
 use vote_indexer::metrics::{self, RejectReason};
 use vote_indexer::models::voting::VoteItem;
+use vote_indexer::position;
 use vote_indexer::storage::Storage;
 use vote_indexer::write_retry::{self, BatchOutcome, RetryPolicy, SkipGuard};
 
@@ -128,6 +130,8 @@ async fn async_main() -> Result<(), IndexerError> {
     let mut commit_info: Vec<PendingOffset> = Vec::with_capacity(batch_size);
     let policy = RetryPolicy::from_env();
     let mut skip_guard = SkipGuard::from_env();
+    // `GEODB_CONSUMER_POSITION`: None (the default) leaves the loop exactly as it was.
+    let position = position::from_env();
     let mut batch_timer =
         tokio::time::interval(tokio::time::Duration::from_millis(batch_timeout_ms));
     let mut processed_count: u64 = 0;
@@ -150,6 +154,7 @@ async fn async_main() -> Result<(), IndexerError> {
                         &commit_info,
                         &storage,
                         &consumer,
+                        position.as_ref(),
                         &policy,
                         &mut skip_guard,
                         &mut processed_count,
@@ -170,6 +175,7 @@ async fn async_main() -> Result<(), IndexerError> {
                         &commit_info,
                         &storage,
                         &consumer,
+                        position.as_ref(),
                         &policy,
                         &mut skip_guard,
                         &mut processed_count,
@@ -209,6 +215,7 @@ async fn async_main() -> Result<(), IndexerError> {
                                                     &commit_info,
                                                     &storage,
                                                     &consumer,
+                                                    position.as_ref(),
                                                     &policy,
                                                     &mut skip_guard,
                                                     &mut processed_count,
@@ -291,6 +298,7 @@ async fn flush_batch(
     commit_info: &[PendingOffset],
     storage: &Storage,
     consumer: &KafkaConsumer,
+    position: Option<&PositionTracker>,
     policy: &RetryPolicy,
     skip_guard: &mut SkipGuard,
     processed_count: &mut u64,
@@ -332,6 +340,10 @@ async fn flush_batch(
             *error_count += report.skipped.len() as u64;
             metrics::votes_dropped(report.skipped.len() as u64);
             commit_offsets(consumer, commit_info);
+            if let Some(last) = commit_info.last() {
+                position::after_apply(position, votes, votes.len(), last.partition, last.offset)
+                    .await;
+            }
         }
         BatchOutcome::Halt {
             index,
@@ -348,6 +360,10 @@ async fn flush_batch(
                 .position(|p| p.vote == Some(index))
                 .unwrap_or(0);
             commit_offsets(consumer, &commit_info[..finished]);
+            // Only the votes before the one that failed were applied.
+            if let Some(last) = commit_info[..finished].last() {
+                position::after_apply(position, votes, index, last.partition, last.offset).await;
+            }
             error!(
                 event = "vote_indexer.halting",
                 error = %error,

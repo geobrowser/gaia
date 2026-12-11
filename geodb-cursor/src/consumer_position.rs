@@ -143,6 +143,11 @@ impl PositionTracker {
         // first error the alert exists to catch.
         metrics::counter!(WRITES_TOTAL, "consumer" => consumer.name()).absolute(0);
         metrics::counter!(WRITE_ERRORS_TOTAL, "consumer" => consumer.name()).absolute(0);
+        // The same for the three outcomes the stage-5 gate reads, so a first `behind` is a rate too.
+        for outcome in ["caught_up", "behind", "inconclusive"] {
+            metrics::counter!(SHADOW_TOTAL, "consumer" => consumer.name(), "outcome" => outcome)
+                .absolute(0);
+        }
         Self {
             consumer,
             collection: writer.collection,
@@ -480,6 +485,17 @@ mod tests {
         });
         for name in [WRITES_TOTAL, WRITE_ERRORS_TOTAL] {
             let line = format!("{name}{{consumer=\"ranking\"}} 0");
+            assert!(rendered.contains(&line), "missing `{line}` in:\n{rendered}");
+        }
+    }
+
+    #[test]
+    fn shadow_outcomes_exist_at_zero_before_any_compare() {
+        let rendered = render_with(|| {
+            let _ = PositionTracker::new(Consumer::Vote, cfg("exit 1"), cfg("exit 1"));
+        });
+        for outcome in ["caught_up", "behind", "inconclusive"] {
+            let line = format!("{SHADOW_TOTAL}{{consumer=\"vote\",outcome=\"{outcome}\"}} 0");
             assert!(rendered.contains(&line), "missing `{line}` in:\n{rendered}");
         }
     }
