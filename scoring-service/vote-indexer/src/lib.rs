@@ -16,6 +16,7 @@ pub mod handlers;
 pub mod metrics;
 pub mod models;
 pub mod new_entity_sweep;
+pub mod position;
 pub mod ranking_snapshot;
 pub mod scores_snapshot;
 pub mod storage;

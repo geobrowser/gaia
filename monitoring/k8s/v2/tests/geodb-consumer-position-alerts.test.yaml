@@ -18,6 +18,7 @@ tests:
               severity: warning
               service: ranking-indexer
               namespace: gaia
+              job: ranking-indexer
               consumer: ranking
             exp_annotations:
               summary: Consumer position writes to geo-db are all failing for consumer ranking (15m)
@@ -42,6 +43,7 @@ tests:
               severity: warning
               service: ranking-indexer
               namespace: gaia
+              job: ranking-indexer
               consumer: ranking
             exp_annotations:
               summary: Consumer position writes to geo-db are all failing for consumer ranking (15m)
@@ -77,3 +79,30 @@ tests:
         values: '0x30 0+1x30'
     alert_rule_test:
       - {eval_time: 50m, alertname: GeodbConsumerPositionWriteErrors, exp_alerts: []}
+
+  - name: GeodbConsumerPositionWriteErrors covers vote-indexer and labels the alert with its job
+    interval: 1m
+    input_series:
+      - series: 'geodb_consumer_position_write_errors_total{namespace="gaia", job="vote-indexer", pod="vi-a", consumer="vote"}'
+        values: '0+1x60'
+      - series: 'geodb_consumer_position_writes_total{namespace="gaia", job="vote-indexer", pod="vi-a", consumer="vote"}'
+        values: '0+0x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: GeodbConsumerPositionWriteErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: vote-indexer
+              namespace: gaia
+              job: vote-indexer
+              consumer: vote
+            exp_annotations:
+              summary: Consumer position writes to geo-db are all failing for consumer vote (15m)
+              description: >-
+                geodb_consumer_position_write_errors_total for consumer vote kept increasing for
+                15m while geodb_consumer_position_writes_total did not. The indexer's own commits are unaffected,
+                but the geo-db position the stage-5 resume decision compares with the feeder is stale. Read the
+                indexer log for the event geodb_consumer_position.write_failed (the error is in the line), and
+                compare sum by (consumer, outcome) (increase(geodb_consumer_position_shadow_total[1h])). The
+                geo-db gateway shadow dashboard has a Consumer position shadow row. RUNBOOK section 6.

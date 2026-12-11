@@ -47,6 +47,16 @@ spec:
             items:
               - key: key
                 path: scores.key
+        # The CURSOR key (derived=10 only) for the consumer-position write: the scores key does not grant collection 10
+        # (see ranking-indexer, gaia#2421). Optional, so an absent Secret blocks nothing.
+        - name: geodb-cursor-key
+          secret:
+            secretName: geodb-cursor-key
+            optional: true
+            defaultMode: 0440
+            items:
+              - key: key
+                path: cursor.key
       initContainers:
         - name: geodb-setup
           # Pinned, never :latest: deploy-v2 rewrites every :latest in this file to this service's tag.
@@ -100,6 +110,9 @@ spec:
             - name: geodb-key
               mountPath: /etc/geodb/key
               readOnly: true
+            - name: geodb-cursor-key
+              mountPath: /etc/geodb/cursor-key
+              readOnly: true
           env:
             # Explicit since the cutover-day flip is a one-value diff: unset already reads as on (see the parser); "1" is today's behaviour.
             - name: VOTE_INDEXER_PG_WRITES
@@ -117,6 +130,13 @@ spec:
               value: /etc/geodb/key/scores.key
             - name: GEODB_BINDING_PATH
               value: /geodb/binding.txt
+            # Write `consumer-position:vote` to geo-db after a vote batch is applied and its offsets committed, and compare
+            # it with the feeder's applied position (stage 5, same shape as ranking-indexer's gaia#2416). OFF: "1" turns it
+            # on; write errors are logged and counted, never returned. Written with the cursor key (collection 10).
+            - name: GEODB_CONSUMER_POSITION
+              value: "0"
+            - name: GEODB_CURSOR_KEY_PATH
+              value: /etc/geodb/cursor-key/cursor.key
             # Compare the votes_count and entity-scores reads with geo-db collections 26 and 21 (counts only, sampled).
             # Postgres stays the source. ON; never changes a write or a read result; counts only. The shadow reads
             # with the scores key above (derived=...,21,26), which grants those collections; no reader key is needed.
