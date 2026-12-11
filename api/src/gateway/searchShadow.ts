@@ -756,6 +756,11 @@ export async function rankAsServed(
 		namesDeadlineMs?: number
 		/** Reads Names for the non-exact rerank's coverage; absent or failing, coverage comes from the matched texts. */
 		names?: NameReader
+		/**
+		 * Start the final-token typeahead as soon as bm25 answers short, beside the tie-key, Names and card reads,
+		 * instead of after them. Same calls as without it, only earlier. The shadow sets it; serve leaves it out.
+		 */
+		earlyTypeahead?: boolean
 		/** Filled with what this ranking did (see RankTrace); serve leaves it out. */
 		trace?: RankTrace
 		/** Filled with each scored hit's finite BM25 score (geo-db entity id -> score); serve leaves it out. */
@@ -791,6 +796,15 @@ export async function rankAsServed(
 			const read = timedSearchCall("names", () => hooks.names?.(ids) as ReturnType<NameReader>)
 			return namesDeadlineMs > 0 ? withNamesDeadline(read, namesDeadlineMs, hooks.tieKeysPath ?? "serve") : read
 		})
+	const token = finalToken(text)
+	const runTypeahead = (t: string) => {
+		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())
+		return leg(() =>
+			timedSearchCall("typeahead_fallback", () => search.searchLexical({...base, text: t, mode: "typeahead"})),
+		)
+	}
+	// Started by `earlyTypeahead`; the fallback below takes it in place of starting its own.
+	let early: Promise<string[]> | undefined
 	let bm25: string[]
 	// The exclusion read started beside the tie keys: the ids it covers and which of them survive.
 	let earlyKeep: {ids: Set<string>; read: Promise<{ok: true; survivors: Set<string>} | {ok: false}>} | undefined
@@ -845,7 +859,12 @@ export async function rankAsServed(
 		// The card read for the exclusion needs only the Types of the final head, a prefix of the pre-rerank order widened
 		// to the rerank window, so it starts beside the tie-key and Names reads instead of after them. Not when a short
 		// answer takes the one-read typeahead path below, which reads other ids.
-		const tokenForFallback = finalToken(text)
+		const tokenForFallback = token
+		if (hooks.earlyTypeahead && hooks.exclude && token !== null && merged.length < first + EXCLUDE_READ_MARGIN) {
+			early = runTypeahead(token)
+			// The fallback may never take it (bm25 survivors fill the window); a late failure is then not unhandled.
+			early.catch(() => undefined)
+		}
 		const foldedRead =
 			hooks.exclude &&
 			tokenForFallback !== null &&
@@ -878,13 +897,6 @@ export async function rankAsServed(
 			search.searchLexical({...base, text: capBm25Text(text), mode: "bm25"}),
 		)
 	if (hooks.aborted?.()) return null
-	const token = finalToken(text)
-	const runTypeahead = (t: string) => {
-		const leg = hooks.typeaheadLeg ?? (<T>(run: () => Promise<T>) => run())
-		return leg(() =>
-			timedSearchCall("typeahead_fallback", () => search.searchLexical({...base, text: t, mode: "typeahead"})),
-		)
-	}
 	// A short bm25 answer (under the window plus the card read's margin) is the case that so often falls back to the
 	// final-token typeahead that the typeahead runs first and the bm25 head and the fallback hits are read in ONE card
 	// read (the survivors are taken in bm25-then-typeahead order either way, so the output is the same). This trades the
@@ -894,7 +906,7 @@ export async function rankAsServed(
 		// A non-shed typeahead failure only matters if the fallback was needed: when bm25's survivors fill the window it is
 		// swallowed, as the speculative path below does.
 		let typeaheadError: unknown
-		const typeahead = await runTypeahead(token).catch((error): string[] => {
+		const typeahead = await (early ?? runTypeahead(token)).catch((error): string[] => {
 			if (error instanceof ShadowShed) throw error
 			typeaheadError = error
 			return []
@@ -930,7 +942,7 @@ export async function rankAsServed(
 	if (hooks.exclude && token !== null && bm25.length < first + EXCLUDE_READ_MARGIN) {
 		// Overlap the final-token typeahead with the first card_exclude when bm25 returned fewer raw hits than the
 		// exclude read window (likely to need the fallback); discard its result if bm25 survivors fill `first`.
-		speculative = runTypeahead(token).then(
+		speculative = (early ?? runTypeahead(token)).then(
 			(value) => ({ok: true as const, value}),
 			(error) => {
 				if (error instanceof ShadowShed) speculativeShed = error
@@ -948,7 +960,7 @@ export async function rankAsServed(
 			if (!settled.ok) throw settled.error
 			typeahead = settled.value
 		} else {
-			typeahead = await runTypeahead(token)
+			typeahead = await (early ?? runTypeahead(token))
 		}
 		if (hooks.aborted?.()) return null
 		const seen = new Set(bm25)
@@ -1567,6 +1579,7 @@ function createSearchShadow(
 								{
 									trace: rankTrace,
 									bm25Scores,
+									earlyTypeahead: true,
 									...(deps.tieKeys
 										? {
 												tieKeys: recordingTieKeys(deps.tieKeys, globalScores),
