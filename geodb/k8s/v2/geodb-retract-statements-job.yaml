@@ -13,7 +13,11 @@
 #     --from-file=geodb-feeder/dist/retractStatements.js --from-file=geodb-feeder/dist/retract-statements-main.js
 #   kubectl -n gaia create configmap geodb-retract-statements-input --from-file=closures.txt=<closure file>
 #
-# Placeholders as in geodb-failover-repair-job.yaml (GEODB_TAG, FEEDER_TAG, NODE). ARGS:
+# Placeholders are filled at apply time (as in geodb-failover-repair-job.yaml):
+#   GEODB_TAG=$(awk '/^ *- name: serve$/{s=1} s && /image: registry.digitalocean.com\/geo\/geodb:/{sub(/.*geodb:/,""); print; exit}' geodb.yaml)
+#   FEEDER_TAG=$(kubectl -n gaia get deploy geodb-feeder -o jsonpath='{.spec.template.spec.containers[0].image}' | sed 's|.*:||')
+#   NODE=$(kubectl -n gaia get pods -l app=geodb-feeder -o jsonpath='{.items[0].spec.nodeName}')
+# ARGS:
 #   # dry run (the default):
 #   ARGS='"--retract-statements-file","/input/closures.txt","--space","<gaia space id>","--expect","56","--dry-run"'
 #   # apply (only after the dry run's plan is read and Patrick says so):
