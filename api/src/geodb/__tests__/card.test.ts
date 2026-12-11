@@ -451,6 +451,16 @@ describe("valueKey edge cases", () => {
 		expect(valueKey(value({date: "March"}))).toEqual({kind: "text", norm: "March"})
 	})
 
+	it("a schedule and a time are text statements: geo-db carries them as text, the card shadow must not skip them", () => {
+		const ical =
+			"DTSTART;TZID=Europe/Berlin:20260101T100000\nDTEND;TZID=Europe/Berlin:20260101T110000\nRRULE:FREQ=WEEKLY"
+		expect(valueKey(value({schedule: ical}))).toEqual({kind: "text", norm: ical})
+		expect(valueKey(value({time: "10:00:00Z"}))).toEqual({kind: "text", norm: "10:00:00Z"})
+		const pg = statementsFromPostgres([value({schedule: ical})], [])
+		expect(pg.skipped).toBe(0)
+		expect(isEmptyDiff(diffCards(pg, [{prop: PROP, raw: ical}]))).toBe(true)
+	})
+
 	it("renders a datetime as an instant with nine nanosecond digits, before the epoch too", () => {
 		expect(valueKey(value({datetime: "2024-03-05T10:20:30.123Z"}))).toEqual({
 			kind: "text",
