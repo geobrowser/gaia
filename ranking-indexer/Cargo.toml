@@ -60,6 +60,10 @@ name = "user_topic_signals_reconcile"
 path = "src/bin/user_topic_signals_reconcile.rs"
 
 [[bin]]
+name = "entity_topic_ranking_reconcile"
+path = "src/bin/entity_topic_ranking_reconcile.rs"
+
+[[bin]]
 name = "not_interested_sync"
 path = "src/bin/not_interested_sync.rs"
 
