@@ -58,7 +58,7 @@ import {
 	versionAtFromGeoDbOutput,
 } from "./card"
 import type {GeoDbCardConfig} from "./config"
-import {BACKING_OFF_MESSAGE, noteReadFailure} from "./failReason"
+import {BACKING_OFF_MESSAGE, beginShadowRead, noteReadFailure} from "./failReason"
 import {
 	observeQueueWait,
 	observeReadStage,
@@ -1357,6 +1357,7 @@ export function createPipeGeoDbClient(
 		if (backoff.remainingMs(now()) > 0) {
 			return Promise.reject(new GeoDbError("client_failed", BACKING_OFF_MESSAGE)).catch(noted)
 		}
+		const endShadowRead = beginShadowRead()
 		return new Promise<GeoCardRow[]>((resolve, reject) => {
 			const caller = currentReadCaller()
 			const request: Request = {
@@ -1418,7 +1419,9 @@ export function createPipeGeoDbClient(
 				clearTimeout(request.timer)
 				reject(new GeoDbError("overloaded", `${waiting.length} geo-db reads already waiting`))
 			} else waiting.push(request)
-		}).catch(noted)
+		})
+			.finally(endShadowRead)
+			.catch(noted)
 	}
 
 	/** A batched Spaces read of `entityIds` (chunked by `MAX_CARD_IDS`, in parallel), rows sorted by entity then Space. */

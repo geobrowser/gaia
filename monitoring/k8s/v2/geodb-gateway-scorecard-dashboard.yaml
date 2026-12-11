@@ -185,6 +185,30 @@ data:
               "legendFormat": "{{field}}",
               "instant": true,
               "range": false
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "histogram_quantile(0.99, sum by (field, le)(increase(gaia_api_gateway_shadow_stage_seconds_bucket{namespace=\"gaia\", job=\"api\", stage=\"geodb_read\"}[$__range])))",
+              "refId": "G",
+              "format": "table",
+              "legendFormat": "{{field}}",
+              "instant": true,
+              "range": false
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "expr": "(histogram_quantile(0.99, sum by (field, le)(increase(gaia_api_gateway_shadow_stage_seconds_bucket{namespace=\"gaia\", job=\"api\", stage=\"geodb_read\"}[$__range])))) / (histogram_quantile(0.99, sum by (field, le)(increase(gaia_api_gateway_shadow_postgres_seconds_bucket{namespace=\"gaia\", job=\"api\"}[$__range]))))",
+              "refId": "H",
+              "format": "table",
+              "legendFormat": "{{field}}",
+              "instant": true,
+              "range": false
             }
           ],
           "transformations": [
@@ -205,7 +229,9 @@ data:
                   "Value #C": "Failed %",
                   "Value #D": "geo-db p99 (s)",
                   "Value #E": "Postgres p99 (s)",
-                  "Value #F": "p99 ratio"
+                  "Value #F": "p99 ratio",
+                  "Value #G": "geo-db read-only p99 (s)",
+                  "Value #H": "read-only p99 ratio"
                 }
               }
             }
