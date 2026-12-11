@@ -146,6 +146,9 @@ describe("cacheSearchClient", () => {
 		await c.searchLexicalScored?.(base({everySpace: false, geoSpaceIds: ["a"]}))
 		await c.searchLexicalScored?.(base({everySpace: false, geoSpaceIds: ["a"]}))
 		expect(searchLexicalScored).toHaveBeenCalledTimes(6)
+		// A tie-prior search does not share an entry with the plain one.
+		await c.searchLexicalScored?.(base({tiePrior: true}))
+		expect(searchLexicalScored).toHaveBeenCalledTimes(7)
 	})
 	it("deep-copies cached SearchHit entries so caller mutations do not leak", async () => {
 		const searchLexicalScored = vi.fn(async () => [{entity: "e1", score: 10, texts: ["Alpha"]}])

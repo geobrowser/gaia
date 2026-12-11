@@ -285,6 +285,21 @@ describe("createCliGeoDbSearchClient prop filter", () => {
 	})
 })
 
+describe("createCliGeoDbSearchClient tie prior", () => {
+	it("passes --tie-prior only for a bm25 search that asks for it", async () => {
+		const run = vi.fn(async () => "")
+		const client = createCliGeoDbSearchClient(config, {run})
+		const base = {geoSpaceIds: [GEO_SPACE], text: "apple", limit: 5}
+		await client.searchLexical({...base, mode: "bm25", tiePrior: true})
+		await client.searchLexical({...base, mode: "bm25"})
+		await client.searchLexical({...base, mode: "typeahead", tiePrior: true})
+		const [asked, plain, typeahead] = run.mock.calls.map((c) => (c as unknown as [unknown, string[]])[1])
+		expect(asked).toContain("--tie-prior")
+		expect(plain).not.toContain("--tie-prior")
+		expect(typeahead).not.toContain("--tie-prior")
+	})
+})
+
 describe("createCliGeoDbSearchClient default runner output overflow", () => {
 	it("reports a tool that prints more than the output cap as client_failed, not timeout", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "geodb-search-overflow-"))

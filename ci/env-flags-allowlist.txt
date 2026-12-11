@@ -108,3 +108,4 @@ GEODB_GOVERNANCE_SHADOW_LIST_PER_S  tuning knob (interval, sample, cap, timeout 
 GEODB_READY_WAIT_MS api readiness waits this long for the first geo-db pipe worker; code default 30000 (0 disables), no manifest change
 GEODB_ENTITY_SOFT_DELETE_SIGNAL  unset = off; opt-in lookup of kg_archive deletion records, needs a SELECT grant check first
 GEODB_ENTITY_FEEDER_LAG_ENFORCE  unset = off; enabling is an owner call, intentionally unset in manifests
+GEODB_SEARCH_SHADOW_TIE_PRIOR  unset = off; opt-in for the search shadow's bm25 tie mode, enabling is a separate flip after a serve that decodes wire_search flags bit 3

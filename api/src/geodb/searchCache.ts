@@ -70,7 +70,7 @@ type SearchArgs = Parameters<GeoDbSearchClient["searchLexical"]>[0]
 
 const normalize = (text: string) => text.normalize("NFKC").toLowerCase().trim().replace(/\s+/gu, " ")
 const cacheKey = (kind: "ids" | "scored", args: SearchArgs) =>
-	`${kind}\t${args.mode}\t${args.limit}\t${args.prop ?? ""}\t${normalize(args.text)}`
+	`${kind}\t${args.mode}\t${args.limit}\t${args.prop ?? ""}\t${args.tiePrior === true ? "tie" : ""}\t${normalize(args.text)}`
 const cloneIds = (ids: string[]): string[] => [...ids]
 const cloneHits = (hits: SearchHit[]): SearchHit[] =>
 	hits.map((h) => ({entity: h.entity, score: h.score, texts: [...h.texts]}))

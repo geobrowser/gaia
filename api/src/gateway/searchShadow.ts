@@ -761,6 +761,8 @@ export async function rankAsServed(
 		 * instead of after them. Same calls as without it, only earlier. The shadow sets it; serve leaves it out.
 		 */
 		earlyTypeahead?: boolean
+		/** Ask geo-db's top-N tie mode on the bm25 leg (`GEODB_SEARCH_SHADOW_TIE_PRIOR=on`). The shadow sets it; serve leaves it out. */
+		tiePrior?: boolean
 		/** Filled with what this ranking did (see RankTrace); serve leaves it out. */
 		trace?: RankTrace
 		/** Filled with each scored hit's finite BM25 score (geo-db entity id -> score); serve leaves it out. */
@@ -818,7 +820,13 @@ export async function rankAsServed(
 		let legFailed = false
 		const bm25Search = timedSearchCall(
 			"bm25",
-			() => search.searchLexicalScored?.({...base, text: capBm25Text(text), mode: "bm25"}) ?? Promise.resolve([]),
+			() =>
+				search.searchLexicalScored?.({
+					...base,
+					text: capBm25Text(text),
+					mode: "bm25",
+					...(hooks.tiePrior === true ? {tiePrior: true} : {}),
+				}) ?? Promise.resolve([]),
 		)
 		// A text past MAX_EXACT_LEG_WORDS skips the leg (serve and shadow both run this function), so it takes no
 		// every-Space typeahead slot either.
@@ -1012,6 +1020,8 @@ export type SearchShadowDeps = Pick<EntityShadowDeps, "geoSpaceOf" | "log"> & {
 	maxEverySpaceTypeaheadInFlight?: number
 	/** Global score and id per entity for the equal-score tie-break (`orderLikePostgres`); absent: ties keep geo-db's order. */
 	tieKeys?: TieKeys
+	/** Ask geo-db's top-N tie mode on the shadow's bm25 leg (default off; main.ts reads GEODB_SEARCH_SHADOW_TIE_PRIOR=on). */
+	tiePrior?: boolean
 }
 
 /** Control flow inside the shadow's read: the typeahead leg was shed by the every-Space cap, nothing to record. */
@@ -1580,6 +1590,7 @@ function createSearchShadow(
 									trace: rankTrace,
 									bm25Scores,
 									earlyTypeahead: true,
+									...(deps.tiePrior === true ? {tiePrior: true} : {}),
 									...(deps.tieKeys
 										? {
 												tieKeys: recordingTieKeys(deps.tieKeys, globalScores),

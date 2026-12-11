@@ -117,6 +117,12 @@ export type GeoDbSearchClient = {
 		/** Search only the statements of this property (32 hex digits), `--prop`. */
 		prop?: string
 		/**
+		 * Ask geo-db's top-N tie mode (`--tie-prior`, wire_search flags bit 3, ISS-875-528): a mass tie at the K-th bm25
+		 * score is ranked by the global score instead of by atom. Sent for `bm25` only, and only by the search shadow.
+		 * Needs a serve that decodes bit 3; an older one refuses the request.
+		 */
+		tiePrior?: boolean
+		/**
 		 * Run only if a concurrency slot is free right now; otherwise answer no hits without queueing. For a
 		 * second search that rides along with a request's main one, so a request never takes two queue places.
 		 */
@@ -133,6 +139,12 @@ export type GeoDbSearchClient = {
 		limit: number
 		everySpace?: boolean
 		prop?: string
+		/**
+		 * Ask geo-db's top-N tie mode (`--tie-prior`, wire_search flags bit 3, ISS-875-528): a mass tie at the K-th bm25
+		 * score is ranked by the global score instead of by atom. Sent for `bm25` only, and only by the search shadow.
+		 * Needs a serve that decodes bit 3; an older one refuses the request.
+		 */
+		tiePrior?: boolean
 		/**
 		 * Run only if a concurrency slot is free right now; otherwise answer no hits without queueing. For a
 		 * second search that rides along with a request's main one, so a request never takes two queue places.
@@ -343,6 +355,7 @@ export function createCliGeoDbSearchClient(
 		limit,
 		everySpace,
 		prop,
+		tiePrior,
 		optional,
 		onOptionalSkipped,
 	}) => {
@@ -374,6 +387,7 @@ export function createCliGeoDbSearchClient(
 					"search",
 					...(everySpace ? ["--space", "*"] : [...new Set(geoSpaceIds)].flatMap((id) => ["--space", id])),
 					...(prop === undefined ? [] : ["--prop", prop]),
+					...(tiePrior === true && mode === "bm25" ? ["--tie-prior"] : []),
 					...["--mode", mode, "--limit", n, "--first", n, "--pages", "1", text],
 				],
 				timeoutMs,
