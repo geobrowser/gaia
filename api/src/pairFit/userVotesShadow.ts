@@ -23,7 +23,7 @@ import {withReadCaller} from "../geodb/caller"
 import {GeoDbError} from "../geodb/client"
 import {AmbiguousRecordError} from "../proposals/governance/records"
 import type {SystemSpaceLookup} from "../proposals/governance/shadow"
-import {readVotedByIds} from "./queries"
+import {readSharedClaims, readVotedByIds, sampleCoVoterIds, sampleVoterId} from "./queries"
 import type {SharedClaim} from "./score"
 import {
 	readEntityVotedByGeoDb,
@@ -39,6 +39,8 @@ export type UserVotesShadowConfig = {
 	intervalMs: number
 	/** Candidates compared per pass (each is one backlink read and one batch card read). */
 	sample: number
+	/** Period of the Postgres-fed sampler (`createUserVotesSampler`), which exists because /internal/pair-fit has next to no traffic. */
+	pollMs: number
 }
 
 const wholeNumber = (raw: string | undefined, fallback: number, max: number) => {
@@ -53,6 +55,7 @@ export function readUserVotesShadowConfig(env: Record<string, string | undefined
 		maxInFlight: wholeNumber(env.GEODB_USER_VOTES_TWIN_MAX_IN_FLIGHT, 1, 4),
 		intervalMs: wholeNumber(env.GEODB_USER_VOTES_TWIN_INTERVAL_MS, 10_000, 3_600_000),
 		sample: wholeNumber(env.GEODB_USER_VOTES_TWIN_SAMPLE, 3, 25),
+		pollMs: wholeNumber(env.GEODB_USER_VOTES_TWIN_POLL_MS, 60_000, 3_600_000),
 	}
 }
 
@@ -214,6 +217,56 @@ export function createUserVotesShadow(deps: {
 				.finally(() => {
 					inFlight--
 				})
+		},
+	}
+}
+
+export type UserVotesSampler = {
+	/** One pass: sample a voter and users who voted on the same claims, read what pair-fit would serve, hand it to the twin. Never throws. */
+	runOnce(): Promise<void>
+	/** Start the periodic pass; returns the stop function. The timer does not keep the process alive. */
+	start(): () => void
+}
+
+const dashless = (id: string) => id.replaceAll("-", "")
+
+/**
+ * Feeds the twin from Postgres on a timer. The twin is otherwise driven only by /internal/pair-fit, which the admin
+ * matchmaking dialog calls by hand: 0 comparisons in 7 days, so the scorecard row could not be measured. The sample is a real
+ * voter and real co-voters, read with the same `readSharedClaims` pair-fit uses; nothing is invented.
+ */
+export function createUserVotesSampler(deps: {
+	config: UserVotesShadowConfig
+	db: Database
+	shadow: Pick<UserVotesShadow, "compare">
+	log: {warn: (message: string, data?: Record<string, unknown>) => void}
+	random?: () => string
+}): UserVotesSampler {
+	const {config, db, shadow, log} = deps
+	const pivotOf = deps.random ?? (() => crypto.randomUUID())
+	async function runOnce(): Promise<void> {
+		try {
+			const user = await sampleVoterId(db, pivotOf())
+			if (!user) return
+			const candidates = await sampleCoVoterIds(db, user, config.sample)
+			if (candidates.length === 0) return
+			const served = await readSharedClaims(db, user, candidates)
+			shadow.compare(
+				dashless(user),
+				candidates.map(dashless),
+				new Map([...served].map(([id, claims]) => [dashless(id), claims])),
+			)
+		} catch (error) {
+			log.warn("user votes sampler failed", {error: String(error)})
+		}
+	}
+	return {
+		runOnce,
+		start() {
+			if (!config.enabled) return () => {}
+			const timer = setInterval(() => void runOnce(), config.pollMs)
+			timer.unref?.()
+			return () => clearInterval(timer)
 		},
 	}
 }

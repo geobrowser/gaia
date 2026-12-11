@@ -731,6 +731,9 @@ spec:
             # one pass every 10 s (defaults), sampled candidates.
             - name: GEODB_USER_VOTES_TWIN
               value: "1"
+            # Period of the Postgres-fed user votes twin sampler (userVotesShadow.ts); runs under GEODB_USER_VOTES_TWIN.
+            - name: GEODB_USER_VOTES_TWIN_POLL_MS
+              value: "60000"
             # Calls the entities_* computed-column SQL functions (14 over entity_ranking_scores) on _SAMPLE sampled entities
             # (default 20, max 64, every _INTERVAL_MS, default 60 s) and holds them to the score rows geo-db serves
             # (DerivedScores): gaia_api_entity_columns_shadow_total{column,result}. Background only; reads stay on Postgres.

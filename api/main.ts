@@ -157,7 +157,7 @@ import {
 	createAccountWeightsShadow,
 	readAccountWeightsShadowConfig,
 } from "./src/pairFit/accountWeightsShadow"
-import {createUserVotesShadow, readUserVotesShadowConfig} from "./src/pairFit/userVotesShadow"
+import {createUserVotesSampler, createUserVotesShadow, readUserVotesShadowConfig} from "./src/pairFit/userVotesShadow"
 import {installProcessExitHandlers} from "./src/processExit"
 import {createProfileRouter} from "./src/profile"
 import {createProfileShadow, readProfileShadowConfig} from "./src/profile/shadow"
@@ -728,6 +728,11 @@ const userVotesShadow = userVotesShadowConfig.enabled
 			log,
 		})
 	: null
+// The twin is otherwise fed only by /internal/pair-fit (an admin dialog, no live traffic), so the same flag starts a sampler that
+// reads a voter and co-voters from Postgres every GEODB_USER_VOTES_TWIN_POLL_MS (60 s).
+if (userVotesShadow) {
+	createUserVotesSampler({config: userVotesShadowConfig, db, shadow: userVotesShadow, log}).start()
+}
 // GEODB_SCORES_SHADOW (off by default) samples global_scores/local_scores/space_scores rows from Postgres on a timer and compares
 // them with geo-db's derived collections 2/3/4 (gaia_api_scores_shadow_total). Background only; never touches a request.
 const scoresShadowConfig = readScoresShadowConfig(process.env)
