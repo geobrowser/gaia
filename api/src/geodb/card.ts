@@ -35,7 +35,7 @@ export type ValueRow = {
 	point?: string | null
 	/** The `time` and `schedule` columns, which geo-db carries as text of their kind (the feeder's value claims). Absent where the caller does not read them. */
 	time?: string | null
-	schedule?: string | null
+	schedule?: unknown
 }
 
 export type RelationRow = {
@@ -123,6 +123,8 @@ export function valueKey(v: ValueRow): {kind: StatementKind; norm: string} | nul
 	}
 	if (v.time != null) candidates.push({kind: "text", norm: String(v.time)})
 	if (typeof v.schedule === "string") candidates.push({kind: "text", norm: v.schedule})
+	else if (v.schedule != null && typeof v.schedule === "object")
+		candidates.push({kind: "text", norm: JSON.stringify(v.schedule)})
 	if (v.decimal != null) candidates.push({kind: "num", norm: normNumber(v.decimal)})
 	else if (v.float != null) candidates.push({kind: "num", norm: normNumber(v.float)})
 	return candidates.length === 1 ? (candidates[0] ?? null) : null

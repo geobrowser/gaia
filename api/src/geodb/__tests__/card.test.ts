@@ -461,6 +461,12 @@ describe("valueKey edge cases", () => {
 		expect(isEmptyDiff(diffCards(pg, [{prop: PROP, raw: ical}]))).toBe(true)
 	})
 
+	it("a schedule the driver returns as a parsed jsonb object is rendered as its JSON text, a string stays as is", () => {
+		const obj = {rrule: "FREQ=WEEKLY"}
+		expect(valueKey(value({schedule: obj}))).toEqual({kind: "text", norm: JSON.stringify(obj)})
+		expect(valueKey(value({schedule: "RRULE:FREQ=DAILY"}))).toEqual({kind: "text", norm: "RRULE:FREQ=DAILY"})
+	})
+
 	it("renders a datetime as an instant with nine nanosecond digits, before the epoch too", () => {
 		expect(valueKey(value({datetime: "2024-03-05T10:20:30.123Z"}))).toEqual({
 			kind: "text",
