@@ -23,11 +23,11 @@ import type {EntityShadowDeps} from "./entityShadow"
 import type {CountOnlyPlan, CountOnlyRoot, LightOutcome} from "./lightShadow"
 
 /**
- * geo-db's count form with a reference-term `.where` answers `members: 0, complete: true` where Postgres has rows (W-ZBDA:
- * `*` 0 against Postgres 4504). Until its count fix is rolled, serve and shadow both decline every count that carries one,
- * so the shadow judges exactly what serving answers. Set `declined` to `false` (or delete this object and its three uses) when the fix rolls.
+ * geo-db's count form with a reference-term `.where` answered `members: 0, complete: true` where Postgres had rows (W-ZBDA:
+ * `*` 0 against Postgres 4504). The fix (geo-db 1115bf86e8) is in the live geodb pin (bef252018e), so the guard ships lifted.
+ * Flip `declined` back to `true` to decline every such count in serve and shadow together; delete this object and its three uses once nobody needs the switch.
  */
-export const COUNT_WHERE_GUARD = {declined: true}
+export const COUNT_WHERE_GUARD = {declined: false}
 
 /** Minimum gap between lowered-document logs on `client_failed`: one line per minute per pod. */
 export const CLIENT_FAILED_LOG_WINDOW_MS = 60_000
