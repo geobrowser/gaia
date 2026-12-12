@@ -209,7 +209,7 @@ spec:
               containerPort: 9091
               protocol: TCP
           env:
-            # Medium: the node holds one Space of cards, not the corpus. The 2,050 views are the SOURCE's cost
+            # Medium: the node holds one Space of cards, not the corpus. One view per public Space (1993 on the testnet copy) is the SOURCE's cost
             # (geodb-0), not this node's.
             - name: GEODB_PROFILE
               value: medium
