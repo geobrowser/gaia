@@ -4429,3 +4429,36 @@ for each is plan 22 sections 16, 18, 20 and 23, and the manifests.
 
 What this section does not decide: the date, the soak lengths, whether W6 and W7 go on the same day as W1 to W5, and
 whether R4 happens before or after #1520's shadows have their 24 h.
+
+## 14. Stage 6 rehearsal: kill test and serve outage drill (gates 3 and 4)
+
+**Rehearsal-ready, not runnable.** Both gates need hermes-pipeline to write into geo-db next to the feeder (dual write). That
+direct writer does not exist yet, so there is nothing to kill and nothing to catch up. Until it lands, the script below only
+prints the plan; `--execute` is refused. Source: the stage 6 design note (gates 3 and 4 in its section "Evidence still needed").
+
+Where to run them: a rehearsal node, which is the Mac Pro or the Mac mini Colima VM, never the live replica. The script refuses a
+node address that names the live service (`geodb`, `geodb-0`, `geodb-feeder`, anything ending `.svc` or `.svc.cluster.local`);
+`GEODB_LIVE_HOSTS` adds more names or IPs to refuse. It runs no `kubectl` and reads no secret.
+
+```
+geodb/rehearse-intent-gates.sh --node 192.168.1.75:7447 --gate all --dry-run
+geodb/test-rehearse-intent-gates.sh        # offline; includes the refuse-live cases
+```
+
+**Gate 3, kill test.** SIGKILL hermes at each point, restart it, wait for catch-up, run the pass check. Three runs per point.
+
+| Point | Kill | Pass |
+| -- | -- | -- |
+| K1 | after the Kafka ack, before the geo-db apply | the edit is applied once, duplicate count 0 for it |
+| K2 | mid-chunk | the chunk is re-sent whole, applied plus duplicate equals its statement count, no `ConflictingStatementBody` |
+| K3 | after the apply, before either cursor write | the replayed chunk is all duplicate, cards unchanged, both cursors advance |
+| K4 | between the two cursor writes | restart resumes from the older cursor, ends with both cursors equal |
+
+Every point also needs: card count and bytes equal to the feeder-built store, no entity with two rows for one version, and no growth
+in `geodb_feeder_dead_letters_total`.
+
+**Gate 4, serve outage drill.** Stop serve on the rehearsal node for 30 s (D1) and for 4 h (D2) while blocks stream. Pass: Kafka lag
+and the `meta` block key keep moving, the hermes queue stays inside its bound with no drop, catch-up by rewind (section 13,
+`geodb/kafka-rewind.sh`) completes with the geo-db position equal to the Kafka head, and cards match afterwards.
+
+Precondition before either gate is run: the dual-write path is merged and enabled on the rehearsal node only.
