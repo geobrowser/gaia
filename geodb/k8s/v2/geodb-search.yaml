@@ -16,6 +16,10 @@
 # public Spaces themselves takes at most 4096 Spaces (MAX_SOURCES); the web node path searches the one index Space.
 # A source for a full run needs the geodb large profile (about 26 GiB of views budget), not the medium one.
 #
+# Consumer flags are those of tools/search_consumer.zig on geo-db final: --relist-seconds (default 300), --verify-sample
+# (a one-off drift check, not for the long run) and the lag report (written every 10 s whatever --report says; --report 0
+# only silences its stdout copy) need nothing here.
+#
 # Nothing reads this node until the web app is told to: GEODB_SEARCH_STORE is unset everywhere, and the node is not
 # a configured store of any service. The consumer only reads geodb-0 (a view on the live serve), so the node can be
 # deleted at any time without touching geodb-0, the feeder or their volumes.
@@ -189,11 +193,11 @@ spec:
           emptyDir: {}
       containers:
         - name: serve
-          # The same pin as geodb-0 (geodb-image-tag-lint requires it), and the pin roll moves it with the rest. This
-          # tag, 7200c6697b, has no geodb-search-consumer in its image and no LAND-SN commits: do NOT apply this file
-          # until a pin roll has moved every pin to a final build that has both (build-geodb-image.yml in this PR ships
-          # the consumer binary).
-          image: registry.digitalocean.com/geo/geodb:7200c6697b
+          # The same pin as geodb-0 (geodb-image-tag-lint requires it), and the pin roll moves it with the rest. a8c29b1810
+          # has the consumer source and the consumer fixes (grant renewal, index Space name, relist, scores, nofile). The
+          # image already pushed under this tag was built before build-geodb-image.yml shipped geodb-search-consumer, so
+          # it needs a rebuild with that workflow (this PR) before this file is applied.
+          image: registry.digitalocean.com/geo/geodb:a8c29b1810
           imagePullPolicy: IfNotPresent
           command: ["sh", "/etc/geodb-search/serve.sh"]
           terminationMessagePolicy: FallbackToLogsOnError
@@ -249,7 +253,7 @@ spec:
               drop:
                 - ALL
         - name: consumer
-          image: registry.digitalocean.com/geo/geodb:7200c6697b
+          image: registry.digitalocean.com/geo/geodb:a8c29b1810
           imagePullPolicy: IfNotPresent
           command: ["sh", "/etc/geodb-search/consumer.sh"]
           terminationMessagePolicy: FallbackToLogsOnError
