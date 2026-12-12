@@ -79,6 +79,12 @@ data:
   # window, the open bridges through the least covering cap and reopens at the target
   # (2048 -> 2560 rehearsed in one step at 7710e8bf61). Medium at 7Gi opens at most 2839
   # (geodb_spaces_openable_max). Lowering it below a founded ordinal fails the open.
+  # 10k connections and 4096 Spaces (measured on the m4 at da49bae0da, empty store, this file's other keys).
+  # server_rooms_carving: one record is about 8.3 KiB (64 MiB opened 2,020 rooms, 320 MiB held 10,000 of 10,000
+  # at once); 320 MiB = 335544320. Resident cost was about 13 KiB a held connection. The medium profile
+  # opens at most 2781 Spaces whatever the pod memory (spaces-check: heads_bytes 230,031,360, about 81 KB a Space),
+  # so 4096 needs heads_pool_carving 300 MiB (least 307,744,768 at 4096) and a named total_budget_bytes
+  # of 1664 MiB (least 1,738,014,720 with the 320 MiB carving). A founded empty Space cost about 20 KiB resident.
   # derived_rows_max turns on the derived class (plan 10.14; hermes cursors in collection 10, vote
   # cells and tallies, ranking_scores in 11): 12,582,912 rows x 144 B, about 1.81 GB carved at open.
   # Sized by plan 10.14 "Headroom rule": everything except entity_ranking_scores (Stage A 0, 1, 8, 9,
@@ -97,10 +103,12 @@ data:
   # /data/ctl/serving, not the socket, so a bound-but-refusing listener does not make the pod Ready.
   serve.cfg: |
     version = 1
-    server_rooms_carving = 67108864
+    server_rooms_carving = 335544320
     session_requests_in_flight = 8
     request_deadline_ms = 30000
-    spaces = 2560
+    spaces = 4096
+    heads_pool_carving = 314572800
+    total_budget_bytes = 1744830464
     derived_rows_max = 12582912
     work_rows_max = 4000000
     listen_before_open = true
@@ -292,10 +300,10 @@ spec:
             # growth). Plan 10.14 §10 Stage A: 5Gi/7Gi covers the 604 MB derived carve plus the backfill.
             # CPU 4: at 500m the CFS share was ~6% of a busy node, so serve's 8 workers starved at 1-2 cores.
             requests:
-              memory: "5Gi"
+              memory: "6Gi"
               cpu: "4"
             limits:
-              memory: "7Gi"
+              memory: "8Gi"
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
