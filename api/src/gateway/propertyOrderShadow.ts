@@ -261,6 +261,9 @@ export async function checkPropertyOrder(
 				error: String(error),
 			})
 		} catch {}
+		// A deadline cut says geo-db did not answer in time, not that the page's order differs: the order stays unchecked
+		// and the cards' own checks stand (counted under order_check_skipped, so the cut is still visible).
+		if (error instanceof GeoDbError && error.reason === "timeout") return {result: "skip", cause: "read_timeout"}
 		return {result: "failed"}
 	}
 }

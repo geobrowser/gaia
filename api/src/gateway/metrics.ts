@@ -296,6 +296,7 @@ export const ORDER_SKIP_CAUSES = [
 	"space_not_loaded",
 	"row_without_space",
 	"nothing_placed",
+	"read_timeout",
 ] as const
 export type OrderSkipCause = (typeof ORDER_SKIP_CAUSES)[number]
 

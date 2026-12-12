@@ -965,7 +965,7 @@ data:
         {
           "type": "timeseries",
           "title": "Gateway shadow order-check skipped by field and cause",
-          "description": "Rate of gaia_api_gateway_shadow_order_check_skipped_total grouped by field and cause (all ORDER_SKIP_CAUSES: no_card_reader, fewer_than_two_ids, unordered_data_type, too_many_spaces, derived_property, budget, space_not_loaded, row_without_space, nothing_placed).",
+          "description": "Rate of gaia_api_gateway_shadow_order_check_skipped_total grouped by field and cause (all ORDER_SKIP_CAUSES: no_card_reader, fewer_than_two_ids, unordered_data_type, too_many_spaces, derived_property, budget, space_not_loaded, row_without_space, nothing_placed, read_timeout).",
           "id": 30,
           "gridPos": { "h": 8, "w": 8, "x": 16, "y": 94 },
           "datasource": { "type": "prometheus", "uid": "$datasource" },
