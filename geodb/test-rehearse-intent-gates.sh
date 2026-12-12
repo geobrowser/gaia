@@ -20,7 +20,7 @@ out=$("$s" --node 192.168.1.75:7447 --gate all --dry-run)
 for k in K1 K2 K3 K4 D1 D2 'DRY RUN: nothing was run'; do
   if grep -q "$k" <<<"$out"; then ok "plan has $k"; else bad "plan missing $k"; fi
 done
-g3=$("$s" --node mac-mini.local --gate 3) && ok "mac mini accepted" || bad "mac mini refused"
+if g3=$("$s" --node mac-mini.local --gate 3); then ok "mac mini accepted"; else bad "mac mini refused"; g3=""; fi
 if grep -q D1 <<<"$g3"; then bad "gate 3 printed gate 4"; else ok "gate 3 only"; fi
 
 # 3. --execute is refused (no direct writer yet) and bad gates/missing node are usage errors

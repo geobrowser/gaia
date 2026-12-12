@@ -22,7 +22,7 @@ die() { echo "rehearse-intent-gates: $*" >&2; exit 2; }
 # zone (.svc, .svc.cluster.local). GEODB_LIVE_HOSTS (space separated) adds more, e.g. a LoadBalancer IP.
 refuse_live_host() {
   local h extra
-  h="$(printf %s "$1" | tr A-Z a-z)"
+  h="$(printf %s "$1" | tr '[:upper:]' '[:lower:]')"
   h="${h%%:*}"
   h="${h%.}"
   case "$h" in
@@ -30,7 +30,7 @@ refuse_live_host() {
       die "refusing $1: that is the live geodb service. Use a rehearsal node (Mac Pro or Mac mini VM)." ;;
   esac
   for extra in ${GEODB_LIVE_HOSTS:-}; do
-    [[ "$h" != "$(printf %s "$extra" | tr A-Z a-z)" ]] || die "refusing $1: listed in GEODB_LIVE_HOSTS"
+    [[ "$h" != "$(printf %s "$extra" | tr '[:upper:]' '[:lower:]')" ]] || die "refusing $1: listed in GEODB_LIVE_HOSTS"
   done
 }
 
