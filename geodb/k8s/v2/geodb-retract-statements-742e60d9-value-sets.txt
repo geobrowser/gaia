@@ -1,0 +1,6 @@
+# Edit 742e60d9 (Crypto lot B) value sets geo-db never received. Space c9f267dc. 3 text values, all English.
+# Run with --expect 3: a dry run reports open 3 while geo-db lacks them; a rerun after --apply reports open 0.
+# Format: set <entity> <property> <tag|-> "<json text>"
+set 6c8eff070ee24b3d80aab9237ec24ed5 ffab986cc06f6f288efae9db7c4a3fdc en "true"
+set 6c8eff070ee24b3d80aab9237ec24ed5 753ccca8e7fc5d16932911ca9e8e2726 en "https://discord.gg/ErrzwBz"
+set 2971a3760be443c9bcaad2cb5c9fabf9 753ccca8e7fc5d16932911ca9e8e2726 en "https://discord.gg/aztec"

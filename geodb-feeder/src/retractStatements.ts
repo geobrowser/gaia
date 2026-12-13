@@ -7,6 +7,8 @@
  * The file has one line per closure, `#` starts a comment:
  *   relation <gaia relation id> <gaia from-entity id>   close one relation statement (`set_active false`)
  *   unset <gaia entity id> <gaia property id>           unset one property of one entity
+ *   set <entity> <property> <tag|-> "<json text>"       set one text value (tag: a BCP 47 primary subtag such as en,
+ *                                                       or - for untagged); for a value an edit set that never arrived
  * Ids are 32 hex digits, dashes accepted, and are conformed to geo-db ids exactly as the feeder does.
  *
  * Each line is judged against geo-db's card of the entity, read first:
@@ -23,7 +25,7 @@
 import {createHash} from "node:crypto"
 import {classify, type RunResult} from "./geodb.js"
 import {conformingId} from "./ids.js"
-import {zonDoc} from "./translate.js"
+import {zigString, zonDoc} from "./translate.js"
 
 export type RetractStatementsArgs = {
 	/** The gaia Space id, 32 hex digits. */
@@ -39,6 +41,7 @@ export type RetractStatementsCli = RetractStatementsArgs & {file: string}
 export type Closure =
 	| {kind: "relation"; relation: string; from: string}
 	| {kind: "unset"; entity: string; property: string}
+	| {kind: "set"; entity: string; property: string; tag: string | null; text: string}
 
 const flagValue = (argv: string[], flag: string): string | undefined => {
 	const i = argv.indexOf(flag)
@@ -81,22 +84,35 @@ export function parseClosureFile(text: string): Closure[] {
 	const out: Closure[] = []
 	const seen = new Set<string>()
 	text.split("\n").forEach((raw, i) => {
-		const line = raw.replace(/#[^\n]*/, "").trim()
-		if (line === "") return
+		const setLine = /^\s*set\s+(\S+)\s+(\S+)\s+(\S+)\s+("(?:[^"\\]|\\.)*")\s*(?:#.*)?$/.exec(raw)
+		const line = setLine ? "" : raw.replace(/#[^\n]*/, "").trim()
+		if (line === "" && !setLine) return
 		const bad = () =>
 			new Error(
 				`closure file line ${i + 1} is not "relation <id> <from>" or "unset <entity> <property>": ${raw.trim().slice(0, 80)}`,
 			)
-		const [kind, a, b, ...rest] = line.split(/\s+/)
+		if (/^\s*set(\s|$)/.test(raw) && !setLine) throw bad()
+		const [kind, a, b, ...rest] = setLine ? ["set", setLine[1], setLine[2]] : line.split(/\s+/)
 		if (rest.length > 0 || !a || !b) throw bad()
 		const x = idOf(a)
 		const y = idOf(b)
 		if (!x || !y) throw bad()
 		let c: Closure
-		if (kind === "relation") c = {kind, relation: x, from: y}
+		if (setLine) {
+			const tag = setLine[3] as string
+			if (tag !== "-" && !/^[a-z]{2,3}$/.test(tag)) throw bad()
+			let text: unknown
+			try {
+				text = JSON.parse(setLine[4] as string)
+			} catch {
+				throw bad()
+			}
+			if (typeof text !== "string") throw bad()
+			c = {kind: "set", entity: x, property: y, tag: tag === "-" ? null : tag, text}
+		} else if (kind === "relation") c = {kind, relation: x, from: y}
 		else if (kind === "unset") c = {kind, entity: x, property: y}
 		else throw bad()
-		const key = `${c.kind} ${x} ${y}`
+		const key = `${c.kind} ${x} ${y}${c.kind === "set" ? ` ${c.tag} ${c.text}` : ""}`
 		if (seen.has(key)) return
 		seen.add(key)
 		out.push(c)
@@ -126,6 +142,7 @@ export type Counts = {
 	absent: number
 	relations: number
 	unsets: number
+	sets: number
 	intents: string[]
 }
 
@@ -149,6 +166,8 @@ export function retractKey(geoSpace: string, intents: readonly string[]): string
 }
 
 const closeIntent = (statement: string) => `.{ .set_active = .{ .statement = "${statement}", .active = false } }`
+const setIntent = (entity: string, property: string, tag: string | null, text: string) =>
+	`.{ .set = .{ .entity = "${entity}", .property = "${property}", .value = .{ .text = ${zigString(text)} }${tag ? `, .language = "${tag}"` : ""} } }`
 const unsetIntent = (entity: string, property: string) =>
 	`.{ .unset = .{ .entity = "${entity}", .property = "${property}" } }`
 
@@ -170,37 +189,55 @@ export async function runRetractStatements(
 		}
 
 	/** What geo-db shows for one closure now: the intent that would close it, or null when it is already closed. */
-	const look = async (c: Closure): Promise<string | null> => {
+	const look = async (c: Closure): Promise<string[] | null> => {
 		if (c.kind === "relation") {
 			const from = conformingId("entity", c.from)
 			const statement = conformingId("statement", c.relation)
 			const rows = await deps.relationCard(geo, from)
 			return rows.some((r) => r.entity === from && stmtOf(r.statement) === statement)
-				? closeIntent(statement)
+				? [closeIntent(statement)]
 				: null
 		}
 		const entity = conformingId("entity", c.entity)
 		const property = conformingId("entity", c.property)
+		if (c.kind === "set") {
+			const rows = (await deps.valueCard(geo, entity)).filter((r) => r.entity === entity && r.prop === property)
+			if (rows.some((r) => r.value === c.text) && rows.length === 1) return null
+			log("info", "retract-statements set planned", {
+				entity,
+				property,
+				held: rows.map((r) => r.value.slice(0, 80)),
+			})
+			// One value per property: a different held value (any language) is cleared first, as translate.ts does.
+			return [
+				...(rows.length > 0 ? [unsetIntent(entity, property)] : []),
+				setIntent(entity, property, c.tag, c.text),
+			]
+		}
 		const held = (await deps.valueCard(geo, entity)).filter((r) => r.entity === entity && r.prop === property)
 		if (held.length === 0) return null
 		log("info", "retract-statements unset planned", {entity, property, held: held.map((r) => r.value.slice(0, 80))})
-		return unsetIntent(entity, property)
+		return [unsetIntent(entity, property)]
 	}
 
 	const intents: string[] = []
 	let absent = 0
 	let relations = 0
 	let unsets = 0
+	let sets = 0
+	let open = 0
 	for (const c of closures) {
-		const intent = await look(c)
-		if (intent === null) absent++
+		const found = await look(c)
+		if (found === null) absent++
 		else {
-			intents.push(intent)
+			intents.push(...found)
+			open++
 			if (c.kind === "relation") relations++
+			else if (c.kind === "set") sets++
 			else unsets++
 		}
 	}
-	const counts: Counts = {closures: closures.length, open: intents.length, absent, relations, unsets, intents}
+	const counts: Counts = {closures: closures.length, open, absent, relations, unsets, sets, intents}
 	log("info", "retract-statements plan", {...counts, intents: intents.length})
 	if (!args.apply) return {outcome: "dry-run", ...counts}
 

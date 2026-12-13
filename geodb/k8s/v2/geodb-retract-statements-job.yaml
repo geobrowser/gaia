@@ -24,6 +24,9 @@
 #   ARGS='"--retract-statements-file","/input/closures.txt","--space","<gaia space id>","--expect","56","--chunk","25","--apply"'
 #   sed -e "s|geodb-feeder:latest|geodb-feeder:$FEEDER_TAG|" -e "s|geodb:GEODB_TAG|geodb:$GEODB_TAG|" \
 #       -e "s|__NODE__|$NODE|" -e "s|\"__ARGS__\"|$ARGS|" geodb-retract-statements-job.yaml | kubectl apply -f -
+# A closure file may also hold `set <entity> <property> <tag|-> "<json text>"` lines (a value an edit set that never
+# arrived; see geodb-retract-statements-742e60d9-value-sets.txt, --expect 3). The dry run plans a set only while geo-db
+# lacks that exact value, and a different held value is unset first.
 # --expect is the number of lines in the closure file (a guard against a wrong file); --apply refuses on a mismatch.
 # Delete the Job before applying it again: a Job's pod template is immutable.
 apiVersion: batch/v1

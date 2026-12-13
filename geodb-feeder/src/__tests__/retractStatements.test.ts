@@ -95,6 +95,10 @@ function world(relations: string[], values: Record<string, string> = {}, opts: {
 				active.delete(m[1] as string)
 			for (const m of zon.matchAll(/\.unset = \.\{ \.entity = "([0-9a-f]{32})", \.property = "([0-9a-f]{32})"/g))
 				vals.delete(`${m[1]}|${m[2]}`)
+			for (const m of zon.matchAll(
+				/\.set = \.\{ \.entity = "([0-9a-f]{32})", \.property = "([0-9a-f]{32})", \.value = \.\{ \.text = "([^"]*)"/g,
+			))
+				vals.set(`${m[1]}|${m[2]}`, m[3] as string)
 			return {rc: 0, out: "", err: ""}
 		},
 		sleep: async () => {},
@@ -172,5 +176,42 @@ describe("retractKey", () => {
 		expect(k).toBe(retractKey(GEO, ["a", "b"]))
 		expect(k).toMatch(/^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$/)
 		expect(k).not.toBe(retractKey(GEO, ["a", "c"]))
+	})
+})
+
+describe("set lines: the value sets edit 742e60d9 left out", () => {
+	const E = "6c8eff070ee24b3d80aab9237ec24ed5"
+	const P = "753ccca8e7fc5d16932911ca9e8e2726"
+	const CE = cid("entity", E)
+	const CP = cid("entity", P)
+	const URL = "https://discord.gg/ErrzwBz#x"
+	const line = `set ${E} ${P} en ${JSON.stringify(URL)}`
+	it("parses a set line (tag or -, JSON text that may hold # and spaces) next to the other verbs", () => {
+		expect(parseClosureFile(`${line} # discord\nset ${E} ${P} - "a b"\n`)).toEqual([
+			{kind: "set", entity: E, property: P, tag: "en", text: URL},
+			{kind: "set", entity: E, property: P, tag: null, text: "a b"},
+		])
+		expect(() => parseClosureFile(`set ${E} ${P} en not-json`)).toThrow(/line 1/)
+	})
+	it("dry run plans a set only while geo-db lacks that value, and writes nothing", async () => {
+		const c: Closure = {kind: "set", entity: E, property: P, tag: "en", text: URL}
+		const w = world([], {})
+		const r = await runRetractStatements(w.deps, args, [c])
+		expect(r).toMatchObject({outcome: "dry-run", open: 1, sets: 1, absent: 0})
+		if (r.outcome !== "dry-run") return
+		expect(r.intents).toEqual([
+			`.{ .set = .{ .entity = "${CE}", .property = "${CP}", .value = .{ .text = "${URL}" }, .language = "en" } }`,
+		])
+		expect(w.applied).toEqual([])
+		const held = world([], {[`${CE}|${CP}`]: URL})
+		expect(await runRetractStatements(held.deps, args, [c])).toMatchObject({open: 0, absent: 1, sets: 0})
+	})
+	it("replaces a different held value with unset then set, and reads back after --apply", async () => {
+		const c: Closure = {kind: "set", entity: E, property: P, tag: null, text: URL}
+		const w = world([], {[`${CE}|${CP}`]: "old"})
+		const r = await runRetractStatements(w.deps, {...args, apply: true}, [c])
+		expect(r).toMatchObject({outcome: "applied", sent: 2})
+		expect(w.applied).toHaveLength(1)
+		expect(w.applied[0]).toContain(".unset")
 	})
 })
