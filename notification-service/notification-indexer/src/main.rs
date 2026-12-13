@@ -35,6 +35,7 @@ use notification_indexer::models::{
     handle_proposal_settings_updated, handle_proposal_updated, handle_proposal_voted,
     merge_recipients, BountyConfig, CommentThreadInfo, NotificationEventType, TargetedRecipients,
 };
+use notification_indexer::position;
 use notification_indexer::storage::Storage;
 use notification_indexer::write_retry::{
     self, classify_sqlx, Decision, ErrorClass, Outcome, RetryPolicy, SkipGuard,
@@ -677,6 +678,11 @@ async fn async_main() -> Result<(), IndexerError> {
         None
     };
 
+    // `GEODB_CONSUMER_POSITION`: None (the default) leaves both consumer loops exactly as they were.
+    // One row for the process, shared by the governance and knowledge-edits consumers.
+    let position: Option<std::sync::Arc<position::NotificationPosition>> =
+        position::from_env().map(std::sync::Arc::new);
+
     // Spawn knowledge edits consumer task
     let ke_handle: tokio::task::JoinHandle<()> = {
         let ke_kafka_broker = kafka_broker.clone();
@@ -686,6 +692,7 @@ async fn async_main() -> Result<(), IndexerError> {
         let ke_min_age = min_age_secs;
         let ke_stor = Storage::new(storage.pool().clone());
         let ke_cfg = bounty_config;
+        let ke_position = position.clone();
         let ke_heartbeat_secs: u64 = env::var("HEARTBEAT_INTERVAL_SECS")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -1191,6 +1198,11 @@ async fn async_main() -> Result<(), IndexerError> {
                                 // failed for a permanent reason (which is counted and
                                 // alerted on). A transient failure halted above, leaving
                                 // the offset uncommitted so the restart re-reads it.
+                                // Only an edit whose relations were all handled counts for the position.
+                                let ke_handled_block = match &process_result {
+                                    Ok(()) => relations.iter().map(|(i, _)| i.block_number).max(),
+                                    Err(_) => None,
+                                };
                                 match process_result {
                                     Ok(()) => {
                                         ke_skip_guard.record_success();
@@ -1213,6 +1225,15 @@ async fn async_main() -> Result<(), IndexerError> {
                                 }
                                 if let Err(e) = kec.commit_message(&topic, partition, offset) {
                                     error!(error = %e, "Failed to commit knowledge edits offset");
+                                } else {
+                                    position::after_handled(
+                                        ke_position.as_deref(),
+                                        ke_handled_block,
+                                        "ke",
+                                        partition,
+                                        offset,
+                                    )
+                                    .await;
                                 }
                             }
                             Some(Err(e)) => {
@@ -1331,6 +1352,8 @@ async fn async_main() -> Result<(), IndexerError> {
                         )
                         .entered();
                         let should_commit: bool;
+                        // The chain block of an event that was applied; None when nothing was.
+                        let mut handled_block: Option<u64> = None;
 
                         if let Some(payload) = msg.payload() {
                             let result = match event_type.as_deref() {
@@ -1485,6 +1508,7 @@ async fn async_main() -> Result<(), IndexerError> {
                                         // Genuinely no recipients — this is normal, not an error
                                         processed_count += 1;
                                         metrics::event_processed(Consumer::Governance);
+                                        handled_block = event.payload.block_number;
                                         should_commit = true;
                                     } else {
                                         match write_retry::run(
@@ -1508,6 +1532,7 @@ async fn async_main() -> Result<(), IndexerError> {
                                                 }
                                                 processed_count += 1;
                                                 metrics::event_processed(Consumer::Governance);
+                                                handled_block = event.payload.block_number;
                                                 should_commit = true;
                                             }
                                             Outcome::Halt { error, attempts } => {
@@ -1545,6 +1570,15 @@ async fn async_main() -> Result<(), IndexerError> {
                         if should_commit {
                             if let Err(e) = consumer.commit_message(&topic, partition, offset) {
                                 error!(error = %e, "Failed to commit offset");
+                            } else {
+                                position::after_handled(
+                                    position.as_deref(),
+                                    handled_block,
+                                    "gov",
+                                    partition,
+                                    offset,
+                                )
+                                .await;
                             }
                         }
                     }

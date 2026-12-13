@@ -14,6 +14,7 @@ pub mod models;
 pub mod outbox_replay;
 pub mod poll_cursor_mirror;
 pub mod poll_cursor_shadow;
+pub mod position;
 pub mod storage;
 pub mod vote_updates;
 pub mod webhooks_file;
