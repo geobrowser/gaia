@@ -220,6 +220,13 @@ spec:
               value: "1"
             - name: GEODB_CURSOR_KEY_PATH
               value: /etc/geodb/cursor-key/cursor.key
+            # Write `consumer-position:notification` (the highest chain block a governance event or knowledge edit
+            # has been handled at) after the offset commit, and compare it with the feeder's applied position
+            # (stage 5, same shape as ranking-indexer's gaia#2416 and vote-indexer's gaia#2576). OFF: "1" turns it on;
+            # write errors are logged and counted, never returned. Written with the cursor key above (collection 10).
+            # The notification_poll:<name> keys are separate and unchanged.
+            - name: GEODB_CONSUMER_POSITION
+              value: "0"
             # Read app_webhooks from the mounted `app-webhooks` Secret instead of Postgres (ON since 2026-11-06).
             # Re-run scripts/export-app-webhooks.sh after any webhook change. To go back to the table,
             # comment these two lines out and redeploy.
