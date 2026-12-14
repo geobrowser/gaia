@@ -7,8 +7,9 @@
 //! This module is that key, that value and that rule, pure, with no I/O: nothing reads or writes a row yet.
 //!
 //! The rule never guesses. No feed row, or one that is not a block, is `Inconclusive`: the caller keeps its current
-//! source. A stored position above the feed is also `Inconclusive` (a replay moved the feed back, so a consumer
-//! cannot tell it is ahead of the store), never a reason to skip work.
+//! source. A stored position more than [`AHEAD_TOLERANCE`] above the feed is also `Inconclusive` (a replay moved
+//! the feed back, so a consumer cannot tell it is ahead of the store), never a reason to skip work. The feed is the
+//! row's `uncapped` watermark when it has one, else its leading block.
 //!
 //! Off unless `GEODB_CONSUMER_POSITION` is `1` or `true`.
 
@@ -71,20 +72,47 @@ pub fn enabled(get: impl Fn(&str) -> Option<String>) -> bool {
     matches!(get(FLAG).as_deref(), Some("1") | Some("true"))
 }
 
+/// How many blocks a position may be ahead of the feed and still count as `CaughtUp`.
+///
+/// The feeder writes the row only after an edit has applied, and at most once per 5 s
+/// (`minIntervalMs` in geodb-feeder/src/appliedBlock.ts; a batch end also flushes). The row is the
+/// lowest block over its partitions, so it trails the newest block any consumer has seen by the
+/// write interval plus the partition spread. A consumer that records the block it just
+/// committed is therefore normally a few blocks ahead (live: 3). 64 blocks covers that lag with a
+/// wide margin; a position further ahead is not lag but a replay or a wrong feed, and stays
+/// `Inconclusive`.
+pub const AHEAD_TOLERANCE: u64 = 64;
+
+/// The block to compare with: the feed row's `"uncapped"` watermark when it carries one (the
+/// feeder adds it when a dead-letter hold caps the leading block below live progress), else the
+/// leading block.
+fn feed_block(feed: &[u8]) -> Option<u64> {
+    let leading = block_of(feed)?;
+    // The row is `<block>:{"0":n,...,"uncapped":n}`; the value after the key is a bare integer.
+    let uncapped = std::str::from_utf8(feed)
+        .ok()
+        .and_then(|t| t.split_once("\"uncapped\":"))
+        .and_then(|(_, rest)| {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse::<u64>().ok()
+        });
+    Some(uncapped.filter(|u| *u > leading).unwrap_or(leading))
+}
+
 /// Decides from the feeder's row `feed` and the consumer's row `stored` (each `None` when the key is absent).
 pub fn plan(feed: Option<&[u8]>, stored: Option<&[u8]>) -> Resume {
-    let Some(feed_block) = feed.and_then(block_of) else {
+    let Some(feed_block) = feed.and_then(feed_block) else {
         return Resume::Inconclusive;
     };
     match stored {
         None => Resume::Start { feed: feed_block },
         Some(bytes) => match block_of(bytes) {
             None => Resume::Inconclusive,
-            Some(p) if p == feed_block => Resume::CaughtUp,
             Some(p) if p < feed_block => Resume::Behind {
                 after: p,
                 to: feed_block,
             },
+            Some(p) if p - feed_block <= AHEAD_TOLERANCE => Resume::CaughtUp,
             Some(_) => Resume::Inconclusive,
         },
     }
@@ -318,8 +346,38 @@ mod tests {
             }
         );
         // A replay moved the feed back below the consumer: not "caught up", not work to skip.
-        assert_eq!(plan(Some(feed), Some(b"901:x")), Resume::Inconclusive);
+        assert_eq!(plan(Some(feed), Some(b"901:x")), Resume::CaughtUp);
+        assert_eq!(plan(Some(feed), Some(b"1000:x")), Resume::Inconclusive);
         assert_eq!(plan(Some(feed), Some(b"garbage")), Resume::Inconclusive);
+    }
+
+    #[test]
+    fn live_held_feed_row_with_a_position_a_few_ahead_is_caught_up() {
+        let feed = br#"120864:{"0":120864,"1":136178,"uncapped":149214}"#;
+        assert_eq!(plan(Some(feed), Some(b"149217:p1@44512")), Resume::CaughtUp);
+        // Real lag against the uncapped watermark is still Behind.
+        assert_eq!(
+            plan(Some(feed), Some(b"149000:p1@1")),
+            Resume::Behind {
+                after: 149000,
+                to: 149214
+            }
+        );
+        // Far ahead of even the uncapped watermark is nonsense.
+        assert_eq!(plan(Some(feed), Some(b"150000:x")), Resume::Inconclusive);
+        // No `uncapped` key: the leading block is the feed.
+        assert_eq!(
+            plan(Some(b"900:{\"0\":900}"), Some(b"903:x")),
+            Resume::CaughtUp
+        );
+        assert_eq!(
+            plan(Some(b"900:{\"0\":900}"), Some(b"964:x")),
+            Resume::CaughtUp
+        );
+        assert_eq!(
+            plan(Some(b"900:{\"0\":900}"), Some(b"965:x")),
+            Resume::Inconclusive
+        );
     }
 
     use std::time::Duration;
@@ -431,7 +489,7 @@ mod tests {
                     to: 900,
                 },
             ),
-            ("ahead", Some("900:x"), Some("901:y"), Resume::Inconclusive),
+            ("ahead", Some("900:x"), Some("901:y"), Resume::CaughtUp),
         ];
         for (tag, feed, stored, want) in cases {
             let (t, _log) = tracker(tag, feed, stored);
