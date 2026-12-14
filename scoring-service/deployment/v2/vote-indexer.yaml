@@ -134,7 +134,7 @@ spec:
             # it with the feeder's applied position (stage 5, same shape as ranking-indexer's gaia#2416). OFF: "1" turns it
             # on; write errors are logged and counted, never returned. Written with the cursor key (collection 10).
             - name: GEODB_CONSUMER_POSITION
-              value: "0"
+              value: "1"
             - name: GEODB_CURSOR_KEY_PATH
               value: /etc/geodb/cursor-key/cursor.key
             # Compare the votes_count and entity-scores reads with geo-db collections 26 and 21 (counts only, sampled).

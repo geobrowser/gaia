@@ -108,7 +108,7 @@ spec:
             # errors are logged and counted, never returned. Written with the cursor key (collection 10); the checkpoint
             # stays the only resume source. Dormant while "0": every geodb reference below is optional or fails soft.
             - name: GEODB_CONSUMER_POSITION
-              value: "0"
+              value: "1"
             - name: GEODB_CLIENT_BIN
               value: /geodb/geodb-client
             - name: GEODB_KEY_PATH
