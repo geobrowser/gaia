@@ -226,7 +226,7 @@ spec:
             # write errors are logged and counted, never returned. Written with the cursor key above (collection 10).
             # The notification_poll:<name> keys are separate and unchanged.
             - name: GEODB_CONSUMER_POSITION
-              value: "0"
+              value: "1"
             # Read app_webhooks from the mounted `app-webhooks` Secret instead of Postgres (ON since 2026-11-06).
             # Re-run scripts/export-app-webhooks.sh after any webhook change. To go back to the table,
             # comment these two lines out and redeploy.
