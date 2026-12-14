@@ -115,6 +115,7 @@ data:
     derived_rows_max = 12582912
     work_rows_max = 4000000
     listen_before_open = true
+    derived_image = true
 ---
 apiVersion: v1
 kind: Service
