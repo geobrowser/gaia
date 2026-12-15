@@ -442,6 +442,9 @@ export function backlinkRowsFromGeoDbOutput(
 		})
 		.map((cells) => {
 			const row: GeoBacklinkRow = {prop: cells[0] ?? "", raw: entityId, from: cells[3] as string}
+			// The statement cell is `<statement>`, or `<space>:<statement>` on a multi-Space read.
+			const statement = /([0-9a-f]{32})$/.exec(cells[2] ?? "")?.[1]
+			if (statement !== undefined) row.statement = statement
 			if (options.spaces) {
 				const space = /^([0-9a-f]{32}):/.exec(cells[2] ?? "")?.[1]
 				if (!space) throw new Error(`a multi-space row has no space prefix: ${(cells[2] ?? "").slice(0, 40)}`)

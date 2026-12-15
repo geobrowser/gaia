@@ -231,19 +231,19 @@ describe("geodb-client row parser contracts", () => {
 				name: "4 cells (bare)",
 				row: `${PROP}\t${ENTITY}\t${STMT}\t${OTHER}\n`,
 				options: {},
-				want: [{prop: PROP, raw: ENTITY, from: OTHER}],
+				want: [{prop: PROP, raw: ENTITY, from: OTHER, statement: STMT}],
 			},
 			{
 				name: "4 cells + trailing 1 (real printPage)",
 				row: `${PROP}\t${ENTITY}\t${STMT}\t${OTHER}\t1\n`,
 				options: {},
-				want: [{prop: PROP, raw: ENTITY, from: OTHER}],
+				want: [{prop: PROP, raw: ENTITY, from: OTHER, statement: STMT}],
 			},
 			{
 				name: "multi-space + trailing 1",
 				row: `${PROP}\t${ENTITY}\t${SPACE}:${STMT}\t${OTHER}\t1\n`,
 				options: {spaces: true},
-				want: [{prop: PROP, raw: ENTITY, from: OTHER, space: SPACE}],
+				want: [{prop: PROP, raw: ENTITY, from: OTHER, space: SPACE, statement: STMT}],
 			},
 			{
 				name: "3 cells (no referrer) filtered out",
