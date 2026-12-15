@@ -4406,7 +4406,7 @@ describe("reverseCheck with a property or type filter", () => {
 	it("counts one relation id held in several Spaces once (relations.id is the Postgres primary key)", () => {
 		const statement = "838f02d49d3e43a2adee948bf6e2a9dc"
 		const rows = ["s1", "s2", "s3"].map((space) => ({prop: LOCATION, raw: TARGET, space, statement}) as GeoCardRow)
-		const lists: ReverseLists = [{kind: "relations", first: 10, rows: [`${LOCATION}\t${TARGET}`]}]
+		const lists: ReverseLists = [{kind: "relations", props: null, first: 10, rows: [`${LOCATION}\t${TARGET}`]}]
 		expect(reverseCheck(lists, rows).geoOnly).toEqual([])
 		const distinct = rows.map((r, i) => ({...r, statement: `${i}`.repeat(32)}))
 		expect(reverseCheck(lists, distinct).geoOnly).toHaveLength(2)
