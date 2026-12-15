@@ -436,7 +436,7 @@ export type TieKeysRejectionReason = (typeof TIE_KEYS_REJECTION_REASONS)[number]
 
 /**
  * What one `rankAsServed` did, for a log line that must say whether the ranking ran. Enums and counts only.
- *   tieKeys: ok (read), timeout (deadline missed, geo-db order kept), failed (rejected, geo-db order kept), none (no rerank needed or no reader).
+ *   tieKeys: ok (read), timeout (deadline missed, geo-db order kept), failed (rejected, geo-db order kept), none (no rerank needed or no reader). The typeahead fallback's own tie-key read also sets it.
  *   tieKeysReason: present when tieKeys is `failed` or `timeout`, carrying the bounded rejection code (refused, worker_lost, backing_off, read_timeout, other, timeout).
  *   names: ok / timeout (deadline missed, matched-text coverage kept) / failed (the non-exact rerank's Name read), none (not attempted).
  *   exactLeg: ran (answered), skipped (every search slot was busy), failed (rejected), off (text too long, or the client reports no scores).
@@ -511,13 +511,20 @@ function compareTieId(aEntity: string, ka: TieKey | undefined, bEntity: string, 
  * to tell them apart. Only the first NON_EXACT_RERANK_MAX are read and moved; the rest keep geo-db's order after them.
  * A missing reader or a failed or late key read keeps geo-db's order.
  */
-async function orderByGlobalScore(ids: string[], tieKeys?: TieKeys): Promise<string[]> {
+async function orderByGlobalScore(ids: string[], tieKeys?: TieKeys, trace?: RankTrace): Promise<string[]> {
 	if (!tieKeys || ids.length < 2) return ids
 	const run = ids.slice(0, NON_EXACT_RERANK_MAX)
 	let keys: ReadonlyMap<string, TieKey>
 	try {
 		keys = await tieKeys(run)
-	} catch {
+		// This read is a rerank too: a search answered by the typeahead fallback alone (bm25 found under two hits)
+		// would otherwise read `none` although its order came from the tie keys.
+		if (trace && trace.tieKeys === "none") trace.tieKeys = "ok"
+	} catch (error) {
+		if (trace) {
+			trace.tieKeys = error instanceof TieKeysTimeout ? "timeout" : "failed"
+			trace.tieKeysReason = error instanceof TieKeysTimeout ? "timeout" : classifyTieKeysFailure(error)
+		}
 		return ids
 	}
 	const global = (id: string) => {
@@ -916,6 +923,7 @@ export async function rankAsServed(
 		const fallback = await orderByGlobalScore(
 			typeahead.filter((id) => !seen.has(id)),
 			tieKeys,
+			hooks.trace,
 		)
 		if (hooks.aborted?.()) return null
 		const survivors = await keep([...bm25, ...fallback], first)
@@ -968,6 +976,7 @@ export async function rankAsServed(
 			await orderByGlobalScore(
 				typeahead.filter((id) => !seen.has(id)),
 				tieKeys,
+				hooks.trace,
 			),
 			first,
 			"card_exclude_fallback",

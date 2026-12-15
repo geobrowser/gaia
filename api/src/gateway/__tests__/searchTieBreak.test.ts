@@ -1346,3 +1346,40 @@ describe("rankAsServed typeahead fallback order", () => {
 		expect(await rankAsServed(search, args, {tieKeys})).toEqual([A, B, C])
 	})
 })
+
+describe("rankAsServed trace on the typeahead fallback", () => {
+	// bm25 finds nothing, so the answer is the final-token typeahead, ordered by global score: the tie keys are read.
+	const fallbackSearch: GeoDbSearchClient = {
+		searchLexical: async (a) => (a.mode === "typeahead" ? [A, B, C] : []),
+		searchLexicalScored: async () => [],
+	}
+	const exclude = async (ids: string[], limit: number) => ids.slice(0, limit)
+	const scores = keys({
+		[A]: {score: 0.1, id: "a"},
+		[B]: {score: 0.9, id: "b"},
+		[C]: {score: 0.5, id: "c"},
+	})
+
+	it("reports tieKeys ok when the fallback's tie-key read ran", async () => {
+		const trace = newRankTrace()
+		const out = await rankAsServed(fallbackSearch, args, {tieKeys: scores, exclude, trace})
+		expect(out).toEqual([B, C, A])
+		expect(trace.tieKeys).toBe("ok")
+	})
+
+	it("reports tieKeys failed when the fallback's tie-key read was refused", async () => {
+		const trace = newRankTrace()
+		const tieKeys = async (): Promise<Map<string, {score: number; id: string}>> => {
+			throw new Error("boom")
+		}
+		const out = await rankAsServed(fallbackSearch, args, {tieKeys, exclude, trace})
+		expect(out).toEqual([A, B, C])
+		expect(trace.tieKeys).toBe("failed")
+	})
+
+	it("leaves tieKeys none when there is no reader", async () => {
+		const trace = newRankTrace()
+		await rankAsServed(fallbackSearch, args, {exclude, trace})
+		expect(trace.tieKeys).toBe("none")
+	})
+})
