@@ -764,6 +764,46 @@ describe("space / spaces members, editors and voting settings", () => {
 		await run(d, served({members: {totalCount: 2}}))
 		expect(d.log.warn.mock.calls[0]?.[1]).toMatchObject({membersMissingInGeoDb: 1, membersExtraInGeoDb: 0})
 	})
+	it("puts the served count, the geo-db count and the raw reference count in a totalCount mismatch log", async () => {
+		const d = make({
+			roles: [
+				[MEMBER, M1],
+				[MEMBER, M2],
+				[EDITOR, M3],
+			],
+			voting: votingRows(),
+		})
+		const Qc = `query S($id: UUID!) { space(id: $id) { id members { totalCount } editors { totalCount } } }`
+		await run(d, {id: SPACE_A, members: {totalCount: 9}, editors: {totalCount: 1}}, Qc)
+		expect(d.log.warn.mock.calls[0]?.[1]).toMatchObject({
+			membersMismatch: 1,
+			editorsMismatch: 0,
+			countDiffs: [{space: SPACE_A, role: "member", served: 9, geoDb: 2, geoRefs: 2}],
+		})
+	})
+	it("counts two references that map to one gaia id once, so geo-db agrees with a Postgres row held once", async () => {
+		const d = make({
+			roles: [
+				[MEMBER, M1],
+				[MEMBER, M2],
+				[EDITOR, M3],
+			],
+			voting: votingRows(),
+		})
+		// Both M1's and M2's references resolve to M1.
+		d.gaiaIdsOf.mockImplementation(async (ids: readonly string[]) => {
+			const out = new Map<string, string>()
+			for (const i of ids) out.set(i, i === geoOf(M3) ? M3 : M1)
+			return out
+		})
+		const Qc = `query S($id: UUID!) { space(id: $id) { id members { totalCount } editors { totalCount } } }`
+		await run(d, {id: SPACE_A, members: {totalCount: 1}, editors: {totalCount: 1}}, Qc)
+		expect(d.log.warn).not.toHaveBeenCalled()
+		await run(d, {id: SPACE_A, members: {totalCount: 2}, editors: {totalCount: 1}}, Qc)
+		expect(d.log.warn.mock.calls[0]?.[1]).toMatchObject({
+			countDiffs: [{role: "member", served: 2, geoDb: 1, geoRefs: 2}],
+		})
+	})
 	it("samples up to three differing ids per role and side, sorted, and nothing else", async () => {
 		const pgOnly = [0, 1, 2, 3, 4].map((i) =>
 			`${"0".repeat(11)}${i}4000800000000000000${"0".repeat(0)}`.slice(0, 32),
