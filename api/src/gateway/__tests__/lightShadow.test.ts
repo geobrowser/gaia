@@ -24,6 +24,7 @@ import {
 	analyzeLightEntities,
 	analyzeLightEntitiesConnection,
 	analyzeLightEntity,
+	countReferenceRows,
 	MAX_EVERY_SPACE_SAMPLED,
 	MAX_SAMPLED_ENTITIES,
 	reverseCheck,
