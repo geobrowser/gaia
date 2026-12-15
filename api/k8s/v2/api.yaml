@@ -1022,7 +1022,27 @@ spec:
             initialDelaySeconds: 5
             periodSeconds: 10
             timeoutSeconds: 5
+          # On SIGTERM the process exits at once (src/processExit.ts), so without
+          # this a replaced pod drops its open requests and any request Envoy
+          # sends before it sees the pod leave the endpoints. The pod keeps
+          # serving during the sleep. Must stay under the 30s default grace period.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 15
       restartPolicy: Always
+---
+# Node drains and upgrades evict at most a quarter of the api pods at a time.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: api
+  namespace: gaia
+spec:
+  maxUnavailable: 25%
+  selector:
+    matchLabels:
+      app: api
 ---
 apiVersion: v1
 kind: Service
