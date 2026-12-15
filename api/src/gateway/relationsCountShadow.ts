@@ -29,6 +29,7 @@ import {GeoDbError, type TypeCount} from "../geodb/client"
 import {noteEverySpaceRead} from "../geodb/failReason"
 import {observeGeoDbRead} from "../geodb/metrics"
 import {askGeoDb} from "../geodb/service"
+import {BACKLINKS_LIMIT, readBacklinks} from "./backlinksShadow"
 import {geoScopeOf, isCountRefusal, totalCountsOf} from "./countOnlyShadow"
 import {type EntityShadowDeps, fieldsOf, parseOperation, Unsupported} from "./entityShadow"
 import type {LightOutcome} from "./lightShadow"
@@ -140,7 +141,29 @@ type RootCount = {ok: true; rows: number; members?: number} | {ok: false; outcom
 
 const throttled = (deps: EntityShadowDeps) => deps.budget !== undefined && !deps.budget.tryAcquire(1)
 
-/** One count read a target, `scanned` summed (the rows), `members` summed beside it for the log. */
+/** The target's statements of the Type across the Spaces, one per relation id; null when the read hit its limit. */
+async function distinctStatements(
+	deps: EntityShadowDeps,
+	target: string,
+	typeId: string,
+	geoSpaceIds: string[] | "every",
+): Promise<number | null> {
+	const got = await readBacklinks(deps, target, geoSpaceIds, geoSpaceIds === "every")
+	if (got.length >= BACKLINKS_LIMIT) return null
+	const seen = new Set<string>()
+	let count = 0
+	for (const row of got) {
+		if (row.prop !== typeId) continue
+		if (row.statement) {
+			if (seen.has(row.statement)) continue
+			seen.add(row.statement)
+		}
+		count++
+	}
+	return count
+}
+
+/** One count read a target, `scanned` summed (the rows; a statement held in several Spaces once), `members` beside it for the log. */
 async function countTargets(
 	deps: EntityShadowDeps,
 	root: Extract<RelationsCountRoot, {route: "targets"}>,
@@ -178,7 +201,26 @@ async function countTargets(
 			return {ok: false, outcome: {result: "failed"}}
 		}
 		if (!count.complete) return {ok: false, outcome: {result: "unsupported", reason: "count_incomplete"}}
-		rows += count.scanned
+		let scanned = count.scanned
+		// `relations.id` is Postgres's primary key: a relation written under one id in several Spaces is one row there and
+		// one row per Space in geo-db, which `scanned` sums. Over several Spaces, count the target's statements once each.
+		const shared = scope.geoSpaceIds === "every" || scope.geoSpaceIds.length > 1
+		if (shared && scanned > 1 && deps.geoDb.readBacklinks) {
+			try {
+				const statements = await distinctStatements(deps, target, typeId, scope.geoSpaceIds)
+				// A read that hit the limit cannot settle the count.
+				if (statements === null)
+					return {ok: false, outcome: {result: "unsupported", reason: "count_incomplete"}}
+				scanned = statements
+			} catch (error) {
+				deps.log.warn(`${label} relations count backlinks read failed`, {
+					reason: error instanceof GeoDbError ? error.reason : "error",
+					error: String(error),
+				})
+				return {ok: false, outcome: {result: "failed"}}
+			}
+		}
+		rows += scanned
 		members += count.members
 	}
 	return {ok: true, rows, members}

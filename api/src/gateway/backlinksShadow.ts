@@ -407,7 +407,7 @@ export function extractBacklinks(body: unknown, plan: BacklinksPlan): PostgresBa
 }
 
 /** Reads geo-db's backlinks of `entityId` (a gaia id) in `geoSpaceIds`. Throws GeoDbError. */
-async function readBacklinks(
+export async function readBacklinks(
 	deps: EntityShadowDeps,
 	entityId: string,
 	geoSpaceIds: GeoSpaceScope,
