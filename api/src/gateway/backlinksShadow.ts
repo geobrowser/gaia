@@ -601,14 +601,27 @@ export async function compareBacklinks(
 	const geoSet = new Set<string>()
 	/** The property behind each geo-db key (the key drops it unless the read is by type), so a mismatch names it. */
 	const geoPropOf = new Map<string, string>()
+	// `relations.id` is Postgres's primary key: one relation id written in several Spaces is one row there (in one
+	// Space) and one a Space in geo-db. Rows sharing a type and statement id are one relation: the Space Postgres
+	// holds it in stands for it, else the first.
+	const kept: {key: string; prop: string; statement: string}[] = []
+	const statementKeys = new Map<string, string[]>()
 	for (const row of geoRows) {
 		if (foreign(row.prop)) continue
 		if (typeSet && !typeSet.has(row.prop)) continue
 		const space = row.space ?? (geoSpaces.length === 1 ? geoSpaces[0] : undefined)
 		if (!space) return {result: "failed"}
-		const geoKey = keyOf(bySpace, byType, space, row.prop, row.from)
-		geoSet.add(geoKey)
-		if (!geoPropOf.has(geoKey)) geoPropOf.set(geoKey, row.prop)
+		const key = keyOf(bySpace, byType, space, row.prop, row.from)
+		const id = row.statement ? `${row.prop}:${row.statement}` : ""
+		kept.push({key, prop: row.prop, statement: id})
+		if (id) statementKeys.set(id, [...(statementKeys.get(id) ?? []), key])
+	}
+	const chosen = new Map<string, string>()
+	for (const [id, keys] of statementKeys) chosen.set(id, keys.find((k) => postgresSet.has(k)) ?? (keys[0] as string))
+	for (const {key, prop, statement} of kept) {
+		if (statement && chosen.get(statement) !== key) continue
+		geoSet.add(key)
+		if (!geoPropOf.has(key)) geoPropOf.set(key, prop)
 	}
 
 	const uncompared = new Set<UncomparedReason>(input.uncompared)
@@ -764,6 +777,7 @@ export async function compareBacklinkCount(
 		MEMBERSHIP_PROPERTIES.has(prop) || DERIVED_PROPERTIES.has(prop) || record.has(prop)
 
 	let geoCount = 0
+	const seenStatements = new Set<string>()
 	let geoTruncated = false
 	try {
 		const lines: GeoSpaceScope[] = []
@@ -776,7 +790,15 @@ export async function compareBacklinkCount(
 			if (got.length >= BACKLINKS_LIMIT) geoTruncated = true
 			for (const row of got) {
 				if (foreign(row.prop)) continue
-				if (typeSet.has(row.prop)) geoCount++
+				if (!typeSet.has(row.prop)) continue
+				// `relations.id` is Postgres's primary key: one relation id written in several Spaces is one row there
+				// and one a Space in geo-db, so rows sharing a type and statement id count once.
+				if (row.statement) {
+					const id = `${row.prop}:${row.statement}`
+					if (seenStatements.has(id)) continue
+					seenStatements.add(id)
+				}
+				geoCount++
 			}
 		}
 	} catch (error) {
