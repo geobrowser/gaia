@@ -104,7 +104,9 @@ import {
 	recordTypeFilter,
 	type SearchOrigin,
 	sampleDegraded,
+	sampleExactLegFailed,
 	sampleGeodbEmpty,
+	sampleTop1Hit,
 	sampleTop1Miss,
 	type TypeFilterResult,
 	type TypeFilterScope,
@@ -446,9 +448,23 @@ export type RankTrace = {
 	tieKeysReason?: TieKeysRejectionReason
 	names: "ok" | "timeout" | "failed" | "none"
 	exactLeg: "ran" | "skipped" | "failed" | "off"
+	/** Present when exactLeg is `failed`: the bounded class of the rejection. */
+	exactLegReason?: ExactLegFailReason
 	/** Hits whose matched text is the query itself, after the exact leg was merged in. */
 	exactCount: number
 	restReranked: boolean
+}
+/** Bounded classes of a rejected exact leg, for the logs only (no metric label). */
+export type ExactLegFailReason = "timeout" | "busy" | "refused" | "client"
+
+/** Buckets an exact-leg rejection: a read or queue timeout, a busy shed (full queue or ResourceExhausted), another typed refusal, or anything else on the client side. */
+export function classifyExactLegFailure(error: unknown): ExactLegFailReason {
+	if (error instanceof GeoDbError) {
+		if (error.reason === "timeout" || searchQueueTimeout(error)) return "timeout"
+		if (searchQueueFull(error) || lexicalBusyRefusal(error)) return "busy"
+		if (error.reason === "client_failed" && error.message.startsWith("refused:")) return "refused"
+	}
+	return "client"
 }
 export const newRankTrace = (): RankTrace => ({
 	tieKeys: "none",
@@ -823,6 +839,7 @@ export async function rankAsServed(
 		// queues, so a request holds one place in the pod's search queue, not two. A failed or skipped leg adds nothing.
 		let legSkipped = false
 		let legFailed = false
+		let legReason: ExactLegFailReason | undefined
 		const bm25Search = timedSearchCall(
 			"bm25",
 			() => search.searchLexicalScored?.({...base, text: capBm25Text(text), mode: "bm25"}) ?? Promise.resolve([]),
@@ -851,12 +868,15 @@ export async function rankAsServed(
 				// A shed leg ends the request: it is already counted skipped, so it must not also be compared or failed.
 				if (error instanceof ShadowShed) throw error
 				legFailed = true
+				legReason = classifyExactLegFailure(error)
 				return []
 			})
 		const [scored, exact] = await Promise.all([bm25Search, exactLeg])
 		if (hooks.aborted?.()) return null
-		if (hooks.trace && exactLegApplies(text))
+		if (hooks.trace && exactLegApplies(text)) {
 			hooks.trace.exactLeg = legSkipped ? "skipped" : legFailed ? "failed" : "ran"
+			if (!legSkipped && legFailed && legReason !== undefined) hooks.trace.exactLegReason = legReason
+		}
 		const merged = mergeExact(scored, exact, text)
 		if (hooks.bm25Scores && scored.some((h) => Number.isFinite(h.score))) {
 			for (const hit of merged) {
@@ -1854,6 +1874,21 @@ function createSearchShadow(
 					...rankTrace,
 				})
 			}
+			// A failed exact leg, sampled, with its rejection class (the miss line carries it too, but only on a miss).
+			if (verdict.outcome === "compared" && rankTrace.exactLeg === "failed" && sampleExactLegFailed())
+				deps.log.warn(`${label} exact leg failed (sampled about 1 every 15 s)`, {
+					exactLegReason: rankTrace.exactLegReason ?? "client",
+					top1Same: verdict.top1Same,
+					scope: plan.spaceId ? "one" : "every",
+					geodbBuild: geodbBuild(),
+				})
+			// A top1 hit, sampled, so the exact leg's failure rate on hits can be read beside the miss lines' (no ids, no query text).
+			if (verdict.outcome === "compared" && verdict.top1Same === true && sampleTop1Hit())
+				deps.log.warn(`${label} top1 hit (sampled about 1 every 15 s)`, {
+					scope: plan.spaceId ? "one" : "every",
+					geodbBuild: geodbBuild(),
+					...rankTrace,
+				})
 			// Organic only: why does geo-db return nothing where PostGraphile has hits? Lengths and flags only, no query text.
 			// warn, not info: info is only a Sentry breadcrumb, and only warn and error reach stdout (services/telemetry.ts).
 			if (origin === "organic" && verdict.outcome === "geodb_empty" && sampleGeodbEmpty()) {
