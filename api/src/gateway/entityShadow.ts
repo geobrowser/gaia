@@ -1416,8 +1416,18 @@ export function compareDerived(
 			postgresCount.set(conforming, plainSet ? 1 : (postgresCount.get(conforming) ?? 0) + 1)
 		}
 		const geoCount = new Map<string, number>()
-		for (const row of geo)
-			if (row.prop === TYPES_PROPERTY) geoCount.set(row.raw, plainSet ? 1 : (geoCount.get(row.raw) ?? 0) + 1)
+		// Postgres keeps `relations.id` as its primary key, so a relation written under one id in several Spaces is one row
+		// there and one row a Space in geo-db: rows sharing a statement id and Type count once.
+		const seenStatements = new Set<string>()
+		for (const row of geo) {
+			if (row.prop !== TYPES_PROPERTY) continue
+			if (row.statement) {
+				const key = `${row.raw}:${row.statement}`
+				if (seenStatements.has(key)) continue
+				seenStatements.add(key)
+			}
+			geoCount.set(row.raw, plainSet ? 1 : (geoCount.get(row.raw) ?? 0) + 1)
+		}
 		// A scoped list leaves out the Types that live in other Spaces, so geo-db holding more is no difference.
 		const scoped = plan.types?.scoped === true
 		const missing = !scoped && [...geoCount.keys()].some((id) => !postgresCount.has(id))

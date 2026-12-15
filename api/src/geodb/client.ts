@@ -1223,6 +1223,7 @@ export function createPipeGeoDbClient(
 																			spaces: request.spaces,
 																			claims: request.claims,
 																			claimCells: request.claims,
+																			statementCells: true,
 																		})
 			} catch (error) {
 				outcome = new GeoDbError("client_failed", String(error))
