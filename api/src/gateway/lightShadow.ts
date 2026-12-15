@@ -1937,6 +1937,8 @@ export function reverseCheck(
  */
 export function countReferenceRows(pool: GeoCardRow[], types: Set<string> | null, targets: Set<string> | null): number {
 	let count = 0
+	// `relations.id` is Postgres's primary key: one relation id written in several Spaces is one row there and one a Space in geo-db.
+	const seenStatements = new Set<string>()
 	for (const row of pool) {
 		if (
 			DERIVED_PROPERTIES.has(row.prop) ||
@@ -1947,6 +1949,11 @@ export function countReferenceRows(pool: GeoCardRow[], types: Set<string> | null
 		if (!REFERENCE_RAW.test(row.raw)) continue
 		if (types && !types.has(row.prop)) continue
 		if (targets && !targets.has(row.raw)) continue
+		if (row.statement) {
+			const id = `${row.prop}\t${row.raw}\t${row.statement}`
+			if (seenStatements.has(id)) continue
+			seenStatements.add(id)
+		}
 		count++
 	}
 	return count
