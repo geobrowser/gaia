@@ -1932,6 +1932,27 @@ export function reverseCheck(
 }
 
 /**
+ * The reference statements of `pool` a `relations { totalCount }` counts: not derived, membership or time rows,
+ * under the Types (when given) and naming one of the targets (when given).
+ */
+export function countReferenceRows(pool: GeoCardRow[], types: Set<string> | null, targets: Set<string> | null): number {
+	let count = 0
+	for (const row of pool) {
+		if (
+			DERIVED_PROPERTIES.has(row.prop) ||
+			MEMBERSHIP_PROPERTIES.has(row.prop) ||
+			ENTITY_TIME_PROPERTIES.has(row.prop)
+		)
+			continue
+		if (!REFERENCE_RAW.test(row.raw)) continue
+		if (types && !types.has(row.prop)) continue
+		if (targets && !targets.has(row.raw)) continue
+		count++
+	}
+	return count
+}
+
+/**
  * Whether the answer shows the entity in `spaces` only through derived properties: at least one of its rows sits in
  * them, and every such value property and relation type is derived. A membership-only relation row there counts as
  * derived only when the typed relations in that Space account for it. With `emptyTextToo`, empty-text values (skipped
@@ -2372,19 +2393,7 @@ export async function checkLight(
 			}
 			const types = rc.typeIds ? new Set(rc.typeIds.map((id) => conformingId("entity", id))) : null
 			const targets = rc.toEntityIds ? new Set(rc.toEntityIds.map((id) => conformingId("entity", id))) : null
-			let geoCount = 0
-			for (const row of pool) {
-				if (
-					DERIVED_PROPERTIES.has(row.prop) ||
-					MEMBERSHIP_PROPERTIES.has(row.prop) ||
-					ENTITY_TIME_PROPERTIES.has(row.prop)
-				)
-					continue
-				if (!REFERENCE_RAW.test(row.raw)) continue
-				if (types && !types.has(row.prop)) continue
-				if (targets && !targets.has(row.raw)) continue
-				geoCount++
-			}
+			const geoCount = countReferenceRows(pool, types, targets)
 			if (geoCount > pgCount) {
 				relationCountMismatches.push({key: rc.key, postgres: pgCount, geoDb: geoCount})
 			} else if (types !== null && completeScope) {
