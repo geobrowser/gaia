@@ -243,8 +243,11 @@ export function rowsFromGeoDbOutput(
 				if (!space) throw new Error(`a multi-space row has no space prefix: ${(cells[2] ?? "").slice(0, 40)}`)
 				row.space = space
 			}
-			if (options.statementCells && !options.claims)
-				row.statement = /([0-9a-f]{32})$/.exec(cells[2] ?? "")?.[1] ?? ""
+			if (options.statementCells && !options.claims) {
+				const statement = /([0-9a-f]{32})$/.exec(cells[2] ?? "")?.[1]
+				// A batch read always names the statement; a single card names it only where the cell has one.
+				if (statement !== undefined || entityId === null) row.statement = statement ?? ""
+			}
 			if (options.claims && options.claimCells) {
 				row.statement = /([0-9a-f]{32})$/.exec(cells[2] ?? "")?.[1] ?? ""
 				// geodb-client prints `-` in both claim cells of a statement with no claim.

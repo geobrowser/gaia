@@ -505,6 +505,23 @@ describe("derived field checks", () => {
 		expect(compareDerived(plan, withCard(ENTITY_A, {types: [PERSON]}), geo).typesDetail).toBeUndefined()
 	})
 
+	it("types: one relation id held in several Spaces is one Postgres row (relations.id is the primary key), not several", () => {
+		const {plan, geo} = base()
+		const statement = "838f02d49d3e43a2adee948bf6e2a9dc"
+		const rows = ["s1", "s2", "s3"].map((space) => ({
+			prop: TYPES,
+			raw: conformingId("entity", PERSON),
+			space,
+			statement,
+		}))
+		const others = geo.filter((row) => !(row.prop === TYPES && row.raw === conformingId("entity", PERSON)))
+		const outcome = compareDerived(plan, single({types: [PERSON]}), [...others, ...rows])
+		expect(outcome.checks.types).toBe("ok")
+		// Different relation ids for the same Type are still one row each.
+		const distinct = rows.map((row, i) => ({...row, statement: `${i}`.repeat(32)}))
+		expect(compareDerived(plan, single({types: [PERSON]}), [...others, ...distinct]).checks.types).toBe("mismatch")
+	})
+
 	it("types: an extra PostGraphile type is another space's (inconclusive), or a mismatch for one space", () => {
 		const {plan, geo} = base()
 		const extra = [PERSON, "5e24fb52856c4189a9716af4387b1b89"]
