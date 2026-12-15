@@ -265,6 +265,25 @@ export function sampleTop1Miss(now: number = Date.now()): boolean {
 	return true
 }
 
+/** At most one top1-hit trace line, and one failed-exact-leg line, per window (the miss line has its own minute). */
+export const LEG_LOG_WINDOW_MS = 15_000
+let top1HitWindowStart: number | undefined
+let exactLegFailedWindowStart: number | undefined
+
+/** True for the first top1 hit and then at most one per LEG_LOG_WINDOW_MS. */
+export function sampleTop1Hit(now: number = Date.now()): boolean {
+	if (top1HitWindowStart !== undefined && now - top1HitWindowStart < LEG_LOG_WINDOW_MS) return false
+	top1HitWindowStart = now
+	return true
+}
+
+/** True for the first failed exact leg and then at most one per LEG_LOG_WINDOW_MS. */
+export function sampleExactLegFailed(now: number = Date.now()): boolean {
+	if (exactLegFailedWindowStart !== undefined && now - exactLegFailedWindowStart < LEG_LOG_WINDOW_MS) return false
+	exactLegFailedWindowStart = now
+	return true
+}
+
 export const GEODB_EMPTY_LOG_EVERY = 4
 export const GEODB_EMPTY_LOG_PER_MINUTE = 10
 let geodbEmptySeen = 0
@@ -556,6 +575,8 @@ export function __resetSearchMetricsForTests(): void {
 	typeFilterHits.clear()
 	degradedSeen = 0
 	top1MissWindowStart = undefined
+	top1HitWindowStart = undefined
+	exactLegFailedWindowStart = undefined
 	geodbEmptySeen = 0
 	geodbEmptyWindowStart = 0
 	geodbEmptyInWindow = 0
