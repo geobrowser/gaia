@@ -1903,6 +1903,8 @@ export function reverseCheck(
 		const filter = list.props ? new Set(list.props) : null
 		const pool = new Map<string, number>()
 		for (const row of list.rows) pool.set(row, (pool.get(row) ?? 0) + 1)
+		// `relations.id` is Postgres's primary key: one relation id written in several Spaces is one row there and one a Space in geo-db.
+		const seenStatements = new Set<string>()
 		for (const row of geo) {
 			if (
 				DERIVED_PROPERTIES.has(row.prop) ||
@@ -1911,6 +1913,11 @@ export function reverseCheck(
 			)
 				continue
 			const reference = REFERENCE_RAW.test(row.raw)
+			if (list.kind === "relations" && reference && row.statement) {
+				const id = `${row.prop}\t${row.raw}\t${row.statement}`
+				if (seenStatements.has(id)) continue
+				seenStatements.add(id)
+			}
 			// The shape test holds under a filter too: a values list never holds a reference row, a relations list never a text value.
 			if ((list.kind === "relations") !== reference) continue
 			if (filter && !filter.has(row.prop)) continue
