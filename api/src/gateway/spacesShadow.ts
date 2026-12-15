@@ -61,6 +61,7 @@ import {
 	rolesOf,
 	SPACE_ADDRESS_COLUMNS,
 	SPACE_ADDRESS_KIND,
+	SPACE_MEMBERSHIP_PROPERTIES,
 	SPACE_TOPIC_COLUMNS,
 	SPACE_TOPIC_KIND,
 	SPACE_VOTING_KIND,
@@ -337,7 +338,7 @@ type Outcome =
 			feederLagWouldUncompare: boolean
 			/** The compact ids of the sampled Spaces that differ in any part. */
 			spaceIds: string[]
-			detail: Record<string, number>
+			detail: Record<string, unknown>
 	  }
 
 /**
@@ -451,6 +452,8 @@ export async function runSpaces(
 	}
 	// Role differences the (observe-only) feeder-lag guard would have cleared; they are still counted as mismatches.
 	let lagClearable = 0
+	// The first few count-kind (`totalCount`) differences with both numbers, so a recurrence is readable from the log line.
+	const countDiffs: {space: string; role: "member" | "editor"; served: number; geoDb: number; geoRefs: number}[] = []
 	const total = () =>
 		nameMismatch +
 		typeMismatch +
@@ -632,6 +635,16 @@ export async function runSpaces(
 									continue
 								}
 								differs = n !== held.length
+								if (differs && countDiffs.length < MISMATCH_ID_SAMPLE) {
+									const prop = SPACE_MEMBERSHIP_PROPERTIES[sel.role === "member" ? 0 : 1]
+									countDiffs.push({
+										space: spaceId,
+										role: sel.role,
+										served: n,
+										geoDb: held.length,
+										geoRefs: new Set(own.filter((r) => r.prop === prop).map((r) => r.raw)).size,
+									})
+								}
 								onlyPostgres = n > held.length
 							} else {
 								if (!Array.isArray(served)) {
@@ -827,6 +840,7 @@ export async function runSpaces(
 			editorsMissingInGeoDb: listDiff.editor.missing,
 			editorsExtraInGeoDb: listDiff.editor.extra,
 			...idSampleDetail(idSamples),
+			...(countDiffs.length > 0 ? {countDiffs} : {}),
 		},
 	}
 }
