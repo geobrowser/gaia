@@ -21,6 +21,7 @@ const DESCRIPTIVE = new Set([
 	"rows",
 	"postgres",
 	"geoDb",
+	"delta",
 	"postgresCount",
 	"geoCount",
 	"entityId",
