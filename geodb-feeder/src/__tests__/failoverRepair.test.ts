@@ -687,6 +687,7 @@ function idsDeps(w: World, opts: {apply?: boolean} = {}): FailoverRepairDeps {
 	const d = deps(w, "", opts)
 	d.pgByRelation = async (_space, ids) =>
 		new Map([...w.pg.entries()].filter(([, r]) => ids.includes(r.id)).map(([_k, r]) => [cid("statement", r.id), r]))
+	d.pgCell = async (_space, from, type) => [...w.pg.values()].filter((r) => r.from === from && r.type === type)
 	return d
 }
 
@@ -719,6 +720,33 @@ describe("runFailoverRepair: ids", () => {
 		expect(r.selected).toBe(2)
 		expect(r.planned.map((p) => p.sid)).toEqual([sid(1), sid(3)])
 		expect(w.applied).toEqual([])
+	})
+	it("plans the missing relations of a cell geo-db holds fewer times than Postgres, capped at the shortfall", async () => {
+		const w = world([1, 2, 3])
+		// 1, 2 and 3 are Postgres relations from one entity to one target; geo-db holds the cell once, under 1.
+		for (const n of [1, 2, 3]) {
+			w.pg.set(sid(n), pgOf(n, {from: ent(1), to: target(1), position: null}))
+			w.closed.set(sid(n), row(n, {entity: ent(1), value: target(1)}))
+		}
+		w.active.set(sid(1), row(1))
+		const one = await runFailoverRepair(idsDeps(w), {...IDS, ids: [sid(2)]})
+		expect(one.planned.map((p) => p.sid)).toEqual([sid(2)])
+		const two = await runFailoverRepair(idsDeps(w), {...IDS, ids: [sid(2), sid(3)]})
+		expect(two.planned.map((p) => p.sid)).toEqual([sid(2), sid(3)])
+		// geo-db holds the cell twice (1 and a move copy): a shortfall of 1, so only one of 2 and 3 is planned.
+		w.active.set(sid(33), row(1, {statement: sid(33)}))
+		const cap = await runFailoverRepair(idsDeps(w), {...IDS, ids: [sid(2), sid(3)]})
+		expect(cap.planned.length).toBe(1)
+		expect(cap.classes["target-held-other-id"]).toBe(1)
+	})
+	it("plans nothing for a relation whose cell geo-db holds as often as Postgres does", async () => {
+		const w = world([1, 2])
+		for (const n of [1, 2]) w.pg.set(sid(n), pgOf(n, {from: ent(1), to: target(1), position: null}))
+		w.active.set(sid(7), row(1, {statement: sid(7)}))
+		w.active.set(sid(8), row(1, {statement: sid(8)}))
+		const r = await runFailoverRepair(idsDeps(w), {...IDS, ids: [sid(2)]})
+		expect(r.planned).toEqual([])
+		expect(r.classes["target-held-other-id"]).toBe(1)
 	})
 	it("refuses when --expect differs, and reports an id Postgres no longer holds", async () => {
 		const w = world([1, 2])

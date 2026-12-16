@@ -316,6 +316,20 @@ export async function fetchPgByRelationIds(
 	return out
 }
 
+/** Postgres's relations on one (from, type) of a gaia Space, every target. The ids selection counts a cell from these. */
+export async function fetchPgCell(
+	post: GraphQLPost,
+	space: string,
+	from: string,
+	type: string,
+	opts: {pace?: () => Promise<void>} = {},
+): Promise<PgRelation[]> {
+	await opts.pace?.()
+	return rowsOf(await post(BY_CELL, {from: dash(from), type: dash(type), space: dash(space)})).filter(
+		(r) => r.spaceId === space,
+	)
+}
+
 export const SCAN_PAGE = 1000
 
 /** One id-ordered page (up to SCAN_PAGE) of a gaia Space's relations after `after`, optionally of one type. */
@@ -500,6 +514,8 @@ export type FailoverRepairDeps = {
 	pg: (space: string, adds: readonly DeadAdd[]) => Promise<Map<string, PgRelation>>
 	/** Postgres relations by relation id, keyed by statement id (fetchPgByRelationIds). Scan selection's pre-write re-read. */
 	pgByRelation?: (space: string, relationIds: readonly string[]) => Promise<Map<string, PgRelation>>
+	/** Postgres's relations on one (from, type) of a gaia Space (fetchPgCell). Ids selection: the cell counts for the shortfall rule. */
+	pgCell?: (space: string, from: string, type: string) => Promise<PgRelation[]>
 	/** One id-ordered page of a gaia Space's relations after an id (fetchPgPage over the api). Scan selection only. */
 	pgPage?: (space: string, after: string, type?: string) => Promise<PgRelation[]>
 	/** geo-db's card of one entity, relation rows included. Read only (the api's reader key). */
@@ -566,6 +582,8 @@ export async function runFailoverRepair(
 		...extra,
 	})
 	let idsPg: Map<string, PgRelation> | undefined
+	/** Ids selection: statement id -> how many Postgres relations sit on its (from, type, to). */
+	const idsCells = new Map<string, number>()
 	const scanGeo = args.select === "scan" ? deps.geoSpaceOf(args.spaces?.[0] ?? "") : undefined
 	if (args.select === "ids") {
 		if (args.spaces?.length !== 1) throw new Error("--select=ids needs exactly one --space")
@@ -576,6 +594,18 @@ export async function runFailoverRepair(
 		} catch (e) {
 			return result("failed", {reason: `Postgres read failed: ${e instanceof Error ? e.message : String(e)}`})
 		}
+		if (!deps.pgCell) throw new Error("ids selection needs a Postgres by-cell reader")
+		const perFromType = new Map<string, PgRelation[]>()
+		try {
+			for (const r of idsPg.values()) {
+				const k = `${r.from}|${r.type}`
+				if (!perFromType.has(k)) perFromType.set(k, await deps.pgCell(args.spaces[0] as string, r.from, r.type))
+			}
+		} catch (e) {
+			return result("failed", {reason: `Postgres read failed: ${e instanceof Error ? e.message : String(e)}`})
+		}
+		for (const [sid, r] of idsPg)
+			idsCells.set(sid, (perFromType.get(`${r.from}|${r.type}`) ?? []).filter((x) => x.to === r.to).length)
 		const adds: DeadAdd[] = []
 		for (const [sid, r] of idsPg) {
 			const add: ParsedAdd = {
@@ -669,7 +699,7 @@ export async function runFailoverRepair(
 				}
 				card = c
 			}
-			const cellN = scan?.cellCounts.get(a.sid)
+			const cellN = scan?.cellCounts.get(a.sid) ?? idsCells.get(a.sid)
 			let k = classifyStatement(a, p, card, cellN)
 			// A cell short by n rows can take n re-activations, however many Postgres relations name it.
 			if (k.klass === "closed" && k.held) {

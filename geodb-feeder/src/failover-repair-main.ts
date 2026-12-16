@@ -17,6 +17,7 @@ import {existsSync, readFileSync} from "node:fs"
 import {
 	type FailoverRepairDeps,
 	fetchPgByRelationIds,
+	fetchPgCell,
 	fetchPgPage,
 	fetchPgRelations,
 	type GraphQLPost,
@@ -96,6 +97,7 @@ async function main(): Promise<void> {
 		geoSpaceOf: (s) => spaces[s]?.geo ?? undefined,
 		pgPage: (space, after, type) => fetchPgPage(post, space, after, type),
 		pg: (space, adds) => fetchPgRelations(post, space, adds, {batch: 100, pace: () => sleep(gap)}),
+		pgCell: (space, from, type) => fetchPgCell(post, space, from, type, {pace: () => sleep(gap)}),
 		pgByRelation: (space, ids) => fetchPgByRelationIds(post, space, ids, {batch: 100, pace: () => sleep(gap)}),
 		card: async (geo, entity) => {
 			const doc = `.{ .version = 1, .select = .{ .c = .{ .field = "entity", .args = .{ .id = "${entity}", .relations = true } } } }`
