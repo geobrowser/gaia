@@ -252,6 +252,18 @@ async fn sync(pool: &PgPool, options: &Options, cutoff: &Cutoff) -> Result<(), I
         }
         None => None,
     };
+    // And in `entity_type_ranking` (collection 0).
+    let type_before = match &mirror {
+        Some(m) => {
+            ranking_indexer::type_ranking_mirror::touched_before(
+                m,
+                pool,
+                ranking_indexer::entity_scores_mirror::DEBATE_WATCH_IDS_SQL,
+            )
+            .await
+        }
+        None => None,
+    };
     // Off: the replace and the debate-watch refresh are skipped as one write (they share a
     // transaction); the mirrors below still run.
     let applied = pg_bin_writes::run(
@@ -320,6 +332,20 @@ async fn sync(pool: &PgPool, options: &Options, cutoff: &Cutoff) -> Result<(), I
         info!(
             puts,
             deletes, "debate watch topic ranking rows offered to geo-db"
+        );
+    }
+    // And into collection 0.
+    if let (Some(mirror), Some(before)) = (&mirror, &type_before) {
+        let (puts, deletes) = ranking_indexer::type_ranking_mirror::mirror_touched(
+            mirror,
+            pool,
+            before,
+            ranking_indexer::entity_scores_mirror::DEBATE_WATCH_IDS_SQL,
+        )
+        .await;
+        info!(
+            puts,
+            deletes, "debate watch type ranking rows offered to geo-db"
         );
     }
     if let Some(mirror) = &seen_mirror {
