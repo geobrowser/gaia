@@ -133,7 +133,7 @@ describe("runOnce", () => {
 		expect(total("match", "trending_topic_id")).toBe(1)
 		expect(total("mismatch")).toBe(0)
 	})
-	it("counts a mismatch and logs counts only", async () => {
+	it("counts a mismatch and logs the column, reason and both values without the entity id", async () => {
 		const row = served()
 		const shadow = createEntityColumnsShadow({
 			config,
@@ -145,7 +145,15 @@ describe("runOnce", () => {
 		await shadow.runOnce()
 		expect(total("mismatch")).toBe(1)
 		expect(total("match", "upvotes")).toBe(1)
-		expect(log.warn).toHaveBeenCalledWith("entity columns shadow disagreement", {})
+		expect(log.warn).toHaveBeenCalledWith(
+			"entity columns shadow disagreement",
+			expect.objectContaining({
+				columns: ["ranking_score"],
+				reasons: {ranking_score: expect.any(String)},
+				postgres: {ranking_score: "1"},
+				geoDb: {ranking_score: expect.anything()},
+			}),
+		)
 		expect(JSON.stringify(log.warn.mock.calls)).not.toContain(hexA)
 	})
 	it("counts failed on every column when the reader throws", async () => {
