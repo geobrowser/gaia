@@ -547,9 +547,10 @@ function compareTieId(aEntity: string, ka: TieKey | undefined, bEntity: string, 
 }
 
 /**
- * Orders typeahead fallback hits, which carry no text score, by global score (highest first, clamped like the rerank;
- * an unscored hit counts UNSCORED), then the key id ascending, as Postgres's sort does among hits with no text score
- * to tell them apart. Only the first NON_EXACT_RERANK_MAX are read and moved; the rest keep geo-db's order after them.
+ * Orders typeahead fallback hits by global score (highest first, clamped like the rerank; an unscored hit counts
+ * UNSCORED), then the key id ascending. Postgres does give prefix hits a text score that differs by matched term
+ * (rarer completion first), but geo-db's typeahead returns equal scores for them, so gaia falls back to global
+ * score as an approximation. Only the first NON_EXACT_RERANK_MAX are read and moved; the rest keep geo-db's order after them.
  * A missing reader or a failed or late key read keeps geo-db's order.
  */
 async function orderByGlobalScore(ids: string[], tieKeys?: TieKeys, trace?: RankTrace): Promise<string[]> {
