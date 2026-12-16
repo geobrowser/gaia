@@ -442,7 +442,7 @@ describe("keep-warm pings and backoff", () => {
 
 	it("a failing ping does not put real reads into backoff", async () => {
 		let starts = 0
-		const t = 1_000_000
+		let t = 1_000_000
 		const reader = createDerivedReader(
 			{clientBin: "x", keyPath: "k", bindingPath: "b", timeoutMs: 1000},
 			{
