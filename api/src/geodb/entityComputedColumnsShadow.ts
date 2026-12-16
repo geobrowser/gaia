@@ -86,6 +86,31 @@ export function mismatchReason(column: ScoreColumn, pg: Record<ScoreColumn, stri
 	return CARD_COLUMNS.includes(column) ? "card_drift" : "unexplained"
 }
 
+const MAX_LOGGED_COLUMNS = 4
+const MAX_LOGGED_VALUE = 64
+const clip = (v: string | number | null | undefined): string | number | null => {
+	if (v === null || v === undefined) return null
+	if (typeof v === "number") return v
+	return v.length > MAX_LOGGED_VALUE ? `${v.slice(0, MAX_LOGGED_VALUE)}...` : v
+}
+
+/** Log detail for one disagreeing entity: column, reason and both values, bounded. No entity id. */
+export function mismatchDetail(
+	columns: readonly ScoreColumn[],
+	pg: Record<ScoreColumn, string | null>,
+	served: ScoreRow,
+): Record<string, unknown> {
+	const twin = scoreColumns(served) as Record<ScoreColumn, ColumnValue>
+	const shown = columns.slice(0, MAX_LOGGED_COLUMNS)
+	return {
+		columns: shown,
+		reasons: Object.fromEntries(shown.map((c) => [c, mismatchReason(c, pg, served)])),
+		postgres: Object.fromEntries(shown.map((c) => [c, clip(pg[c])])),
+		geoDb: Object.fromEntries(shown.map((c) => [c, clip(twin[c] as string | number | null)])),
+		omitted: columns.length - shown.length,
+	}
+}
+
 const hex = (uuid: string) => uuid.replace(/-/g, "").toLowerCase()
 const uuidOfHex = (h: string) =>
 	`${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
@@ -221,16 +246,16 @@ export function createEntityColumnsShadow(deps: {
 				if (row === undefined || expected === undefined)
 					return failAll(new GeoDbError("client_failed", "no served row"))
 				const verdicts = compareColumns(expected, row)
-				let differs = false
+				const mismatching: ScoreColumn[] = []
 				for (const c of SCORE_COLUMNS) {
 					bump(c, verdicts[c])
 					if (verdicts[c] === "mismatch") bumpReason(c, mismatchReason(c, expected, row))
-					differs ||= verdicts[c] === "mismatch"
+					if (verdicts[c] === "mismatch") mismatching.push(c)
 				}
-				// Counts only: never which entity.
-				if (differs && logged < 20) {
+				// Columns, reasons and bounded values; never which entity.
+				if (mismatching.length > 0 && logged < 20) {
 					logged++
-					log.warn("entity columns shadow disagreement", {})
+					log.warn("entity columns shadow disagreement", mismatchDetail(mismatching, expected, row))
 				}
 			})
 		} catch (error) {

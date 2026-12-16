@@ -5,12 +5,13 @@ import {
 	__resetEntityColumnsShadowMetricsForTests,
 	compareColumns,
 	createEntityColumnsShadow,
+	mismatchDetail,
 	mismatchReason,
 	readEntityColumnsShadowConfig,
 	renderEntityColumnsShadowMetrics,
 	renderEntityColumnsShadowReasonMetrics,
 } from "../entityComputedColumnsShadow"
-import {type SCORE_COLUMNS, scoreColumns} from "../rankedReads/entityColumns"
+import {SCORE_COLUMNS, scoreColumns} from "../rankedReads/entityColumns"
 
 const A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 const hexA = A.replace(/-/g, "")
@@ -133,7 +134,7 @@ describe("runOnce", () => {
 		expect(total("match", "trending_topic_id")).toBe(1)
 		expect(total("mismatch")).toBe(0)
 	})
-	it("counts a mismatch and logs counts only", async () => {
+	it("counts a mismatch and logs the column, reason and both values without the entity id", async () => {
 		const row = served()
 		const shadow = createEntityColumnsShadow({
 			config,
@@ -145,8 +146,32 @@ describe("runOnce", () => {
 		await shadow.runOnce()
 		expect(total("mismatch")).toBe(1)
 		expect(total("match", "upvotes")).toBe(1)
-		expect(log.warn).toHaveBeenCalledWith("entity columns shadow disagreement", {})
+		expect(log.warn).toHaveBeenCalledWith(
+			"entity columns shadow disagreement",
+			expect.objectContaining({
+				columns: ["ranking_score"],
+				reasons: {ranking_score: expect.any(String)},
+				postgres: {ranking_score: "1"},
+				geoDb: {ranking_score: expect.anything()},
+			}),
+		)
 		expect(JSON.stringify(log.warn.mock.calls)).not.toContain(hexA)
+	})
+	it("bounds the logged columns and string length", () => {
+		const row = served()
+		const long = "x".repeat(500)
+		const all = [...SCORE_COLUMNS]
+		const detail = mismatchDetail(all, {...pgText(row), trending_topic_id: long}, row) as {
+			columns: string[]
+			omitted: number
+			postgres: Record<string, unknown>
+		}
+		expect(detail.columns).toHaveLength(4)
+		expect(detail.omitted).toBe(all.length - 4)
+		const wide = mismatchDetail(["trending_topic_id"], {...pgText(row), trending_topic_id: long}, row) as {
+			postgres: {trending_topic_id: string}
+		}
+		expect(wide.postgres.trending_topic_id.length).toBeLessThan(80)
 	})
 	it("counts failed on every column when the reader throws", async () => {
 		const shadow = createEntityColumnsShadow({
