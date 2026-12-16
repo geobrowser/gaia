@@ -3,8 +3,7 @@ import type {SearchHit} from "../../geodb/search"
 import {orderLikePostgres, type TieKey} from "../searchShadow"
 
 /**
- * Window edges of `orderLikePostgres`: at most 50 exact-name hits are re-ranked by global score (the 51st keeps its
- * bm25 place), and the non-exact run is re-ranked, and its Names read, only while the exact hits do not already fill
+ * Window edges of `orderLikePostgres`: every exact-name hit is re-ranked by global score (a tied group past 50 is not cut by id first), and the non-exact run is re-ranked, and its Names read, only while the exact hits do not already fill
  * `first`. The tie-keys read must receive exactly the ids that are re-ranked, in geo-db order.
  */
 
@@ -31,20 +30,15 @@ describe("exact-name rerank window", () => {
 	// Equal text scores and equal global scores: only the key id orders them, and it runs against the hit order.
 	const keyId = (entity: string) => `k${String(1000 - Number(entity.slice(-4))).padStart(4, "0")}`
 
-	it("re-ranks the first 50 exact hits and leaves the 51st at its bm25 place", async () => {
-		const hits = Array.from({length: 51}, (_, i) => exactHit(i + 1))
-		// The 51st would sort first if it were in the window: it carries the best global score.
-		const {calls, read} = reader((e) => ({score: e === id(51) ? 1 : 0.2, id: keyId(e)}))
+	it("re-ranks a tied exact group larger than 50: a late id with the best global score goes first", async () => {
+		const hits = Array.from({length: 120}, (_, i) => exactHit(i + 1))
+		// The 100th hit by id is far outside the first 50; it carries the best global score.
+		const {calls, read} = reader((e) => ({score: e === id(100) ? 0.9 : 0.4, id: keyId(e)}))
 		const got = await orderLikePostgres(hits, "zed", 10, read)
 		expect(calls).toHaveLength(1)
-		expect(calls[0]).toEqual(hits.slice(0, 50).map((h) => h.entity))
-		expect(got.slice(0, 50)).toEqual(
-			hits
-				.slice(0, 50)
-				.map((h) => h.entity)
-				.reverse(),
-		)
-		expect(got[50]).toBe(id(51))
+		expect(calls[0]).toEqual(hits.map((h) => h.entity))
+		expect(got[0]).toBe(id(100))
+		expect(got).toHaveLength(120)
 	})
 
 	it("re-ranks all 50 when there are exactly 50", async () => {

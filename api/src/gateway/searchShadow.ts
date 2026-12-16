@@ -235,8 +235,6 @@ const MAX_GLOBAL_SCORE = 1
 /** Postgres's global-score boost on a hit is (clamp(score, 0, 1) + 1) * 75, added to its text score (opensearch.ts SCORE_SHIFT, SCORE_BOOST). */
 const SCORE_SHIFT = 1
 const SCORE_BOOST = 75
-/** At most this many exact-name hits (best bm25 first) are re-ranked by global score; the rest follow in bm25 order. */
-const EXACT_RERANK_MAX = 50
 /** Likewise for the non-exact hits that follow them. */
 const NON_EXACT_RERANK_MAX = 50
 
@@ -422,7 +420,7 @@ export const TIE_KEYS_DEADLINE_MS = 400
 
 /**
  * `SHADOW_TIE_KEYS_DEADLINE_MS`: the shadow's own bound for the tie keys (default 2000). One tie_keys call is up to
- * EXACT_RERANK_MAX + NON_EXACT_RERANK_MAX (100) derived gets down a pipe that answers one at a time, and shadow
+ * the exact hits (up to the ask, 100) plus NON_EXACT_RERANK_MAX derived gets down a pipe that answers one at a time, and shadow
  * rankings share that pipe, so at 400 ms about a third of organic shadow compares dropped to geo-db's raw order (and
  * so ranked worse than serving would). The shadow already takes 1 to 3 s per compare, so waiting longer costs it nothing;
  * serve keeps `TIE_KEYS_DEADLINE_MS`. Unset, invalid or past 10 s (10001 and up) gives the default; there is no cap, so 15000 gives 2000, not 10000.
@@ -596,7 +594,7 @@ async function orderByGlobalScore(ids: string[], tieKeys?: TieKeys, trace?: Rank
  * bm25 plus (global score, clamped to 1, unscored 0.08, plus 1) times 75, then the entity id ascending
  * (`buildResultSort`'s last key; its canonical-graph key before it is not known here). A global-score gap of 0.1 is
  * worth 7.5 points, more than the bm25 noise (length norm, stems) that separates same-named entities, which is why
- * the score is not only an equal-score tie-break there. Below the exact-name hits the same sum orders the best 50
+ * the score is not only an equal-score tie-break there. All exact-name hits are scored; below them the same sum orders the best 50
  * non-exact hits (equal sums: the id); beyond them the order is bm25 as geo-db ranked. Only hits that start inside `first` need scores, so only
  * those are read; a failed read keeps geo-db's order. Serving and the shadow both rank through `rankAsServed`, so they
  * apply this identically.
@@ -625,7 +623,7 @@ export async function orderLikePostgres(
 	// Equal exactness, case and finite score break by entity id ascending (geo-db breaks BM25 ties by internal
 	// entity_ord, whereas Postgres's buildResultSort breaks ties by entity_id asc, which equals geo-db's entity id
 	// for every UUIDv4). That keeps tie order aligned with Postgres even when tieKeys is absent, times out, fails,
-	// or when more than EXACT_RERANK_MAX exact hits tie before the window slice.
+	// or when many exact hits tie.
 	rows.sort(
 		(a, b) =>
 			b.exact - a.exact ||
@@ -639,7 +637,9 @@ export async function orderLikePostgres(
 	const exactCount = exactEnd === -1 ? rows.length : exactEnd
 	if (trace) trace.exactCount = exactCount
 	if (tieKeys) {
-		const exactRun = exactCount > 1 ? rows.slice(0, Math.min(exactCount, EXACT_RERANK_MAX)) : []
+		// Every exact hit is read: Postgres adds the global score over all of them, so cutting a tied group at 50 by id
+		// would drop its global-score winner unseen. The hits are already bounded by the ask (SERVE_MAX_ASK).
+		const exactRun = exactCount > 1 ? rows.slice(0, exactCount) : []
 		// Below the exact-name hits Postgres still adds the global score to the text score, so the best non-exact hits
 		// (bm25 order) are re-ranked the same way; only those that start inside `first` need it.
 		const restEnd = Math.min(rows.length, exactCount + NON_EXACT_RERANK_MAX)
