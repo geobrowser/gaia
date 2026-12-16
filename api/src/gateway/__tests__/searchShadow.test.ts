@@ -33,6 +33,7 @@ import {
 	queryTokens,
 	rankAsServed,
 	searchWithWordFallback,
+	top1MissKind,
 	withoutExcludedTypes,
 } from "../searchShadow"
 
@@ -228,6 +229,7 @@ describe("top1-miss replay log", () => {
 			geodbTop1: geo(pg[5] as string),
 			geodbRankOfPostgresTop1: 2,
 			postgresRankOfGeodbTop1: 5,
+			missKind: "near",
 			tieKeys: "none",
 			names: "none",
 			exactLeg: "off",
@@ -284,6 +286,28 @@ describe("top1-miss replay log", () => {
 		const top5 = (missLines(log)[0]?.[1] as {geodbTop5: Array<{id: string; name: string | null}>}).geodbTop5
 		const nameOf = new Map(top5.map((h) => [h.id, h.name]))
 		expect([...geoIds.map((id) => nameOf.get(id))]).toEqual(["Ada Lovelace", `${"x".repeat(80)}…`, null])
+	})
+
+	it("reads the Names of top-five hits the rerank did not read, so the miss line has no null for a named entity", async () => {
+		const log = {info: vi.fn(), warn: vi.fn()}
+		const geoIds = [pg[5], pg[1], pg[0]].map((id) => geo(id as string))
+		const searchLexicalScored = vi.fn(async () =>
+			geoIds.map((entity, i) => ({entity, score: 3 - i, texts: ["ada lovelace"]})),
+		)
+		// No tie keys: the rerank reads no Names, so only the miss line's own read can fill them.
+		const readCards = vi.fn(async (a: {entityIds: string[]}) =>
+			a.entityIds.map((entity) => ({prop: NAME_PROPERTY, raw: `Name ${entity.slice(-4)}`, entity})),
+		)
+		const shadows = createSearchShadows({
+			search: {searchLexical: vi.fn(async () => []), searchLexicalScored},
+			allGeoSpaces: async () => [GEO_SPACE],
+			geoSpaceOf: async (space) => (space === SPACE.replaceAll("-", "") ? GEO_SPACE : null),
+			log,
+			readCards: readCards as never,
+		})
+		await run(shadows, "search", SEARCH, body, {q: "ada", spaceId: SPACE})
+		const line = missLines(log)[0]?.[1] as {geodbTop5: Array<{id: string; name: string | null}>}
+		expect(line.geodbTop5.map((h) => h.name)).toEqual(geoIds.map((id) => `Name ${id.slice(-4)}`))
 	})
 
 	it("fills postgresTop1Name from the rerank's Names read when the PostGraphile selection has no name, at geo-db rank 3", async () => {
@@ -2900,4 +2924,17 @@ describe("rankAsServed starts the card_exclude read beside the tie keys", () => 
 			expect(served?.some((id) => excludedAmongTop.has(id))).toBe(false)
 		})
 	}
+})
+
+describe("top1MissKind", () => {
+	it("splits class none into near, rerank_order, ranked_apart and recall_only, and leaves a classed miss alone", () => {
+		// Hanwha-shaped: PostGraphile top1 at geo-db rank 6, bm25 124.68 vs 125.99.
+		expect(top1MissKind("none", 6, 125.99, 124.68)).toBe("rerank_order")
+		expect(top1MissKind("none", 6, 140, 124.68)).toBe("ranked_apart")
+		expect(top1MissKind("none", 6, 125.99, null)).toBe("ranked_apart")
+		expect(top1MissKind("none", 2, 125.99, 124.68)).toBe("near")
+		expect(top1MissKind("none", -1, 125.99, null)).toBe("recall_only")
+		expect(top1MissKind("fuzzy_candidate", 6, 125.99, 124.68)).toBe("classed")
+		expect(top1MissKind(undefined, 6, 125.99, 124.68)).toBe("rerank_order")
+	})
 })
