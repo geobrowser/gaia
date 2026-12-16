@@ -30,6 +30,7 @@ import {
 	DERIVED_PROPERTIES,
 	diffCards,
 	ENTITY_TIME_PROPERTIES,
+	entityTimesOf,
 	type GeoCardRow,
 	MEMBERSHIP_PROPERTIES,
 	type RelationRow,
@@ -2443,8 +2444,26 @@ export async function checkLight(
 			lag >= FEEDER_LAG_MIN_SECONDS &&
 			(updatedAt == null || updatedAt >= Math.floor(Date.now() / 1000) - lag - TIME_LAG_SECONDS)
 	}
+	// geo-db is newer than the (cached) Postgres answer: see `geoDbAheadOfCache`.
+	const geoAhead =
+		isMismatch &&
+		missing.length > 0 &&
+		wrong.length === 0 &&
+		unmet.length === 0 &&
+		!outsideSpace &&
+		reverse.geoOnly.length === 0 &&
+		!badRelations &&
+		!badInfo &&
+		!badRelationCount &&
+		geoDbAheadOfCache(
+			plan.card.updatedAt ? (light.card.updatedAt ?? null) : null,
+			entityTimesOf(read.rows).updatedAt,
+			Math.floor(Date.now() / 1000),
+		)
+	if (geoAhead) uncompared.push("geodb_ahead")
+	const reported = isMismatch && !geoAhead
 	return {
-		result: isMismatch ? "mismatch" : "match",
+		result: reported ? "mismatch" : "match",
 		uncompared,
 		settles,
 		...(feederLagWouldUncompare ? {feederLagWouldUncompare: true as const} : {}),
@@ -2459,19 +2478,18 @@ export async function checkLight(
 			skipped,
 			derivedMismatches: wrong,
 			typesDetail: derived.typesDetail,
-			parts:
-				bad || badRelations || badInfo || badRelationCount
-					? mismatchPartsOf({
-							missingInGeoDb: missing.length,
-							geoOnlyRows: reverse.geoOnly.length,
-							derivedMismatches: wrong,
-							unmetFilter: unmet,
-							notInSpace: outsideSpace,
-							propertyInfoMismatches,
-							relationsMembership: badRelations && membership.read ? membership.detail : undefined,
-							relationCountMismatches: badRelationCount ? relationCountMismatches : undefined,
-						})
-					: undefined,
+			parts: reported
+				? mismatchPartsOf({
+						missingInGeoDb: missing.length,
+						geoOnlyRows: reverse.geoOnly.length,
+						derivedMismatches: wrong,
+						unmetFilter: unmet,
+						notInSpace: outsideSpace,
+						propertyInfoMismatches,
+						relationsMembership: badRelations && membership.read ? membership.detail : undefined,
+						relationCountMismatches: badRelationCount ? relationCountMismatches : undefined,
+					})
+				: undefined,
 			unmetFilter: unmet.slice(0, 3),
 			notInSpace: outsideSpace,
 			targetsCompared,
@@ -2490,6 +2508,26 @@ export function sampleNodes(nodes: unknown[], most: number = MAX_SAMPLED_ENTITIE
 	const picks = new Set<number>()
 	for (let i = 0; i < most; i++) picks.add(Math.floor((i * (nodes.length - 1)) / (most - 1)))
 	return [...picks].map((at) => nodes[at])
+}
+
+/**
+ * PostGraphile caches `entities` and `entitiesConnection` answers for 60 s (`LONG_TTL_MS`, kg/postgraphile.ts), and the
+ * shadow compares the response the client got, so a cached answer can be older than the geo-db read that follows it.
+ * True when geo-db's updatedAt for the entity is inside that window (60 s plus a 30 s margin) and, when the answer
+ * carries the entity's own updatedAt, is later than it by no more than the window. An entity geo-db last changed longer
+ * ago, or one geo-db changed more than the window after Postgres's time, is not excused.
+ */
+export const POSTGRES_CACHE_WINDOW_SECONDS = 90
+export function geoDbAheadOfCache(
+	postgresUpdatedAt: number | null,
+	geoDbUpdatedAt: number | null,
+	nowSeconds: number,
+): boolean {
+	if (geoDbUpdatedAt === null) return false
+	if (geoDbUpdatedAt > nowSeconds || nowSeconds - geoDbUpdatedAt > POSTGRES_CACHE_WINDOW_SECONDS) return false
+	if (postgresUpdatedAt === null) return true
+	const gap = geoDbUpdatedAt - postgresUpdatedAt
+	return gap > 0 && gap <= POSTGRES_CACHE_WINDOW_SECONDS
 }
 
 /** What one light operation came to; the caller counts it under its own root field. */
