@@ -341,6 +341,7 @@ async fn sync(pool: &PgPool, options: &Options, cutoff: &Cutoff) -> Result<(), I
             pool,
             before,
             ranking_indexer::entity_scores_mirror::DEBATE_WATCH_IDS_SQL,
+            false,
         )
         .await;
         info!(

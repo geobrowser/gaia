@@ -65,11 +65,21 @@ async fn read_rows(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<TableRow>, sqlx::E
 /// The plan for the rows of the entities a refresh touched: a put is a new or re-scored row and a
 /// delete a row the entity lost. Rows of other entities are never in either list.
 pub fn plan_touched(before: &[TableRow], after: &[TableRow]) -> (Vec<DerivedRow>, Vec<Vec<u8>>) {
+    plan_touched_with(before, after, false)
+}
+
+/// [`plan_touched`], and with `resend_unchanged` every row the entities hold is a put, so a row
+/// that drifted in geo-db earlier is corrected on the next run (collection 21 does the same).
+pub fn plan_touched_with(
+    before: &[TableRow],
+    after: &[TableRow],
+    resend_unchanged: bool,
+) -> (Vec<DerivedRow>, Vec<Vec<u8>>) {
     let mut was: HashMap<(Uuid, Uuid), u64> =
         before.iter().map(|r| ((r.0, r.1), r.2.to_bits())).collect();
     let mut puts = Vec::new();
     for &(type_id, entity, score) in after {
-        if was.remove(&(type_id, entity)) == Some(score.to_bits()) {
+        if was.remove(&(type_id, entity)) == Some(score.to_bits()) && !resend_unchanged {
             continue;
         }
         puts.push(DerivedRow {
@@ -130,6 +140,7 @@ pub async fn plan_after(
     pool: &PgPool,
     before: &Touched,
     ids_sql: &str,
+    resend_unchanged: bool,
 ) -> Result<(Vec<DerivedRow>, Vec<Vec<u8>>), sqlx::Error> {
     let now: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(ids_sql.to_owned()))
         .fetch_all(pool)
@@ -138,7 +149,7 @@ pub async fn plan_after(
     ids.sort();
     ids.dedup();
     let after = read_rows(pool, &ids).await?;
-    Ok(plan_touched(&before.rows, &after))
+    Ok(plan_touched_with(&before.rows, &after, resend_unchanged))
 }
 
 /// [`plan_after`] and send. Returns (puts, deletes) offered. Never fails the job.
@@ -147,8 +158,9 @@ pub async fn mirror_touched(
     pool: &PgPool,
     before: &Touched,
     ids_sql: &str,
+    resend_unchanged: bool,
 ) -> (usize, usize) {
-    match plan_after(pool, before, ids_sql).await {
+    match plan_after(pool, before, ids_sql, resend_unchanged).await {
         Ok((puts, deletes)) => {
             mirror(mirror_to, &puts, &deletes).await;
             (puts.len(), deletes.len())
@@ -205,6 +217,19 @@ mod tests {
         assert_eq!(puts.len(), 1);
         assert_eq!(puts[0].key, key(u(1), u(5)));
         assert_eq!(deletes, vec![key(u(1), u(4))]);
+    }
+
+    #[test]
+    fn resend_offers_an_unchanged_row_and_still_deletes_lost_rows() {
+        let before = vec![(u(1), u(3), 0.5), (u(1), u(4), 1.0)];
+        let after = vec![(u(1), u(3), 0.5)];
+        let (puts, deletes) = plan_touched_with(&before, &after, true);
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].key, key(u(1), u(3)));
+        assert_eq!(puts[0].score, 0.5);
+        assert_eq!(deletes, vec![key(u(1), u(4))]);
+        let (puts, _) = plan_touched_with(&before, &after, false);
+        assert!(puts.is_empty());
     }
 
     #[test]
