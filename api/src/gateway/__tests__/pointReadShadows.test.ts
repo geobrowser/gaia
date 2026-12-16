@@ -1736,6 +1736,42 @@ describe("relationsConnection shadow", () => {
 		expect(readCards).toHaveBeenCalledWith(expect.objectContaining({property: REL_TYPE, entityIds: [hex(FROM)]}))
 	})
 
+	it("keeps a slice's narrowed read when an edge check of the same from entity batches whole cards", async () => {
+		const OTHER = "77777777-7777-4777-8777-777777777777"
+		const query = `query S($f: UUID!, $o: UUID!, $t: UUID!, $s: UUID!) {
+  slice: relationsConnection(filter: {fromEntityId: {is: $f}, typeId: {is: $t}, spaceId: {is: $s}}) { nodes { toEntityId } }
+  edges: relationsConnection(filter: {fromEntityId: {in: [$f, $o]}, typeId: {in: [$t]}, spaceId: {is: $s}}) { nodes { fromEntityId typeId toEntityId } }
+}`
+		const v = {f: FROM, o: OTHER, t: REL_TYPE, s: SPACE}
+		const lines = geo(TARGET)[hex(FROM)] as string[]
+		const readCards = vi.fn(async ({property}: {property?: string}) =>
+			rowsFromGeoDbOutput(lines.filter((l) => !property || l.startsWith(`${property}\t`)).join("\n"), null),
+		)
+		const shadows = createPointReadShadows({
+			geoDb: {readCard: vi.fn(), readCards},
+			geoSpaceOf: async (space) => (space === hex(SPACE) ? GEO_SPACE : null),
+			log: {info: vi.fn(), warn: vi.fn()},
+		})
+		await go(
+			shadows,
+			query,
+			{
+				data: {
+					slice: {nodes: [{toEntityId: TARGET}]},
+					edges: {
+						nodes: [
+							{fromEntityId: FROM, typeId: REL_TYPE, toEntityId: TARGET},
+							{fromEntityId: OTHER, typeId: REL_TYPE, toEntityId: TARGET},
+						],
+					},
+				},
+			},
+			v,
+		)
+		// A whole-card batch (no property) holds every detached value of the card behind a read_blob walk; the slice must not wait on it.
+		expect(readCards).toHaveBeenCalledWith(expect.objectContaining({property: REL_TYPE, entityIds: [hex(FROM)]}))
+	})
+
 	it("does not treat a cursor page as the whole slice", () => {
 		const query = `query S($f: UUID!, $t: UUID!, $s: UUID!) {
   relationsConnection(first: 10, after: "abc", filter: {fromEntityId: {is: $f}, typeId: {is: $t}, spaceId: {is: $s}}) { nodes { toEntityId } }
