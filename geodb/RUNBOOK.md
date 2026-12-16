@@ -1992,6 +1992,14 @@ containers, scores key and `GEODB_*` wiring as the signals reconcile Job above):
    acknowledged by the pipe, so this re-run is the check; a few rows from writes in flight are expected, a repeat of the same
    count is not.
 
+Scoping to a few topics: `--topic <uuid>` (repeat it, or comma-separate; full uuids only) makes the bin read only those topics
+that have rows in Postgres, so a check costs a few scans instead of the ~1.48M-row walk. Container args for a scoped dry run:
+`["--topic", "<uuid>,<uuid>", "--topics-per-s", "5"]`. A scoped dry run also prints, on stdout, the key it would change as
+`topic=<uuid> put_missing|put_drifted|delete_stale type=<uuid> entity=<uuid>`, at most 200 lines, then
+`keys not listed (over 200 lines): N`. A full dry run and `--apply` print counts only. The rails apply to the topics read in that
+run: with `--apply`, `--expect-max` bounds the changes to those topics and the 20% delete refusal compares against geo-db's rows
+in those topics only. A scoped `--apply` is the same command plus `--apply --expect-max N`.
+
 ### 2f-state-and-loud. Watermark collections 6 and 7, the collection 11 backfill, and loud mirror failures
 
 - **Collections 6 `interest_sweep_state` and 7 `trending_refresh_state`** are one-row watermarks written inside plpgsql

@@ -21,6 +21,13 @@ use uuid::Uuid;
 pub const TOPICS_SQL: &str = "SELECT DISTINCT topic_id FROM public.entity_topic_ranking \
      WHERE topic_id > $1 ORDER BY topic_id LIMIT $2";
 
+/// One page of topics after `$1`, limited to the ids in `$3` (`--topic`), still only those Postgres has rows for.
+pub const TOPICS_SCOPED_SQL: &str = "SELECT DISTINCT topic_id FROM public.entity_topic_ranking \
+     WHERE topic_id > $1 AND topic_id = ANY($3) ORDER BY topic_id LIMIT $2";
+
+/// Most key lines a scoped dry run prints.
+pub const ID_LINES_MAX: usize = 200;
+
 /// The table's rows for a page of topics.
 pub const PAGE_ROWS_SQL: &str = "SELECT topic_id, type_id, entity_id, ranking_score::float8 \
      FROM public.entity_topic_ranking WHERE topic_id = ANY($1)";
@@ -30,6 +37,8 @@ pub const PAGE_ROWS_SQL: &str = "SELECT topic_id, type_id, entity_id, ranking_sc
 pub struct TopicPlan {
     pub puts: Vec<DerivedRow>,
     pub deletes: Vec<Vec<u8>>,
+    /// Keys in `puts` that geo-db holds with another score (the rest of `puts` are missing rows).
+    pub drifted_keys: HashSet<Vec<u8>>,
     pub matched: u64,
     /// Rows geo-db lacks (a put).
     pub missing: u64,
@@ -66,6 +75,7 @@ pub fn plan_topic(topic: Uuid, want: &[TableRow], held: &[Held], more: bool) -> 
             Some(h) if same_score(score, h.score) && h.value.is_empty() => p.matched += 1,
             Some(_) => {
                 p.drifted += 1;
+                p.drifted_keys.insert(k.clone());
                 p.puts.push(row(score));
             }
             None if more => {}
@@ -89,6 +99,37 @@ pub fn plan_topic(topic: Uuid, want: &[TableRow], held: &[Held], more: bool) -> 
     p.puts.sort_by(|a, b| a.key.cmp(&b.key));
     p.deletes.sort();
     p
+}
+
+/// The key lines of one topic's plan, for a scoped dry run: `topic=<uuid> <kind> type=<uuid> entity=<uuid>`,
+/// puts first (in key order) then deletes. At most `*budget` lines are returned and `budget` is reduced by
+/// that many; the second value is how many keys did not fit.
+pub fn plan_lines(topic: Uuid, p: &TopicPlan, budget: &mut usize) -> (Vec<String>, u64) {
+    let mut keys: Vec<(&'static str, &[u8])> = Vec::with_capacity(p.puts.len() + p.deletes.len());
+    for r in &p.puts {
+        let kind = if p.drifted_keys.contains(&r.key) {
+            "put_drifted"
+        } else {
+            "put_missing"
+        };
+        keys.push((kind, &r.key));
+    }
+    keys.extend(p.deletes.iter().map(|k| ("delete_stale", k.as_slice())));
+    let (mut lines, mut omitted) = (Vec::new(), 0u64);
+    for (kind, k) in keys {
+        if *budget == 0 || k.len() != 48 {
+            omitted += 1;
+            continue;
+        }
+        *budget -= 1;
+        let id = |r: std::ops::Range<usize>| Uuid::from_slice(&k[r]).unwrap_or_default();
+        lines.push(format!(
+            "topic={topic} {kind} type={} entity={}",
+            id(16..32),
+            id(32..48)
+        ));
+    }
+    (lines, omitted)
 }
 
 /// Totals over a run.
@@ -193,6 +234,30 @@ mod tests {
             .all(|r| r.collection == 1 && r.group == u(1).as_u128()));
         assert_eq!(p.puts[0].score, 2.0);
         assert_eq!(p.deletes, vec![key(u(1), u(7), u(8))]);
+    }
+
+    #[test]
+    fn plan_lines_name_each_key_by_kind_and_stop_at_the_budget() {
+        let want = vec![(u(1), u(2), u(4), 2.0), (u(1), u(2), u(5), 0.5)];
+        let h = vec![held(1, 2, 4, 9.0), held(1, 7, 8, 1.0)];
+        let p = plan_topic(u(1), &want, &h, false);
+        let mut budget = 10;
+        let (lines, omitted) = plan_lines(u(1), &p, &mut budget);
+        assert_eq!(omitted, 0);
+        assert_eq!(budget, 7);
+        assert_eq!(
+            lines,
+            vec![
+                format!("topic={} put_drifted type={} entity={}", u(1), u(2), u(4)),
+                format!("topic={} put_missing type={} entity={}", u(1), u(2), u(5)),
+                format!("topic={} delete_stale type={} entity={}", u(1), u(7), u(8)),
+            ]
+        );
+        let mut budget = 2;
+        let (lines, omitted) = plan_lines(u(1), &p, &mut budget);
+        assert_eq!((lines.len(), omitted, budget), (2, 1, 0));
+        let (lines, omitted) = plan_lines(u(1), &p, &mut budget);
+        assert_eq!((lines.len(), omitted), (0, 3));
     }
 
     #[test]

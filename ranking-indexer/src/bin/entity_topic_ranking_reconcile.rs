@@ -18,8 +18,13 @@
 //! `GEODB_KEY_PATH`, `GEODB_BINDING_PATH`). Exit codes: 0 done (dry run: nothing to change), 1 could not
 //! read or finish, 2 dry run found changes to make.
 //!
-//! Usage: `entity_topic_ranking_reconcile [--apply --expect-max N] [--page-topics N] [--topics-per-s F]
-//!   [--scan-pages N] [--max-delete-fraction F]`
+//! `--topic <uuid>` (repeatable, or comma-separated) limits the walk to those topics, so a dry run reads a few
+//! groups instead of the whole table. Without `--apply` a scoped run also prints the key it would delete or
+//! put (`topic=.. put_missing|put_drifted|delete_stale type=.. entity=..`), at most 200 lines, then a line
+//! with how many were left out. `--expect-max` and the delete-fraction refusal judge the topics read, per run.
+//!
+//! Usage: `entity_topic_ranking_reconcile [--apply --expect-max N] [--topic UUID[,UUID..]] [--page-topics N]
+//!   [--topics-per-s F] [--scan-pages N] [--max-delete-fraction F]`
 
 use std::collections::HashMap;
 use std::env;
@@ -32,7 +37,8 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use ranking_indexer::entity_topic_ranking_reconcile::{
-    plan_topic, refusal, Counts, PAGE_ROWS_SQL, TOPICS_SQL,
+    plan_lines, plan_topic, refusal, Counts, ID_LINES_MAX, PAGE_ROWS_SQL, TOPICS_SCOPED_SQL,
+    TOPICS_SQL,
 };
 use ranking_indexer::error::IndexerError;
 use ranking_indexer::private_snapshot::ScanPipe;
@@ -46,6 +52,8 @@ struct Options {
     topics_per_s: f64,
     scan_pages: usize,
     max_delete_fraction: f64,
+    /// `--topic` ids, sorted and unique; empty means every topic.
+    topics: Vec<Uuid>,
 }
 
 impl Default for Options {
@@ -57,6 +65,7 @@ impl Default for Options {
             topics_per_s: 5.0,
             scan_pages: 16,
             max_delete_fraction: 0.2,
+            topics: Vec::new(),
         }
     }
 }
@@ -76,9 +85,22 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, IndexerErro
             "--topics-per-s" => o.topics_per_s = num(&a, args.next())?,
             "--scan-pages" => o.scan_pages = num(&a, args.next())?,
             "--max-delete-fraction" => o.max_delete_fraction = num(&a, args.next())?,
+            "--topic" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| IndexerError::Config("--topic needs a uuid".into()))?;
+                for part in v.split(',') {
+                    let id = part.trim().parse::<Uuid>().map_err(|_| {
+                        IndexerError::Config(format!("--topic needs a full uuid, got {part:?}"))
+                    })?;
+                    o.topics.push(id);
+                }
+            }
             other => return Err(IndexerError::Config(format!("unknown argument {other}"))),
         }
     }
+    o.topics.sort();
+    o.topics.dedup();
     if o.page_topics < 1
         || o.scan_pages < 1
         || !(o.topics_per_s > 0.0 && o.topics_per_s.is_finite())
@@ -111,17 +133,31 @@ async fn walk(
     mirror: Option<&DerivedMirror>,
     limit: u64,
     o: &Options,
+    print_ids: bool,
 ) -> Result<Counts, String> {
     let mut counts = Counts::default();
     let mut after = Uuid::nil();
     let mut scan_errors = 0u32;
+    // Only a scoped dry run (no `mirror`, `--topic` given) names keys, up to ID_LINES_MAX.
+    let mut id_budget =
+        (mirror.is_none() && !o.topics.is_empty() && print_ids).then_some(ID_LINES_MAX);
+    let mut id_omitted = 0u64;
     loop {
-        let topics: Vec<(Uuid,)> = sqlx::query_as(TOPICS_SQL)
-            .bind(after)
-            .bind(o.page_topics)
-            .fetch_all(pool)
-            .await
-            .map_err(|e| format!("topic page read failed: {e}"))?;
+        let topics: Vec<(Uuid,)> = if o.topics.is_empty() {
+            sqlx::query_as(TOPICS_SQL)
+                .bind(after)
+                .bind(o.page_topics)
+                .fetch_all(pool)
+                .await
+        } else {
+            sqlx::query_as(TOPICS_SCOPED_SQL)
+                .bind(after)
+                .bind(o.page_topics)
+                .bind(&o.topics)
+                .fetch_all(pool)
+                .await
+        }
+        .map_err(|e| format!("topic page read failed: {e}"))?;
         let Some(last) = topics.last() else { break };
         after = last.0;
         let ids: Vec<Uuid> = topics.iter().map(|t| t.0).collect();
@@ -160,6 +196,13 @@ async fn walk(
             let w = want.get(id).map(Vec::as_slice).unwrap_or(&[]);
             let mut p = plan_topic(*id, w, &rows, more);
             counts.add(w.len(), rows.len(), &p);
+            if let Some(budget) = id_budget.as_mut() {
+                let (lines, omitted) = plan_lines(*id, &p, budget);
+                for l in lines {
+                    println!("{l}");
+                }
+                id_omitted += omitted;
+            }
             puts.append(&mut p.puts);
             deletes.append(&mut p.deletes);
         }
@@ -191,6 +234,9 @@ async fn walk(
         }
         // The rate limit: this page's topics took no longer than they would at `topics_per_s`.
         tokio::time::sleep(Duration::from_secs_f64(ids.len() as f64 / o.topics_per_s)).await;
+    }
+    if id_budget.is_some() {
+        println!("keys not listed (over {ID_LINES_MAX} lines): {id_omitted}");
     }
     Ok(counts)
 }
@@ -232,9 +278,9 @@ async fn main() -> Result<(), IndexerError> {
         .await
         .map_err(|e| IndexerError::Config(format!("database connect failed: {e}")))?;
     let mut pipe = scan_pipe().map_err(IndexerError::Config)?;
-    info!(apply = o.apply, expect_max = ?o.expect_max, "reconcile: starting (collection 1)");
+    info!(apply = o.apply, expect_max = ?o.expect_max, scoped_topics = o.topics.len(), "reconcile: starting (collection 1)");
 
-    let plan = match walk(&pool, &mut pipe, None, 0, &o).await {
+    let plan = match walk(&pool, &mut pipe, None, 0, &o, !o.apply).await {
         Ok(r) => r,
         Err(e) => {
             error!(error = %e, "reconcile: read failed");
@@ -254,7 +300,7 @@ async fn main() -> Result<(), IndexerError> {
         );
         std::process::exit(1);
     }
-    let done = match walk(&pool, &mut pipe, mirror.as_ref(), expect_max, &o).await {
+    let done = match walk(&pool, &mut pipe, mirror.as_ref(), expect_max, &o, false).await {
         Ok(r) => r,
         Err(e) => {
             error!(error = %e, "reconcile: apply stopped; re-running is safe");
@@ -289,6 +335,36 @@ mod tests {
         let o = parse_args(args(&["--apply", "--expect-max", "500"])).unwrap();
         assert!(o.apply);
         assert_eq!(o.expect_max, Some(500));
+    }
+
+    #[test]
+    fn topic_flag_is_repeatable_and_comma_separated() {
+        let a = "051ba5e7-0000-0000-0000-000000000001";
+        let b = "eafe76f8-0000-0000-0000-000000000002";
+        let c = "99919799-0000-0000-0000-000000000003";
+        assert!(parse_args(args(&[])).unwrap().topics.is_empty());
+        let o = parse_args(args(&[
+            "--topic",
+            a,
+            "--topic",
+            &format!("{b},{c}"),
+            "--topic",
+            a,
+        ]))
+        .unwrap();
+        let mut want: Vec<Uuid> = [a, b, c].iter().map(|s| s.parse().unwrap()).collect();
+        want.sort();
+        assert_eq!(o.topics, want, "sorted and de-duplicated");
+        assert!(parse_args(args(&["--topic"])).is_err());
+        assert!(parse_args(args(&["--topic", "051ba5e7"])).is_err());
+        assert!(parse_args(args(&["--topic", ""])).is_err());
+    }
+
+    #[test]
+    fn topic_flag_still_needs_expect_max_to_apply() {
+        let a = "051ba5e7-0000-0000-0000-000000000001";
+        assert!(parse_args(args(&["--topic", a, "--apply"])).is_err());
+        assert!(parse_args(args(&["--topic", a, "--apply", "--expect-max", "9"])).is_ok());
     }
 
     #[test]
