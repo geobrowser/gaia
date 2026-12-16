@@ -94,15 +94,31 @@ const clip = (v: string | number | null | undefined): string | number | null => 
 	return v.length > MAX_LOGGED_VALUE ? `${v.slice(0, MAX_LOGGED_VALUE)}...` : v
 }
 
-/** Log detail for one disagreeing entity: column, reason and both values, bounded. No entity id. */
+/**
+ * Log detail for one disagreeing entity: column, reason and both values, bounded. The entity id and both sides'
+ * five engagement counts are added only when a column's reason is counts_differ, so those lines can be traced.
+ */
 export function mismatchDetail(
 	columns: readonly ScoreColumn[],
 	pg: Record<ScoreColumn, string | null>,
 	served: ScoreRow,
+	entityId?: string,
 ): Record<string, unknown> {
 	const twin = scoreColumns(served) as Record<ScoreColumn, ColumnValue>
 	const shown = columns.slice(0, MAX_LOGGED_COLUMNS)
+	const countsDiffer = columns.some((c) => mismatchReason(c, pg, served) === "counts_differ")
 	return {
+		...(countsDiffer && entityId !== undefined
+			? {
+					entityId,
+					counts: {
+						postgres: Object.fromEntries(COUNT_COLUMNS.map((c) => [c, clip(pg[c])])),
+						geoDb: Object.fromEntries(
+							COUNT_COLUMNS.map((c) => [c, clip(twin[c] as string | number | null)]),
+						),
+					},
+				}
+			: {}),
 		columns: shown,
 		reasons: Object.fromEntries(shown.map((c) => [c, mismatchReason(c, pg, served)])),
 		postgres: Object.fromEntries(shown.map((c) => [c, clip(pg[c])])),
@@ -252,10 +268,13 @@ export function createEntityColumnsShadow(deps: {
 					if (verdicts[c] === "mismatch") bumpReason(c, mismatchReason(c, expected, row))
 					if (verdicts[c] === "mismatch") mismatching.push(c)
 				}
-				// Columns, reasons and bounded values; never which entity.
+				// Columns, reasons and bounded values; the entity id only on counts_differ lines.
 				if (mismatching.length > 0 && logged < 20) {
 					logged++
-					log.warn("entity columns shadow disagreement", mismatchDetail(mismatching, expected, row))
+					log.warn(
+						"entity columns shadow disagreement",
+						mismatchDetail(mismatching, expected, row, uuidOfHex(id)),
+					)
 				}
 			})
 		} catch (error) {
