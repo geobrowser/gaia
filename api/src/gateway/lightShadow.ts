@@ -2478,19 +2478,18 @@ export async function checkLight(
 			skipped,
 			derivedMismatches: wrong,
 			typesDetail: derived.typesDetail,
-			parts:
-				reported
-					? mismatchPartsOf({
-							missingInGeoDb: missing.length,
-							geoOnlyRows: reverse.geoOnly.length,
-							derivedMismatches: wrong,
-							unmetFilter: unmet,
-							notInSpace: outsideSpace,
-							propertyInfoMismatches,
-							relationsMembership: badRelations && membership.read ? membership.detail : undefined,
-							relationCountMismatches: badRelationCount ? relationCountMismatches : undefined,
-						})
-					: undefined,
+			parts: reported
+				? mismatchPartsOf({
+						missingInGeoDb: missing.length,
+						geoOnlyRows: reverse.geoOnly.length,
+						derivedMismatches: wrong,
+						unmetFilter: unmet,
+						notInSpace: outsideSpace,
+						propertyInfoMismatches,
+						relationsMembership: badRelations && membership.read ? membership.detail : undefined,
+						relationCountMismatches: badRelationCount ? relationCountMismatches : undefined,
+					})
+				: undefined,
 			unmetFilter: unmet.slice(0, 3),
 			notInSpace: outsideSpace,
 			targetsCompared,
