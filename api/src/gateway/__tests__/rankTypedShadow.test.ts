@@ -210,6 +210,57 @@ describe("checkOp and the observer", () => {
 		expect(r.get).toHaveBeenCalledTimes(2)
 	})
 
+	it("a rows-mode score mismatch logs the order, type, page and the differing entity with both scores", async () => {
+		const warn = vi.fn()
+		const r = reader([row(1, 3), row(2, 2.5)])
+		const [op] = ops(query(`first: 2, after: "c"`))
+		await checkOp(
+			{config, reader: r, budget, log: {warn}},
+			op!,
+			data([
+				{id: id(1), rankingScore: 3},
+				{id: id(2), rankingScore: 4.5},
+			]),
+		)
+		expect(warn).toHaveBeenCalledWith(
+			"rank typed shadow mismatch",
+			expect.objectContaining({
+				mode: "rows",
+				index: 1,
+				score: "differs",
+				field: "entitiesConnection",
+				order: "RANKING_SCORE_DESC",
+				typeId: T,
+				first: 2,
+				cursor: true,
+				narrowed: false,
+				pageSize: 2,
+				entityId: uuid(id(2)),
+				postgres: 4.5,
+				geoDb: 2.5,
+				delta: -2,
+			}),
+		)
+	})
+
+	it("a page-mode score mismatch names the differing entity too", async () => {
+		const warn = vi.fn()
+		const r = reader([row(1, 3), row(2, 2)])
+		const [op] = ops(query("first: 2"))
+		await checkOp(
+			{config, reader: r, budget, log: {warn}},
+			op!,
+			data([
+				{id: id(1), rankingScore: 3},
+				{id: id(2), rankingScore: 4},
+			]),
+		)
+		expect(warn).toHaveBeenCalledWith(
+			"rank typed shadow mismatch",
+			expect.objectContaining({mode: "page", entityId: uuid(id(2)), postgres: 4, geoDb: 2, delta: -2, typeId: T}),
+		)
+	})
+
 	it("charges one token per geo-db read: one for a scan, one per sampled row", async () => {
 		const pageRows = Array.from({length: 12}, (_, i) => ({id: id(i + 1), rankingScore: 100 - i}))
 		const r = reader(pageRows.map((_, i) => row(i + 1, 100 - i)))

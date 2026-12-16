@@ -422,11 +422,38 @@ export function comparePage(
 		const score = held.get(node.id)
 		if (node.score === undefined || score === undefined) continue
 		selected++
-		if (node.score === null || !sameScore(node.score, score)) return mismatch("score differs")
+		if (node.score === null || !sameScore(node.score, score))
+			return scoreMismatch(page.indexOf(node), node.id, node.score, score)
 	}
 	if (selected === 0) extra.add("no_score_field")
 	return {result: "match", uncompared: [...extra], detail: {postgres: page.length, geoDb: rows.length}}
 }
+
+/** A score that differs: where, which entity (public graph id), both scores and their difference. Fixed size. */
+function scoreMismatch(
+	index: number,
+	hex: string,
+	postgres: number | null,
+	geoDb: number,
+	uncompared: UncomparedReason[] = [],
+): Outcome {
+	return {
+		result: "mismatch",
+		uncompared,
+		detail: {
+			index,
+			score: "differs",
+			entityId: uuidOf(hex),
+			postgres,
+			geoDb,
+			delta: postgres === null ? null : geoDb - postgres,
+		},
+	}
+}
+
+/** The 32 hex digits as the dashed UUID the graph shows. */
+const uuidOf = (hex: string) =>
+	`${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 
 function mismatch(why: string): Outcome {
 	return {result: "mismatch", uncompared: [], detail: {why}}
@@ -454,11 +481,7 @@ export function compareRows(
 		}
 		if (node.score === null) return {result: "mismatch", uncompared: [...uncomparedNow], detail: {unscored: "held"}}
 		if (node.score !== undefined && !sameScore(node.score, row.score))
-			return {
-				result: "mismatch",
-				uncompared: [...uncomparedNow],
-				detail: {index: i, score: "differs", postgres: node.score, geoDb: row.score},
-			}
+			return scoreMismatch(i, node.id, node.score, row.score, [...uncomparedNow])
 		if (row.score > last && !sameScore(row.score, last))
 			return {result: "mismatch", uncompared: [...uncomparedNow], detail: {index: i, order: "rises"}}
 		last = row.score
@@ -558,8 +581,21 @@ export async function checkOp(deps: RankTypedDeps, op: RankOp, data: unknown): P
 	if (outcome.result === "unsupported") return refuse(outcome.reason, mode)
 	bump(results, `${mode}\t${outcome.result satisfies Result}`)
 	for (const reason of outcome.uncompared) bump(uncompared, reason)
-	// Counts only: never which entity.
-	if (outcome.result === "mismatch") deps.log.warn("rank typed shadow mismatch", {mode, ...outcome.detail})
+	// Which request (field, order, type, page shape) and, in the detail, which entity: ids are public graph ids. Every
+	// value is a scalar of fixed size, so a line stays bounded.
+	if (outcome.result === "mismatch")
+		deps.log.warn("rank typed shadow mismatch", {
+			mode,
+			field: op.field,
+			order: op.order,
+			typeId: typeHex === null ? null : uuidOf(typeHex),
+			typed: op.typed,
+			first: op.first,
+			cursor: op.cursor,
+			narrowed: op.narrowed,
+			pageSize: read.nodes.length,
+			...outcome.detail,
+		})
 }
 
 /**
