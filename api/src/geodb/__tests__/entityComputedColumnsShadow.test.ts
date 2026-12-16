@@ -4,8 +4,8 @@ import type {ScoreRow} from "../derived"
 import {
 	__resetEntityColumnsShadowMetricsForTests,
 	compareColumns,
-	mismatchDetail,
 	createEntityColumnsShadow,
+	mismatchDetail,
 	mismatchReason,
 	readEntityColumnsShadowConfig,
 	renderEntityColumnsShadowMetrics,
