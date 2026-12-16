@@ -323,6 +323,33 @@ export type Top1MissVerdict = (typeof TOP1_MISS_VERDICTS)[number]
 export const top1MissVerdict = (geodbRankOfPostgresTop1: number): Top1MissVerdict =>
 	geodbRankOfPostgresTop1 === 1 || geodbRankOfPostgresTop1 === 2 ? "near" : "different"
 
+/** A bm25 gap under this between geo-db's top1 and PostGraphile's top1 is an ordering difference the global score decides. */
+export const RERANK_ORDER_MAX_GAP = 2
+
+/**
+ * Splits a top1 miss the verdict classed `none` (judged ok) so the sampled line can be sorted: `rerank_order` (PostGraphile's
+ * top1 is in geo-db's twenty, beyond rank 3, and both bm25 scores are within RERANK_ORDER_MAX_GAP), `near` (geo-db rank 2 or 3),
+ * `ranked_apart` (in the twenty, bm25 gap larger or unknown), `recall_only` (absent from the twenty, kept ok by overlap).
+ * `classed` for any miss the verdict already gave a class.
+ */
+export const TOP1_MISS_KINDS = ["classed", "near", "rerank_order", "ranked_apart", "recall_only"] as const
+export type Top1MissKind = (typeof TOP1_MISS_KINDS)[number]
+export function top1MissKind(
+	verdictClass: string | undefined,
+	geodbRankOfPostgresTop1: number,
+	geodbTop1Bm25: number | null,
+	postgresTop1Bm25: number | null,
+): Top1MissKind {
+	if (verdictClass !== undefined && verdictClass !== "none") return "classed"
+	if (geodbRankOfPostgresTop1 < 0) return "recall_only"
+	if (top1MissVerdict(geodbRankOfPostgresTop1) === "near") return "near"
+	return geodbTop1Bm25 !== null &&
+		postgresTop1Bm25 !== null &&
+		Math.abs(geodbTop1Bm25 - postgresTop1Bm25) < RERANK_ORDER_MAX_GAP
+		? "rerank_order"
+		: "ranked_apart"
+}
+
 const UUID_IN_QUERY = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i
 const HEX32_UUID = /^[0-9a-f]{32}$/i
 const NUMERIC_ID_GROUPED = /^[\d\s._:/-]+$/
@@ -1839,10 +1866,27 @@ function createSearchShadow(
 					names?.postgresName ??
 					extractTop1Name(body, plan, analysis.nodesKey, analysis.edges) ??
 					rankedNames.get(pgTop1Id)
-				if (postgresTop1Name === undefined && readCards)
-					postgresTop1Name = (
-						await timedRead(() => readTop1Names(readCards, searched, [pgTop1Id], deps.everySpaceTimeoutMs))
-					)?.get(pgTop1Id)
+				// One bounded read for every name the line still lacks: PostGraphile's top1 and geo-db's top five that the rerank's
+				// Names read did not cover (it reads only the non-exact run, so hits outside it logged name null). A failed read
+				// leaves them null and `names` partial or none as before; it never touches the response, which is already sent.
+				const top5Ids = geodb.slice(0, MISS_TOP_HITS)
+				const unread = [
+					...(postgresTop1Name === undefined ? [pgTop1Id] : []),
+					...top5Ids.filter((id) => !rankedNames.has(id)),
+				]
+				if (unread.length > 0 && readCards) {
+					const got = await timedRead(() =>
+						readTop1Names(readCards, searched, [...new Set(unread)], deps.everySpaceTimeoutMs),
+					)
+					if (got) for (const [id, name] of got) if (!rankedNames.has(id)) rankedNames.set(id, name)
+					if (postgresTop1Name === undefined) postgresTop1Name = got?.get(pgTop1Id)
+				}
+				const missKind = top1MissKind(
+					verdict.class,
+					geodbRankOfPostgresTop1,
+					geodbTop1Bm25,
+					finiteOrNull(bm25Scores.get(pgTop1Id)),
+				)
 				deps.log.warn(`${label} top1 miss (sampled about 1 a minute)`, {
 					query: plan.query,
 					candidateOverlap: postgres.filter((id) => geodbSet.has(id)).length,
@@ -1855,6 +1899,8 @@ function createSearchShadow(
 					// The geo-db pin this pod compares against (null when GEODB_BUILD is unset), so a reader drops old builds by field.
 					geodbBuild: geodbBuild(),
 					top1Verdict: top1MissVerdict(geodbRankOfPostgresTop1),
+					// Splits class `none` (an ok verdict: PostGraphile's top1 is inside geo-db's twenty or enough of its ten are).
+					missKind,
 					geodbTop1Bm25,
 					geodbLastBm25,
 					postgresTop1AbsentTied,
