@@ -65,10 +65,8 @@ async fn read_rows(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<TableRow>, sqlx::E
 /// The plan for the rows of the entities a refresh touched: a put is a new or re-scored row and a
 /// delete a row the entity lost. Rows of other entities are never in either list.
 pub fn plan_touched(before: &[TableRow], after: &[TableRow]) -> (Vec<DerivedRow>, Vec<Vec<u8>>) {
-    let mut was: HashMap<(Uuid, Uuid), u64> = before
-        .iter()
-        .map(|r| ((r.0, r.1), r.2.to_bits()))
-        .collect();
+    let mut was: HashMap<(Uuid, Uuid), u64> =
+        before.iter().map(|r| ((r.0, r.1), r.2.to_bits())).collect();
     let mut puts = Vec::new();
     for &(type_id, entity, score) in after {
         if was.remove(&(type_id, entity)) == Some(score.to_bits()) {
