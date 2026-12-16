@@ -3408,8 +3408,10 @@ describe("entitiesConnection with the light selection", () => {
 				[geoSpace(SPACE_A)]: entities
 					.map(
 						(e) =>
-							geoOutput(e, {relSpace: (r) => r.toEntity.id !== missing.toEntity.id}).replaceAll(HEX, e.id) +
-							`${UPDATED_AT_PROPERTY}\t${instant(updated)}\tsu\t${e.id}\t-\t-\t1\n`,
+							geoOutput(e, {relSpace: (r) => r.toEntity.id !== missing.toEntity.id}).replaceAll(
+								HEX,
+								e.id,
+							) + `${UPDATED_AT_PROPERTY}\t${instant(updated)}\tsu\t${e.id}\t-\t-\t1\n`,
 					)
 					.join(""),
 			}

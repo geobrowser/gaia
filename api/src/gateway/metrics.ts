@@ -140,6 +140,8 @@ export type SkippedReason = (typeof SKIPPED_REASONS)[number]
 export const UNCOMPARED_REASONS = [
 	"cross_space",
 	"feeder_lag",
+	/** Every difference is a statement Postgres holds and geo-db lacks, and geo-db's updatedAt for the entity is newer than the cached (60 s) Postgres answer it was compared with. */
+	"geodb_ahead",
 	"updated_at",
 	"nested_names",
 	"nested_entity",
