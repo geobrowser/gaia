@@ -157,6 +157,27 @@ describe("runOnce", () => {
 		)
 		expect(JSON.stringify(log.warn.mock.calls)).not.toContain(hexA)
 	})
+	it("names the entity and both sides' counts on a counts_differ line only", async () => {
+		const row = served()
+		const shadow = createEntityColumnsShadow({
+			config,
+			db: fakeDb({...pgText(row), agrees: "9", ranking_score: "1"}),
+			reader: {scores: vi.fn(async () => [row])},
+			log,
+			random: () => A,
+		})
+		await shadow.runOnce()
+		expect(log.warn).toHaveBeenCalledWith(
+			"entity columns shadow disagreement",
+			expect.objectContaining({
+				entityId: A,
+				counts: {
+					postgres: {agrees: "9", disagrees: "2", upvotes: "3", downvotes: "1", commenters: "5"},
+					geoDb: {agrees: 4, disagrees: 2, upvotes: 3, downvotes: 1, commenters: 5},
+				},
+			}),
+		)
+	})
 	it("bounds the logged columns and string length", () => {
 		const row = served()
 		const long = "x".repeat(500)
