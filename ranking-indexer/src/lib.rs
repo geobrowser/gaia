@@ -67,6 +67,7 @@ pub mod topic_ranking_compute;
 pub mod topic_ranking_mirror;
 pub mod topic_suggestions_compute;
 pub mod topic_suggestions_mirror;
+pub mod type_ranking_mirror;
 pub mod user_interest;
 pub mod user_interest_shadow;
 pub mod user_topic_signals_mirror;
