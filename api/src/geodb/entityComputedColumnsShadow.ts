@@ -113,7 +113,9 @@ export function mismatchDetail(
 					entityId,
 					counts: {
 						postgres: Object.fromEntries(COUNT_COLUMNS.map((c) => [c, clip(pg[c])])),
-						geoDb: Object.fromEntries(COUNT_COLUMNS.map((c) => [c, clip(twin[c] as string | number | null)])),
+						geoDb: Object.fromEntries(
+							COUNT_COLUMNS.map((c) => [c, clip(twin[c] as string | number | null)]),
+						),
 					},
 				}
 			: {}),
@@ -269,7 +271,10 @@ export function createEntityColumnsShadow(deps: {
 				// Columns, reasons and bounded values; the entity id only on counts_differ lines.
 				if (mismatching.length > 0 && logged < 20) {
 					logged++
-					log.warn("entity columns shadow disagreement", mismatchDetail(mismatching, expected, row, uuidOfHex(id)))
+					log.warn(
+						"entity columns shadow disagreement",
+						mismatchDetail(mismatching, expected, row, uuidOfHex(id)),
+					)
 				}
 			})
 		} catch (error) {
