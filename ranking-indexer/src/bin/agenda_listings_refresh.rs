@@ -702,6 +702,7 @@ async fn run() -> Result<(), IndexerError> {
             &pool,
             before,
             ranking_indexer::entity_scores_mirror::TRENDING_IDS_SQL,
+            true,
         )
         .await;
         info!(puts, deletes, "type ranking rows offered to geo-db");
