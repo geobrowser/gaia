@@ -21,6 +21,7 @@ mod write_retry;
 
 use consumer::{get_event_type, parse_message, KafkaConsumer, KgMessage};
 use error::IndexerError;
+use handlers::topics::{blockchain_metadata_to_strings, make_topic_entity};
 use storage::Storage;
 use write_retry::{ErrorClass, Outcome, RetryPolicy, SkipGuard};
 
@@ -918,30 +919,6 @@ fn event_type_label(event: &BufferedEvent) -> String {
         KgMessage::ProposalSettingsUpdated(_) => "PROPOSAL_SETTINGS_UPDATED".to_string(),
         KgMessage::VotingSettingsUpdated(_) => "VOTING_SETTINGS_UPDATED".to_string(),
         KgMessage::BlockSummary(_) => "BLOCK_SUMMARY".to_string(),
-    }
-}
-
-fn blockchain_metadata_to_strings(
-    meta: Option<&hermes_schema::pb::blockchain_metadata::BlockchainMetadata>,
-) -> (String, String) {
-    meta.map_or_else(
-        || ("0".to_string(), "0".to_string()),
-        |m| (m.created_at.to_string(), m.block_number.to_string()),
-    )
-}
-
-fn make_topic_entity(
-    topic_id: uuid::Uuid,
-    meta: Option<&hermes_schema::pb::blockchain_metadata::BlockchainMetadata>,
-) -> models::entities::EntityItem {
-    let (created_at, created_at_block) = blockchain_metadata_to_strings(meta);
-
-    models::entities::EntityItem {
-        id: topic_id,
-        created_at: created_at.clone(),
-        created_at_block: created_at_block.clone(),
-        updated_at: created_at,
-        updated_at_block: created_at_block,
     }
 }
 

@@ -6,5 +6,6 @@ pub mod geodb_check;
 pub mod get;
 pub mod list;
 pub mod reconcile_orphans;
+pub mod reconcile_space_topics;
 pub mod reindex;
 pub mod update_alias;
