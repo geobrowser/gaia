@@ -3392,6 +3392,92 @@ describe("entitiesConnection with the light selection", () => {
 		expect(uncompared()).toMatchObject({total_count: 1})
 	})
 
+	describe("geo-db ahead of a cached Postgres answer", () => {
+		const now = () => Math.floor(Date.now() / 1000)
+		const instant = (seconds: number) => `instant:${seconds}.000000000`
+		const aheadUncompared = () =>
+			Number(
+				renderGatewayMetrics().match(
+					/^gaia_api_gateway_shadow_uncompared_total\{field="entitiesConnection",reason="geodb_ahead"\} (\d+)$/m,
+				)?.[1] ?? 0,
+			)
+		// geo-db holds the entity without one relation Postgres lists (a statement only Postgres holds), and updatedAt `updated`.
+		const geoWith = (entities: Entity[], updated: number) => {
+			const missing = ENTITY.lightRels.nodes[0] as Rel
+			return {
+				[geoSpace(SPACE_A)]: entities
+					.map(
+						(e) =>
+							geoOutput(e, {relSpace: (r) => r.toEntity.id !== missing.toEntity.id}).replaceAll(HEX, e.id) +
+							`${UPDATED_AT_PROPERTY}\t${instant(updated)}\tsu\t${e.id}\t-\t-\t1\n`,
+					)
+					.join(""),
+			}
+		}
+		const run = async (outputs: Record<string, string>, entities: Entity[], postgresUpdatedAt?: number) => {
+			const s = setup(outputs)
+			const shadow = createEntitiesConnectionShadow({...s.deps, derivedFields: false})
+			const nodes = entities.map((e) =>
+				postgresUpdatedAt === undefined
+					? e
+					: {...e, updatedAt: new Date(postgresUpdatedAt * 1000).toISOString()},
+			)
+			const query =
+				postgresUpdatedAt === undefined
+					? connection(args)
+					: connection(args, "", (inner) => `nodes ${inner.replace(/^\{/, "{ updatedAt")}`)
+			await call(shadow as never, query, {}, {data: {entitiesConnection: {nodes}}})
+		}
+
+		it("excuses a statement only Postgres holds when geo-db changed the entity inside the cache window", async () => {
+			const entities = list(2)
+			await run(geoWith(entities, now() - 5), entities)
+			expect(results()).toEqual({match: 1})
+			expect(aheadUncompared()).toBe(1)
+		})
+
+		it("excuses it when the answer's own updatedAt is a few seconds older than geo-db's", async () => {
+			const entities = list(2)
+			await run(geoWith(entities, now() - 5), entities, now() - 10)
+			expect(results()).toEqual({match: 1})
+			expect(aheadUncompared()).toBe(1)
+		})
+
+		it("keeps the mismatch when geo-db changed the entity long before the answer", async () => {
+			const entities = list(2)
+			await run(geoWith(entities, now() - 600), entities)
+			expect(results()).toEqual({mismatch: 1})
+			expect(aheadUncompared()).toBe(0)
+		})
+
+		it("keeps the mismatch when geo-db is 600 s ahead of the answer's updatedAt", async () => {
+			const entities = list(2)
+			await run(geoWith(entities, now() - 5), entities, now() - 605)
+			expect(results()).toEqual({mismatch: 1})
+			expect(aheadUncompared()).toBe(0)
+		})
+
+		it("keeps the mismatch when geo-db is not ahead of the answer's updatedAt", async () => {
+			const entities = list(2)
+			await run(geoWith(entities, now() - 5), entities, now() - 1)
+			expect(results()).toEqual({mismatch: 1})
+			expect(aheadUncompared()).toBe(0)
+		})
+
+		it("keeps the mismatch when geo-db holds no updatedAt for the entity", async () => {
+			const entities = list(2)
+			const outputs = geoWith(entities, now() - 5)
+			for (const k of Object.keys(outputs))
+				outputs[k] = (outputs[k] as string)
+					.split("\n")
+					.filter((l) => !l.startsWith(UPDATED_AT_PROPERTY))
+					.join("\n")
+			await run(outputs, entities)
+			expect(results()).toEqual({mismatch: 1})
+			expect(aheadUncompared()).toBe(0)
+		})
+	})
+
 	describe("observe-only feeder-lag guard (feederLagObserve)", () => {
 		const wouldUncompare = () =>
 			Number(
