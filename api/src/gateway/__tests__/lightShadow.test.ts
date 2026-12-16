@@ -24,6 +24,7 @@ import {
 	analyzeLightEntities,
 	analyzeLightEntitiesConnection,
 	analyzeLightEntity,
+	countReferenceRows,
 	MAX_EVERY_SPACE_SAMPLED,
 	MAX_SAMPLED_ENTITIES,
 	reverseCheck,
@@ -4495,5 +4496,28 @@ describe("the claim record documents (root @skip/@include, filtered relationsLis
 		expect(shapeOfRoot(document, "ClaimRecordDebates", variables(true), "entitiesConnection")).toBe(
 			"roots=entitiesOrderedByPropertyConnection",
 		)
+	})
+})
+
+describe("countReferenceRows (the relations totalCount check)", () => {
+	const LOCATION = "95d770021faf4f7cb7deb21a7d48cda0"
+	const TARGET = "0123456789abcdef0123456789abcdef"
+	const row = (space: string, statement?: string, raw = TARGET) =>
+		({prop: LOCATION, raw, space, ...(statement ? {statement} : {})}) as GeoCardRow
+
+	it("counts one relation id held in several Spaces once (relations.id is the Postgres primary key)", () => {
+		const statement = "838f02d49d3e43a2adee948bf6e2a9dc"
+		const rows = ["s1", "s2", "s3"].map((space) => row(space, statement))
+		expect(countReferenceRows(rows, null, null)).toBe(1)
+	})
+
+	it("still counts distinct relation ids naming the same target separately", () => {
+		const rows = ["s1", "s2"].map((space, i) => row(space, `${i}`.repeat(32)))
+		expect(countReferenceRows(rows, null, null)).toBe(2)
+		expect(countReferenceRows(rows, new Set([LOCATION]), new Set([TARGET]))).toBe(2)
+	})
+
+	it("counts rows with no statement id one each, as before", () => {
+		expect(countReferenceRows([row("s1"), row("s2")], null, null)).toBe(2)
 	})
 })
