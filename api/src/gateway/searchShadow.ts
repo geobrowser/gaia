@@ -141,16 +141,34 @@ export const SERVE_MIN_ASK = 30
 export const SERVE_MAX_ASK = 100
 
 /**
- * Most words of a query the bm25 call is asked for. geo-db's bm25 costs about 45 ms a query word (live 31494e0070: 1 word
- * 150 ms, 10 words 530 ms, 25 words 1.5 s), so a title-length query is the 2 s tail of `search`. Ten words pick out the
- * entity; the exact-name leg still gets the whole text.
+ * Most content words (not stopwords) of a query the bm25 call is asked for. geo-db's bm25 costs about 45 ms a query word
+ * (live 31494e0070: 1 word 150 ms, 10 words 530 ms, 25 words 1.5 s), so a title-length query is the 2 s tail of `search`.
+ * Ten words pick out the entity; the exact-name leg still gets the whole text.
  */
 export const MAX_BM25_WORDS = 10
 
-/** The first `MAX_BM25_WORDS` words of `text`, or `text` itself when it has no more. */
+/**
+ * Words geo-db drops before scoring bm25 (src/search/lexical.zig `stopwords`, the Lucene English list plus modals). They
+ * cost nothing in the call, so the cap does not count them.
+ */
+const BM25_STOPWORDS: ReadonlySet<string> = new Set(
+	"a an and are as at be but by for if in into is it no not of on or such that the their then there these they this to was will with should would could must can may might shall".split(
+		" ",
+	),
+)
+
+/**
+ * `text` cut after its `MAX_BM25_WORDS`th content word (a word geo-db does not drop as a stopword), or `text` itself when
+ * it has no more. Stopwords between kept words stay so the text remains contiguous.
+ */
 export const capBm25Text = (text: string): string => {
 	const words = text.split(/[\s,;|]+/u).filter((w) => w.length > 0)
-	return words.length <= MAX_BM25_WORDS ? text : words.slice(0, MAX_BM25_WORDS).join(" ")
+	const contentAt: number[] = []
+	words.forEach((w, i) => {
+		if (!BM25_STOPWORDS.has(w.toLowerCase())) contentAt.push(i)
+	})
+	const last = contentAt[MAX_BM25_WORDS - 1]
+	return last === undefined || contentAt.length <= MAX_BM25_WORDS ? text : words.slice(0, last + 1).join(" ")
 }
 
 /**

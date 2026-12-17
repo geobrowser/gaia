@@ -683,6 +683,28 @@ describe("rankAsServed long-query bm25 cap", () => {
 	})
 })
 
+const GEODB_STOPWORDS = new Set(
+	"a an and are as at be but by for if in into is it no not of on or such that the their then there these they this to was will with should would could must can may might shall".split(
+		" ",
+	),
+)
+const contentWords = (s: string) =>
+	s.split(/[\s,;|]+/u).filter((w) => w.length > 0 && !GEODB_STOPWORDS.has(w.toLowerCase()))
+
+describe("capBm25Text spends the cap on content words", () => {
+	it("keeps ten content words of a long sentence whose first ten words hold stopwords", () => {
+		const q =
+			"The executive order signed by the President of the United States requires federal agencies to publish data center energy use annually"
+		expect(contentWords(q).length).toBeGreaterThan(MAX_BM25_WORDS)
+		expect(contentWords(capBm25Text(q)).length).toBe(MAX_BM25_WORDS)
+	})
+	it("leaves a query alone that has ten or fewer content words, however many stopwords", () => {
+		const q = "The man in the high castle is one of the best books of the year and a classic"
+		expect(contentWords(q).length).toBeLessThanOrEqual(MAX_BM25_WORDS)
+		expect(capBm25Text(q)).toBe(q)
+	})
+})
+
 describe("capBm25Text boundaries and separators", () => {
 	const words = (n: number) => Array.from({length: n}, (_, i) => `w${i + 1}`)
 
