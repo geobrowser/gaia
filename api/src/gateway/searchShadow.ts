@@ -167,7 +167,8 @@ export const capBm25Text = (text: string): string => {
 	words.forEach((w, i) => {
 		if (!BM25_STOPWORDS.has(w.toLowerCase())) contentAt.push(i)
 	})
-	return contentAt.length <= MAX_BM25_WORDS ? text : words.slice(0, contentAt[MAX_BM25_WORDS - 1] + 1).join(" ")
+	const last = contentAt[MAX_BM25_WORDS - 1]
+	return last === undefined || contentAt.length <= MAX_BM25_WORDS ? text : words.slice(0, last + 1).join(" ")
 }
 
 /**
