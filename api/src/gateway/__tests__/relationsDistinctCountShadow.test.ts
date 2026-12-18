@@ -58,6 +58,31 @@ describe("analyzeRelationsDistinctCount", () => {
 		})
 	})
 
+	it("lowers the counter with no relation spaceId, taking the Space from fromEntity.spaceIds", () => {
+		const filter = `{fromEntity: {spaceIds: {overlaps: ["${SPACE}"]}, typeIds: {overlaps: ["${CLAIM_TYPE}"]}}, toEntityId: {is: "${T1}"}, typeId: {is: "${TOPICS}"}}`
+		expect(analyze(`query { n: relationsConnection(filter: ${filter}) { ${COUNT} } }`)).toEqual({
+			ok: true,
+			plan: {
+				roots: [
+					{
+						key: "n",
+						aggregatesKey: "aggregates",
+						spaceId: SPACE,
+						typeId: CLAIM_TYPE,
+						branches: [{relationTypeId: TOPICS, targets: [T1]}],
+						excludeId: null,
+					},
+				],
+			},
+		})
+		// A relation spaceId that names another Space than the entity's stays refused.
+		const other = filter.replace("typeId: {is", `spaceId: {is: "${OTHER_SPACE}"}, typeId: {is`)
+		expect(analyze(`query { n: relationsConnection(filter: ${other}) { ${COUNT} } }`)).toEqual({
+			ok: false,
+			reason: "count_only",
+		})
+	})
+
 	it("lowers a multi-branch or (Topics-or-Sources ClaimRecordCounts) sharing Space, type, and exclusion", () => {
 		const branch = (rel: string, targets: string) =>
 			`{fromEntity: {id: {isNot: "${CLAIM}"}, spaceIds: {overlaps: ["${SPACE}"]}, typeIds: {overlaps: ["${CLAIM_TYPE}"]}}, spaceId: {is: "${SPACE}"}, toEntityId: {in: [${targets}]}, typeId: {is: "${rel}"}}`
