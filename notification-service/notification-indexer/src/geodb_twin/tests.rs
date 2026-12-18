@@ -1056,6 +1056,11 @@ fn hex(n: u128) -> String {
 /// A fake holding a `value_page` answer per page of `pages` (each a list of rows, the page after
 /// the last empty), the version cards that name each proposal, and each proposal's own records.
 fn reverse_fixture(entries: &[Listed], pages: &[Vec<usize>]) -> Fake {
+    reverse_fixture_windows(entries, &[(FLOOR, NOW - 1, pages.to_vec())])
+}
+
+/// As [`reverse_fixture`], with one `(floor, to, pages)` listing per sub-window.
+fn reverse_fixture_windows(entries: &[Listed], windows: &[(i64, i64, Vec<Vec<usize>>)]) -> Fake {
     let fake = Fake::default();
     let put = |space: &str, doc: String, body: String| {
         fake.answers
@@ -1063,21 +1068,23 @@ fn reverse_fixture(entries: &[Listed], pages: &[Vec<usize>]) -> Fake {
             .unwrap()
             .insert((space.into(), doc), body);
     };
-    let mut after: Option<i64> = None;
-    for page in pages {
-        let mut body = String::new();
-        let mut last = 0;
-        for &i in page {
-            let e = &entries[i];
-            body += &format!(
-                "{VERSION_END_TIME}\t{}.0\tstmt\t{}\n",
-                e.end,
-                hex(e.version)
-            );
-            last = e.end;
+    for (lo, hi, pages) in windows {
+        let mut after: Option<i64> = None;
+        for page in pages {
+            let mut body = String::new();
+            let mut last = 0;
+            for &i in page {
+                let e = &entries[i];
+                body += &format!(
+                    "{VERSION_END_TIME}\t{}.0\tstmt\t{}\n",
+                    e.end,
+                    hex(e.version)
+                );
+                last = e.end;
+            }
+            put(GOV, value_page_doc(*lo, *hi, after), body);
+            after = Some(last);
         }
-        put(GOV, value_page_doc(FLOOR, NOW - 1, after), body);
-        after = Some(last);
     }
     let mut ids: Vec<String> = entries.iter().map(|e| hex(e.version)).collect();
     ids.sort();
@@ -1108,7 +1115,9 @@ fn reverse_fixture(entries: &[Listed], pages: &[Vec<usize>]) -> Fake {
 }
 
 async fn reverse(fake: &Fake, sql: Option<&[Uuid]>) -> Vec<Verdict> {
-    compare_expired_reverse(fake, &spaces(&u(1)), NOW, FLOOR, sql).await
+    let pairs: Option<Vec<(Uuid, i64)>> =
+        sql.map(|ids| ids.iter().map(|id| (*id, FLOOR)).collect());
+    compare_expired_reverse(fake, &spaces(&u(1)), NOW, FLOOR, pairs.as_deref()).await
 }
 
 #[tokio::test]
@@ -1218,6 +1227,55 @@ async fn reverse_ignores_an_executed_proposal() {
         reverse(&fake, Some(&[])).await,
         vec![Verdict::Unsupported("superseded_or_executed")]
     );
+}
+
+#[test]
+fn sub_windows_cover_the_window_and_never_split_a_tie() {
+    let pairs = |ends: &[i64]| -> Vec<(Uuid, i64)> {
+        ends.iter()
+            .enumerate()
+            .map(|(i, e)| (u(i as u128), *e))
+            .collect()
+    };
+    // Fits: one window, the whole range.
+    assert_eq!(
+        sub_windows(&pairs(&[1100, 1200]), 1000, 1999, usize::MAX),
+        vec![(1000, 1999)]
+    );
+    assert_eq!(sub_windows(&[], 1000, 1999, 2), vec![(1000, 1999)]);
+    // Two per window; the tie at 1200 stays in one window.
+    let w = sub_windows(&pairs(&[1100, 1200, 1200, 1300, 1400]), 1000, 1999, 2);
+    assert_eq!(w, vec![(1000, 1200), (1201, 1999)]);
+    let w = sub_windows(&pairs(&[1100, 1200, 1300, 1400, 1500]), 1000, 1999, 2);
+    assert_eq!(w, vec![(1000, 1200), (1201, 1400), (1401, 1999)]);
+}
+
+#[tokio::test]
+async fn reverse_lists_a_window_over_the_id_cap_in_sub_windows() {
+    // More Postgres ids than the cap: the window is cut at the end times, each part listed alone.
+    let n = MAX_REVERSE_SQL_IDS + 1;
+    let mut e: Vec<Listed> = (0..n as u128)
+        .map(|i| listed(100 + i, FLOOR + 1 + i as i64))
+        .collect();
+    // One proposal only geo-db lists, ending in the last sub-window.
+    e.push(listed(99_999, FLOOR + n as i64));
+    let sql: Vec<(Uuid, i64)> = e[..n].iter().map(|x| (x.proposal, x.end)).collect();
+    let now = FLOOR + n as i64 + 100;
+    let cuts = sub_windows(&sql, FLOOR, now - 1, REVERSE_SUB_WINDOW_IDS);
+    assert!(cuts.len() > 1);
+    let windows: Vec<(i64, i64, Vec<Vec<usize>>)> = cuts
+        .iter()
+        .map(|&(lo, hi)| {
+            let idx: Vec<usize> = (0..e.len())
+                .filter(|&i| e[i].end >= lo && e[i].end <= hi)
+                .collect();
+            let pages = idx.chunks(512).map(<[usize]>::to_vec).collect();
+            (lo, hi, pages)
+        })
+        .collect();
+    let fake = reverse_fixture_windows(&e, &windows);
+    let got = compare_expired_reverse(&fake, &spaces(&u(1)), now, FLOOR, Some(&sql)).await;
+    assert_eq!(got, vec![Verdict::Mismatch("listed_by_geodb_only")]);
 }
 
 #[tokio::test]

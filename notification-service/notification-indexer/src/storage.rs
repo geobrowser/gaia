@@ -906,13 +906,18 @@ impl Storage {
         Ok(expired)
     }
 
-    /// Every `proposals_current` id whose `end_time` is in `[floor, now)`, in any state: the
-    /// Postgres side of the twin's reverse expiry check. `None` when the read failed or the set
-    /// is larger than the twin takes.
-    async fn proposal_ids_ending_in(pool: &PgPool, floor: i64, now: i64) -> Option<Vec<Uuid>> {
-        let limit = crate::geodb_twin::MAX_REVERSE_SQL_IDS as i64 + 1;
+    /// Every `proposals_current` `(id, end_time)` whose `end_time` is in `[floor, now)`, in any
+    /// state: the Postgres side of the twin's reverse expiry check. `None` when the read failed or
+    /// the set is larger than the twin takes over all its sub-windows.
+    async fn proposal_ids_ending_in(
+        pool: &PgPool,
+        floor: i64,
+        now: i64,
+    ) -> Option<Vec<(Uuid, i64)>> {
+        let limit = crate::geodb_twin::MAX_REVERSE_SQL_TOTAL as i64 + 1;
         let rows = sqlx::query(
-            "SELECT id FROM proposals_current WHERE end_time >= $1 AND end_time < $2 LIMIT $3",
+            "SELECT id, end_time FROM proposals_current WHERE end_time >= $1 AND end_time < $2 \
+             ORDER BY end_time, id LIMIT $3",
         )
         .bind(floor)
         .bind(now)
@@ -923,7 +928,11 @@ impl Storage {
         if rows.len() as i64 >= limit {
             return None;
         }
-        Some(rows.iter().map(|r| r.get("id")).collect())
+        Some(
+            rows.iter()
+                .map(|r| (r.get("id"), r.get::<i64, _>("end_time")))
+                .collect(),
+        )
     }
 
     /// Delete notification rows older than `retention_days`, in batches of
