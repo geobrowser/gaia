@@ -4169,6 +4169,88 @@ describe("entitiesOrderedByProperty with the light selection", () => {
 		expect(uncompared().order_completeness).toBe(1)
 	})
 
+	describe("an `id name` selection under a filter (the data block's property sort)", () => {
+		const T = "e550fe517e904b2c8fffdf13408f5634"
+		const U = "16d5e35f207544de85ac5fd287b04f44"
+		// `not` and a `relations: {some: {spaceId, toEntityId}}` with no Type name no claim; they are left uncompared, so
+		// nothing here asserts more than the entity cards can settle.
+		const filter = `filter: {and: [{not: {typeIds: {anyEqualTo: "${U}"}}}, {relations: {some: {spaceId: {in: ["${SPACE_A}"]}, toEntityId: {in: ["${U}"]}}}}]}`
+		const args = `${base}, includeWithoutValue: true, spaceIds: ["${SPACE_A}"], typeIds: ["${T}"], ${filter}`
+		const query = (selection: string, extra = args) => `{ entitiesOrderedByProperty(${extra}) { ${selection} } }`
+		const plan = (selection: string, extra = args) =>
+			analyzeLightEntities(parse(query(selection, extra)), null, {}, {ordered: true})
+
+		it("plans it as an every-Space name read, with the root's Space held to the entity", () => {
+			const a = plan("id name")
+			expect(a.ok).toBe(true)
+			if (a.ok) {
+				expect(a.plan.everySpace).toBe(true)
+				expect(a.plan.spaceIds).toEqual([SPACE_A])
+				expect(a.plan.claims).toEqual([{kind: "type", typeIds: [T]}])
+				expect(a.plan.exactFilter).toBe(false)
+				expect(a.plan.uncompared).toEqual(
+					expect.arrayContaining(["order_completeness", "filter_completeness", "partial_values"]),
+				)
+			}
+		})
+
+		it("still refuses a bare id, the same shape under the other roots, and a scoped Types list", () => {
+			expect(plan("id")).toEqual({ok: false, reason: "selection"})
+			const entities = analyzeLightEntities(
+				parse(`{ entities(spaceIds: {in: ["${SPACE_A}"]}, first: 5) { id name } }`),
+				null,
+				{},
+			)
+			expect(entities).toEqual({ok: false, reason: "selection"})
+			const scopedTypes = plan(`id types(filter: {spaceIds: {anyEqualTo: "${SPACE_A}"}}) { id }`)
+			expect(scopedTypes.ok).toBe(false)
+		})
+
+		const run = async (answer: unknown[], options: {withType?: boolean; geoNames?: string} = {}) => {
+			const entities = list(2)
+			const outputs = outputsFor(entities)
+			// Each entity holds the filter's Type, which is the claim the root's `typeIds` makes.
+			if (options.withType !== false)
+				outputs[geoSpace(SPACE_A)] += entities
+					.map((e) => `${TYPES}\t${conformingId("entity", T)}\ts90\t${e.id}\tTypes\tNews story\t1\n`)
+					.join("")
+			if (options.geoNames)
+				outputs[geoSpace(SPACE_A)] = outputs[geoSpace(SPACE_A)]?.replaceAll(ENTITY.name, options.geoNames) ?? ""
+			const s = setup(outputs, undefined, true)
+			const allGeoSpaces = vi.fn(async () => [geoSpace(SPACE_A)])
+			const shadow = createEntitiesOrderedShadow({...s.deps, allGeoSpaces} as never)
+			await call(shadow as never, query("id name"), {}, {data: {entitiesOrderedByProperty: answer}})
+			return entities
+		}
+
+		it("matches a page whose entities geo-db holds in the Space with the Type", async () => {
+			const entities = list(2)
+			await run(entities.map((e) => ({id: e.id, name: ENTITY.name})))
+			expect(results()).toEqual({match: 1})
+			expect(unsupported()).toEqual({})
+			expect(uncompared().partial_values).toBe(1)
+		})
+
+		it("leaves a name geo-db holds differently uncompared (an every-Space name read is inconclusive)", async () => {
+			const entities = list(2)
+			await run(
+				entities.map((e) => ({id: e.id, name: ENTITY.name})),
+				{geoNames: "another name"},
+			)
+			expect(results()).toEqual({match: 1})
+			expect(uncompared().cross_space).toBe(1)
+		})
+
+		it("flags an entity geo-db does not hold with the Type the root asked for", async () => {
+			const entities = list(2)
+			await run(
+				entities.map((e) => ({id: e.id, name: ENTITY.name})),
+				{withType: false},
+			)
+			expect(results()).toEqual({mismatch: 1})
+		})
+	})
+
 	it("compares the returned entities and flags a differing one", async () => {
 		const entities = list(2)
 		const s = setup(outputsFor(entities))

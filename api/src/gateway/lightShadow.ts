@@ -764,6 +764,11 @@ function planLightEntity(
 		everySpace?: boolean
 		/** The root argument names Spaces, which do not scope the nested lists: space-less rows are read every-Space. */
 		rootSpaces?: boolean
+		/**
+		 * With `rootSpaces`, a list-less selection of derived fields alone (`{ id name }`, no `spaceIds`) is judged against the
+		 * entity's card across every Space, as an `entity(id) { name }` is. Only the property-ordered root asks for it.
+		 */
+		rootSpaceNames?: boolean
 		projections?: boolean
 		relationsTypeFilter?: boolean
 		derivedFields?: boolean
@@ -817,7 +822,14 @@ function planLightEntity(
 	// A root that names Spaces and asks for a creation or update time judges those derived times in them (the
 	// ordered page of `orderBy: CREATED_AT_DESC` is read separately).
 	const timed = options.rootSpaces === true && (card.createdAt || card.updatedAt)
-	if (lists.length === 0 && !(card.spaceIds && (card.name || card.description || card.types)) && !timed)
+	const rootNamed =
+		options.rootSpaceNames === true &&
+		options.rootSpaces === true &&
+		!card.spaceIds &&
+		!card.createdAt &&
+		!card.updatedAt &&
+		(card.name || card.description || card.types)
+	if (lists.length === 0 && !(card.spaceIds && (card.name || card.description || card.types)) && !timed && !rootNamed)
 		refuse("selection")
 	// Rows with no space and no `spaceIds` leave nothing to say which cards to read: where the caller allows it
 	// (no Space argument), the entity is read across every loaded Space and each row need only be held by one.
@@ -1259,6 +1271,7 @@ function planEntitiesRoot(
 	const {card, lists, everySpace} = planLightEntity(entitySet, fragments, resolved, uncompared, {
 		everySpace: spaceIds === null,
 		rootSpaces: spaceIds !== null,
+		rootSpaceNames: options.ordered === true,
 		projections: options.entitiesBatch === true,
 		relationsTypeFilter: options.relationsTypeFilter === true,
 		derivedFields: options.derivedFields === true,
