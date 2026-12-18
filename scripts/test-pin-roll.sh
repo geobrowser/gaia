@@ -272,4 +272,20 @@ SHA_METRICS="$(make_case_commit "metrics only" mutate_metrics_only)"
 expect_fail "metrics-only without flag refuses" "$SHA_METRICS" "NOT a zero-migrate roll" "wire-only bump: no store migrate"
 expect_fail "metrics-only with --accept-wire-bump still refuses" "$SHA_METRICS" "NOT a zero-migrate roll" "wire-only bump: no store migrate" --accept-wire-bump
 
+# 10. --from N>5 with the live pin already equal to the target (state after the pin PR merges and deploy-v2-on-merge runs)
+run_resume() { # <sha> <args...>; kubectl stub reports the live pin as the target
+  local sha="$1"; shift
+  PATH="$tmp/bin:$PATH" MOCK_LIVE_PIN="${sha:0:10}" GEODB="$tmp/geo-db" RDR="$tmp/roll_day_reads.sh" \
+    STATE_DIR="$tmp/state" bash "$pin_roll" "$sha" "$@" 2>&1
+}
+RS=0123456789abcdef0123456789abcdef01234567
+out="$(run_resume "$RS" --execute 2>&1)" && { echo "FAIL (live==target from step 0 must refuse)"; echo "$out"; exit 1; }
+printf '%s' "$out" | grep -Fq "live pin is already" || { echo "FAIL (live==target message)"; echo "$out"; exit 1; }
+out="$(run_resume "$RS" --execute --from 99 2>&1)" && { echo "FAIL (resume without state or OLD_PIN must refuse)"; echo "$out"; exit 1; }
+printf '%s' "$out" | grep -Fq "no $tmp/state/${RS:0:10}.env" || { echo "FAIL (resume without state message)"; echo "$out"; exit 1; }
+printf 'PREV_PIN=aaaaaaaaaa\nNEW_PIN=%s\n' "${RS:0:10}" > "$tmp/state/${RS:0:10}.env"
+out="$(run_resume "$RS" --execute --from 99 2>&1)" || { echo "FAIL (--from 6 style resume with state must proceed)"; echo "$out"; exit 1; }
+printf '%s' "$out" | grep -Fq "roll: aaaaaaaaaa -> ${RS:0:10}" || { echo "FAIL (resume roll line)"; echo "$out"; exit 1; }
+grep -Fq PREV_PIN=aaaaaaaaaa "$tmp/state/${RS:0:10}.env" || { echo "FAIL (state file overwritten)"; exit 1; }
+
 echo "pin-roll step 0 tests passed"
