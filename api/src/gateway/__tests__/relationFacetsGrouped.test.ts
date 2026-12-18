@@ -59,10 +59,25 @@ describe("analyzeRelationFacets", () => {
 						spaceIds: [SPACE],
 						typeId: EDGE,
 						fromEntityIds: [F2, F1],
+						toEntityIds: null,
 					},
 				],
 			},
 		})
+	})
+
+	it("takes a toEntityId pin (is or in) as the targets to compare", () => {
+		const root = (filter: string) => {
+			const a = analyze(facetQuery(filter))
+			return a.ok ? a.plan.roots[0]?.toEntityIds : a
+		}
+		expect(
+			root(`{typeId: {is: "${EDGE}"}, fromEntityId: {in: ["${F1}"]}, toEntityId: {in: ["${T2}", "${T1}"]}}`),
+		).toEqual([T2, T1])
+		expect(root(`{typeId: {is: "${EDGE}"}, fromEntityId: {in: ["${F1}"]}, toEntityId: {is: "${T1}"}}`)).toEqual([
+			T1,
+		])
+		expect(root(`{typeId: {is: "${EDGE}"}, fromEntityId: {in: ["${F1}"]}, toEntityId: {is: null}}`)).toBeNull()
 	})
 
 	it("takes no Space as every Space, an aliased aggregate and variables", () => {
@@ -73,7 +88,16 @@ describe("analyzeRelationFacets", () => {
 		expect(a).toEqual({
 			ok: true,
 			plan: {
-				roots: [{key: "facets", aggregatesKey: "by", spaceIds: null, typeId: EDGE, fromEntityIds: [F1]}],
+				roots: [
+					{
+						key: "facets",
+						aggregatesKey: "by",
+						spaceIds: null,
+						typeId: EDGE,
+						fromEntityIds: [F1],
+						toEntityIds: null,
+					},
+				],
 			},
 		})
 	})
@@ -96,8 +120,18 @@ describe("analyzeRelationFacets", () => {
 		// no Type, no from entities, a target, a nested object, no filter pinning
 		expect(analyze(facetQuery(`{fromEntityId: {in: ["${F1}"]}}`))).toEqual(refused)
 		expect(analyze(facetQuery(`{typeId: {is: "${EDGE}"}}`))).toEqual(refused)
+		// a target range, or a pinned target beside an id, own entity or nested filter
 		expect(
-			analyze(facetQuery(`{typeId: {is: "${EDGE}"}, fromEntityId: {is: "${F1}"}, toEntityId: {is: "${T1}"}}`)),
+			analyze(
+				facetQuery(`{typeId: {is: "${EDGE}"}, fromEntityId: {is: "${F1}"}, toEntityId: {notEqualTo: "${T1}"}}`),
+			),
+		).toEqual(refused)
+		expect(
+			analyze(
+				facetQuery(
+					`{typeId: {is: "${EDGE}"}, fromEntityId: {is: "${F1}"}, toEntityId: {in: ["${T1}"]}, fromEntity: {name: {includesInsensitive: "x"}}}`,
+				),
+			),
 		).toEqual(refused)
 		expect(
 			analyze(
@@ -161,7 +195,14 @@ const deps = (geoDb: Record<string, unknown>, extra: Partial<EntityShadowDeps> =
 
 const PLAN: RelationFacetsPlan = {
 	roots: [
-		{key: "facets", aggregatesKey: "groupedAggregates", spaceIds: [SPACE], typeId: EDGE, fromEntityIds: [F2, F1]},
+		{
+			key: "facets",
+			aggregatesKey: "groupedAggregates",
+			spaceIds: [SPACE],
+			typeId: EDGE,
+			fromEntityIds: [F2, F1],
+			toEntityIds: null,
+		},
 	],
 }
 /** PostGraphile's answer: BigInt counts as strings, the key a dashed uuid. */
@@ -173,6 +214,61 @@ const answer = (rows: [string, string | number][]) => ({
 	},
 })
 const groups = (rows: {target: string; count: number}[]) => vi.fn(async () => rows)
+
+describe("checkRelationFacets with a toEntityId pin", () => {
+	const PINNED: RelationFacetsPlan = {
+		roots: [{...PLAN.roots[0], toEntityIds: [T1]} as RelationFacetsPlan["roots"][number]],
+	}
+
+	it("compares only the pinned targets: geo-db's other groups are not a difference", async () => {
+		const read = groups([
+			{target: T1, count: 2},
+			{target: T2, count: 5},
+		])
+		expect(
+			await checkRelationFacets(deps({readRelationGroups: read}), PINNED, answer([[DASHED_T1, "2"]]), "t"),
+		).toMatchObject({
+			result: "match",
+		})
+	})
+
+	it("is a mismatch when a pinned target's count differs or one side lacks it", async () => {
+		const read = groups([{target: T1, count: 3}])
+		expect(
+			await checkRelationFacets(deps({readRelationGroups: read}), PINNED, answer([[DASHED_T1, "2"]]), "t"),
+		).toMatchObject({
+			result: "mismatch",
+		})
+		expect(
+			await checkRelationFacets(deps({readRelationGroups: groups([])}), PINNED, answer([[DASHED_T1, "2"]]), "t"),
+		).toMatchObject({
+			result: "mismatch",
+		})
+		expect(
+			await checkRelationFacets(
+				deps({readRelationGroups: groups([{target: T1, count: 1}])}),
+				PINNED,
+				answer([]),
+				"t",
+			),
+		).toMatchObject({
+			result: "mismatch",
+		})
+	})
+
+	it("matches when neither side holds the pinned target", async () => {
+		expect(
+			await checkRelationFacets(
+				deps({readRelationGroups: groups([{target: T2, count: 1}])}),
+				PINNED,
+				answer([]),
+				"t",
+			),
+		).toMatchObject({
+			result: "match",
+		})
+	})
+})
 
 describe("checkRelationFacets", () => {
 	it("asks the grouped form once and compares the count of each target", async () => {
