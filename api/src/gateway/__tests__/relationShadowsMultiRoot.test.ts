@@ -106,8 +106,22 @@ describe("relationsCount over several roots", () => {
 describe("relationFacets over several roots", () => {
 	const PLAN: RelationFacetsPlan = {
 		roots: [
-			{key: "a", aggregatesKey: "by", spaceIds: [SPACE], typeId: TYPE_A, fromEntityIds: [FROM], toEntityIds: null},
-			{key: "b", aggregatesKey: "by", spaceIds: [SPACE], typeId: TYPE_B, fromEntityIds: [FROM], toEntityIds: null},
+			{
+				key: "a",
+				aggregatesKey: "by",
+				spaceIds: [SPACE],
+				typeId: TYPE_A,
+				fromEntityIds: [FROM],
+				toEntityIds: null,
+			},
+			{
+				key: "b",
+				aggregatesKey: "by",
+				spaceIds: [SPACE],
+				typeId: TYPE_B,
+				fromEntityIds: [FROM],
+				toEntityIds: null,
+			},
 		],
 	}
 	const facet = (n: number) => [{keys: [T1], distinctCount: {fromEntityId: String(n)}}]
