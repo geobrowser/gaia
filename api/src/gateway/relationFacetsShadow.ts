@@ -1,14 +1,18 @@
 /**
  * The grouped distinct-count facet of a `relationsConnection` (the facet menu's `RelationFacetByFilter`):
  *
- *   relationsConnection(filter: {typeId: {is: R}, fromEntityId: {is | in: [E ..]}, spaceId?}) {
+ *   relationsConnection(filter: {typeId: {is: R}, fromEntityId: {is | in: [E ..]}, spaceId?, toEntityId?: {is | in: [T ..]}}) {
  *     groupedAggregates(groupBy: [TO_ENTITY_ID]) { keys distinctCount { fromEntityId } }
  *   }
  *
  * Postgres answers it with a grouped `COUNT(DISTINCT from_entity_id)` over the whole filtered set (sampled slow logs up to
  * 11 s). geo-db answers it in one read: the grouped relations form (docs/api/03-queries.md "The grouped relations form",
  * geo-db d69965d241), one row a target holding the distinct entities among `.from` that name it, bounded whatever the scope.
- * One read a root, so one a response, never one a target. Each target's count is compared with the facet's.
+ * One read a root, so one a response, never one a target. Each target's count is compared with the facet's. A `toEntityId`
+ * pin keeps whole groups (a group's count does not depend on the other targets), so geo-db's groups are cut to the pinned
+ * targets before comparing; a pinned target neither side holds is absent from both. The page is still the full grouping, so
+ * a full page stays `count_incomplete`. A nested `fromEntity` filter (name, relations) is not this form and stays unsupported:
+ * Postgres matches the entity in any Space and by text semantics, which geo-db's answer does not reproduce.
  *
  * With `GEODB_RELATION_GROUPED_FACETS_SHADOW=on` only (independent of `GEODB_RELATION_FACETS_SHADOW`; off by default). It never changes a
  * response. The form takes a Type, 1 to 32 from entities and the grouping by target and nothing else: any other filter (a
@@ -42,6 +46,8 @@ export type RelationFacetsRoot = {
 	typeId: string
 	/** The from entities counted (gaia ids), 1 to `MAX_CARD_IDS`. */
 	fromEntityIds: string[]
+	/** `toEntityId` (`is` or `in`): only these targets' groups are compared; null compares every target's. */
+	toEntityIds: string[] | null
 }
 
 export type RelationFacetsPlan = {roots: RelationFacetsRoot[]}
@@ -51,6 +57,9 @@ const MAX_ROOTS = 8
 
 /** `first`, `last`, `offset`, `after`, `before` and `orderBy` page the rows, which an aggregate does not read. */
 const PAGING_ARGS = new Set(["filter", "first", "last", "offset", "after", "before", "orderBy"])
+
+/** Most targets a `toEntityId` pin may name. */
+const MAX_TARGET_PINS = 64
 
 const refuse = (reason: UnsupportedReason): never => {
 	throw new Unsupported(reason)
@@ -111,8 +120,11 @@ function planRoot(
 	} catch {
 		return refuse("count_only")
 	}
-	// A clause that only narrows Postgres' rows changes the counts geo-db cannot see; a target, an id or an own entity is no part of the form.
-	if (notes.partial || filter.id || filter.entityId || filter.toEntityId) return refuse("count_only")
+	// A clause that only narrows Postgres' rows changes the counts geo-db cannot see; an id or an own entity is no part of the form.
+	// A `toEntityId` pin is the exception: it keeps whole groups and drops the others, so each kept group's count is the same
+	// number the unpinned form gives it, and geo-db's groups are cut to the pinned targets before comparing.
+	if (notes.partial || filter.id || filter.entityId) return refuse("count_only")
+	if (filter.toEntityId && filter.toEntityId.length > MAX_TARGET_PINS) return refuse("count_only")
 	const [typeId] = filter.typeId ?? []
 	if (filter.typeId?.length !== 1 || !typeId || isDerived(typeId)) return refuse("count_only")
 	if (!filter.fromEntityId) return refuse("count_only")
@@ -123,6 +135,7 @@ function planRoot(
 		spaceIds: filter.spaceId ?? null,
 		typeId,
 		fromEntityIds: [...filter.fromEntityId],
+		toEntityIds: filter.toEntityId ? [...new Set(filter.toEntityId.map((id) => conformingId("entity", id)))] : null,
 	}
 }
 
@@ -197,8 +210,9 @@ function facetsOf(body: unknown, plan: RelationFacetsPlan): Map<string, Map<stri
 }
 
 /** The differing targets of one root: a count either side holds differently, or a target only one side holds. */
-function differing(postgres: Map<string, number>, geoDb: RelationGroup[]): number {
-	const held = new Map(geoDb.map((g) => [g.target, g.count]))
+function differing(postgres: Map<string, number>, geoDb: RelationGroup[], only: string[] | null = null): number {
+	const pinned = only ? new Set(only) : null
+	const held = new Map(geoDb.filter((g) => !pinned || pinned.has(g.target)).map((g) => [g.target, g.count]))
 	let n = 0
 	for (const [target, count] of postgres) if (held.get(target) !== count) n++
 	for (const target of held.keys()) if (!postgres.has(target)) n++
@@ -271,7 +285,7 @@ export async function checkRelationFacets(
 			unread ??= {result: "unsupported", reason: "count_incomplete"}
 			continue
 		}
-		const targets = differing(expected, groups)
+		const targets = differing(expected, groups, root.toEntityIds)
 		if (targets > 0)
 			wrong.push({
 				root: at,
