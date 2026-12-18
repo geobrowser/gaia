@@ -51,7 +51,8 @@
 //!   `geodb-feeder-applied`). They are different quantities, so the one claim checked is that the
 //!   watermark is not behind Postgres's block by more than `LATEST_BLOCK_LAG_ALLOWANCE` (`behind_sql`;
 //!   a smaller gap is `unsupported` `within_lag`, since the feeder applies behind the indexer). An absent row (the feeder's
-//!   `GEODB_APPLIED_BLOCK` is off) or an unparsable one is `unsupported`, never a mismatch.
+//!   `GEODB_APPLIED_BLOCK` is off) or an unparsable one is `unsupported`, never a mismatch. A `behind_sql` also logs `geodb_twin_latest_block` with the raw row, the
+//!   watermark block, Postgres's block and the gap.
 //! - the relation, value and `votes_count` reads (`lookup_entity_space`, `lookup_bounty_space`,
 //!   thread reads, `lookup_entity_name`, `lookup_space_name`, `find_entity_vote_counts_since`):
 //!   not chain-table reads; out of scope here.
@@ -815,6 +816,41 @@ const MAX_REVERSE_ROWS: usize = 2048;
 const MAX_REVERSE_JUDGED: usize = 32;
 /// Most Postgres ids the reverse scan is handed (one more than this means the set is cut).
 pub const MAX_REVERSE_SQL_IDS: usize = 4096;
+/// Most Postgres ids one sub-window of the reverse scan covers. A window with more ids than the
+/// cap above is cut into sub-windows of about this many ids (at `end_time` boundaries), each listed
+/// from geo-db on its own, so every sub-window fits under both [`MAX_REVERSE_SQL_IDS`] and
+/// [`MAX_REVERSE_ROWS`].
+pub const REVERSE_SUB_WINDOW_IDS: usize = 1024;
+/// Most Postgres ids the whole reverse scan is handed, over all its sub-windows (one more than
+/// this means the set is cut).
+pub const MAX_REVERSE_SQL_TOTAL: usize = 32 * 1024;
+
+/// The `(id, end_time)` pairs of the window `[floor, now)` cut into sub-windows `(lo, hi)`, each
+/// inclusive, that together cover `[floor, now - 1]` exactly. A cut is made only where `end_time`
+/// changes, so a tie is never split. One sub-window when the pairs fit in `per_window`.
+fn sub_windows(pairs: &[(Uuid, i64)], floor: i64, to: i64, per_window: usize) -> Vec<(i64, i64)> {
+    let mut ends: Vec<i64> = pairs.iter().map(|(_, e)| *e).collect();
+    ends.sort_unstable();
+    let mut out = Vec::new();
+    let mut lo = floor;
+    let mut i = 0;
+    while i < ends.len() {
+        let mut j = i.saturating_add(per_window).min(ends.len());
+        // Extend past a tie so the next window starts at a new end time.
+        while j < ends.len() && ends[j] == ends[j - 1] {
+            j += 1;
+        }
+        if j >= ends.len() {
+            break;
+        }
+        let hi = ends[j - 1];
+        out.push((lo, hi));
+        lo = hi + 1;
+        i = j;
+    }
+    out.push((lo, to));
+    out
+}
 
 /// `value_page` over the proposal versions' `endTime` in `[floor, to]`, resumed past `after`.
 fn value_page_doc(floor: i64, to: i64, after: Option<i64>) -> String {
@@ -874,14 +910,16 @@ async fn read_end_time_window(
 
 /// Reverse twin of `find_expired_proposals`: the proposals geo-db lists as ending in
 /// `[floor, now)` that Postgres does not hold (`sql_ids`: every `proposals_current` id whose
-/// `end_time` is in that window, any state; `None` when that set could not be read whole).
-/// Compare only: nothing here reaches the poller.
+/// `end_time` is in that window with that end time, any state; `None` when that set could not be
+/// read whole). A window with more than [`MAX_REVERSE_SQL_IDS`] ids is listed from geo-db in
+/// sub-windows; one that geo-db lists too many rows for is `window_too_large` for that sub-window
+/// only. Compare only: nothing here reaches the poller.
 pub async fn compare_expired_reverse(
     reader: &dyn GeoDbReader,
     spaces: &Spaces,
     now: i64,
     floor: i64,
-    sql_ids: Option<&[Uuid]>,
+    sql_ids: Option<&[(Uuid, i64)]>,
 ) -> Vec<Verdict> {
     let Some(governance) = spaces.system("governance") else {
         return vec![Verdict::Unsupported("system_space_missing")];
@@ -892,12 +930,21 @@ pub async fn compare_expired_reverse(
     if floor >= now {
         return vec![Verdict::Match];
     }
-    let listed = match read_end_time_window(reader, governance, floor, now - 1).await {
-        Ok(Some(rows)) => rows,
-        Ok(None) => return vec![Verdict::Unsupported("window_too_large")],
-        Err(_) => return vec![Verdict::Failed],
+    let per_window = if sql_ids.len() <= MAX_REVERSE_SQL_IDS {
+        usize::MAX
+    } else {
+        REVERSE_SUB_WINDOW_IDS
     };
-    let held: BTreeSet<String> = sql_ids.iter().map(entity_ref).collect();
+    let mut out = Vec::new();
+    let mut listed: Vec<(i64, String)> = Vec::new();
+    for (lo, hi) in sub_windows(sql_ids, floor, now - 1, per_window) {
+        match read_end_time_window(reader, governance, lo, hi).await {
+            Ok(Some(rows)) => listed.extend(rows),
+            Ok(None) => out.push(Verdict::Unsupported("window_too_large")),
+            Err(_) => return vec![Verdict::Failed],
+        }
+    }
+    let held: BTreeSet<String> = sql_ids.iter().map(|(id, _)| entity_ref(id)).collect();
     let versions: Vec<String> = listed
         .iter()
         .map(|(_, v)| v.clone())
@@ -910,7 +957,6 @@ pub async fn compare_expired_reverse(
     };
     // Proposal entity -> the end time one of its versions was listed at (the first, lowest).
     let mut candidates: std::collections::BTreeMap<String, i64> = Default::default();
-    let mut out = Vec::new();
     for (end, version) in &listed {
         let card = cards.get(version).map_or(&[][..], Vec::as_slice);
         let named = refs(card, VERSION_PROPOSAL);
@@ -1121,7 +1167,21 @@ pub async fn compare_latest_block(
             Some(geo) if sql_block - geo <= LATEST_BLOCK_LAG_ALLOWANCE => {
                 Verdict::Unsupported("within_lag")
             }
-            Some(_) => Verdict::Mismatch("behind_sql"),
+            Some(geo) => {
+                // Detail for the summary line that follows: the raw row, the parsed watermark,
+                // Postgres's block and the gap, so an idle-partition watermark can be told from a
+                // feeder that is behind. Logged only; the verdict is unchanged.
+                warn!(
+                    event = "geodb_twin_latest_block",
+                    watermark_block = geo,
+                    sql_max_block = sql_block,
+                    gap_blocks = sql_block - geo,
+                    allowance_blocks = LATEST_BLOCK_LAG_ALLOWANCE,
+                    cursor_value = %String::from_utf8_lossy(&value[..value.len().min(256)]),
+                    "geo-db twin latest block is behind Postgres"
+                );
+                Verdict::Mismatch("behind_sql")
+            }
         },
     }]
 }
@@ -1344,7 +1404,7 @@ impl GeoDbTwin {
         self: &Arc<Self>,
         floor: i64,
         now: i64,
-        sql_ids: Option<Vec<Uuid>>,
+        sql_ids: Option<Vec<(Uuid, i64)>>,
     ) {
         self.launch(EXPIRED_PROPOSALS_REVERSE, move |r, s| async move {
             compare_expired_reverse(r.as_ref(), &s, now, floor, sql_ids.as_deref()).await
