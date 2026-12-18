@@ -6,6 +6,8 @@
  *     aggregates { distinctCount { fromEntityId } }
  *   }
  *
+ * (the relation's own `spaceId` may be left out: the Space is then the one `fromEntity.spaceIds` names, and a relation of the
+ * entity written in another Space is a second semantic gap beside the one below.)
  * (the `or` of one or more branches sharing Space S, Type K and optional exclusion X, or a single branch directly; a debate
  * counter names its one target as `toEntity: {id: {is}}`). Its answer is the number of distinct entities of Type K in Space S
  * holding a relation of any branch's Type R to one of that branch's targets, other than X. That is geo-db's entities count
@@ -126,11 +128,14 @@ function planBranch(branch: unknown): {
 	if (!isRecord(branch)) return refuse("count_only")
 	const keys = new Set(Object.keys(branch))
 	const to = keys.has("toEntityId") ? "toEntityId" : keys.has("toEntity") ? "toEntity" : null
-	if (!to || keys.size !== 4 || !["typeId", "spaceId", "fromEntity"].every((k) => keys.has(k)))
+	// `spaceId` on the relation is optional: without it the Space is the one `fromEntity.spaceIds` names (checked below).
+	const hasSpace = keys.has("spaceId")
+	if (!to || keys.size !== (hasSpace ? 4 : 3) || !["typeId", "fromEntity"].every((k) => keys.has(k)))
 		return refuse("count_only")
 	const [relationTypeId] = ids(branch.typeId, false)
-	const [spaceId] = ids(branch.spaceId, false)
-	if (!relationTypeId || !spaceId || DERIVED_PROPERTIES.has(relationTypeId)) return refuse("count_only")
+	const relationSpaceId = hasSpace ? ids(branch.spaceId, false)[0] : undefined
+	if (!relationTypeId || (hasSpace && !relationSpaceId) || DERIVED_PROPERTIES.has(relationTypeId))
+		return refuse("count_only")
 	let targets: string[]
 	if (to === "toEntityId") targets = ids(branch.toEntityId, true)
 	else {
@@ -145,7 +150,9 @@ function planBranch(branch: unknown): {
 	const typeIds = overlaps(from.typeIds)
 	const spaces = overlaps(from.spaceIds)
 	const [typeId] = typeIds
-	if (typeIds.length !== 1 || !typeId || spaces.length !== 1 || spaces[0] !== spaceId) return refuse("count_only")
+	const [spaceId] = spaces
+	if (typeIds.length !== 1 || !typeId || spaces.length !== 1 || !spaceId) return refuse("count_only")
+	if (relationSpaceId !== undefined && relationSpaceId !== spaceId) return refuse("count_only")
 	let excludeId: string | null = null
 	if (from.id !== undefined) {
 		if (!isRecord(from.id) || Object.keys(from.id).length !== 1 || !isUuid(from.id.isNot))
