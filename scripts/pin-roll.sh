@@ -137,9 +137,18 @@ if [ $ROLLBACK = 1 ]; then
   [ -n "$OLD_PIN" ] || { echo "rollback needs the old pin: no $STATE; set OLD_PIN=<sha10>" >&2; exit 2; }
   PIN=$S10; TARGET=$OLD_PIN          # live pin is the roll's tag; rolling back to OLD_PIN
 else
+  # Resuming after step 5 (--from N>5 or --only N>5): the pin PR is merged and deploy-v2-on-merge has already moved the
+  # live serve tag to the target, so live == target is the expected state. The old pin then comes from the state file.
+  RESUME=0
+  if [ "$LIVE" = "$S10" ] && ! wanted 5; then
+    RESUME=1
+    [ -f "$STATE" ] && . "$STATE"
+    OLD_PIN=${OLD_PIN:-${PREV_PIN:-}}
+    [ -n "$OLD_PIN" ] || { echo "live pin is already $S10 and there is no $STATE: set OLD_PIN=<sha10 of the previous pin> to resume" >&2; exit 1; }
+  fi
   OLD_PIN=${OLD_PIN:-$LIVE}
   PIN=$OLD_PIN; TARGET=$S10
-  if [ $EXEC = 1 ]; then
+  if [ $EXEC = 1 ] && [ $RESUME = 0 ]; then
     [ "$LIVE" = "$OLD_PIN" ] || { echo "live serve tag $LIVE is not OLD_PIN $OLD_PIN; refusing" >&2; exit 1; }
     [ "$LIVE" != "$S10" ] || { echo "live pin is already $S10" >&2; exit 1; }
     printf 'PREV_PIN=%s\nNEW_PIN=%s\nSTARTED=%s\n' "$OLD_PIN" "$S10" "$(date -u +%FT%TZ)" > "$STATE"
@@ -504,7 +513,7 @@ fi
 # ---------------------------------------------------------------------------------------------------------------- 5 pin PR
 pr_pin() { # <from-tag> <to-tag> <branch> <title> ; edits a tree and opens a PR
   local FROMT=$1 TOT=$2 BR=$3 TITLE=$4 W files n
-  git -C "$GAIA" fetch -q origin main || { fail "git fetch gaia"; return 1; }
+  git -C "$GAIA" fetch -q origin '+refs/heads/main:refs/remotes/origin/main' || { fail "git fetch gaia"; return 1; }
   files=$(git -C "$GAIA" grep -l -F "$FROMT" origin/main | sed 's#^origin/main:##' | grep -v '^geodb/RUNBOOK.md$')
   n=$(printf '%s\n' "$files" | grep -c .)
   say "pin $FROMT -> $TOT in $n files (all but geodb/RUNBOOK.md, whose pins row is edited on its own line; expected about 40)"
@@ -554,12 +563,18 @@ BODY
 pr_green() { gh pr view "$1" --repo "$REPO" --json statusCheckRollup | jq -e '[.statusCheckRollup[]|select(.status=="COMPLETED" or .state!=null)]|length>0 and all(.conclusion=="SUCCESS" or .conclusion=="SKIPPED" or .conclusion=="NEUTRAL" or .state=="SUCCESS")'; }
 pr_merged() { [ "$(gh pr view "$1" --repo "$REPO" --json state --jq .state)" = MERGED ]; }
 pr_wait() {
-  local n=$1
+  local n=$1   # one arg only; the post-merge pin check lives in main_pins, used by step 5 below
   wait_until "$WAIT_PR_S" "PR #$n checks green (conclusion read, not assumed)" pr_green "$n" || exit 1
   say ">>> PR #$n is green. Merge it (nothing deploys on merge): gh pr merge $n --repo $REPO --squash --admin"
   wait_until "$WAIT_PR_S" "PR #$n MERGED" pr_merged "$n" || exit 1
-  git -C "$GAIA" fetch -q origin main
-  git -C "$GAIA" show "origin/main:geodb/k8s/v2/geodb.yaml" | grep -q "geodb:$2" 2>/dev/null || true
+}
+# true once a freshly fetched origin/main pins geodb:<tag> in geodb.yaml. Fetches with an explicit refspec so the
+# remote-tracking ref really moves, and reads the file into a variable first (grep -q under pipefail can fail on SIGPIPE).
+main_pins() { # <tag>
+  local y
+  git -C "$GAIA" fetch -q origin '+refs/heads/main:refs/remotes/origin/main' || return 1
+  y=$(git -C "$GAIA" show origin/main:geodb/k8s/v2/geodb.yaml) || return 1
+  case $y in *"geodb:$1"*) return 0 ;; *) return 1 ;; esac
 }
 if wanted 5; then
   if [ $ROLLBACK = 0 ]; then
@@ -570,8 +585,8 @@ if wanted 5; then
     pr_pin "$S10" "$TARGET" "ohohoreilly/pin-revert-$S10" "geodb: revert pin to $TARGET (rollback of $S10)"
   fi
   if [ $EXEC = 1 ]; then
-    git -C "$GAIA" fetch -q origin main
-    git -C "$GAIA" show origin/main:geodb/k8s/v2/geodb.yaml | grep -q "geodb:$TARGET" || { say "FAILED: origin/main geodb.yaml does not pin $TARGET after the merge"; exit 1; }
+    wait_until 120 "origin/main to show the pin" main_pins "$TARGET" >/dev/null 2>&1
+    main_pins "$TARGET" || { say "FAILED: origin/main geodb.yaml does not pin $TARGET after the merge"; exit 1; }
     say "ok: origin/main pins geodb:$TARGET"
   fi
 fi
