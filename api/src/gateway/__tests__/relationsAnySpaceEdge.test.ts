@@ -36,13 +36,18 @@ describe("analyzePointRead: a relations page with no Space", () => {
 	})
 })
 
-function setup(rowsOf: (entityIds: string[]) => GeoCardRow[], withScope = true) {
+function setup(
+	rowsOf: (entityIds: string[]) => GeoCardRow[],
+	withScope = true,
+	everySpaceBudget?: {tryAcquire: (n: number) => boolean},
+) {
 	const readCards = vi.fn(async (args: {entityIds: string[]; geoSpaceIds: unknown; property?: string}) =>
 		rowsOf(args.entityIds),
 	)
 	const shadows = createPointReadShadows({
 		geoDb: {readCards},
 		geoSpaceOf: async () => null,
+		...(everySpaceBudget ? {everySpaceBudget} : {}),
 		...(withScope ? {allGeoSpaces: async () => ["22222222222242228222222222222222"]} : {}),
 		log: {info: vi.fn(), warn: vi.fn()},
 	} as never)
@@ -102,6 +107,39 @@ describe("relations without a Space, judged across every Space", () => {
 		const {readCards, run} = setup(() => [], false)
 		await run(body([[F1, T1]]))
 		expect(results()).toEqual({unsupported_selection: 1})
+		expect(unsupported()).toEqual({no_space: 1})
+		expect(readCards).not.toHaveBeenCalled()
+	})
+
+	it("takes one every-Space token per operation, so a page of edges is not drained to no_space", async () => {
+		const tryAcquire = vi.fn(() => tokens-- > 0)
+		let tokens = 1
+		const {readCards, run} = setup(
+			(ids) =>
+				ids.flatMap((entity) => [
+					{prop: hex(TYPE), raw: hex(T1), entity},
+					{prop: hex(TYPE), raw: hex(T2), entity},
+				]),
+			true,
+			{tryAcquire},
+		)
+		await run(
+			body([
+				[F1, T1],
+				[F1, T2],
+				[F2, T1],
+				[F2, T2],
+			]),
+		)
+		expect(tryAcquire).toHaveBeenCalledTimes(1)
+		expect(readCards).toHaveBeenCalledTimes(2)
+		expect(results()).toEqual({match: 1})
+		expect(unsupported()).toEqual({})
+	})
+
+	it("still counts no_space when the every-Space budget is exhausted", async () => {
+		const {readCards, run} = setup(() => [], true, {tryAcquire: () => false})
+		await run(body([[F1, T1]]))
 		expect(unsupported()).toEqual({no_space: 1})
 		expect(readCards).not.toHaveBeenCalled()
 	})

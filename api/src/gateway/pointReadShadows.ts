@@ -1385,6 +1385,9 @@ async function timeServedRead(
 	return {result: "match", uncompared: []}
 }
 
+/** The every-Space scope taken for one operation's Space-less edges, by that operation's read map. */
+const anySpaceScopes = new WeakMap<CardReads, Promise<ProbeScope | null>>()
+
 /** A Space-less edge: geo-db must hold the from entity's statement of that type to that target in some Space. */
 async function judgeEdgeAnySpace(
 	deps: EntityShadowDeps,
@@ -1395,19 +1398,31 @@ async function judgeEdgeAnySpace(
 	if (DERIVED_PROPERTIES.has(conformingId("entity", item.typeId)))
 		return {result: "match", uncompared: ["relation_edge"]}
 	const readCards = deps.geoDb.readCards?.bind(deps.geoDb)
-	const scope = readCards ? await resolveProbeScope(deps, null) : null
-	if (!readCards || !scope) return {result: "unsupported", uncompared: [], reason: "no_space"}
+	if (!readCards) return {result: "unsupported", uncompared: [], reason: "no_space"}
 	const key = `any\t${item.fromEntityId}\t${item.typeId}`
 	let read = reads.get(key)
 	if (!read) {
-		if (scope.everySpace) noteEverySpaceRead()
-		read = readCards({
-			geoSpaceIds: scope.geoSpaceIds,
-			entityIds: [conformingId("entity", item.fromEntityId)],
-			property: conformingId("entity", item.typeId),
-			...(scope.timeoutMs ? {timeoutMs: scope.timeoutMs} : {}),
-		})
-		reads.set(key, read)
+		// One every-Space token per operation, not per item: a page of Space-less edges used to take one each (even for a
+		// read already made) and drained the shared budget, so most of them came back unsupported no_space.
+		let pending = anySpaceScopes.get(reads)
+		if (!pending) {
+			pending = resolveProbeScope(deps, null)
+			anySpaceScopes.set(reads, pending)
+		}
+		const scope = await pending
+		if (!scope) return {result: "unsupported", uncompared: [], reason: "no_space"}
+		// Another item of this operation may have made the same read while the scope was pending.
+		read = reads.get(key)
+		if (!read) {
+			if (scope.everySpace) noteEverySpaceRead()
+			read = readCards({
+				geoSpaceIds: scope.geoSpaceIds,
+				entityIds: [conformingId("entity", item.fromEntityId)],
+				property: conformingId("entity", item.typeId),
+				...(scope.timeoutMs ? {timeoutMs: scope.timeoutMs} : {}),
+			})
+			reads.set(key, read)
+		}
 	}
 	const type = conformingId("entity", item.typeId)
 	const to = conformingId("entity", item.toEntityId)
