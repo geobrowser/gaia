@@ -169,6 +169,8 @@ type LightList = {
 	 * returns each relation's target values in one read (also what serving the shape would need).
 	 */
 	typeOnlyOf?: string[]
+	/** The target a relations list's filter names, standing in for the `toEntityId` its rows do not select. */
+	pinnedTarget?: string
 	/**
 	 * A relations list that selects each row's target by id and the target's own `valuesList`: where the target's values
 	 * sit in a row (the `toEntity` key, then the nested list) and their columns. Checked against geo-db's card of the
@@ -485,6 +487,13 @@ function typeFilterOf(filter: unknown, key: "typeId" | "propertyId" = "typeId"):
 	return [...new Set((ids as string[]).map((id) => normalizeUuid(id)))]
 }
 
+/** The one target a relations list's filter names (`toEntityId: {is}` and no other operator on it), or null. */
+function pinnedTargetOf(filter: unknown): string | null {
+	const clause = asRecord(asRecord(filter)?.toEntityId)
+	if (!clause || Object.keys(clause).length !== 1) return null
+	return typeof clause.is === "string" && isValidUuid(clause.is) ? normalizeUuid(clause.is) : null
+}
+
 /**
  * The filter of a list the reverse check can use: none (null props), or exactly `{<key>: {is}}` / `{<key>: {in}}`
  * with up to MAX_TYPE_FILTER Types or Properties. Undefined for any other filter, which narrows the rows in ways the
@@ -545,13 +554,15 @@ function planLightList(
 	const args = argsOf(field, resolved)
 	for (const arg of Object.keys(args))
 		if (!["first", "filter", "after", "offset", "orderBy"].includes(arg)) refuse("args")
-	// An empty `orderBy: []` (what the frontend's list helpers send) asks for no order; a real order is not checked here.
-	if (
-		args.orderBy !== undefined &&
-		args.orderBy !== null &&
-		!(Array.isArray(args.orderBy) && args.orderBy.length === 0)
-	)
-		refuse("args")
+	// An empty `orderBy: []` (what the frontend's list helpers send) asks for no order. A plain relations list ordered
+	// by id (the graph explorer's one edge per node) is judged row by row all the same, its order uncompared; any other
+	// order is refused.
+	const orderBy = args.orderBy === undefined || args.orderBy === null ? [] : [args.orderBy].flat()
+	if (orderBy.length > 0) {
+		const byId = orderBy.length === 1 && /^ID_(ASC|DESC)$/.test(String(orderBy[0]))
+		if (!byId || kind !== "relations" || connection) refuse("args")
+		uncompared.add("order_completeness")
+	}
 	if (args.after !== undefined && args.after !== null) refuse("args")
 	if (args.offset !== undefined && args.offset !== null && args.offset !== 0) refuse("args")
 	const filter = args.filter
@@ -598,6 +609,12 @@ function planLightList(
 		rows = planned
 	}
 	const has = (column: string) => rows.columns[column] !== undefined || rows.nested[column] !== undefined
+	// Rows that select no target under a filter naming the one target: PostGraphile returned them for it, so geo-db is
+	// held to a relation of the row's Type to that entity.
+	const pinnedTarget =
+		kind === "relations" && has("typeId") && !has("toEntityId") && !selectsTarget(field, fragments, directiveVars)
+			? pinnedTargetOf(filter)
+			: null
 	if (kind === "values") {
 		if (!has("propertyId")) {
 			// The filter says which Properties the rows hold (or exclude); the answer does not say which one each does.
@@ -670,7 +687,7 @@ function planLightList(
 			typeOnly: true,
 			typeOnlyOf: typeFilterOf(filter) as string[],
 		}
-	} else if (!has("typeId") || !has("toEntityId")) {
+	} else if (!has("typeId") || (!has("toEntityId") && pinnedTarget === null)) {
 		const unfiltered = filter === undefined || filter === null
 		// Rows that name nothing but their Type and target (`relationsList { type { name } toEntity { name } }`): the
 		// answer says neither which Space a row is in nor which statement it is, and the names come from any Space, so
@@ -714,6 +731,7 @@ function planLightList(
 		spaceKey: rows.columns.spaceId ?? null,
 		...(target ? {target} : {}),
 		...(reverse ? {reverse} : {}),
+		...(pinnedTarget !== null ? {pinnedTarget} : {}),
 		...(relationCount ? {relationCount} : {}),
 	}
 }
@@ -1779,7 +1797,7 @@ export function lightCardFromEntity(entity: unknown, plan: LightPlan): LightCard
 					else return null
 					continue
 				}
-				const toEntityId = read(node, list.rows, "toEntityId")
+				const toEntityId = list.pinnedTarget ?? read(node, list.rows, "toEntityId")
 				if (typeof toEntityId !== "string") return null
 				if (list.typeFilter) {
 					typeless.push({types: list.typeFilter, to: toEntityId, space})

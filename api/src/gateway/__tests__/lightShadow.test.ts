@@ -744,6 +744,39 @@ describe("the light entity selection (news app)", () => {
 		expect(q("type { id }")).toEqual({ok: false, reason: "selection"})
 	})
 
+	it("plans a plain relations list ordered by id, its missing target pinned by the filter", () => {
+		const target = "073ff16b-e7fe-4591-a984-c325d629d92e"
+		const q = (args: string, sel = "id spaceId typeId type { name }", list = "relationsList") =>
+			analyzeLightEntity(
+				parse(
+					`{ entity(id: "073ff16b-e7fe-4591-a984-c325d629d92d") { spaceIds ${list}(${args}) { ${sel} } } }`,
+				),
+				null,
+				{},
+			)
+		const reaches = `filter: {toEntityId: {is: "${target}"}, spaceId: {in: ["${SPACE_A}"]}}`
+		for (const order of ["ID_ASC", "[ID_ASC]", "[ID_DESC]"]) {
+			const a = q(`first: 1, orderBy: ${order}, ${reaches}`)
+			expect(a.ok).toBe(true)
+			if (!a.ok) continue
+			expect(a.plan.uncompared).toContain("order_completeness")
+			expect(a.plan.lists[0]?.pinnedTarget).toBe(target.replaceAll("-", ""))
+		}
+		for (const order of ["[TYPE_ID_ASC]", "[ID_ASC, TYPE_ID_ASC]"])
+			expect(q(`first: 1, orderBy: ${order}, ${reaches}`)).toEqual({ok: false, reason: "args"})
+		expect(q(`orderBy: [ID_ASC], ${reaches}`, "propertyId text", "valuesList")).toEqual({
+			ok: false,
+			reason: "args",
+		})
+		// Nothing names the one target, so the rows cannot be held to a statement.
+		for (const filter of [
+			`filter: {toEntityId: {in: ["${target}"]}}`,
+			`filter: {toEntityId: {is: "${target}", isNot: "${SPACE_A}"}}`,
+			`filter: {fromEntityId: {is: "${target}"}}`,
+		])
+			expect(q(`first: 1, ${filter}`)).toEqual({ok: false, reason: "selection"})
+	})
+
 	it("plans the frontend's connection lists with an empty orderBy, and still refuses a real order", () => {
 		const query = (order: string) => `query ($ids: [UUID!]!, $space: UUID!) {
 			entities(first: 25, filter: {id: {in: $ids}}) {
