@@ -18,7 +18,8 @@ describe("same-name duplicate tie order matches Postgres (entity_id asc)", () =>
 		// Same-name duplicate B came only from the exact-name leg. Both have equal global score 0.5,
 		// and A has the lower entity_id ("0001" < "0002"), so Postgres ranks A before B.
 		const bm25 = [hit(C, 160, "OpenAI news OpenAI updates"), hit(A, 129, "OpenAI")]
-		const exact = [hit(B, 1, "OpenAI")]
+		// A is named like the query, so a complete Name leg lists it too.
+		const exact = [hit(B, 1, "OpenAI"), hit(A, 1, "OpenAI")]
 		const search: GeoDbSearchClient = {
 			searchLexical: async () => [],
 			searchLexicalScored: async ({mode}) => (mode === "bm25" ? bm25 : exact),

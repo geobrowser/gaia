@@ -106,6 +106,7 @@ import {
 	sampleDegraded,
 	sampleExactLegFailed,
 	sampleGeodbEmpty,
+	sampleRankSample,
 	sampleTop1Hit,
 	sampleTop1Miss,
 	type TypeFilterResult,
@@ -268,6 +269,37 @@ const NON_EXACT_BM25_WEIGHT = 0.1
 const NON_EXACT_GLOBAL_WEIGHT = 0.1
 const NON_EXACT_COVERAGE_BONUS = 200
 const NON_EXACT_LENGTH_PENALTY = 40
+export const NON_EXACT_WEIGHTS = {
+	bm25: NON_EXACT_BM25_WEIGHT,
+	global: NON_EXACT_GLOBAL_WEIGHT,
+	coverage: NON_EXACT_COVERAGE_BONUS,
+	length: NON_EXACT_LENGTH_PENALTY,
+}
+/** Postgres's global-score term (function_score, score_mode sum): the clamped global score, shifted and boosted. */
+const globalTerm = (global: number): number => (global + SCORE_SHIFT) * SCORE_BOOST
+export const exactScore = (bm25: number, global: number): number => bm25 + globalTerm(global)
+export const nonExactScore = (
+	hit: {bm25: number; global: number; coverage: number; length: number},
+	weights: typeof NON_EXACT_WEIGHTS = NON_EXACT_WEIGHTS,
+): number =>
+	weights.bm25 * hit.bm25 +
+	weights.global * globalTerm(hit.global) +
+	weights.coverage * hit.coverage -
+	weights.length * Math.log(1 + hit.length)
+
+/**
+ * One ranked hit's inputs, in the order before the rerank, for the sampled `rank sample` line and its offline replay
+ * (searchRankEval.ts). Ids and numbers only. `global`, `coverage` and `length` are null where the ranking did not read them.
+ */
+export type RankCandidate = {
+	id: string
+	bm25: number | null
+	global: number | null
+	coverage: number | null
+	length: number | null
+	exact: boolean
+	cased: boolean
+}
 const COVERAGE_STOPWORDS = new Set([
 	"the",
 	"a",
@@ -630,13 +662,24 @@ export async function orderLikePostgres(
 	 * hits past that end keep their place, so the final answer's head is drawn from `order.slice(0, max(head, end))`.
 	 */
 	prefetch?: (order: string[], windowEnd: number) => void,
+	options: {
+		/**
+		 * The Name texts of every hit named like the query, from a complete exact-name leg. Present, it alone says which
+		 * hits are exact: a bm25 hit's matched texts come from any property, and a value of another one that equals the
+		 * query is not a name. Absent (leg off, skipped, failed or cut at its limit), the matched texts decide.
+		 */
+		named?: ReadonlyMap<string, string[]>
+		/** Filled with the rerank window's inputs, in pre-rerank order. */
+		candidates?: RankCandidate[]
+	} = {},
 ): Promise<string[]> {
 	const want = foldName(text)
 	const wantRaw = foldApostrophes(text)
 	const rows = hits.map((hit, i) => {
-		const exact = want !== "" && hit.texts.some((t) => foldName(t) === want) ? 1 : 0
+		const texts = options.named ? (options.named.get(hit.entity) ?? []) : hit.texts
+		const exact = want !== "" && texts.some((t) => foldName(t) === want) ? 1 : 0
 		// The case-sensitive name_raw term: the name is the query character for character (apostrophes folded).
-		const cased = exact === 1 && hit.texts.some((t) => foldApostrophes(t) === wantRaw) ? 1 : 0
+		const cased = exact === 1 && texts.some((t) => foldApostrophes(t) === wantRaw) ? 1 : 0
 		return {hit, i, exact, cased}
 	})
 	// Equal exactness, case and finite score break by entity id ascending (geo-db breaks BM25 ties by internal
@@ -655,6 +698,9 @@ export async function orderLikePostgres(
 	const exactEnd = rows.findIndex((r) => r.exact === 0)
 	const exactCount = exactEnd === -1 ? rows.length : exactEnd
 	if (trace) trace.exactCount = exactCount
+	const beforeRerank = options.candidates ? rows.slice(0, exactCount + NON_EXACT_RERANK_MAX) : []
+	const globals = new Map<string, number>()
+	const covered = new Map<string, {coverage: number; length: number}>()
 	if (tieKeys) {
 		// Every exact hit is read: Postgres adds the global score over all of them, so cutting a tied group at 50 by id
 		// would drop its global-score winner unseen. The hits are already bounded by the ask (SERVE_MAX_ASK).
@@ -717,9 +763,9 @@ export async function orderLikePostgres(
 						? UNSCORED
 						: Math.min(MAX_GLOBAL_SCORE, Math.max(0, score))
 				}
+				for (const r of beforeRerank) globals.set(r.hit.entity, global(r.hit.entity))
 				if (reranked) {
-					const combined = (r: (typeof rows)[number]) =>
-						r.hit.score + (global(r.hit.entity) + SCORE_SHIFT) * SCORE_BOOST
+					const combined = (r: (typeof rows)[number]) => exactScore(r.hit.score, global(r.hit.entity))
 					const sorted = [...exactRun].sort((a, b) => {
 						const ka = keys.get(a.hit.entity)
 						const kb = keys.get(b.hit.entity)
@@ -740,12 +786,10 @@ export async function orderLikePostgres(
 								queryTokens,
 								nameOf.has(r.hit.entity) ? [nameOf.get(r.hit.entity) as string] : r.hit.texts,
 							)
+							covered.set(r.hit.entity, {coverage, length})
 							return [
 								r.hit.entity,
-								NON_EXACT_BM25_WEIGHT * r.hit.score +
-									NON_EXACT_GLOBAL_WEIGHT * (global(r.hit.entity) + SCORE_SHIFT) * SCORE_BOOST +
-									NON_EXACT_COVERAGE_BONUS * coverage -
-									NON_EXACT_LENGTH_PENALTY * Math.log(1 + length),
+								nonExactScore({bm25: r.hit.score, global: global(r.hit.entity), coverage, length}),
 							] as const
 						}),
 					)
@@ -762,8 +806,24 @@ export async function orderLikePostgres(
 			}
 		}
 	}
+	for (const r of beforeRerank)
+		options.candidates?.push({
+			id: r.hit.entity,
+			bm25: Number.isFinite(r.hit.score) ? r.hit.score : null,
+			global: globals.get(r.hit.entity) ?? null,
+			coverage: covered.get(r.hit.entity)?.coverage ?? null,
+			length: covered.get(r.hit.entity)?.length ?? null,
+			exact: r.exact === 1,
+			cased: r.cased === 1,
+		})
 	return rows.map((r) => r.hit.entity)
 }
+
+const rounded = (n: number | null): number | null => (n === null ? null : Math.round(n * 1000) / 1000)
+/** A candidate as `[id, bm25, global, coverage, length, exact, cased]`, to keep the sample line small. */
+export const packCandidate = (c: RankCandidate) =>
+	[c.id, rounded(c.bm25), rounded(c.global), rounded(c.coverage), c.length, c.exact ? 1 : 0, c.cased ? 1 : 0] as const
+export type PackedCandidate = ReturnType<typeof packCandidate>
 
 /** The typeahead hits whose matched text is the query itself, folded (case, whitespace, apostrophes). */
 export function exactNameHits(found: SearchHit[], text: string): SearchHit[] {
@@ -834,6 +894,8 @@ export async function rankAsServed(
 		trace?: RankTrace
 		/** Filled with each scored hit's finite BM25 score (geo-db entity id -> score); serve leaves it out. */
 		bm25Scores?: Map<string, number>
+		/** Filled with the rerank window's inputs (see RankCandidate); serve leaves it out. */
+		candidates?: RankCandidate[]
 	} = {},
 ): Promise<string[] | null> {
 	const {geoSpaceIds, text, first} = args
@@ -886,6 +948,8 @@ export async function rankAsServed(
 		let legSkipped = false
 		let legFailed = false
 		let legReason: ExactLegFailReason | undefined
+		// Set only when the leg answered with fewer hits than it asked for: every entity named like the query is in it.
+		let named: Map<string, string[]> | undefined
 		const bm25Search = timedSearchCall(
 			"bm25",
 			() => search.searchLexicalScored?.({...base, text: capBm25Text(text), mode: "bm25"}) ?? Promise.resolve([]),
@@ -909,7 +973,12 @@ export async function rankAsServed(
 					)
 				: Promise.resolve([] as SearchHit[])
 		)
-			.then((found) => exactNameHits(found, text))
+			.then((found) => {
+				const hits = exactNameHits(found, text)
+				if (exactLegApplies(text) && !legSkipped && found.length < ask)
+					named = new Map(hits.map((h) => [h.entity, h.texts]))
+				return hits
+			})
 			.catch((error): SearchHit[] => {
 				// A shed leg ends the request: it is already counted skipped, so it must not also be compared or failed.
 				if (error instanceof ShadowShed) throw error
@@ -964,6 +1033,7 @@ export async function rankAsServed(
 						}
 					}
 				: undefined,
+			{...(named ? {named} : {}), ...(hooks.candidates ? {candidates: hooks.candidates} : {})},
 		)
 	} else
 		bm25 = await timedSearchCall("bm25", () =>
@@ -1566,6 +1636,8 @@ function createSearchShadow(
 			let geodb: string[]
 			const rankTrace = newRankTrace()
 			const bm25Scores = new Map<string, number>()
+			// The rerank's inputs, for the sampled `rank sample` line (organic requests only).
+			const candidates: RankCandidate[] = []
 			// Each finite global score the rerank's tie-key read returned (geo-db id -> score), for the top1 miss line.
 			const globalScores = new Map<string, number>()
 			// Each Name the rerank's Names read returned (geo-db id -> Name), for the top1 miss line's top five.
@@ -1654,6 +1726,7 @@ function createSearchShadow(
 								{
 									trace: rankTrace,
 									bm25Scores,
+									...(origin === "organic" ? {candidates} : {}),
 									earlyTypeahead: true,
 									...(deps.tieKeys
 										? {
@@ -1939,6 +2012,18 @@ function createSearchShadow(
 					...rankTrace,
 				})
 			}
+			// The rerank's inputs beside both answers, sampled on hits and misses alike so an offline replay
+			// (scripts/search-rank-eval.ts) sees what a weight change would break as well as fix. Ids and numbers only:
+			// no query text, no names, no Space ids.
+			if (verdict.outcome === "compared" && candidates.length > 0 && sampleRankSample())
+				deps.log.warn(`${label} rank sample (sampled about 1 every 5 minutes)`, {
+					scope: plan.spaceId ? "one" : "every",
+					geodbBuild: geodbBuild(),
+					...rankTrace,
+					postgresTop10: postgres.slice(0, 10),
+					geodbTop20: geodb.slice(0, GEODB_LIMIT),
+					candidates: candidates.map(packCandidate),
+				})
 			// A failed exact leg, sampled, with its rejection class (the miss line carries it too, but only on a miss).
 			if (verdict.outcome === "compared" && rankTrace.exactLeg === "failed" && sampleExactLegFailed())
 				deps.log.warn(`${label} exact leg failed (sampled about 1 every 15 s)`, {

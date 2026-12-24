@@ -116,8 +116,8 @@ describe("rankAsServed trace: what the ranking did for one request", () => {
 					a.onOptionalSkipped?.()
 					return []
 				}
-				return []
 			}
+			// Both are named "ada", so the Name leg finds both, as geo-db's would.
 			return [hit(two[0] as string, 1), hit(two[1] as string, 1)]
 		}),
 	})
@@ -2862,6 +2862,46 @@ describe("a Type filter on search and searchConnection", () => {
 		expect(metric("gaia_api_gateway_shadow_unsupported_shape_total")).toEqual({
 			"field=searchConnection,reason=filter_operator,shape=args=filter,first,query;filter=typeIds(isNull);sel=nodes": 1,
 		})
+	})
+})
+
+describe("the exact-name run counts Names only", () => {
+	// bm25 searches every property, so a matched value of another one can equal the query (a category = "Lantern").
+	const word = "lantern"
+	const named = geo("1".repeat(32))
+	const other = geo("2".repeat(32))
+	const rank = async (
+		exactLeg: () => Promise<{entity: string; score: number; texts: string[]}[]>,
+		otherText = "Lantern",
+	) => {
+		const search = {
+			searchLexical: async () => [],
+			searchLexicalScored: async (args: {mode: string}) =>
+				args.mode === "bm25"
+					? [
+							{entity: other, score: 90, texts: [otherText]},
+							{entity: named, score: 10, texts: ["Lantern"]},
+						]
+					: exactLeg(),
+		}
+		return rankAsServed(search as never, {geoSpaceIds: [GEO_SPACE], text: word, first: 10})
+	}
+
+	it("ranks the entity whose Name is the query above one that only has it in another property", async () => {
+		expect(await rank(async () => [{entity: named, score: 1, texts: ["Lantern"]}])).toEqual([named, other])
+	})
+
+	it("counts nothing exact when the Name leg finds no such Name", async () => {
+		// Without the leg's answer the lower hit's matched "Lantern" would put it first.
+		expect(await rank(async () => [], "Unrelated words")).toEqual([other, named])
+	})
+
+	it("falls back to the matched texts when the Name leg fails", async () => {
+		expect(
+			await rank(async () => {
+				throw new GeoDbError("timeout", "slow")
+			}),
+		).toEqual([other, named])
 	})
 })
 

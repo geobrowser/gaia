@@ -287,6 +287,17 @@ export function sampleExactLegFailed(now: number = Date.now()): boolean {
 	return true
 }
 
+/** At most one `rank sample` line per window per pod: under 300 lines a day a pod, about 8 KB each at most. */
+export const RANK_SAMPLE_LOG_WINDOW_MS = 5 * 60_000
+let rankSampleWindowStart: number | undefined
+
+/** True for the first compared search and then at most one per RANK_SAMPLE_LOG_WINDOW_MS, hit or miss alike. */
+export function sampleRankSample(now: number = Date.now()): boolean {
+	if (rankSampleWindowStart !== undefined && now - rankSampleWindowStart < RANK_SAMPLE_LOG_WINDOW_MS) return false
+	rankSampleWindowStart = now
+	return true
+}
+
 export const GEODB_EMPTY_LOG_EVERY = 4
 export const GEODB_EMPTY_LOG_PER_MINUTE = 10
 let geodbEmptySeen = 0
@@ -624,6 +635,7 @@ export function __resetSearchMetricsForTests(): void {
 	degradedSeen = 0
 	top1MissWindowStart = undefined
 	top1HitWindowStart = undefined
+	rankSampleWindowStart = undefined
 	exactLegFailedWindowStart = undefined
 	geodbEmptySeen = 0
 	geodbEmptyWindowStart = 0
