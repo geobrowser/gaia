@@ -180,4 +180,55 @@ describe("GraphNeighbourhoodHop2 entity first, Postgres against the shadow", () 
 		await shadow(body)
 		expect(renderGatewayMetrics()).toContain(counted("mismatch"))
 	})
+
+	// The lensed, "other" form the explorer sends with a topic picked: three far-end branches, one naming the topic.
+	it("matches the lensed form with its other branch", async () => {
+		const reaches = "toEntityId: { is: $id }, spaceId: { in: $spaceIds }, typeId: { notIn: $plumbingPropertyIds }"
+		const query = `query GraphNeighbourhoodHop2($first: Int, $openTypeIds: [UUID!], $lensedTypeIds: [UUID!], $topicsPropertyId: UUID!, $topicId: UUID!, $spaceIds: [UUID!], $notOtherTypeIds: [UUID!], $id: UUID!, $plumbingPropertyIds: [UUID!]) {
+			hop: entitiesConnection(
+				first: $first
+				orderBy: [UPDATED_AT_DESC, ID_ASC]
+				filter: { and: [{ or: [
+					{ typeIds: { overlaps: $openTypeIds }, not: { typeIds: { overlaps: $lensedTypeIds } } }
+					{ typeIds: { overlaps: $lensedTypeIds } relations: { some: { typeId: { is: $topicsPropertyId }, toEntityId: { is: $topicId }, spaceId: { in: $spaceIds } } } }
+					{ not: { typeIds: { overlaps: $notOtherTypeIds } } }
+				] } { relations: { some: { ${reaches} } } }] }
+			) {
+				nodes { id edge: relationsList(first: 1, orderBy: [ID_ASC], filter: { ${reaches} }) { id spaceId typeId type { name } } }
+			}
+		}`
+		const variables = {
+			id: TARGET,
+			spaceIds: [SPACE],
+			openTypeIds: [CLAIM_TYPE],
+			lensedTypeIds: [id(20)],
+			notOtherTypeIds: [CLAIM_TYPE],
+			topicsPropertyId: id(21),
+			topicId: id(22),
+			plumbingPropertyIds: [PLUMBING],
+			first: 6,
+		}
+		const response = await graphqlServer.fetch(
+			new Request("http://localhost/graphql", {
+				method: "POST",
+				headers: {"Content-Type": "application/json"},
+				body: JSON.stringify({query, variables}),
+			}),
+			{},
+		)
+		const body = (await response.json()) as {errors?: unknown; data: {hop: {nodes: unknown[]}}}
+		expect(body.errors).toBeUndefined()
+		expect(body.data.hop.nodes).toHaveLength(1)
+		await createEntitiesConnectionShadow(deps)({
+			classification: {
+				operationName: "GraphNeighbourhoodHop2",
+				operationType: "query",
+				rootFields: ["entitiesConnection"],
+			},
+			params: {query, operationName: "GraphNeighbourhoodHop2", variables},
+			document: parse(query),
+			response: Response.json(body),
+		})
+		expect(renderGatewayMetrics()).toContain(counted("match"))
+	})
 })
