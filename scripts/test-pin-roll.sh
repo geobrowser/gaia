@@ -27,7 +27,7 @@ git init -q --bare "$tmp/origin.git"
 git clone -q "$tmp/origin.git" "$tmp/geo-db"
 git -C "$tmp/geo-db" config user.email "test@example.com"
 git -C "$tmp/geo-db" config user.name "Test"
-git -C "$tmp/geo-db" checkout -q -b final
+git -C "$tmp/geo-db" checkout -q -b main
 
 mkdir -p "$tmp/geo-db/src/format" "$tmp/geo-db/tests/server"
 
@@ -76,27 +76,27 @@ geodb_sessions_open
 EOF
 }
 
-commit_on_final() {
+commit_on_main() {
   local msg="$1"
   git -C "$tmp/geo-db" add -A
   git -C "$tmp/geo-db" commit -q -m "$msg"
-  git -C "$tmp/geo-db" push -q origin final
+  git -C "$tmp/geo-db" push -q origin main main:dev
   git -C "$tmp/geo-db" rev-parse HEAD
 }
 
 write_base_files
-BASE_FULL="$(commit_on_final "base pin")"
+BASE_FULL="$(commit_on_main "base pin")"
 BASE_PIN="${BASE_FULL:0:10}"
 
-# Helper to create a commit branched from BASE_FULL and pushed as origin/final (force-pushed per case).
+# Helper to create a commit branched from BASE_FULL and pushed as origin/main (force-pushed per case).
 make_case_commit() {
   local msg="$1"
-  git -C "$tmp/geo-db" checkout -q -B final "$BASE_FULL"
+  git -C "$tmp/geo-db" checkout -q -B main "$BASE_FULL"
   write_base_files
   "$2"
   git -C "$tmp/geo-db" add -A
   git -C "$tmp/geo-db" commit -q --allow-empty -m "$msg"
-  git -C "$tmp/geo-db" push -q --force origin final
+  git -C "$tmp/geo-db" push -q --force origin main
   git -C "$tmp/geo-db" rev-parse HEAD
 }
 
@@ -264,13 +264,29 @@ PY
 SHA_CODE="$(make_case_commit "wire_search + edit_body_pins change" mutate_non_grammar_code)"
 expect_fail "non-grammar code change refused with --accept-wire-bump" "$SHA_CODE" "NOT a zero-migrate roll" "wire-only bump: no store migrate" --accept-wire-bump
 
-# 9. metrics_names.txt-only diff (no wire bump): never auto-pass, refused even with --accept-wire-bump
+# 9. metrics_names.txt-only diff (no wire bump): never auto-pass; added names pass only with --accept-added-metrics
 mutate_metrics_only() {
   echo "geodb_extra_metric_total" >> "$tmp/geo-db/tests/server/metrics_names.txt"
 }
 SHA_METRICS="$(make_case_commit "metrics only" mutate_metrics_only)"
-expect_fail "metrics-only without flag refuses" "$SHA_METRICS" "NOT a zero-migrate roll" "wire-only bump: no store migrate"
-expect_fail "metrics-only with --accept-wire-bump still refuses" "$SHA_METRICS" "NOT a zero-migrate roll" "wire-only bump: no store migrate" --accept-wire-bump
+expect_fail "metrics-only without flag refuses" "$SHA_METRICS" "metrics added only: no store migrate" "wire-only bump: no store migrate"
+expect_fail "metrics-only with --accept-wire-bump still refuses" "$SHA_METRICS" "metrics added only: no store migrate" "wire-only bump: no store migrate" --accept-wire-bump
+expect_ok "metrics added with --accept-added-metrics" "$SHA_METRICS" "accepted via --accept-added-metrics" --accept-added-metrics
+
+mutate_metrics_removed() {
+  printf 'geodb_requests_total\ngeodb_new_total\n' > "$tmp/geo-db/tests/server/metrics_names.txt"
+}
+SHA_METRICS_GONE="$(make_case_commit "metric removed" mutate_metrics_removed)"
+expect_fail "removed metric refused with --accept-added-metrics" "$SHA_METRICS_GONE" "NOT a zero-migrate roll" "metrics added only" --accept-added-metrics
+expect_fail "persistent grammar refused with --accept-added-metrics" "$SHA_PERSIST" "NOT a zero-migrate roll" "metrics added only" --accept-added-metrics
+
+# 9b. A commit on neither main nor dev is refused; one on dev only is accepted.
+git -C "$tmp/geo-db" checkout -q -B side "$BASE_FULL"
+git -C "$tmp/geo-db" commit -q --allow-empty -m "side"
+SHA_SIDE="$(git -C "$tmp/geo-db" rev-parse HEAD)"
+expect_fail "commit on neither branch refused" "$SHA_SIDE" "is NOT on origin/main or origin/dev" ""
+git -C "$tmp/geo-db" push -q --force origin side:dev
+expect_ok "commit on dev only accepted" "$SHA_SIDE" "is on origin/dev"
 
 # 10. --from N>5 with the live pin already equal to the target (state after the pin PR merges and deploy-v2-on-merge runs)
 run_resume() { # <sha> <args...>; kubectl stub reports the live pin as the target
