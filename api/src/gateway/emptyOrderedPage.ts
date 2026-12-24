@@ -18,6 +18,7 @@ import {conformingId, DERIVED_PROPERTIES} from "../geodb/card"
 import {GeoDbError, MAX_PAGE} from "../geodb/client"
 import {observeGeoDbRead} from "../geodb/metrics"
 import {cursorOffset} from "./entitiesOrderedByPropertyConnectionServe"
+import {recordEmptyProofTimeout} from "./emptyProbeMetrics"
 import {type OrderedPlan, readOrderedSet} from "./entitiesOrderedByPropertyServe"
 import {type EntityShadowDeps, isReadExhausted} from "./entityShadow"
 import {type LightEntitiesPlan, type LightOutcome, MAX_MISMATCH_SAMPLE_IDS} from "./lightShadow"
@@ -97,7 +98,10 @@ function proofPairs(plan: LightEntitiesPlan): {ordered: OrderedPlan}[] | null {
 /**
  * A request serving would not answer (narrowed, several Spaces or Types, a window it cannot cut): when geo-db holds no
  * entity of any named Space and Type with the property, Postgres's empty page agrees with geo-db. One row found, a
- * truncated or refused read, or no proof leaves it skipped (null); a failed read counts failed.
+ * truncated read, a read past its deadline, or no proof leaves it skipped (null); any other failed read counts failed.
+ *
+ * The deadline is the shadow's (`shadowPointReadTimeoutMs`), not serving's: serving never makes this read, so a slow one
+ * says nothing about the answer. It is counted (`..._empty_proof_timeout_total`) and logged.
  */
 async function checkEmptySet(
 	deps: EntityShadowDeps,
@@ -112,7 +116,13 @@ async function checkEmptySet(
 		const signal = AbortSignal.timeout(deps.shadowPointReadTimeoutMs ?? 5000)
 		for (const {ordered} of pairs) {
 			// ask 1: a set holding any entity reads back `truncated`, which proves nothing and stays skipped.
-			const read = await readOrderedSet({...deps, orderPick: deps.orderPick === true}, ordered, signal, 1)
+			const read = await readOrderedSet(
+				{...deps, orderPick: deps.orderPick === true},
+				ordered,
+				signal,
+				1,
+				deps.shadowPointReadTimeoutMs,
+			)
 			if (!read.ok || read.scored.length > 0) {
 				observeGeoDbRead((performance.now() - started) / 1000, "ok")
 				return null
@@ -129,6 +139,10 @@ async function checkEmptySet(
 				error: String(error),
 			})
 		} catch {}
+		if (error instanceof GeoDbError && error.reason === "timeout") {
+			recordEmptyProofTimeout(label)
+			return null
+		}
 		if (isReadExhausted(error)) recordShadowWouldBeReadBudget(label, "empty_ordered_page")
 		return {result: "failed"}
 	}
