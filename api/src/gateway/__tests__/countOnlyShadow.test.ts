@@ -1,10 +1,13 @@
 import {parse} from "graphql"
-import {afterEach, beforeEach, describe, expect, it, vi} from "vitest"
+import {afterEach, beforeEach, describe, expect, it, onTestFinished, vi} from "vitest"
 import {typeCountFromGeoDbOutput} from "../../geodb/card"
 import {GeoDbError, typeCountDocument} from "../../geodb/client"
 import {
 	__resetCountOnlyShadowLogLimiterForTests,
+	__resetCountRefusalsForTests,
+	COUNT_REFUSAL_TTL_MS,
 	COUNT_WHERE_GUARD,
+	COUNT_WHERE_SHADOW_GUARD,
 	checkCountOnly,
 	isCountRefusal,
 	totalCountsOf,
@@ -29,12 +32,8 @@ const counter = (alias: string, extra: string, targets: string, edgeOp = "is") =
 const plan = (body: string, variables: Record<string, unknown> = {}) =>
 	analyzeCountOnly(parse(`query { ${body} }`), null, variables)
 
-// The suites below test the count machinery itself; the guard that declines a count with `.where` is tested at the end.
 beforeEach(() => {
-	COUNT_WHERE_GUARD.declined = false
-})
-afterEach(() => {
-	COUNT_WHERE_GUARD.declined = true
+	__resetCountRefusalsForTests()
 })
 
 describe("analyzeCountOnly", () => {
@@ -296,7 +295,8 @@ describe("checkCountOnly", () => {
 		expect(read).toHaveBeenCalledWith({
 			geoSpaceIds: [`geo${SPACE}`],
 			typeId: TYPE,
-			where: {property: EDGE, targets: [T1]},
+			// The union form, never `.where`: geo-db answers 0 to a `.where` under a property the Space does not declare.
+			anyOf: [{property: EDGE, targets: [T1]}],
 		})
 	})
 
@@ -400,6 +400,7 @@ describe("checkCountOnly", () => {
 			result: "unsupported",
 			reason: "count_refused",
 		})
+		__resetCountRefusalsForTests()
 		const read = vi.fn()
 		const unmapped: CountOnlyPlan = {roots: [{...(ONE.roots[0] as object), spaceIds: ["dead"]} as never]}
 		expect(await checkCountOnly(deps(read), unmapped, body(1), "t")).toEqual({
@@ -626,7 +627,7 @@ describe("checkCountOnly client_failed lowered-document log", () => {
 			targetCount: 1,
 			scope: "spaces",
 			spaceCount: 1,
-			document: typeCountDocument({typeId: TYPE, where: {property: EDGE, targets: [T1]}}),
+			document: typeCountDocument({typeId: TYPE, anyOf: [{property: EDGE, targets: [T1]}]}),
 			suppressed: 0,
 		})
 		expect(JSON.stringify(payload)).not.toContain("SECRET_USER_TEXT")
@@ -658,7 +659,7 @@ describe("checkCountOnly client_failed lowered-document log", () => {
 			targetCount: 2,
 			scope: "every",
 			spaceCount: 0,
-			document: typeCountDocument({typeId: TYPE, where: {property: EDGE, targets: [T1, T2]}}),
+			document: typeCountDocument({typeId: TYPE, anyOf: [{property: EDGE, targets: [T1, T2]}]}),
 			suppressed: 0,
 		})
 	})
@@ -716,7 +717,7 @@ describe("checkCountOnly client_failed lowered-document log", () => {
 		}
 		await checkCountOnly(shadowDeps, widest, body(1), "t")
 		const payload = documentLogs(shadowDeps)[0]?.[1] as {document: string}
-		const full = typeCountDocument({typeId: TYPE, where: {property: EDGE, targets: [T1, T2, T3, T4]}})
+		const full = typeCountDocument({typeId: TYPE, anyOf: [{property: EDGE, targets: [T1, T2, T3, T4]}]})
 		expect(full.length).toBeLessThan(512)
 		expect(payload.document).toBe(full)
 	})
@@ -766,8 +767,11 @@ describe("checkCountOnly client_failed lowered-document log", () => {
 		expect(logged).toContain(T1)
 	})
 
-	it("with the where guard declined (the default) a where root logs no document because it never reads", async () => {
-		COUNT_WHERE_GUARD.declined = true
+	it("with the shadow switch declined a where root logs no document because it never reads", async () => {
+		COUNT_WHERE_SHADOW_GUARD.declined = true
+		onTestFinished(() => {
+			COUNT_WHERE_SHADOW_GUARD.declined = false
+		})
 		const read = vi.fn()
 		const shadowDeps = deps(read)
 		expect(await checkCountOnly(shadowDeps, ONE, body(1), "t")).toEqual({
@@ -795,9 +799,45 @@ describe("checkCountOnly client_failed lowered-document log", () => {
 	})
 })
 
-describe("count with a reference-term where is declined until geo-db's count fix rolls", () => {
+describe("the count-with-where switches", () => {
+	it("serving declines a reference term and the shadow reads it", () => {
+		expect(COUNT_WHERE_GUARD.declined).toBe(true)
+		expect(COUNT_WHERE_SHADOW_GUARD.declined).toBe(false)
+	})
+
+	it("sends a target named twice once", () => {
+		expect(typeCountDocument({typeId: TYPE, anyOf: [{property: EDGE, targets: [T1, T1]}]})).toContain(
+			`.@"${EDGE}" = .{ .eq = "${T1}" }`,
+		)
+		expect(typeCountDocument({typeId: TYPE, where: {property: EDGE, targets: [T1, T2, T1]}})).toContain(
+			`.in = .{ "${T1}", "${T2}" }`,
+		)
+	})
+
+	it("does not ask a refused Space and property again until the refusal expires", async () => {
+		vi.useFakeTimers()
+		onTestFinished(() => {
+			vi.useRealTimers()
+		})
+		const read = vi.fn(async () => {
+			throw new GeoDbError("client_failed", "refused: DefiniteRefusal MalformedRequest span 1..2")
+		})
+		const refused = {result: "unsupported", reason: "count_refused"}
+		expect(await checkCountOnly(deps(read), ONE, body(7), "t")).toEqual(refused)
+		expect(await checkCountOnly(deps(read), ONE, body(7), "t")).toEqual(refused)
+		expect(read).toHaveBeenCalledTimes(1)
+		vi.advanceTimersByTime(COUNT_REFUSAL_TTL_MS)
+		expect(await checkCountOnly(deps(read), ONE, body(7), "t")).toEqual(refused)
+		expect(read).toHaveBeenCalledTimes(2)
+	})
+})
+
+describe("a count with a reference term with the shadow switch declined", () => {
 	beforeEach(() => {
-		COUNT_WHERE_GUARD.declined = true
+		COUNT_WHERE_SHADOW_GUARD.declined = true
+	})
+	afterEach(() => {
+		COUNT_WHERE_SHADOW_GUARD.declined = false
 	})
 
 	it("records unsupported count_where_declined for a root with a where, and never reads geo-db", async () => {
@@ -833,8 +873,11 @@ describe("the entitiesConnection shadow while count-with-where is declined", () 
 			response: Response.json(payload),
 		} as never)
 	beforeEach(() => {
-		COUNT_WHERE_GUARD.declined = true
+		COUNT_WHERE_SHADOW_GUARD.declined = true
 		__resetGatewayMetricsForTests()
+	})
+	afterEach(() => {
+		COUNT_WHERE_SHADOW_GUARD.declined = false
 	})
 
 	it("counts a where count unsupported_selection{count_where_declined}, never a mismatch, and reads nothing", async () => {

@@ -86,7 +86,7 @@ export const UNSUPPORTED_REASONS = [
 	"count_only_edge_space",
 	/** A `totalCount`-only `entitiesConnection` lowered to geo-db's count form that the serve refused (`.args.count` with `.where` is geo-db DR-154 item 8 or later): the serve has not rolled yet. */
 	"count_refused",
-	/** A count form with a reference-term `.where` (`totalCount`-only `entitiesConnection`, distinct-count `relationsConnection`): geo-db answers members 0 where Postgres has rows until its count fix rolls, so serve and shadow decline it together (COUNT_WHERE_GUARD). */
+	/** A count form with a reference term (`totalCount`-only `entitiesConnection`, distinct-count `relationsConnection`) that its switch turns off: `COUNT_WHERE_GUARD` when serving, `COUNT_WHERE_SHADOW_GUARD` in the shadow. */
 	"count_where_declined",
 	/** A `totalCount`-only `entitiesConnection` lowered to the count form whose walk did not reach the end within the pages the tool fetched, so the sum is not the count. */
 	"count_incomplete",

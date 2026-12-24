@@ -622,7 +622,9 @@ export function typeScanDocument(request: Omit<TypeScanRequest, "geoSpaceIds">):
 	return `.{ .version = 1, .select = .{ .t = .{ .field = "entities", .args = .{ .types = .{ ${types} }, .first = ${request.first} } } } }`
 }
 
-const refCountTerm = ({property, targets}: {property: string; targets: string[]}) => {
+const refCountTerm = ({property, targets: named}: {property: string; targets: string[]}) => {
+	// Each target is sent once.
+	const targets = [...new Set(named)]
 	const operand =
 		targets.length === 1 ? `.eq = "${targets[0]}"` : `.in = .{ ${targets.map((id) => `"${id}"`).join(", ")} }`
 	return `.@"${property}" = .{ ${operand} }`

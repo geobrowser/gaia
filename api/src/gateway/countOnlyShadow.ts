@@ -23,11 +23,49 @@ import type {EntityShadowDeps} from "./entityShadow"
 import type {CountOnlyPlan, CountOnlyRoot, LightOutcome} from "./lightShadow"
 
 /**
- * geo-db's count form with a reference-term `.where` answers `members: 0, complete: true` where Postgres has rows (W-ZBDA:
- * `*` 0 against Postgres 4504). Until its count fix is rolled, serve and shadow both decline every count that carries one,
- * so the shadow judges exactly what serving answers. Set `declined` to `false` (or delete this object and its three uses) when the fix rolls.
+ * Serving declines every count with a reference term. Only the shadow reads those counts (`COUNT_WHERE_SHADOW_GUARD`).
  */
 export const COUNT_WHERE_GUARD = {declined: true}
+
+/**
+ * The shadow's own switch for counts with a reference term; set `declined` to stop its reads. The shadow sends the term as
+ * a one-branch `any_of`, never as `.where`: `.where` reads its operand as text under a property the scope's Spaces do not
+ * declare and answers 0 with `complete: true`, while `any_of` refuses that document (`count_refused`).
+ */
+export const COUNT_WHERE_SHADOW_GUARD = {declined: false}
+
+/**
+ * A refused read ends its geodb-client worker, and a count under a property its Spaces do not declare is refused every
+ * time. A refused (scope, Type, properties) read is therefore not asked again for this long.
+ */
+export const COUNT_REFUSAL_TTL_MS = 10 * 60_000
+/** Most refused reads remembered; the oldest is forgotten past it. */
+export const MAX_COUNT_REFUSALS = 1024
+
+/** Refused read to the time it may be asked again, oldest first. */
+const refusedCounts = new Map<string, number>()
+
+export function __resetCountRefusalsForTests(): void {
+	refusedCounts.clear()
+}
+
+export const countRefusalKey = (geoSpaceIds: string[] | "every", typeId: string, properties: string[]): string =>
+	`${geoSpaceIds === "every" ? "*" : [...geoSpaceIds].sort().join(",")} ${typeId} ${[...properties].sort().join(",")}`
+
+export function countRefusedLately(key: string): boolean {
+	const until = refusedCounts.get(key)
+	if (until === undefined) return false
+	if (Date.now() < until) return true
+	refusedCounts.delete(key)
+	return false
+}
+
+export function noteCountRefusal(key: string): void {
+	refusedCounts.delete(key)
+	refusedCounts.set(key, Date.now() + COUNT_REFUSAL_TTL_MS)
+	const [oldest] = refusedCounts.keys()
+	if (refusedCounts.size > MAX_COUNT_REFUSALS && oldest !== undefined) refusedCounts.delete(oldest)
+}
 
 /** Minimum gap between lowered-document logs on `client_failed`: one line per minute per pod. */
 export const CLIENT_FAILED_LOG_WINDOW_MS = 60_000
@@ -92,7 +130,7 @@ export async function geoScopeOf(
 function logClientFailedDocument(
 	deps: EntityShadowDeps,
 	label: string,
-	request: {geoSpaceIds: string[] | "every"; typeId: string; where?: {property: string; targets: string[]}},
+	request: {geoSpaceIds: string[] | "every"; typeId: string; anyOf?: {property: string; targets: string[]}[]},
 	rootCount: number,
 ): void {
 	const now = Date.now()
@@ -103,16 +141,16 @@ function logClientFailedDocument(
 	lastClientFailedLogAt = now
 	const suppressed = suppressedClientFailedLogs
 	suppressedClientFailedLogs = 0
-	const {where} = request
+	const term = request.anyOf?.[0]
 	deps.log.warn(`${label} count client_failed document`, {
 		typeId: request.typeId,
 		roots: rootCount,
-		propertyIds: where ? [where.property] : [],
-		whereShape: !where ? "none" : where.targets.length === 1 ? "eq" : "in",
-		targetCount: where ? where.targets.length : 0,
+		propertyIds: term ? [term.property] : [],
+		whereShape: !term ? "none" : term.targets.length === 1 ? "eq" : "in",
+		targetCount: term ? term.targets.length : 0,
 		scope: request.geoSpaceIds === "every" ? "every" : "spaces",
 		spaceCount: request.geoSpaceIds === "every" ? 0 : request.geoSpaceIds.length,
-		document: typeCountDocument({typeId: request.typeId, where}).slice(0, MAX_DOCUMENT_LOG_CHARS),
+		document: typeCountDocument({typeId: request.typeId, anyOf: request.anyOf}).slice(0, MAX_DOCUMENT_LOG_CHARS),
 		suppressed,
 	})
 }
@@ -126,11 +164,16 @@ async function readRoot(
 ): Promise<{ok: true; count: TypeCount} | {ok: false; outcome: LightOutcome}> {
 	const readTypeCount = deps.geoDb.readTypeCount?.bind(deps.geoDb)
 	if (!readTypeCount) return {ok: false, outcome: {result: "skip"}}
-	if (COUNT_WHERE_GUARD.declined && root.edge)
+	if (COUNT_WHERE_SHADOW_GUARD.declined && root.edge)
 		return {ok: false, outcome: {result: "unsupported", reason: "count_where_declined"}}
 	const scope = await geoScopeOf(deps, root.spaceIds)
 	if (!scope.ok) return scope
 	const geoSpaceIds = scope.geoSpaceIds
+	const refusalKey = root.edge
+		? countRefusalKey(geoSpaceIds, conformingId("entity", root.typeId), [conformingId("entity", root.edge.typeId)])
+		: null
+	if (refusalKey && countRefusedLately(refusalKey))
+		return {ok: false, outcome: {result: "unsupported", reason: "count_refused"}}
 	if (deps.budget && !deps.budget.tryAcquire(1))
 		return {ok: false, outcome: {result: "unsupported", reason: "throttled"}}
 	if (geoSpaceIds === "every") noteEverySpaceRead()
@@ -140,10 +183,12 @@ async function readRoot(
 		typeId: conformingId("entity", root.typeId),
 		...(root.edge
 			? {
-					where: {
-						property: conformingId("entity", root.edge.typeId),
-						targets: [...new Set(root.edge.targets.map((id) => conformingId("entity", id)))],
-					},
+					anyOf: [
+						{
+							property: conformingId("entity", root.edge.typeId),
+							targets: [...new Set(root.edge.targets.map((id) => conformingId("entity", id)))],
+						},
+					],
 				}
 			: {}),
 		...(timeoutMs ? {timeoutMs} : {}),
@@ -159,7 +204,10 @@ async function readRoot(
 		return {ok: true, count}
 	} catch (error) {
 		observeGeoDbRead((performance.now() - started) / 1000, "error")
-		if (isCountRefusal(error)) return {ok: false, outcome: {result: "unsupported", reason: "count_refused"}}
+		if (isCountRefusal(error)) {
+			if (refusalKey) noteCountRefusal(refusalKey)
+			return {ok: false, outcome: {result: "unsupported", reason: "count_refused"}}
+		}
 		deps.log.warn(`${label} count read failed`, {
 			reason: error instanceof GeoDbError ? error.reason : "error",
 			error: String(error),

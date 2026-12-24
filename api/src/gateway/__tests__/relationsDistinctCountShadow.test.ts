@@ -1,7 +1,7 @@
 import {parse} from "graphql"
 import {afterEach, beforeEach, describe, expect, it, vi} from "vitest"
 import {GeoDbError} from "../../geodb/client"
-import {COUNT_WHERE_GUARD} from "../countOnlyShadow"
+import {__resetCountRefusalsForTests, COUNT_WHERE_SHADOW_GUARD} from "../countOnlyShadow"
 import type {EntityShadowDeps} from "../entityShadow"
 import {__resetGatewayMetricsForTests, renderGatewayMetrics} from "../metrics"
 import {createPointReadShadows} from "../pointReadShadows"
@@ -28,12 +28,12 @@ const COUNT = "aggregates { distinctCount { fromEntityId } }"
 const analyze = (query: string, variables: Record<string, unknown> = {}) =>
 	analyzeRelationsDistinctCount(parse(query), null, variables)
 
-// The suites below test the count machinery itself; the guard that declines a count with `.where` is tested at the end.
+// Suites that decline the shadow switch put it back here.
 beforeEach(() => {
-	COUNT_WHERE_GUARD.declined = false
+	__resetCountRefusalsForTests()
 })
 afterEach(() => {
-	COUNT_WHERE_GUARD.declined = true
+	COUNT_WHERE_SHADOW_GUARD.declined = false
 })
 
 describe("analyzeRelationsDistinctCount", () => {
@@ -264,7 +264,7 @@ describe("checkRelationsDistinctCount", () => {
 		expect(read).toHaveBeenCalledWith({
 			geoSpaceIds: [GEO_SPACE],
 			typeId: CLAIM_TYPE,
-			where: {property: TOPICS, targets: [T1, T2]},
+			anyOf: [{property: TOPICS, targets: [T1, T2]}],
 		})
 		expect(await checkRelationsDistinctCount(d, PLAN, body("8"), "t")).toMatchObject({
 			result: "mismatch",
@@ -372,6 +372,7 @@ describe("checkRelationsDistinctCount", () => {
 			result: "unsupported",
 			reason: "count_refused",
 		})
+		__resetCountRefusalsForTests()
 		expect(
 			await checkRelationsDistinctCount(deps({readTypeCount: counted(1, false)}), PLAN, body("1"), "t"),
 		).toEqual({
@@ -511,6 +512,57 @@ describe("the relationsConnection shadow with GEODB_RELATIONS_COUNT_SHADOW (Clai
 		})
 	})
 
+	const listing = (toEntityId: string[]) => ({
+		...variables.c.or[0],
+		toEntityId: {in: toEntityId},
+	})
+	const runOr = async (read: ReturnType<typeof counted>, or: unknown[], postgres: string) => {
+		const vars = {c: {or}}
+		const shadow = createPointReadShadows(deps({readTypeCount: read, readCard: selfCard([])}), [
+			"relationsConnection",
+		]).get("relationsConnection")
+		await shadow?.({
+			classification: {
+				operationName: "ClaimRecordCounts",
+				operationType: "query",
+				rootFields: ["relationsConnection"],
+			},
+			params: {query, operationName: "ClaimRecordCounts", variables: vars},
+			document: parse(query),
+			response: Response.json(body(postgres)),
+		})
+	}
+
+	it("drops a branch with an empty target list from the read", async () => {
+		const read = counted(4)
+		await runOr(read, [listing([T1]), {...listing([]), typeId: {is: SOURCES}}], "4")
+		expect(totals("relationsConnection")).toEqual({match: 1})
+		expect(read).toHaveBeenCalledWith({
+			geoSpaceIds: [GEO_SPACE],
+			typeId: CLAIM_TYPE,
+			anyOf: [{property: TOPICS, targets: [T1]}],
+		})
+	})
+
+	it("counts zero without a read when every branch has an empty target list", async () => {
+		const read = counted(4)
+		await runOr(read, [listing([])], "0")
+		expect(totals("relationsConnection")).toEqual({match: 1})
+		await runOr(read, [listing([])], "3")
+		expect(totals("relationsConnection")).toEqual({match: 1, mismatch: 1})
+		expect(read).not.toHaveBeenCalled()
+	})
+
+	it("does not ask a refused Space and property again", async () => {
+		const read = vi.fn(async () => {
+			throw new GeoDbError("client_failed", "refused: DefiniteRefusal MalformedRequest span 1..2")
+		})
+		await run(deps({readTypeCount: read, readCard: selfCard([])}), body("4"))
+		await run(deps({readTypeCount: read, readCard: selfCard([])}), body("4"))
+		expect(totals("relationsConnection", "gaia_api_gateway_shadow_unsupported_total")).toEqual({count_refused: 2})
+		expect(read).toHaveBeenCalledTimes(1)
+	})
+
 	it("stays unsupported_selection{count_only} and reads nothing when the flag is off", async () => {
 		const read = counted(4)
 		await run(deps({readTypeCount: read}, {relationsCount: false}), body("4"))
@@ -520,9 +572,9 @@ describe("the relationsConnection shadow with GEODB_RELATIONS_COUNT_SHADOW (Clai
 	})
 })
 
-describe("relationsConnection distinct count is declined until geo-db's count fix rolls", () => {
+describe("relationsConnection distinct count with the shadow switch declined", () => {
 	beforeEach(() => {
-		COUNT_WHERE_GUARD.declined = true
+		COUNT_WHERE_SHADOW_GUARD.declined = true
 	})
 
 	it("records unsupported count_where_declined and never reads the count", async () => {
@@ -538,7 +590,7 @@ describe("relationsConnection distinct count is declined until geo-db's count fi
 
 describe("the relationsConnection shadow while the distinct count is declined", () => {
 	beforeEach(() => {
-		COUNT_WHERE_GUARD.declined = true
+		COUNT_WHERE_SHADOW_GUARD.declined = true
 		__resetGatewayMetricsForTests()
 	})
 	const query = `query ClaimRecordCounts($c: RelationFilter!) { n: relationsConnection(filter: $c) { ${COUNT} } }`
@@ -689,7 +741,7 @@ describe("the distinct count with no relation spaceId, across Spaces as Postgres
 	})
 
 	it("does not use the Space-scoped count, so the count guard does not decline it", async () => {
-		COUNT_WHERE_GUARD.declined = true
+		COUNT_WHERE_SHADOW_GUARD.declined = true
 		const geoDb = store()
 		expect(await check(geoDb, POSTGRES)).toMatchObject({result: "match"})
 		expect(geoDb.readTypeCount).not.toHaveBeenCalled()
@@ -768,7 +820,7 @@ describe("the distinct count with no relation spaceId, across Spaces as Postgres
 describe("the claim stance counters (ClaimStanceCounts)", () => {
 	beforeEach(() => {
 		__resetGatewayMetricsForTests()
-		COUNT_WHERE_GUARD.declined = true
+		COUNT_WHERE_SHADOW_GUARD.declined = true
 	})
 	const P = `geo${SPACE}`.slice(0, 32)
 	const V = `geo${OTHER_SPACE}`.slice(0, 32)
