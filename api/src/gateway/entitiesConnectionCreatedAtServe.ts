@@ -293,6 +293,8 @@ export type CreatedAtServeDeps = EntitiesServeDeps & {
 	spacesOf?: (geoSpaceIds: string[]) => Promise<Map<string, SpaceRow>>
 	/** Every geo-db Space, for a page with no Space argument (GEODB_EVERY_SPACE_READS). Absent: such a page declines. */
 	allGeoSpaces?: () => Promise<string[]>
+	/** The most sequential reads an ordered page may take; 1 (the serve) declines a page whose lookahead is past MAX_PAGE. */
+	orderedReads?: number
 }
 
 /** The most rows, and sequential geo-db reads, a no-order page's whole-set read may take (10 chunks of MAX_PAGE). */
@@ -333,7 +335,8 @@ export async function serveCreatedAt(
 	// The request itself outruns the cap: no read could answer it, so it is told apart from a read that came back possibly partial.
 	// A page with no order is the primary-key order, which only the whole set can answer, so it is read in chunks (below).
 	const wholeSet = !plan.order
-	if (needed > (wholeSet ? MAX_WHOLE_SET_ROWS + 1 : MAX_PAGE))
+	const orderedReads = deps.orderedReads ?? 1
+	if (needed > (wholeSet ? MAX_WHOLE_SET_ROWS + 1 : orderedReads > 1 ? MAX_PAGE + 1 : MAX_PAGE))
 		return decline("truncated_over_max_page", truncatedShape(plan))
 	// The cursor's own second stays in range (rows of it before the cursor's id are dropped below).
 	let gte = plan.gte
@@ -344,13 +347,13 @@ export async function serveCreatedAt(
 	}
 	if (gte === null && lt === null) return decline("filter")
 	type ReadRows = Awaited<ReturnType<typeof readTypeCreatedAt>>
-	const readOnce = (from: number | null, direction: "asc" | "desc"): Promise<ReadRows> =>
+	const readOnce = (from: number | null, direction: "asc" | "desc", to: number | null = lt): Promise<ReadRows> =>
 		readTypeCreatedAt({
 			geoSpaceIds,
 			typeId: conformingId("entity", plan.typeId),
 			direction,
 			...(from !== null ? {gteMicros: `${from}000000`} : {}),
-			...(lt !== null && Number.isFinite(lt) ? {ltMicros: `${lt}000000`} : {}),
+			...(to !== null && Number.isFinite(to) ? {ltMicros: `${to}000000`} : {}),
 			first: MAX_PAGE,
 			...(timeoutMs ? {timeoutMs} : {}),
 		})
@@ -358,8 +361,31 @@ export async function serveCreatedAt(
 	let full: boolean
 	try {
 		if (!wholeSet) {
-			read = await readOnce(gte, plan.order?.direction ?? "asc")
+			const direction = plan.order?.direction ?? "asc"
+			read = await readOnce(gte, direction)
 			full = read.length >= MAX_PAGE
+			// Each further chunk starts at the last row's second, inclusive, so a second split across two chunks is seen
+			// whole; the repeats are dropped by entity.
+			const seen = new Set(read.map((row) => row.entity))
+			let from = gte
+			let to = lt
+			for (let reads = 1; reads < orderedReads && full; reads++) {
+				if (signal.aborted) return decline("timeout")
+				const nanos = instantNanos(read[read.length - 1]?.raw as string)
+				if (nanos === null) return decline("error")
+				const second = Number(nanos / 1_000_000_000n)
+				const [nextFrom, nextTo] = direction === "asc" ? [second, to] : [from, second + 1]
+				// MAX_PAGE rows in one second: the chunk cannot advance.
+				if (nextFrom === from && nextTo === to) return decline("truncated", truncatedShape(plan))
+				;[from, to] = [nextFrom, nextTo]
+				const chunk = await readOnce(from, direction, to)
+				full = chunk.length >= MAX_PAGE
+				for (const row of chunk) {
+					if (seen.has(row.entity)) continue
+					seen.add(row.entity)
+					read.push(row)
+				}
+			}
 		} else {
 			// Ascending chunks, each starting at the previous chunk's last second (inclusive, so a second split across two chunks
 			// is seen whole; the repeats are dropped by entity). A chunk under MAX_PAGE ends the set.

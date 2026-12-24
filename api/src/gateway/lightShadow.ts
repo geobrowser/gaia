@@ -1443,10 +1443,11 @@ export type CountOnlyPlan = {roots: CountOnlyRoot[]}
 /** Most targets a lowered relation term names: geo-db's bound on an `in` set of a count's `where`. */
 export const MAX_COUNT_ONLY_TARGETS = 4
 /**
- * Most aliased roots one operation lowers (each is one geo-db read, bounded by its read budget, DR-154/155). 12 covers a
- * 4-topic TopicConnectionCounts document (3 roots per topic; its caller's p95 is 3 topics, max 7).
+ * Most aliased roots one operation lowers (each is one geo-db read, bounded by its read budget, DR-154/155). 15 covers a
+ * 5-topic TopicConnectionCounts document (3 roots per topic, its caller batches up to 10); more would not fit the
+ * shadow read budget's burst of 15 in production.
  */
-export const MAX_COUNT_ONLY_ROOTS = 12
+export const MAX_COUNT_ONLY_ROOTS = 15
 /** Vote-filter arguments that have no geo-db count form. */
 const COUNT_ONLY_VOTED_BY_ARGS = new Set(["votedBy", "votedByKinds", "votedByTypes"])
 

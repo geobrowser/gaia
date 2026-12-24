@@ -22,8 +22,19 @@
  * a mismatch can be a missing time, not a wrong order. It never changes a response.
  */
 
+import {conformingId} from "../geodb/card"
+import {MAX_PAGE} from "../geodb/client"
 import {noteEverySpaceRead} from "../geodb/failReason"
 import {observeGeoDbRead} from "../geodb/metrics"
+import {
+	compareFeedLists,
+	feedCardReads,
+	feedEntityIds,
+	isFeedIdKey,
+	MAX_FEED_NODES,
+	type NodeRelationList,
+	splitFeedList,
+} from "./createdAtFeedLists"
 import {
 	type CreatedAtPlan,
 	MAX_WHOLE_SET_READS,
@@ -32,7 +43,7 @@ import {
 } from "./entitiesConnectionCreatedAtServe"
 import type {EntityShadowDeps} from "./entityShadow"
 import type {LightOutcome} from "./lightShadow"
-import type {MismatchPart, UnsupportedReason} from "./metrics"
+import type {MismatchPart, UncomparedReason, UnsupportedReason} from "./metrics"
 
 type Json = Record<string, unknown>
 const record = (v: unknown): Json | null => (v && typeof v === "object" && !Array.isArray(v) ? (v as Json) : null)
@@ -54,16 +65,25 @@ function cursorIdOf(cursor: unknown): string | null {
 /** The longest a whole-set page may take in all, whatever the per-read timeout. */
 const WHOLE_SET_DEADLINE_CAP_MS = 10_000
 
+/** A createdAt page to compare; `list` when its nodes carry a relation list and no id (createdAtFeedLists.ts). */
+export type CreatedAtShadowPlan = CreatedAtPlan & {list?: NodeRelationList}
+
 /** The plan of a createdAt page the shadow compares, or null when the document is not that form (or flag off). */
 export function createdAtPageShadowPlan(
 	deps: Pick<EntityShadowDeps, "createdAtPage">,
 	document: Parameters<typeof planCreatedAtServe>[0],
 	operationName: string | null,
 	variables: Record<string, unknown>,
-): CreatedAtPlan | null {
+): CreatedAtShadowPlan | null {
 	if (deps.createdAtPage !== true) return null
 	try {
 		return planCreatedAtServe(document, operationName, variables)
+	} catch {}
+	try {
+		const feed = splitFeedList(document, operationName, variables)
+		if (!feed) return null
+		const plan = planCreatedAtServe(feed.document, operationName, variables)
+		return plan?.order && plan.first <= MAX_FEED_NODES ? {...plan, list: feed.list} : null
 	} catch {
 		// Another form (or one the plan cannot answer exactly): the existing light shadow takes it.
 		return null
@@ -85,7 +105,7 @@ const UNSUPPORTED_OF: Readonly<Record<string, UnsupportedReason>> = {
 /** Compares one planned page of PostGraphile's answer with geo-db's. Never throws. */
 export async function checkCreatedAtPage(
 	deps: EntityShadowDeps,
-	plan: CreatedAtPlan,
+	plan: CreatedAtShadowPlan,
 	body: unknown,
 	label: string,
 ): Promise<LightOutcome> {
@@ -93,7 +113,16 @@ export async function checkCreatedAtPage(
 	if (!root || root.errors !== undefined) return {result: "skip"}
 	const pg = record(record(root.data)?.[plan.key])
 	if (!pg) return {result: "skip"}
-	if (deps.budget && !deps.budget.tryAcquire(1)) return {result: "unsupported", reason: "throttled"}
+	const {list} = plan
+	const readCards = deps.geoDb.readCards?.bind(deps.geoDb)
+	// The list is read across every Space, as PostGraphile reads it.
+	if (list && (!readCards || !deps.allGeoSpaces)) return {result: "unsupported", reason: "no_space"}
+	// The page's lookahead row is past MAX_PAGE: the feed takes one more read for it.
+	const orderedReads = list && plan.offset + plan.first + 1 > MAX_PAGE ? 2 : 1
+	if (deps.budget && !deps.budget.tryAcquire(orderedReads)) return {result: "unsupported", reason: "throttled"}
+	const cardBudget = deps.everySpaceBudget ?? deps.budget
+	if (list && cardBudget && !cardBudget.tryAcquire(feedCardReads(plan.first)))
+		return {result: "unsupported", reason: "throttled"}
 	const started = performance.now()
 	if (plan.spaceIds === null) noteEverySpaceRead()
 	const timeoutMs = plan.spaceIds === null ? deps.everySpaceTimeoutMs : deps.shadowPointReadTimeoutMs
@@ -112,6 +141,7 @@ export async function checkCreatedAtPage(
 			...(deps.spacesOf ? {spacesOf: deps.spacesOf} : {}),
 			typeScan: deps.typeScan === true,
 			multiSpace: deps.multiSpace === true,
+			orderedReads,
 			...(deps.allGeoSpaces ? {allGeoSpaces: deps.allGeoSpaces} : {}),
 		},
 		plan,
@@ -128,6 +158,7 @@ export async function checkCreatedAtPage(
 	}
 	const geo = record(served.data[plan.key]) ?? {}
 	const parts = new Set<MismatchPart>()
+	const uncompared = new Set<UncomparedReason>()
 	const detail: Json = {createdAtPage: true, first: plan.first, offset: plan.offset}
 	for (const field of plan.connectionFields) {
 		if (field.name === "nodes") {
@@ -140,7 +171,8 @@ export async function checkCreatedAtPage(
 			detail.postgres = want.length
 			detail.geoDb = got.length
 			for (const leaf of plan.nodeFields) {
-				if (leaf.name === "__typename") continue
+				// The feed's added id is not in PostGraphile's answer.
+				if (leaf.name === "__typename" || (list && isFeedIdKey(leaf.key))) continue
 				if (leaf.name === "spacesIn") {
 					// Both sides list a Space once, in Space id order: compared as that list of (id, type).
 					const spaces = (n: unknown) =>
@@ -177,6 +209,38 @@ export async function checkCreatedAtPage(
 			}
 			// Equal ids with a differing length cannot happen; a length difference with no id selected is still the page.
 			if (want.length !== got.length) parts.add("ordered_page")
+			if (list && readCards && got.length > 0) {
+				const entityIds = feedEntityIds(got)
+				const cardsStarted = performance.now()
+				noteEverySpaceRead()
+				let rows: Awaited<ReturnType<typeof readCards>>
+				try {
+					rows = await readCards({
+						geoSpaceIds: "every",
+						entityIds,
+						property: conformingId("entity", list.typeId),
+						...(deps.everySpaceTimeoutMs ? {timeoutMs: deps.everySpaceTimeoutMs} : {}),
+					})
+				} catch (error) {
+					observeGeoDbRead((performance.now() - cardsStarted) / 1000, "error")
+					deps.log.warn(`${label} createdAt feed lists read failed`, {error: String(error)})
+					return {result: "failed"}
+				}
+				observeGeoDbRead((performance.now() - cardsStarted) / 1000, "ok")
+				const lists = compareFeedLists(list, want, entityIds, rows)
+				if (lists.unreadable) return {result: "skip"}
+				// The page selects no id, so only the cursor names a member.
+				uncompared.add("order_completeness")
+				for (const reason of lists.uncompared) uncompared.add(reason)
+				if (lists.differsAt !== null) {
+					parts.add("relations_membership")
+					detail.listAt = {index: lists.differsAt}
+					detail.differingIds = [
+						...((detail.differingIds as string[] | undefined) ?? []),
+						entityIds[lists.differsAt],
+					]
+				}
+			}
 		} else if (field.name === "pageInfo") {
 			const wantInfo = record(pg[field.key]) ?? {}
 			const gotInfo = record(geo[field.key]) ?? {}
@@ -193,6 +257,6 @@ export async function checkCreatedAtPage(
 			}
 		}
 	}
-	if (parts.size === 0) return {result: "match", uncompared: [], detail}
-	return {result: "mismatch", uncompared: [], detail: {...detail, parts: [...parts]}}
+	if (parts.size === 0) return {result: "match", uncompared: [...uncompared], detail}
+	return {result: "mismatch", uncompared: [...uncompared], detail: {...detail, parts: [...parts]}}
 }
