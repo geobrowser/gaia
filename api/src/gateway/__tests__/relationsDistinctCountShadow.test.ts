@@ -58,6 +58,32 @@ describe("analyzeRelationsDistinctCount", () => {
 		})
 	})
 
+	it("lowers the counter with no relation spaceId, taking the Space from fromEntity.spaceIds", () => {
+		const filter = `{fromEntity: {spaceIds: {overlaps: ["${SPACE}"]}, typeIds: {overlaps: ["${CLAIM_TYPE}"]}}, toEntityId: {is: "${T1}"}, typeId: {is: "${TOPICS}"}}`
+		expect(analyze(`query { n: relationsConnection(filter: ${filter}) { ${COUNT} } }`)).toEqual({
+			ok: true,
+			plan: {
+				roots: [
+					{
+						key: "n",
+						aggregatesKey: "aggregates",
+						spaceId: SPACE,
+						typeId: CLAIM_TYPE,
+						branches: [{relationTypeId: TOPICS, targets: [T1]}],
+						excludeId: null,
+						anyRelationSpace: true,
+					},
+				],
+			},
+		})
+		// A relation spaceId that names another Space than the entity's stays refused.
+		const other = filter.replace("typeId: {is", `spaceId: {is: "${OTHER_SPACE}"}, typeId: {is`)
+		expect(analyze(`query { n: relationsConnection(filter: ${other}) { ${COUNT} } }`)).toEqual({
+			ok: false,
+			reason: "count_only",
+		})
+	})
+
 	it("lowers a multi-branch or (Topics-or-Sources ClaimRecordCounts) sharing Space, type, and exclusion", () => {
 		const branch = (rel: string, targets: string) =>
 			`{fromEntity: {id: {isNot: "${CLAIM}"}, spaceIds: {overlaps: ["${SPACE}"]}, typeIds: {overlaps: ["${CLAIM_TYPE}"]}}, spaceId: {is: "${SPACE}"}, toEntityId: {in: [${targets}]}, typeId: {is: "${rel}"}}`
@@ -577,5 +603,161 @@ describe("analyzeRelationsDistinctCount root cap", () => {
 
 	it("refuses an operation with no relationsConnection root", () => {
 		expect(analyze("query { entities { id } }")).toEqual({ok: false, reason: "count_only"})
+	})
+})
+
+// Without a relation `spaceId`, Postgres counts an entity of Type K (typed in any Space) that holds data in Space S and a
+// relation R to a target written in ANY Space. The fake store below holds statements by Space and answers every read the
+// shadow may make, so the expected number is Postgres's whichever route geo-db's answer takes.
+describe("the distinct count with no relation spaceId, across Spaces as Postgres counts it", () => {
+	const S = `geo${SPACE}`.slice(0, 32)
+	const O = `geo${OTHER_SPACE}`.slice(0, 32)
+	const CREATED_AT = "74d9c34835444345969a3c9d70362ea5"
+	const NAME = "a126ca530c8e48d5b88882c734c38935"
+	// v4-shaped, so the filter's ids are used as written.
+	const id = (n: number) => `eeeeeeeeeeee4eee8eee${n.toString(16).padStart(12, "e")}`
+	type Statement = {entity: string; space: string; prop: string; raw: string}
+	const st = (entity: string, space: string, prop: string, raw: string): Statement => ({entity, space, prop, raw})
+	const claim = (n: number, typedIn: string, relatedIn: string, target = T1) => [
+		st(id(n), typedIn, TYPES, CLAIM_TYPE),
+		st(id(n), relatedIn, TOPICS, target),
+	]
+	const STORE: Statement[] = [
+		// 1: everything in S. Counted.
+		...claim(1, S, S),
+		// 2: the relation is written in another Space. Counted by Postgres.
+		...claim(2, S, O),
+		// 3: typed in another Space, in S by a name. Counted.
+		...claim(3, O, O),
+		st(id(3), S, NAME, "x"),
+		// 4: nothing in S. Not counted.
+		...claim(4, O, O),
+		// 5: only a createdAt cell in S, which Postgres has no row for. Not counted.
+		...claim(5, O, O),
+		st(id(5), S, CREATED_AT, "1"),
+		// 6: not a claim. Not counted.
+		st(id(6), S, TOPICS, T1),
+		// 7: two relations, two Spaces. Counted once.
+		...claim(7, S, S),
+		st(id(7), O, TOPICS, T1),
+	]
+	const POSTGRES = "4" // entities 1, 2, 3 and 7
+
+	const inScope = (scope: string[] | "every") => (s: Statement) => scope === "every" || scope.includes(s.space)
+	const store = (statements: Statement[] = STORE) => ({
+		readTypeCount: vi.fn(async (a: {geoSpaceIds: string[] | "every"; where?: {targets: string[]}}) => {
+			const seen = statements.filter(inScope(a.geoSpaceIds))
+			const members = new Set(
+				seen
+					.filter((s) => s.prop === TOPICS && a.where?.targets.includes(s.raw))
+					.map((s) => s.entity)
+					.filter((e) => seen.some((s) => s.entity === e && s.raw === CLAIM_TYPE)),
+			).size
+			return {members, scanned: members, complete: true}
+		}),
+		readBacklinks: vi.fn(async (a: {geoSpaceIds: string[] | "every"; entityId: string; limit: number}) =>
+			statements
+				.filter(inScope(a.geoSpaceIds))
+				.filter((s) => s.raw === a.entityId)
+				.slice(0, a.limit)
+				.map((s) => ({prop: s.prop, raw: s.raw, from: s.entity, space: s.space})),
+		),
+		readCards: vi.fn(async (a: {geoSpaceIds: string[] | "every"; entityIds: string[]; property?: string}) =>
+			statements
+				.filter(inScope(a.geoSpaceIds))
+				.filter((s) => a.entityIds.includes(s.entity))
+				.filter((s) => a.property === undefined || s.prop === a.property),
+		),
+	})
+	const planOf = (extra = "") => {
+		const a = analyze(
+			`query { n: relationsConnection(filter: {fromEntity: {${extra}spaceIds: {overlaps: ["${SPACE}"]}, typeIds: {overlaps: ["${CLAIM_TYPE}"]}}, toEntityId: {is: "${T1}"}, typeId: {is: "${TOPICS}"}}) { ${COUNT} } }`,
+		)
+		if (!a.ok) throw new Error(a.reason)
+		return a.plan
+	}
+	const every = {allGeoSpaces: async () => [S, O]}
+	const check = (geoDb: ReturnType<typeof store>, expected: string, plan = planOf()) =>
+		checkRelationsDistinctCount(deps(geoDb, every), plan, body(expected), "t")
+
+	it("matches Postgres, counting relations written in other Spaces", async () => {
+		expect(await check(store(), POSTGRES)).toMatchObject({result: "match"})
+	})
+
+	it("leaves the excluded entity out", async () => {
+		expect(await check(store(), "3", planOf(`id: {isNot: "${id(2)}"}, `))).toMatchObject({result: "match"})
+	})
+
+	it("does not use the Space-scoped count, so the count guard does not decline it", async () => {
+		COUNT_WHERE_GUARD.declined = true
+		const geoDb = store()
+		expect(await check(geoDb, POSTGRES)).toMatchObject({result: "match"})
+		expect(geoDb.readTypeCount).not.toHaveBeenCalled()
+	})
+
+	it("still reports a different count as a mismatch", async () => {
+		expect(await check(store(), "5")).toMatchObject({
+			result: "mismatch",
+			detail: {differing: [{postgres: 5, geoDb: 4}]},
+		})
+	})
+
+	it("declines without the every-Space reads rather than comparing one Space's count", async () => {
+		const geoDb = store()
+		expect(await checkRelationsDistinctCount(deps(geoDb), planOf(), body(POSTGRES), "t")).toEqual({
+			result: "unsupported",
+			reason: "no_space",
+		})
+		expect(geoDb.readTypeCount).not.toHaveBeenCalled()
+	})
+
+	it("declines a target with more referrers than one read holds", async () => {
+		const many = Array.from({length: 1024}, (_, i) => st(id(100 + i), S, TOPICS, T1))
+		expect(await check(store(many), "0")).toEqual({result: "unsupported", reason: "count_incomplete"})
+	})
+
+	it("declines more referrers than it will read cards for", async () => {
+		const many = Array.from({length: 161}, (_, i) => st(id(100 + i), S, TOPICS, T1))
+		const geoDb = store(many)
+		expect(await check(geoDb, "0")).toEqual({result: "unsupported", reason: "batch_size"})
+		expect(geoDb.readCards).not.toHaveBeenCalled()
+	})
+
+	it.each(["everySpaceBudget", "budget"])("is throttled, not wrong, when %s is empty", async (name) => {
+		const d = deps(store(), {...every, [name]: {tryAcquire: () => false}})
+		expect(await checkRelationsDistinctCount(d, planOf(), body(POSTGRES), "t")).toEqual({
+			result: "unsupported",
+			reason: "throttled",
+		})
+	})
+
+	it("fits the most referrers of one target in one burst of the every-Space budget", async () => {
+		let tokens = 6
+		const tryAcquire = (n: number) => {
+			if (n > tokens) return false
+			tokens -= n
+			return true
+		}
+		const many = Array.from({length: 160}, (_, i) => claim(100 + i, S, O)).flat()
+		const d = deps(store(many), {...every, everySpaceBudget: {tryAcquire}})
+		// Typed in S and related in another Space, so all 160 count.
+		expect(await checkRelationsDistinctCount(d, planOf(), body("160"), "t")).toMatchObject({result: "match"})
+	})
+
+	it("is failed on a read error", async () => {
+		const geoDb = store()
+		geoDb.readCards.mockRejectedValue(new GeoDbError("timeout", "slow"))
+		expect(await check(geoDb, POSTGRES)).toEqual({result: "failed"})
+	})
+
+	it("declines an `or` that mixes a branch with a relation spaceId and one without", () => {
+		const from = `fromEntity: {spaceIds: {overlaps: ["${SPACE}"]}, typeIds: {overlaps: ["${CLAIM_TYPE}"]}}`
+		const one = (rel: string, extra: string) =>
+			`{${from}, ${extra}toEntityId: {is: "${T1}"}, typeId: {is: "${rel}"}}`
+		const filter = `{or: [${one(TOPICS, "")}, ${one(SOURCES, `spaceId: {is: "${SPACE}"}, `)}]}`
+		expect(analyze(`query { n: relationsConnection(filter: ${filter}) { ${COUNT} } }`)).toEqual({
+			ok: false,
+			reason: "count_only",
+		})
 	})
 })
