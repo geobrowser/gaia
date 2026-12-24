@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fixture tests for scripts/pin-roll.sh step 0 zero-migrate / wire-only bump classification.
+# Fixture tests for scripts/pin-roll.sh: step 0 zero-migrate / wire-only bump classification and the step 5 check wait.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -304,4 +304,81 @@ out="$(run_resume "$RS" --execute --from 99 2>&1)" || { echo "FAIL (--from 6 sty
 printf '%s' "$out" | grep -Fq "roll: aaaaaaaaaa -> ${RS:0:10}" || { echo "FAIL (resume roll line)"; echo "$out"; exit 1; }
 grep -Fq PREV_PIN=aaaaaaaaaa "$tmp/state/${RS:0:10}.env" || { echo "FAIL (state file overwritten)"; exit 1; }
 
-echo "pin-roll step 0 tests passed"
+# 11. Step 5 check wait. The functions are sourced on their own, with gh and sleep stubbed: GitHub adds check runs to a
+# PR gradually, so a list in which everything has passed can still be missing most of the checks.
+mkdir -p "$tmp/wait/bin"
+cat > "$tmp/wait/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in *"--json state"*) echo MERGED; exit 0 ;; esac
+# the Nth call answers with the Nth response file; the last one repeats
+n=$(( $(cat "$WAIT_DIR/calls" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$WAIT_DIR/calls"
+while [ ! -f "$WAIT_DIR/$n.json" ] && [ "$n" -gt 1 ]; do n=$((n-1)); done
+cat "$WAIT_DIR/$n.json"
+EOF
+printf '#!/usr/bin/env bash\nexit 0\n' > "$tmp/wait/bin/sleep"
+chmod +x "$tmp/wait/bin/gh" "$tmp/wait/bin/sleep"
+{
+  grep -E '^(say|fail)\(\)' "$pin_roll"
+  sed -n '/^wait_until()/,/^}/p' "$pin_roll"
+  sed -n '/^pr_pin()/,/^# true once a freshly fetched/p' "$pin_roll" | sed '1,/^}/d'
+} > "$tmp/wait/funcs.sh"
+
+run() { echo "{\"name\":\"$1\",\"workflowName\":\"${4:-$1}\",\"status\":\"$2\",\"conclusion\":\"${3:-}\"}"; }
+rollup() { local IFS=,; echo "{\"statusCheckRollup\":[$*]}"; }
+ok_a="$(run lint COMPLETED SUCCESS)"
+ok_b="$(run test COMPLETED SUCCESS)"
+busy_b="$(run test IN_PROGRESS)"
+gate_ok="$(run ci-gate COMPLETED SUCCESS)"
+gate_busy="$(run ci-gate IN_PROGRESS)"
+
+wait_failures=0
+wait_case() { # <desc> <want-rc> <want-gh-calls> <pattern> <response>...
+  local desc="$1" want_rc="$2" want_calls="$3" pattern="$4" dir i=0 r out rc=0 calls; shift 4
+  dir="$(mktemp -d "$tmp/wait/case.XXXXXX")"
+  for r in "$@"; do i=$((i+1)); printf '%s\n' "$r" > "$dir/$i.json"; done
+  out="$(PATH="$tmp/wait/bin:$PATH" WAIT_DIR="$dir" bash -c '
+    set -uo pipefail; EXEC=1; REPO=o/r; WAIT_PR_S=60; DRY_STOPS=0
+    . "$1"; pr_wait 7' _ "$tmp/wait/funcs.sh" 2>&1)" || rc=$?
+  calls="$(cat "$dir/calls" 2>/dev/null || echo 0)"
+  if [ "$rc" -ne "$want_rc" ] || [ "$calls" -ne "$want_calls" ] || ! printf '%s\n' "$out" | grep -Fq -- "$pattern"; then
+    echo "FAIL (check wait: $desc): want exit $want_rc after $want_calls polls with '$pattern'; got exit $rc after $calls"
+    printf '%s\n' "$out" | sed 's/^/    /'
+    wait_failures=$((wait_failures+1))
+  fi
+}
+
+# with WAIT_PR_S=60 a wait that never ends polls 5 times
+wait_case "waits for checks that are not registered yet" 0 3 "PR #7 checks green" \
+  "$(rollup "$ok_a")" "$(rollup "$ok_a" "$busy_b" "$gate_busy")" "$(rollup "$ok_a" "$ok_b" "$gate_ok")"
+wait_case "an unfinished check is not green" 0 2 "PR #7 checks green" \
+  "$(rollup "$busy_b" "$gate_ok")" "$(rollup "$ok_b" "$gate_ok")"
+wait_case "empty list and unreadable answer are retried" 0 3 "PR #7 checks green" \
+  "$(rollup)" "" "$(rollup "$gate_ok")"
+wait_case "skipped and neutral pass" 0 1 "all 3 checks finished" \
+  "$(rollup "$(run find COMPLETED SKIPPED)" "$(run scan COMPLETED NEUTRAL)" "$gate_ok")"
+wait_case "no ci-gate is never green" 1 5 "the ci-gate check has not appeared" "$(rollup "$ok_a" "$ok_b")"
+wait_case "a job called ci-gate in another workflow is not the gate" 1 5 "the ci-gate check has not appeared" \
+  "$(rollup "$(run ci-gate COMPLETED SUCCESS other)")"
+wait_case "timeout names what is unfinished" 1 5 "timed out after 60s waiting for PR #7 checks: 1 unfinished: test / test" \
+  "$(rollup "$busy_b" "$gate_ok")"
+for c in FAILURE CANCELLED TIMED_OUT ACTION_REQUIRED STARTUP_FAILURE STALE; do
+  wait_case "$c stops at once" 1 1 "failed check: test / test=$c" \
+    "$(rollup "$(run test COMPLETED "$c")" "$gate_busy")"
+done
+wait_case "a skipped ci-gate is not green" 1 1 "ci-gate / ci-gate=SKIPPED" "$(rollup "$ok_a" "$(run ci-gate COMPLETED SKIPPED)")"
+wait_case "pending commit status waits" 0 2 "PR #7 checks green" \
+  "$(rollup '{"context":"ext","state":"PENDING"}' "$gate_ok")" "$(rollup '{"context":"ext","state":"SUCCESS"}' "$gate_ok")"
+wait_case "failed commit status stops at once" 1 1 "failed check: ext=ERROR" "$(rollup '{"context":"ext","state":"ERROR"}' "$gate_ok")"
+# deploy-v2-on-merge rolls a pin by itself unless the merge commit says [manual-roll]
+wait_case "merge instruction holds the auto roll" 0 1 '(#7) [manual-roll]"' "$(rollup "$gate_ok")"
+if grep -Eiq 'merging deploys nothing|is excluded from deploy-v2-on-merge' "$pin_roll"; then
+  echo "FAIL (stale merge text in pin-roll.sh)"; wait_failures=$((wait_failures+1))
+fi
+# the gate the script waits for must still be the workflow and job of that name
+gate_yml="$here/../.github/workflows/ci-gate.yml"
+if ! grep -q '^name: ci-gate$' "$gate_yml" || ! grep -q '^  ci-gate:$' "$gate_yml"; then
+  echo "FAIL (ci-gate workflow or job renamed; update PR_GATE in pin-roll.sh)"; wait_failures=$((wait_failures+1))
+fi
+[ "$wait_failures" -eq 0 ] || { echo "$wait_failures check-wait test(s) failed"; exit 1; }
+
+echo "pin-roll tests passed"
