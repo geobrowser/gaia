@@ -2570,7 +2570,7 @@ StatefulSet, the Deployment `geodb-feeder`, the PVCs `data-geodb-0` and `geodb-f
 | `GeoDbDerivedImageNotUsed` | `geodb_derived_image_outcome{outcome!~"loaded\|off\|absent"} == 1` for 1m (info): serve found a derived image at start and refused it, so the derived table was replayed from the log instead. A slow start, not data loss; the row is published once at start, so it stays up for the process life and clears on the next restart | the `outcome` label on the alert says why; `$K logs geodb-0 --tail=200` around the start for the refusal line. Do not restart `geodb-0` just to clear it |
 | `GeoDbDerivedRefusedCap` | `geodb_derived_refused_cap_total` rose in 15m (warning): a derived write was refused past the table cap; `GeoDbDerivedRowsHigh` warns at 80% first, so this means that warning was missed | `max(geodb_derived_rows)` against `max(geodb_derived_rows_max)` (PromQL via the apiserver proxy); raise `derived_rows_max` in ConfigMap `geodb-serve-config` (one serve restart; section 2d). Do not restart `geodb-0` ahead of that change, since a restart does not make room |
 | `GeoDbDerivedViewFailures` | `geodb_derived_view_failures_total` rose in 15m (warning): a derived view failed to build or refresh | `$K logs geodb-0 --tail=200` for the failing view name, then `geodb_derived_collection_rows` by `collection` for a collection that stopped growing. Do not restart `geodb-0` before reading the log line; a restart rebuilds the view and hides the cause |
-| `GeoDbStoreFenced` | `geodb_store_fenced` is 1 for 1m (critical): serve hit a failed or unsafe write, or found bad data, and refuses every write until the store reopens. Reads still work, and the pod stays Ready, so nothing restarts it | Stop the feeder, then read the cause. Do not restart on a full or failing volume or on corruption. See "GeoDbStoreFenced" below |
+| `GeoDbStoreFenced` | `geodb_store_fenced` is 1 for 1m (critical): serve hit a failed or unsafe write, or found bad data, and refuses every write until the store reopens. Reads still work, and the pod stays Ready, so nothing restarts it | Read the cause. The feeder holds its position and retries, so leave it running. Do not restart on a full or failing volume or on corruption. See "GeoDbStoreFenced" below |
 | `GeoDbStoreFoldRefused` | `geodb_store_fold_refused_total` rose in 15m (warning; must stay 0): Phase 1 staging rejected an atomic `commitSerial` Branch fold before any log write or shared mutation, so the store did not fence | `geodb_store_fenced` must still be 0; `$K logs geodb-0 --tail=200` and the owner-capacity metrics for why staging refused the fold (see ISS-837, ISS-838-417). Do not treat it as a fence or restore from backup: nothing was written |
 | `GeoDbRankedReadsServeFallbackHigh` | more than 10% of ranked reads listed in `GEODB_RANKED_READS_SERVE` (`typeCounts`, `bestOrder`, `entityColumns`, `trending`, `feeds`) fell back to Postgres over 15m (`>= 20` `source="geodb"` + fallback answers, `for: 5m`, warning; silent while `GEODB_RANKED_READS_SERVE` is unset) | `sum by (reason) (increase(gaia_api_ranked_read_serve_fallback_total{read="<read>"}[15m]))` to separate lag (`lag`, `lag_unknown` — check `geodb_feeder_applied_block_puts_total` and `geodb_feeder_consumer_lag`), geo-db errors/timeouts (`timeout`, `error`, `overloaded`, `client_failed`, `bad_request` — `$K logs deploy/api --tail=200` and `$K logs geodb-0 --tail=100`), and declines (`no_source` for `trending`/`feeds`, `not_served`, `too_many_spaces`, `unmapped_space`, `serve_revision`, `resource_exhausted`); revert via §13.4 S3 (`GEODB_RANKED_READS_SERVE=`) if sustained. Do not restart `geodb-0` or raise `GEODB_RANKED_READS_SERVE_MAX_LAG_BLOCKS` / `GEODB_RANKED_READS_SERVE_TIMEOUT_MS` to silence it |
 | `GeoDbHostPoolHeadroomLow` | `geodb_host_pool_priced_peak` over 80% of `geodb_host_pool_records_max` for 15m (warning): one Edit since the last open priced most of the host pool; the peak is a high-water mark, so it clears only at a serve restart | `max(geodb_host_pool_priced_peak) / max(geodb_host_pool_records_max)` (PromQL via the apiserver proxy). An Edit priced past the max is refused ResourceExhausted for good (owner=identity_table row=none) and no checkpoint makes room. Split the feeder's largest Edits or enlarge the pool's share in `serve.cfg` (one serve restart); do not restart `geodb-0` just to clear the peak |
@@ -2617,12 +2617,17 @@ StatefulSet, the Deployment `geodb-feeder`, the PVCs `data-geodb-0` and `geodb-f
 The fence is held in serve's memory, so a new serve process clears it, and reopening the store settles the write that was
 in doubt.
 
-1. Stop the feeder. It treats `refused: DefiniteRefusal StoreFenced` as a verdict on the edit: each intent sent to a fenced
-   serve is written to `errors.jsonl` and skipped.
+1. Leave the feeder running. It retries a write refused `StoreFenced` (backing off to 30 s) without moving its offsets,
+   so it resumes on its own after step 4. Check that this is what its log says:
 
    ```bash
-   $K scale deploy/geodb-feeder --replicas=0
+   $K logs deploy/geodb-feeder --since=5m | grep StoreFenced
    ```
+
+   `apply failed, retrying` is right. `intent refused by geo-db, skipped` means the running image is older than that
+   behavior (check this after a rollback too): each intent sent to a fenced serve is written to `errors.jsonl` and
+   skipped, so stop the feeder now (`$K scale deploy/geodb-feeder --replicas=0`), start it again after step 4, and replay
+   the lines with `StoreFenced` (§2b-quater, and read the chunk warning in §2b-quater-replay).
 
 2. Read the cause (a restarted pod keeps the older lines in `/data/run/serve.log.1` to `.5`), and look at the volume:
 
@@ -2649,9 +2654,19 @@ in doubt.
 
    Check that `geodb_store_fenced` is 0. If it fences again, stop restarting and treat the volume or the store as bad.
 
-5. Start the feeder (`$K scale deploy/geodb-feeder --replicas=1`), then read `errors.jsonl` for lines with `StoreFenced`.
-   Those intents were skipped and have to be replayed (§2b-quater, and read the chunk warning in §2b-quater-replay).
-   Writes that other services sent during the fence were refused too, so check the mirror alerts and counters.
+5. Check that the feeder's consumer lag is falling (`geodb_feeder_consumer_lag`), or start it if it was stopped in
+   step 1.
+
+6. Writes that other services and Jobs sent during the fence were refused too:
+
+   - A feeder-image backfill or replay Job waits and resumes like the feeder. `retract-statements`, `failover-repair` and
+     the dead-letter replay stop after a few attempts and fail; run them again.
+   - Cursor and derived-row mirrors and the scoring cronjobs drop a refused write and only count it
+     (`geodb_cursor_mirror_errors_total`, `geodb_derived_mirror_*`). A later write of the same cursor or row replaces it;
+     a row nothing writes again stays stale until its snapshot or backfill Job runs.
+   - The notification outbox mirror drops a unit refused for 120 s or 30 attempts
+     (`geodb_outbox_mirror_backlog_expired_total`). Delivery claims from Postgres, so no webhook is lost unless
+     `DELIVERY_WORKER_CLAIM_SOURCE=geodb`.
 
 ### geo-db data volume (monitoring/k8s/v2/geodb-data-volume-alerts.yaml)
 

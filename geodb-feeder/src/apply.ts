@@ -288,6 +288,22 @@ async function inspectConflict(deps: ApplyDeps, space: string, intent: string): 
 	return {same, held: held.slice(0, 300)}
 }
 
+/** `wait`, cut short by `signal`: a shutdown must not sit out a backoff as long as the pod's grace period. */
+async function untilAborted(wait: Promise<void>, signal?: AbortSignal): Promise<void> {
+	if (!signal) return wait
+	if (signal.aborted) return
+	let done = () => {}
+	const aborted = new Promise<void>((resolve) => {
+		done = resolve
+		signal.addEventListener("abort", done, {once: true})
+	})
+	try {
+		await Promise.race([wait, aborted])
+	} finally {
+		signal.removeEventListener("abort", done)
+	}
+}
+
 async function tryApply(
 	deps: ApplyDeps,
 	space: SpaceRecord & {geo: string},
@@ -337,7 +353,8 @@ async function tryApply(
 		log("warn", "apply failed, retrying", {kind, error: message.slice(0, 300), delayMs: delay})
 		// `exhausted` is serve out of a per-process resource. The feeder cannot restart serve (a different pod);
 		// it backs off like any outage and the GeoDbFeederStalled alert tells a human to roll serve.
-		await sleep(delay)
+		await untilAborted(sleep(delay), deps.signal)
+		if (deps.signal?.aborted) throw new Error("shutting down")
 		delay = Math.min(delay * 2, 30_000)
 		await deps.db.waitReady()
 		await deps.beat()

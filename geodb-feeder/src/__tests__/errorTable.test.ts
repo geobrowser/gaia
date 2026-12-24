@@ -68,11 +68,13 @@ const CATEGORY: Record<(typeof REFUSAL_CATEGORIES)[number], Failure> = {
 }
 
 // facade/errors.zig `retryable`: PredecessorVersionMismatch, ResourceExhausted, StoreLocked, WatermarkNotYetReached,
-// IoError; plus OutcomeUnknown (re-send the same transaction) and DeadlineExceeded (a request whose deadline
-// passed, nothing applied).
+// IoError; plus OutcomeUnknown (re-send the same transaction), DeadlineExceeded (a request whose deadline
+// passed, nothing applied) and StoreFenced (a restart of serve clears it).
 const CODE_TRANSIENT = [
 	"PredecessorVersionMismatch",
 	"StoreLocked",
+	// the whole store, not this edit: refused until serve reopens it (a restart), and answered while serve drains
+	"StoreFenced",
 	"WatermarkNotYetReached",
 	"IoError",
 	"OutcomeUnknown",
@@ -97,7 +99,6 @@ const CODE_DEFINITE = [
 	"BindingUnassigned",
 	"InvalidConfig",
 	"IncompatibleFormatVersion",
-	"StoreFenced",
 	"InvalidCapabilityToken",
 	"CapabilityTokenExpired",
 	"InvalidHandshakeSignature",
