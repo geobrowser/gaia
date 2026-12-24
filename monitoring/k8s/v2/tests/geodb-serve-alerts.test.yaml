@@ -457,30 +457,42 @@ tests:
     alert_rule_test:
       - {eval_time: 60m, alertname: GeoDbWorkerQueueGrowing, exp_alerts: []}
 
-  - name: worker pool saturated fires only when the queue peak and pool size hold for 25m
+  - name: worker pool saturated fires only when average busy and average queue stay high
     interval: 1m
     input_series:
-      # a: busy peak at 8 (pool size 8) and a queue peak of 3 from minute 30 on
+      # a: pool of 8 with 7 busy and 3 queued from minute 30 on
       - series: 'geodb_workers_pool_size{namespace="gaia", job="geodb", pod="a"}'
         values: '8x100'
-      - series: 'geodb_workers_busy_max{namespace="gaia", job="geodb", pod="a"}'
-        values: '6x20 8x80'
-      - series: 'geodb_worker_queue_depth_max{namespace="gaia", job="geodb", pod="a"}'
+      - series: 'geodb_workers_busy{namespace="gaia", job="geodb", pod="a"}'
+        values: '1x30 7x70'
+      - series: 'geodb_worker_queue_depth{namespace="gaia", job="geodb", pod="a"}'
         values: '0x30 3x70'
-      # b: queue peak above 0 but busy peak 1 to 2 under pool size most minutes
-      - series: 'geodb_workers_pool_size{namespace="gaia", job="geodb", pod="b"}'
+      # bursts: every 60s peak reaches the pool size with a queue (the _max rows), the scrapes themselves
+      # find the pool nearly idle: the load measured 12-19..12-24, average under 1 busy worker of 8
+      - series: 'geodb_workers_pool_size{namespace="gaia", job="geodb", pod="bursts"}'
         values: '8x100'
-      - series: 'geodb_workers_busy_max{namespace="gaia", job="geodb", pod="b"}'
-        values: '8x5 6 7 6 7 6x70'
-      - series: 'geodb_worker_queue_depth_max{namespace="gaia", job="geodb", pod="b"}'
-        values: '4x80'
-      # c: quiet pod with busy peak flat at 2 under pool size 8 stays silent
-      - series: 'geodb_workers_pool_size{namespace="gaia", job="geodb", pod="c"}'
+      - series: 'geodb_workers_busy{namespace="gaia", job="geodb", pod="bursts"}'
+        values: '1+0x100'
+      - series: 'geodb_worker_queue_depth{namespace="gaia", job="geodb", pod="bursts"}'
+        values: '0x100'
+      - series: 'geodb_workers_busy_max{namespace="gaia", job="geodb", pod="bursts"}'
         values: '8x100'
-      - series: 'geodb_workers_busy_max{namespace="gaia", job="geodb", pod="c"}'
-        values: '2x80'
-      - series: 'geodb_worker_queue_depth_max{namespace="gaia", job="geodb", pod="c"}'
-        values: '5x80'
+      - series: 'geodb_worker_queue_depth_max{namespace="gaia", job="geodb", pod="bursts"}'
+        values: '10x100'
+      # busy: seven workers busy and nothing waiting is not saturation
+      - series: 'geodb_workers_pool_size{namespace="gaia", job="geodb", pod="busy"}'
+        values: '8x100'
+      - series: 'geodb_workers_busy{namespace="gaia", job="geodb", pod="busy"}'
+        values: '7x100'
+      - series: 'geodb_worker_queue_depth{namespace="gaia", job="geodb", pod="busy"}'
+        values: '0x100'
+      # queue: a short backlog while most workers are free
+      - series: 'geodb_workers_pool_size{namespace="gaia", job="geodb", pod="queue"}'
+        values: '8x100'
+      - series: 'geodb_workers_busy{namespace="gaia", job="geodb", pod="queue"}'
+        values: '3x100'
+      - series: 'geodb_worker_queue_depth{namespace="gaia", job="geodb", pod="queue"}'
+        values: '4x100'
     alert_rule_test:
       - {eval_time: 40m, alertname: GeoDbWorkerPoolSaturated, exp_alerts: []}
       - eval_time: 70m
@@ -490,7 +502,7 @@ tests:
             exp_annotations:
               summary: geo-db's worker pool has been saturated with jobs waiting for 25m
               description: >-
-                For 15m every scrape showed all workers busy at some point in its minute and a queue peak above 0, and it held 10m more. Requests wait and park (GeoDbParkWaitSustained). Look for a slow or stuck job (geodb_request_duration_us by class, slow=1 request-log lines), then raise the reactor worker count if the load is real. Plot geodb:workers_busy_max:max5m and geodb:worker_queue_depth_max:max5m.
+                Over 15m the scrapes averaged at least three quarters of the workers busy and at least one job queued, and it held 10m more. Requests wait and park (GeoDbParkWaitSustained). Look for a slow or stuck job (geodb_request_duration_us by class, slow=1 request-log lines), then raise the reactor worker count if the load is real. Average busy workers is rate(geodb_worker_busy_seconds_total[15m]) summed over op; the _max gauges are 60s peaks and reach the pool size on any short burst.
 
   - name: worker pool saturated tracks pool_size across small pools, resize down, and absent gauge
     interval: 1m
@@ -498,21 +510,21 @@ tests:
       # small: pool of 2 saturated (no >= 4 floor)
       - series: 'geodb_workers_pool_size{namespace="gaia", job="geodb", pod="small"}'
         values: '2x80'
-      - series: 'geodb_workers_busy_max{namespace="gaia", job="geodb", pod="small"}'
+      - series: 'geodb_workers_busy{namespace="gaia", job="geodb", pod="small"}'
         values: '2x80'
-      - series: 'geodb_worker_queue_depth_max{namespace="gaia", job="geodb", pod="small"}'
+      - series: 'geodb_worker_queue_depth{namespace="gaia", job="geodb", pod="small"}'
         values: '5x80'
-      # resized: pool shrank from 8 to 4 and is now saturated at 4 (24h peak would have missed this)
+      # resized: pool shrank from 8 to 4 and is now saturated at 4
       - series: 'geodb_workers_pool_size{namespace="gaia", job="geodb", pod="resized"}'
         values: '8x20 4x80'
-      - series: 'geodb_workers_busy_max{namespace="gaia", job="geodb", pod="resized"}'
-        values: '8x20 4x80'
-      - series: 'geodb_worker_queue_depth_max{namespace="gaia", job="geodb", pod="resized"}'
-        values: '0x30 3x70'
+      - series: 'geodb_workers_busy{namespace="gaia", job="geodb", pod="resized"}'
+        values: '1x20 4x80'
+      - series: 'geodb_worker_queue_depth{namespace="gaia", job="geodb", pod="resized"}'
+        values: '0x20 3x80'
       # no-gauge: older serve without geodb_workers_pool_size stays silent
-      - series: 'geodb_workers_busy_max{namespace="gaia", job="geodb", pod="no-gauge"}'
+      - series: 'geodb_workers_busy{namespace="gaia", job="geodb", pod="no-gauge"}'
         values: '8x80'
-      - series: 'geodb_worker_queue_depth_max{namespace="gaia", job="geodb", pod="no-gauge"}'
+      - series: 'geodb_worker_queue_depth{namespace="gaia", job="geodb", pod="no-gauge"}'
         values: '3x80'
     alert_rule_test:
       - eval_time: 70m
@@ -522,12 +534,12 @@ tests:
             exp_annotations:
               summary: geo-db's worker pool has been saturated with jobs waiting for 25m
               description: >-
-                For 15m every scrape showed all workers busy at some point in its minute and a queue peak above 0, and it held 10m more. Requests wait and park (GeoDbParkWaitSustained). Look for a slow or stuck job (geodb_request_duration_us by class, slow=1 request-log lines), then raise the reactor worker count if the load is real. Plot geodb:workers_busy_max:max5m and geodb:worker_queue_depth_max:max5m.
+                Over 15m the scrapes averaged at least three quarters of the workers busy and at least one job queued, and it held 10m more. Requests wait and park (GeoDbParkWaitSustained). Look for a slow or stuck job (geodb_request_duration_us by class, slow=1 request-log lines), then raise the reactor worker count if the load is real. Average busy workers is rate(geodb_worker_busy_seconds_total[15m]) summed over op; the _max gauges are 60s peaks and reach the pool size on any short burst.
           - exp_labels: {severity: warning, service: geodb, namespace: gaia, job: geodb, pod: resized}
             exp_annotations:
               summary: geo-db's worker pool has been saturated with jobs waiting for 25m
               description: >-
-                For 15m every scrape showed all workers busy at some point in its minute and a queue peak above 0, and it held 10m more. Requests wait and park (GeoDbParkWaitSustained). Look for a slow or stuck job (geodb_request_duration_us by class, slow=1 request-log lines), then raise the reactor worker count if the load is real. Plot geodb:workers_busy_max:max5m and geodb:worker_queue_depth_max:max5m.
+                Over 15m the scrapes averaged at least three quarters of the workers busy and at least one job queued, and it held 10m more. Requests wait and park (GeoDbParkWaitSustained). Look for a slow or stuck job (geodb_request_duration_us by class, slow=1 request-log lines), then raise the reactor worker count if the load is real. Average busy workers is rate(geodb_worker_busy_seconds_total[15m]) summed over op; the _max gauges are 60s peaks and reach the pool size on any short burst.
 
   # GeoDbWorkerPoolSaturatedQueueDeep: pool pinned 10m and queue p95 above 30, for 10m. Thresholds from the
   # 12-02..12-04 backtest (quiet queue peaks stay near 4 to 12; spike windows sit at 35 and up).

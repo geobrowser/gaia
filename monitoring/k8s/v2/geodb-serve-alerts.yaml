@@ -27,9 +27,9 @@
 #   GeoDbParkWaitSustained    mean geodb_requests_park_wait_us above 100ms for 10m, per class
 #   GeoDbWorkerQueueGrowing   geodb_worker_queue_depth above 0 and rising for 10m while geodb_workers_busy
 #                             sits at its 6h ceiling (the pool size is not exported)
-#   GeoDbWorkerPoolSaturated  geodb_worker_queue_depth_max above 0 and geodb_workers_busy_max at
-#                             geodb_workers_pool_size in every scrape of 15m, for 10m (serve >= geo-db
-#                             db2635bc34; silent while the series are absent)
+#   GeoDbWorkerPoolSaturated  geodb_workers_busy averaging at least 75% of geodb_workers_pool_size and
+#                             geodb_worker_queue_depth averaging at least 1 over 15m, for 10m (serve >=
+#                             geo-db db2635bc34; silent while the series are absent)
 #   GeoDbWorkerPoolSaturatedQueueDeep
 #                             geodb_workers_busy_max at geodb_workers_pool_size for 10m and the p95 of
 #                             geodb_worker_queue_depth_max above 30 over 10m, for 10m (warning, no paging)
@@ -402,18 +402,17 @@ spec:
               slow=1 request-log lines), then raise the reactor worker count if the load is real.
 
         - alert: GeoDbWorkerPoolSaturated
-          # geodb_workers_busy_max is the peak in the last 60 s window (c1d4fd2040), so a value equal to
-          # geodb_workers_pool_size (db2635bc34) says every worker ran a job at some point in that window.
-          # Comparing directly against geodb_workers_pool_size avoids the 24h high-water stand-in (wrong after
-          # a restart or pool resize) and needs no floor. Every scrape in 15m must show a queue peak above 0
-          # and a busy peak at the pool size, so a burst that touches the ceiling for a minute does not fire.
-          # On 2026-11-17 the queue peak was above 0 most minutes but busy_max sat 1 to 2 under pool size, so
-          # this stayed silent. Unlike GeoDbWorkerQueueGrowing it reads the peaks, so it also catches a pool
-          # that saturates between scrapes.
+          # Averages of the instantaneous gauges, not the 60 s peaks. geodb_workers_busy_max reaches the pool
+          # size whenever pool_size jobs overlap for one instant in a minute, so the old rule (both _max rows
+          # above their floor in every scrape of 15m) was true 49% of the minutes of 12-19..12-24 while the
+          # pool averaged under 1 busy worker of 8 by geodb_worker_busy_seconds_total. The gauge counts the
+          # /metrics job itself, and unlike the busy-seconds counter (added when a job ends) it also counts a
+          # job that never returns. Backtest on the same days: the 15m gauge average peaked at 4.5 of 8, so
+          # this rule stays silent over all of them.
           expr: |
-            min_over_time(geodb_worker_queue_depth_max{namespace="gaia", job="geodb"}[15m]) > 0
-            and min_over_time(geodb_workers_busy_max{namespace="gaia", job="geodb"}[15m])
-                >= geodb_workers_pool_size{namespace="gaia", job="geodb"}
+            avg_over_time(geodb_workers_busy{namespace="gaia", job="geodb"}[15m])
+                >= 0.75 * geodb_workers_pool_size{namespace="gaia", job="geodb"}
+            and avg_over_time(geodb_worker_queue_depth{namespace="gaia", job="geodb"}[15m]) >= 1
           for: 10m
           labels:
             severity: warning
@@ -422,11 +421,11 @@ spec:
           annotations:
             summary: geo-db's worker pool has been saturated with jobs waiting for 25m
             description: >-
-              For 15m every scrape showed all workers busy at some point in its minute and a queue peak above 0, and it held 10m more. Requests wait and park (GeoDbParkWaitSustained). Look for a slow or stuck job (geodb_request_duration_us by class, slow=1 request-log lines), then raise the reactor worker count if the load is real. Plot geodb:workers_busy_max:max5m and geodb:worker_queue_depth_max:max5m.
+              Over 15m the scrapes averaged at least three quarters of the workers busy and at least one job queued, and it held 10m more. Requests wait and park (GeoDbParkWaitSustained). Look for a slow or stuck job (geodb_request_duration_us by class, slow=1 request-log lines), then raise the reactor worker count if the load is real. Average busy workers is rate(geodb_worker_busy_seconds_total[15m]) summed over op; the _max gauges are 60s peaks and reach the pool size on any short burst.
 
         - alert: GeoDbWorkerPoolSaturatedQueueDeep
-          # Warning only, same routing as GeoDbWorkerPoolSaturated. That rule needs a queue peak above 0 in every
-          # scrape of 15m, which the 12-02..12-04 episodes rarely met. This one asks for the pool pinned at its size
+          # Warning only, same routing as GeoDbWorkerPoolSaturated. The 60 s peak form of that rule needed a queue
+          # peak above 0 in every scrape of 15m, which the 12-02..12-04 episodes rarely met. This one asks for the pool pinned at its size
           # for 10m and the 95th percentile of the 60 s queue peaks above 30. Threshold from a backtest on the
           # geodb-0 pod that ran 12-02 23:00Z to 12-04 21:05Z (W-ZBRZ spike windows: queue depth max mean 35 vs 23
           # baseline): at 30 it fired in 5 of 8 relation-p99 > 0.5 s episodes (the 3 misses peaked at 0.55 to 0.60 s)
