@@ -898,6 +898,9 @@ type CardReads = Map<string, Promise<GeoCardRow[]>>
  * When a Space has only one entity shared by both an edge/slice and a card check, a single `readCard(..., {names: true})`
  * serves both. Falls back to per-entity `readCard` when `deps.geoDb.readCards` is absent.
  */
+/** The from entities of one operation's Space-less edges, by relation type, held for that operation's read map. */
+const anySpaceFroms = new WeakMap<CardReads, Map<string, Set<string>>>()
+
 function prefetchSpaceCards(deps: EntityShadowDeps, items: Item[]): {reads: CardReads; cardReads: CardReads} {
 	const reads: CardReads = new Map()
 	const cardReads: CardReads = new Map()
@@ -912,8 +915,16 @@ function prefetchSpaceCards(deps: EntityShadowDeps, items: Item[]): {reads: Card
 		}
 		return group
 	}
+	// One every-Space read per from entity queued them behind the small client pool; one type's from entities share a read.
+	const byType = new Map<string, Set<string>>()
+	anySpaceFroms.set(reads, byType)
 	for (const item of items) {
-		if (item.kind === "edge") {
+		if (item.kind === "edge_any_space") {
+			const type = conformingId("entity", item.typeId)
+			const froms = byType.get(type) ?? new Set<string>()
+			froms.add(conformingId("entity", item.fromEntityId))
+			byType.set(type, froms)
+		} else if (item.kind === "edge") {
 			if (DERIVED_PROPERTIES.has(conformingId("entity", item.typeId))) continue
 			const group = groupOf(item.spaceId)
 			group.entityIds.add(item.fromEntityId)
@@ -1399,7 +1410,10 @@ async function judgeEdgeAnySpace(
 		return {result: "match", uncompared: ["relation_edge"]}
 	const readCards = deps.geoDb.readCards?.bind(deps.geoDb)
 	if (!readCards) return {result: "unsupported", uncompared: [], reason: "no_space"}
-	const key = `any\t${item.fromEntityId}\t${item.typeId}`
+	const type = conformingId("entity", item.typeId)
+	const from = conformingId("entity", item.fromEntityId)
+	const froms = anySpaceFroms.get(reads)?.get(type)
+	const key = froms ? `any\t${type}` : `any\t${from}\t${type}`
 	let read = reads.get(key)
 	if (!read) {
 		// One every-Space token per operation, not per item: a page of Space-less edges used to take one each (even for a
@@ -1417,16 +1431,17 @@ async function judgeEdgeAnySpace(
 			if (scope.everySpace) noteEverySpaceRead()
 			read = readCards({
 				geoSpaceIds: scope.geoSpaceIds,
-				entityIds: [conformingId("entity", item.fromEntityId)],
-				property: conformingId("entity", item.typeId),
+				entityIds: froms ? [...froms] : [from],
+				property: type,
 				...(scope.timeoutMs ? {timeoutMs: scope.timeoutMs} : {}),
 			})
 			reads.set(key, read)
 		}
 	}
-	const type = conformingId("entity", item.typeId)
 	const to = conformingId("entity", item.toEntityId)
-	const found = (await read).some((row) => row.prop === type && row.raw === to)
+	// A batched read answers several entities' rows, each naming its own.
+	const shared = froms !== undefined && froms.size > 1
+	const found = (await read).some((row) => (!shared || row.entity === from) && row.prop === type && row.raw === to)
 	return found
 		? {result: "match", uncompared: []}
 		: {

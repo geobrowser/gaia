@@ -132,9 +132,33 @@ describe("relations without a Space, judged across every Space", () => {
 			]),
 		)
 		expect(tryAcquire).toHaveBeenCalledTimes(1)
-		expect(readCards).toHaveBeenCalledTimes(2)
+		expect(readCards).toHaveBeenCalledTimes(1)
 		expect(results()).toEqual({match: 1})
 		expect(unsupported()).toEqual({})
+	})
+
+	it("reads the from entities of one type in one batched read", async () => {
+		const {readCards, run} = setup((ids) => ids.map((entity) => ({prop: hex(TYPE), raw: hex(T1), entity})))
+		await run(
+			body([
+				[F1, T1],
+				[F2, T1],
+			]),
+		)
+		expect(readCards).toHaveBeenCalledTimes(1)
+		expect(readCards.mock.calls[0]?.[0]).toMatchObject({entityIds: [hex(F1), hex(F2)], property: hex(TYPE)})
+		expect(results()).toEqual({match: 1})
+	})
+
+	it("does not take one entity's row in a batched read as another's edge", async () => {
+		const {run} = setup(() => [{prop: hex(TYPE), raw: hex(T1), entity: hex(F1)}])
+		await run(
+			body([
+				[F1, T1],
+				[F2, T1],
+			]),
+		)
+		expect(results()).toEqual({mismatch: 1})
 	})
 
 	it("still counts no_space when the every-Space budget is exhausted", async () => {
