@@ -63,11 +63,11 @@ describe("releasing PostGraphile's prepared statements", () => {
 			const {rows} = await pgPrepareAndRun(client, statement(i), [1])
 			expect(rows[0]?.v).toBe(1 + i)
 		}
-		const server = await client.query("select name from pg_prepared_statements order by name")
+		const server = await client.query("select name from pg_prepared_statements")
 
 		expect(logged).not.toHaveBeenCalled()
 		expect(parsed(client).length).toBeLessThanOrEqual(200)
-		expect(server.rows.map((r) => r.name)).toEqual(parsed(client).sort())
+		expect(server.rows.map((r) => r.name).sort()).toEqual(parsed(client).sort())
 	})
 
 	it("prepares a released statement again when it comes back", async () => {
