@@ -168,6 +168,10 @@ spec:
             # (derived=...,11), which grants that collection; no reader key is needed.
             - name: RANKING_INDEXER_GEODB_READS_SHADOW
               value: "1"
+            # Rank events are rare, so the compare after a recompute almost never runs in this pod. Also compare a
+            # few random stored blocks on a timer. Reads only; remove to turn the timer off.
+            - name: RANKING_INDEXER_GEODB_READS_SHADOW_SAMPLE_SECS
+              value: "300"
             # Write `consumer-position:ranking` to geo-db after each Edits offset commit and compare it with the feeder's
             # applied position (gaia#2416). Shadow only; write errors are logged and counted, never returned. "0" is the rollback.
             - name: GEODB_CONSUMER_POSITION
