@@ -10,8 +10,9 @@
  * counter names its one target as `toEntity: {id: {is}}`). Its answer is the number of distinct entities of Type K in Space S
  * holding a relation of any branch's Type R to one of that branch's targets, other than X. That is geo-db's entities count
  * form (docs/api/03-queries.md "The count form" and "The union count form", ISS-864-297): the `entities` root with `.type = K`,
- * Space S as scope and `.where = .{ R = .{ .in = targets } }` for one branch or `.any_of = .{ R1 = .., R2 = .. }` for
- * several. `members` is compared with `distinctCount.fromEntityId`, one read a root. The excluded entity X is subtracted once
+ * Space S as scope and `.any_of = .{ R1 = .., R2 = .. }`, one branch a relation property (never `.where`, which answers
+ * 0 under a property S does not declare, see `COUNT_WHERE_SHADOW_GUARD`). A branch whose `toEntityId: {in: []}` names no
+ * target matches nothing and is dropped; with none left the count is 0 and nothing is read. `members` is compared with `distinctCount.fromEntityId`, one read a root. The excluded entity X is subtracted once
  * when its own card in S says it would have been counted (it holds K and a statement of any branch).
  *
  * The claim stance counters (`ClaimStanceCounts`) are this shape without the relation `spaceId`, with two more things:
@@ -28,10 +29,10 @@
  * time or membership cells holds nothing Postgres has a row for). It needs the every-Space reads (else `no_space`), declines
  * a target with `BACKLINKS_LIMIT` or more referrers (`count_incomplete`) and more than `MAX_ACROSS_SPACES_REFERRERS`
  * referrers a root (`batch_size`), and takes one budget unit a geo-db read (the every-Space budget for the reads over every
- * Space, the point-read budget for the cards in S). It uses no count form, so `COUNT_WHERE_GUARD` does not apply to it.
+ * Space, the point-read budget for the cards in S). It uses no count form, so `COUNT_WHERE_SHADOW_GUARD` does not apply to it.
  *
  * With `GEODB_RELATIONS_COUNT_SHADOW=on` only (the count form needs a serve whose store has it: an older one refuses the
- * document, counted `count_refused`; while `COUNT_WHERE_GUARD.declined` is true, every root is declined `count_where_declined`
+ * document, counted `count_refused`; while `COUNT_WHERE_SHADOW_GUARD.declined` is true, every root is declined `count_where_declined`
  * without a read; the across-Spaces shape above excepted). It never changes a response. Branches over more than one Space, differing `fromEntity` types or exclusions,
  * more than `MAX_COUNT_TARGETS` targets in a branch (`count_only_targets_over_4`), more than `MAX_ANY_OF_SCANS` targets across
  * all branches, a mix of branches with and without the relation's `spaceId`, or any other filter key or selection stays
@@ -48,7 +49,14 @@ import {noteEverySpaceRead} from "../geodb/failReason"
 import {observeGeoDbRead} from "../geodb/metrics"
 import {askGeoDb} from "../geodb/service"
 import {BACKLINKS_LIMIT, readBacklinks} from "./backlinksShadow"
-import {COUNT_WHERE_GUARD, geoScopeOf, isCountRefusal} from "./countOnlyShadow"
+import {
+	COUNT_WHERE_SHADOW_GUARD,
+	countRefusalKey,
+	countRefusedLately,
+	geoScopeOf,
+	isCountRefusal,
+	noteCountRefusal,
+} from "./countOnlyShadow"
 import {
 	type EntityShadowDeps,
 	fieldsOf,
@@ -80,7 +88,10 @@ export type RelationsDistinctRoot = {
 	fromIds?: string[]
 	/** The Type of the counted from entities. */
 	typeId: string
-	/** The union's branches (1+, distinct relation properties, at most `MAX_ANY_OF_SCANS` targets total). */
+	/**
+	 * The union's branches (distinct relation properties, at most `MAX_ANY_OF_SCANS` targets total), each naming a target;
+	 * none when every `in` list of the filter is empty, a count of 0 that reads nothing.
+	 */
 	branches: RelationsDistinctBranch[]
 	/** An entity the filter leaves out (`fromEntity: {id: {isNot}}`), common to every branch. */
 	excludeId: string | null
@@ -109,12 +120,12 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "obj
 const isUuid = (v: unknown): v is string =>
 	typeof v === "string" && /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i.test(v)
 
-/** `{is | equalTo: <uuid>}` (or, when `many`, `{in: [<uuid> ..]}`) as ids; anything else is not countable. */
+/** `{is | equalTo: <uuid>}` (or, when `many`, `{in: [<uuid> ..]}`, which may be empty) as ids; anything else is not countable. */
 function ids(clause: unknown, many: boolean): string[] {
 	if (!isRecord(clause) || Object.keys(clause).length !== 1) return refuse("count_only")
 	const [op, value] = Object.entries(clause)[0] as [string, unknown]
 	if ((op === "is" || op === "equalTo") && isUuid(value)) return [conformingId("entity", value)]
-	if (many && op === "in" && Array.isArray(value) && value.length > 0 && value.every(isUuid))
+	if (many && op === "in" && Array.isArray(value) && value.every(isUuid))
 		return [...new Set(value.map((v) => conformingId("entity", v)))]
 	return refuse("count_only")
 }
@@ -178,6 +189,7 @@ function planBranch(branch: unknown): {
 		const clause = branch.fromEntityId
 		if (!isRecord(clause) || !("in" in clause)) return refuse("count_only")
 		fromIds = ids(clause, true)
+		if (fromIds.length === 0) return refuse("count_only")
 	}
 	const [relationTypeId] = ids(branch.typeId, false)
 	const relationSpaceId = hasSpace ? ids(branch.spaceId, false)[0] : undefined
@@ -248,10 +260,10 @@ function planRoot(
 		if (merged.length > MAX_COUNT_TARGETS) return refuse("count_only_targets_over_4")
 		byProperty.set(b.relationTypeId, merged)
 	}
-	const branches: RelationsDistinctBranch[] = [...byProperty.entries()].map(([relationTypeId, targets]) => ({
-		relationTypeId,
-		targets,
-	}))
+	// A branch whose `toEntityId: {in: []}` names no target matches nothing, so the union is that of the others.
+	const branches: RelationsDistinctBranch[] = [...byProperty.entries()]
+		.filter(([, targets]) => targets.length > 0)
+		.map(([relationTypeId, targets]) => ({relationTypeId, targets}))
 	const totalTargets = branches.reduce((sum, b) => sum + b.targets.length, 0)
 	if (totalTargets > MAX_ANY_OF_SCANS) return refuse("count_only")
 	return {
@@ -445,35 +457,38 @@ async function readRoot(
 	if (root.anyRelationSpace) return readAcrossSpaces(deps, root, reads, label)
 	const readTypeCount = deps.geoDb.readTypeCount?.bind(deps.geoDb)
 	if (!readTypeCount) return {ok: false, outcome: {result: "skip"}}
-	if (COUNT_WHERE_GUARD.declined) return {ok: false, outcome: {result: "unsupported", reason: "count_where_declined"}}
+	if (COUNT_WHERE_SHADOW_GUARD.declined)
+		return {ok: false, outcome: {result: "unsupported", reason: "count_where_declined"}}
 	const scope = await geoScopeOf(deps, [root.spaceId])
 	if (!scope.ok) return scope
+	if (root.branches.length === 0) return {ok: true, count: 0, members: 0}
+	const anyOf = root.branches.map((b) => ({
+		property: conformingId("entity", b.relationTypeId),
+		targets: b.targets,
+	}))
+	const refusalKey = countRefusalKey(
+		scope.geoSpaceIds,
+		conformingId("entity", root.typeId),
+		anyOf.map((b) => b.property),
+	)
+	if (countRefusedLately(refusalKey)) return {ok: false, outcome: {result: "unsupported", reason: "count_refused"}}
 	if (deps.budget && !deps.budget.tryAcquire(1))
 		return {ok: false, outcome: {result: "unsupported", reason: "throttled"}}
 	const started = performance.now()
 	let count: TypeCount
 	try {
-		const [only] = root.branches
-		count = await readTypeCount(
-			root.branches.length === 1 && only
-				? {
-						geoSpaceIds: scope.geoSpaceIds,
-						typeId: conformingId("entity", root.typeId),
-						where: {property: conformingId("entity", only.relationTypeId), targets: only.targets},
-					}
-				: {
-						geoSpaceIds: scope.geoSpaceIds,
-						typeId: conformingId("entity", root.typeId),
-						anyOf: root.branches.map((b) => ({
-							property: conformingId("entity", b.relationTypeId),
-							targets: b.targets,
-						})),
-					},
-		)
+		count = await readTypeCount({
+			geoSpaceIds: scope.geoSpaceIds,
+			typeId: conformingId("entity", root.typeId),
+			anyOf,
+		})
 		observeGeoDbRead((performance.now() - started) / 1000, "ok")
 	} catch (error) {
 		observeGeoDbRead((performance.now() - started) / 1000, "error")
-		if (isCountRefusal(error)) return {ok: false, outcome: {result: "unsupported", reason: "count_refused"}}
+		if (isCountRefusal(error)) {
+			noteCountRefusal(refusalKey)
+			return {ok: false, outcome: {result: "unsupported", reason: "count_refused"}}
+		}
 		deps.log.warn(`${label} distinct count read failed`, {
 			reason: error instanceof GeoDbError ? error.reason : "error",
 			error: String(error),

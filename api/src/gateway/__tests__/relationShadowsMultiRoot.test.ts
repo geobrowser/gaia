@@ -1,6 +1,6 @@
-import {afterEach, beforeEach, describe, expect, it, vi} from "vitest"
+import {beforeEach, describe, expect, it, vi} from "vitest"
 import {GeoDbError} from "../../geodb/client"
-import {COUNT_WHERE_GUARD} from "../countOnlyShadow"
+import {__resetCountRefusalsForTests} from "../countOnlyShadow"
 import type {EntityShadowDeps} from "../entityShadow"
 import {checkRelationFacets, type RelationFacetsPlan} from "../relationFacetsShadow"
 import {checkRelationsCount, type RelationsCountPlan} from "../relationsCountShadow"
@@ -40,6 +40,10 @@ const byType = <R>(answers: Record<string, R | Error>, pick: (args: {typeId: str
 
 const refusal = () => new GeoDbError("client_failed", "error: MalformedRequest at 1:40")
 const broken = () => new GeoDbError("timeout", "slow")
+
+beforeEach(() => {
+	__resetCountRefusalsForTests()
+})
 
 describe("relationsCount over several roots", () => {
 	const PLAN: RelationsCountPlan = {
@@ -196,13 +200,6 @@ describe("relationFacets over several roots", () => {
 })
 
 describe("relationsDistinctCount over several roots", () => {
-	beforeEach(() => {
-		COUNT_WHERE_GUARD.declined = false
-	})
-	afterEach(() => {
-		COUNT_WHERE_GUARD.declined = true
-	})
-
 	const root = (key: string, typeId: string, excludeId: string | null = null) => ({
 		key,
 		aggregatesKey: "aggregates",
@@ -218,6 +215,7 @@ describe("relationsDistinctCount over several roots", () => {
 	const read = (answers: Record<string, ReturnType<typeof counted> | Error>) => byType(answers)
 
 	it("matches when every root agrees", async () => {
+		__resetCountRefusalsForTests()
 		const readTypeCount = read({[TYPE_A]: counted(3), [TYPE_B]: counted(4)})
 		expect(await checkRelationsDistinctCount(deps({readTypeCount}), PLAN, body("3", "4"), "t")).toMatchObject({
 			result: "match",
@@ -227,6 +225,7 @@ describe("relationsDistinctCount over several roots", () => {
 	})
 
 	it("names every differing root", async () => {
+		__resetCountRefusalsForTests()
 		const readTypeCount = read({[TYPE_A]: counted(3), [TYPE_B]: counted(4)})
 		expect(await checkRelationsDistinctCount(deps({readTypeCount}), PLAN, body("9", "8"), "t")).toMatchObject({
 			result: "mismatch",
@@ -247,6 +246,7 @@ describe("relationsDistinctCount over several roots", () => {
 			result: "mismatch",
 			detail: {differing: [{root: 1, postgres: 9, geoDb: 4}]},
 		})
+		__resetCountRefusalsForTests()
 		const second = read({[TYPE_A]: counted(3), [TYPE_B]: broken()})
 		expect(
 			await checkRelationsDistinctCount(deps({readTypeCount: second}), PLAN, body("9", "4"), "t"),
@@ -257,6 +257,7 @@ describe("relationsDistinctCount over several roots", () => {
 	})
 
 	it("leaves the first unread root's outcome when no root differs", async () => {
+		__resetCountRefusalsForTests()
 		const readTypeCount = read({[TYPE_A]: refusal(), [TYPE_B]: broken()})
 		expect(await checkRelationsDistinctCount(deps({readTypeCount}), PLAN, body("3", "4"), "t")).toEqual({
 			result: "unsupported",
@@ -266,6 +267,7 @@ describe("relationsDistinctCount over several roots", () => {
 
 	it("is failed when the excluded entity's card cannot be read, and its count still decides a differing root", async () => {
 		const plan: RelationsDistinctPlan = {roots: [root("a", TYPE_A, FROM), root("b", TYPE_B)]}
+		__resetCountRefusalsForTests()
 		const readTypeCount = read({[TYPE_A]: counted(3), [TYPE_B]: counted(4)})
 		const readCard = vi.fn(async () => {
 			throw broken()
@@ -286,6 +288,7 @@ describe("relationsDistinctCount over several roots", () => {
 		let granted = 0
 		const budget = {tryAcquire: () => granted++ === 0}
 		const readCard = vi.fn(async () => [])
+		__resetCountRefusalsForTests()
 		const readTypeCount = read({[TYPE_A]: counted(3)})
 		expect(
 			await checkRelationsDistinctCount(
