@@ -2,6 +2,7 @@ import {beforeEach, describe, expect, it, vi} from "vitest"
 import {conformingId} from "../../geodb/card"
 import {GeoDbError} from "../../geodb/client"
 import {checkEmptyOrderedPage} from "../emptyOrderedPage"
+import {__resetEmptyProbeForTests, renderEmptyProbe} from "../emptyProbeMetrics"
 import {cursorOf} from "../entitiesOrderedByPropertyConnectionServe"
 import type {LightEntitiesPlan} from "../lightShadow"
 
@@ -269,5 +270,35 @@ describe("checkEmptyOrderedPage: a request serving declines, proven empty by the
 		const {deps, readEntitiesPage} = makeDeps()
 		readEntitiesPage.mockRejectedValue(new Error("boom"))
 		expect(await checkEmptyOrderedPage(deps, plan({orderedServe: narrowedServe}), "t")).toEqual({result: "failed"})
+	})
+})
+
+describe("the empty-set proof read's deadline", () => {
+	// Narrowed: serving would not answer it, so only the existence proof applies.
+	const narrowed = () => plan({orderedServe: {after: null, wholeSet: false, connection: true, narrowed: true}})
+
+	beforeEach(() => __resetEmptyProbeForTests())
+
+	it("gives the read the shadow's point-read timeout, not serving's", async () => {
+		const {deps, readEntitiesPage} = makeDeps({shadowPointReadTimeoutMs: 1500})
+		await checkEmptyOrderedPage(deps, narrowed(), "t")
+		expect(readEntitiesPage.mock.calls[0]?.[0]).toMatchObject({first: 1, timeoutMs: 1500})
+	})
+
+	it("leaves a proof that timed out skipped and counts it", async () => {
+		const {deps, readEntitiesPage, warn} = makeDeps()
+		readEntitiesPage.mockRejectedValue(new GeoDbError("timeout", "geo-db read exceeded 500 ms"))
+		expect(await checkEmptyOrderedPage(deps, narrowed(), "t")).toBeNull()
+		expect(warn).toHaveBeenCalledTimes(1)
+		expect(renderEmptyProbe()).toContain('gaia_api_gateway_shadow_empty_proof_timeout_total{field="t"} 1')
+	})
+
+	it("still counts any other failed proof read, and a timed-out served page read, as failed", async () => {
+		const {deps, readEntitiesPage} = makeDeps()
+		readEntitiesPage.mockRejectedValue(new GeoDbError("overloaded", "no geo-db worker ready for a shadow read"))
+		expect(await checkEmptyOrderedPage(deps, narrowed(), "t")).toEqual({result: "failed"})
+		readEntitiesPage.mockRejectedValue(new GeoDbError("timeout", "geo-db read exceeded 500 ms"))
+		expect(await checkEmptyOrderedPage(deps, plan(), "t")).toEqual({result: "failed"})
+		expect(renderEmptyProbe()).toBe("")
 	})
 })

@@ -515,3 +515,10 @@ describe("instantNanos", () => {
 		}
 	})
 })
+
+describe("an ordered page row of an entity without the ordered value", () => {
+	it("is a row of the set with no property and no value", () => {
+		const id = "0063db8cbfa04a62adbece6000adaadb"
+		expect(pageRowsFromGeoDbOutput(`${id}\t-\t1\n`)).toEqual([{entity: id, prop: "", raw: ""}])
+	})
+})

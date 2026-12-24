@@ -654,6 +654,10 @@ export function pageRowsFromGeoDbOutput(output: string): GeoPageRow[] {
 				(cells.length === 2 || (cells.length === 3 && cells[2] === "1"))
 			)
 				return {entity: cells[0] as string, prop: CREATED_AT_PROPERTY, raw: cells[1] as string}
+			// An entity of the type with no value for the ordered property prints `<entity>\t-\t1`: a row of the set, no
+			// value to order by.
+			if (cells.length === 3 && /^[0-9a-f]{32}$/.test(cells[0] ?? "") && cells[1] === "-" && cells[2] === "1")
+				return {entity: cells[0] as string, prop: "", raw: ""}
 			const entity = cells[3] ?? ""
 			// A claim matching the page's filter prints `statement:<hex>`: legal, and no object of the page.
 			if (STATEMENT_CELL.test(entity)) return null

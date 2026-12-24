@@ -178,6 +178,8 @@ export async function readOrderedSet(
 	plan: OrderedPlan,
 	signal: AbortSignal,
 	ask: number,
+	/** The read's own deadline, for a shadow read; absent, the pool's `timeoutMs` (serving). */
+	timeoutMs?: number,
 ): Promise<OrderedSet> {
 	const decline = (reason: string): OrderedSet => ({ok: false, reason})
 	const {gaiaIdsOf} = deps
@@ -197,6 +199,7 @@ export async function readOrderedSet(
 		direction: plan.direction,
 		pick,
 		first: ask,
+		...(timeoutMs ? {timeoutMs} : {}),
 	})
 	if (signal.aborted) return decline("timeout")
 	const seen = new Set<string>()
