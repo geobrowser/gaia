@@ -14,6 +14,12 @@
  * several. `members` is compared with `distinctCount.fromEntityId`, one read a root. The excluded entity X is subtracted once
  * when its own card in S says it would have been counted (it holds K and a statement of any branch).
  *
+ * The claim stance counters (`ClaimStanceCounts`) are this shape without the relation `spaceId`, with two more things:
+ * `fromEntity.spaceIds` may name up to `MAX_ACROSS_SPACES_SCOPE` Spaces (the page's and the signed-in viewer's; holding data
+ * in any of them counts, once), and `fromEntityId: {in: [..]}` narrows a root to the ids the list already shows. Both are
+ * read only without a relation `spaceId`. A root left out by `@skip`/`@include` is not planned. The roots of one operation
+ * share what they read, so four roots on one claim cost one backlinks read and one Types and cards read per new referrer.
+ *
  * With the relation's own `spaceId` left out (on every branch), Postgres asks three things of an entity that need not share a
  * Space: it holds data in S, it is typed K in any Space, and a relation of it to a target is written in any Space. The count
  * form reads all of them in one scope, so it cannot state this: S alone misses relations written elsewhere, every Space
@@ -68,6 +74,10 @@ export type RelationsDistinctRoot = {
 	/** The response key of its `aggregates`. */
 	aggregatesKey: string
 	spaceId: string
+	/** Further Spaces of `fromEntity.spaceIds` (only with `anyRelationSpace`): data in any of them counts. */
+	moreSpaceIds?: string[]
+	/** `fromEntityId: {in}` (only with `anyRelationSpace`): no other from entity is counted. */
+	fromIds?: string[]
 	/** The Type of the counted from entities. */
 	typeId: string
 	/** The union's branches (1+, distinct relation properties, at most `MAX_ANY_OF_SCANS` targets total). */
@@ -87,6 +97,8 @@ const MAX_ROOTS = 8
  * target's backlinks read is a full burst of the every-Space budget as configured.
  */
 export const MAX_ACROSS_SPACES_REFERRERS = 160
+/** Most Spaces `fromEntity.spaceIds` may name without a relation `spaceId` (the site names the page's and the viewer's). */
+export const MAX_ACROSS_SPACES_SCOPE = 4
 
 const refuse = (reason: UnsupportedReason): never => {
 	throw new Unsupported(reason)
@@ -144,6 +156,8 @@ function planAggregates(set: SelectionSetNode, fragments: Map<string, SelectionS
 
 function planBranch(branch: unknown): {
 	spaceId: string
+	moreSpaceIds: string[]
+	fromIds: string[] | null
 	typeId: string
 	relationTypeId: string
 	targets: string[]
@@ -155,8 +169,16 @@ function planBranch(branch: unknown): {
 	const to = keys.has("toEntityId") ? "toEntityId" : keys.has("toEntity") ? "toEntity" : null
 	// `spaceId` on the relation is optional: without it the Space is the one `fromEntity.spaceIds` names (checked below).
 	const hasSpace = keys.has("spaceId")
-	if (!to || keys.size !== (hasSpace ? 4 : 3) || !["typeId", "fromEntity"].every((k) => keys.has(k)))
+	const hasFromIds = keys.has("fromEntityId")
+	if (!to || (hasSpace && hasFromIds) || !["typeId", "fromEntity"].every((k) => keys.has(k)))
 		return refuse("count_only")
+	if (keys.size !== 3 + Number(hasSpace) + Number(hasFromIds)) return refuse("count_only")
+	let fromIds: string[] | null = null
+	if (hasFromIds) {
+		const clause = branch.fromEntityId
+		if (!isRecord(clause) || !("in" in clause)) return refuse("count_only")
+		fromIds = ids(clause, true)
+	}
 	const [relationTypeId] = ids(branch.typeId, false)
 	const relationSpaceId = hasSpace ? ids(branch.spaceId, false)[0] : undefined
 	if (!relationTypeId || (hasSpace && !relationSpaceId) || DERIVED_PROPERTIES.has(relationTypeId))
@@ -175,8 +197,9 @@ function planBranch(branch: unknown): {
 	const typeIds = overlaps(from.typeIds)
 	const spaces = overlaps(from.spaceIds)
 	const [typeId] = typeIds
-	const [spaceId] = spaces
-	if (typeIds.length !== 1 || !typeId || spaces.length !== 1 || !spaceId) return refuse("count_only")
+	const [spaceId, ...moreSpaceIds] = spaces
+	if (typeIds.length !== 1 || !typeId || !spaceId) return refuse("count_only")
+	if (spaces.length > (hasSpace ? 1 : MAX_ACROSS_SPACES_SCOPE)) return refuse("count_only")
 	if (relationSpaceId !== undefined && relationSpaceId !== spaceId) return refuse("count_only")
 	let excludeId: string | null = null
 	if (from.id !== undefined) {
@@ -185,8 +208,11 @@ function planBranch(branch: unknown): {
 		excludeId = conformingId("entity", from.id.isNot)
 	}
 	if (targets.length > MAX_COUNT_TARGETS) return refuse("count_only_targets_over_4")
-	return {spaceId, typeId, relationTypeId, targets, excludeId, anyRelationSpace: !hasSpace}
+	return {spaceId, moreSpaceIds, fromIds, typeId, relationTypeId, targets, excludeId, anyRelationSpace: !hasSpace}
 }
+
+/** The same ids, in any order (both lists are already de-duplicated). */
+const sameIds = (a: string[], b: string[]) => a.length === b.length && a.every((id) => b.includes(id))
 
 function planRoot(
 	root: FieldNode,
@@ -214,6 +240,9 @@ function planRoot(
 		if (b.spaceId !== first.spaceId || b.typeId !== first.typeId || b.excludeId !== first.excludeId)
 			return refuse("count_only")
 		if (b.anyRelationSpace !== first.anyRelationSpace) return refuse("count_only")
+		if (!sameIds([b.spaceId, ...b.moreSpaceIds], [first.spaceId, ...first.moreSpaceIds]))
+			return refuse("count_only")
+		if (!sameIds(b.fromIds ?? [], first.fromIds ?? [])) return refuse("count_only")
 		const existing = byProperty.get(b.relationTypeId)
 		const merged = existing ? [...new Set([...existing, ...b.targets])] : b.targets
 		if (merged.length > MAX_COUNT_TARGETS) return refuse("count_only_targets_over_4")
@@ -229,6 +258,8 @@ function planRoot(
 		key: root.alias?.value ?? root.name.value,
 		aggregatesKey,
 		spaceId: first.spaceId,
+		...(first.moreSpaceIds.length > 0 ? {moreSpaceIds: first.moreSpaceIds} : {}),
+		...(first.fromIds ? {fromIds: first.fromIds} : {}),
 		typeId: first.typeId,
 		branches,
 		excludeId: first.excludeId,
@@ -246,7 +277,11 @@ export function analyzeRelationsDistinctCount(
 	variables: Record<string, unknown>,
 ): {ok: true; plan: RelationsDistinctPlan} | {ok: false; reason: UnsupportedReason} {
 	try {
-		const {fragments, variables: resolved, roots} = parseOperation(document, operationName, variables)
+		const {
+			fragments,
+			variables: resolved,
+			roots,
+		} = parseOperation(document, operationName, variables, {evaluateDirectives: true})
 		const matching = roots.filter((r) => r.name.value === RELATIONS_CONNECTION_FIELD)
 		if (matching.length === 0 || matching.length !== roots.length || matching.length > MAX_ROOTS)
 			return {ok: false, reason: "count_only"}
@@ -284,22 +319,39 @@ function distinctCountsOf(body: unknown, plan: RelationsDistinctPlan): Map<strin
 
 type RootRead = {ok: true; count: number; members: number} | {ok: false; outcome: LightOutcome}
 
+/** What the roots of one operation have already read over the Spaces, so a claim's four counters read it once. */
+type AcrossReads = {
+	/** A target's backlinks over every Space. */
+	backlinks: Map<string, Awaited<ReturnType<typeof readBacklinks>>>
+	/** Entity to the Types it has in any Space. */
+	types: Map<string, Set<string>>
+	/** Scope (the Spaces asked) to entity to whether it holds data in one of them. */
+	held: Map<string, Map<string, boolean>>
+}
+
+const newAcrossReads = (): AcrossReads => ({backlinks: new Map(), types: new Map(), held: new Map()})
+
 /**
  * The count of a root that names no relation `spaceId`, from ids (see the file header): referrers of each target in every
- * Space, kept when typed K in any Space and holding data in S.
+ * Space, kept when in `fromIds` (if named), typed K in any Space and holding data in one of the root's Spaces.
  */
-async function readAcrossSpaces(deps: EntityShadowDeps, root: RelationsDistinctRoot, label: string): Promise<RootRead> {
+async function readAcrossSpaces(
+	deps: EntityShadowDeps,
+	root: RelationsDistinctRoot,
+	reads: AcrossReads,
+	label: string,
+): Promise<RootRead> {
 	const readCards = deps.geoDb.readCards?.bind(deps.geoDb)
 	if (!readCards || !deps.geoDb.readBacklinks) return {ok: false, outcome: {result: "skip"}}
 	const every = await geoScopeOf(deps, null)
 	if (!every.ok) return every
-	const scope = await geoScopeOf(deps, [root.spaceId])
+	const scope = await geoScopeOf(deps, [root.spaceId, ...(root.moreSpaceIds ?? [])])
 	if (!scope.ok) return scope
 	const unsupported = (reason: UnsupportedReason): RootRead => ({
 		ok: false,
 		outcome: {result: "unsupported", reason},
 	})
-	const acquire = (budget: EntityShadowDeps["budget"], reads: number) => !budget || budget.tryAcquire(reads)
+	const acquire = (budget: EntityShadowDeps["budget"], tokens: number) => !budget || budget.tryAcquire(tokens)
 
 	const properties = new Map<string, Set<string>>()
 	for (const branch of root.branches)
@@ -318,45 +370,62 @@ async function readAcrossSpaces(deps: EntityShadowDeps, root: RelationsDistinctR
 	}
 	try {
 		const referrers = new Set<string>()
+		const named = root.fromIds ? new Set(root.fromIds) : null
 		for (const [target, wanted] of properties) {
-			if (!acquire(deps.everySpaceBudget, 1)) return unsupported("throttled")
-			const rows = await readBacklinks(deps, target, every.geoSpaceIds, true)
+			let rows = reads.backlinks.get(target)
+			if (!rows) {
+				if (!acquire(deps.everySpaceBudget, 1)) return unsupported("throttled")
+				rows = await readBacklinks(deps, target, every.geoSpaceIds, true)
+				reads.backlinks.set(target, rows)
+			}
 			// The limit cuts referrers of every property, so a full answer may be missing some of these.
 			if (rows.length >= BACKLINKS_LIMIT) return unsupported("count_incomplete")
-			for (const row of rows) if (wanted.has(row.prop)) referrers.add(row.from)
+			for (const row of rows) if (wanted.has(row.prop) && (!named || named.has(row.from))) referrers.add(row.from)
 		}
 		if (root.excludeId !== null) referrers.delete(root.excludeId)
 		if (referrers.size > MAX_ACROSS_SPACES_REFERRERS) return unsupported("batch_size")
 		if (referrers.size === 0) return {ok: true, count: 0, members: 0}
 
-		if (!acquire(deps.everySpaceBudget, Math.ceil(referrers.size / MAX_CARD_IDS))) return unsupported("throttled")
-		noteEverySpaceRead()
-		const types = await timed(() =>
-			readCards({
-				geoSpaceIds: every.geoSpaceIds,
-				entityIds: [...referrers],
-				property: TYPES_PROPERTY,
-				...(deps.everySpaceTimeoutMs ? {timeoutMs: deps.everySpaceTimeoutMs} : {}),
-			}),
-		)
-		const typed = new Set<string>()
-		for (const row of types)
-			if (row.prop === TYPES_PROPERTY && row.raw === root.typeId && row.entity) typed.add(row.entity)
-		if (typed.size === 0) return {ok: true, count: 0, members: referrers.size}
+		const untyped = [...referrers].filter((id) => !reads.types.has(id))
+		if (untyped.length > 0) {
+			if (!acquire(deps.everySpaceBudget, Math.ceil(untyped.length / MAX_CARD_IDS)))
+				return unsupported("throttled")
+			noteEverySpaceRead()
+			const rows = await timed(() =>
+				readCards({
+					geoSpaceIds: every.geoSpaceIds,
+					entityIds: untyped,
+					property: TYPES_PROPERTY,
+					...(deps.everySpaceTimeoutMs ? {timeoutMs: deps.everySpaceTimeoutMs} : {}),
+				}),
+			)
+			const found = new Map(untyped.map((id) => [id, new Set<string>()]))
+			for (const row of rows) if (row.prop === TYPES_PROPERTY && row.entity) found.get(row.entity)?.add(row.raw)
+			for (const [id, types] of found) reads.types.set(id, types)
+		}
+		const typed = [...referrers].filter((id) => reads.types.get(id)?.has(root.typeId))
+		if (typed.length === 0) return {ok: true, count: 0, members: referrers.size}
 
-		if (!acquire(deps.budget, Math.ceil(typed.size / MAX_CARD_IDS))) return unsupported("throttled")
-		const cards = await timed(() =>
-			readCards({
-				geoSpaceIds: scope.geoSpaceIds,
-				entityIds: [...typed],
-				...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
-			}),
-		)
-		const inSpace = new Set<string>()
-		for (const row of cards)
-			if (row.entity && !ENTITY_TIME_PROPERTIES.has(row.prop) && !MEMBERSHIP_PROPERTIES.has(row.prop))
-				inSpace.add(row.entity)
-		return {ok: true, count: inSpace.size, members: referrers.size}
+		const scopeKey = String(scope.geoSpaceIds)
+		const held = reads.held.get(scopeKey) ?? new Map<string, boolean>()
+		reads.held.set(scopeKey, held)
+		const unread = typed.filter((id) => !held.has(id))
+		if (unread.length > 0) {
+			if (!acquire(deps.budget, Math.ceil(unread.length / MAX_CARD_IDS))) return unsupported("throttled")
+			const cards = await timed(() =>
+				readCards({
+					geoSpaceIds: scope.geoSpaceIds,
+					entityIds: unread,
+					...(deps.shadowPointReadTimeoutMs ? {timeoutMs: deps.shadowPointReadTimeoutMs} : {}),
+				}),
+			)
+			const inSpace = new Set<string>()
+			for (const row of cards)
+				if (row.entity && !ENTITY_TIME_PROPERTIES.has(row.prop) && !MEMBERSHIP_PROPERTIES.has(row.prop))
+					inSpace.add(row.entity)
+			for (const id of unread) held.set(id, inSpace.has(id))
+		}
+		return {ok: true, count: typed.filter((id) => held.get(id)).length, members: referrers.size}
 	} catch (error) {
 		if (isReadExhausted(error)) return unsupported("read_budget")
 		deps.log.warn(`${label} distinct count across Spaces read failed`, {
@@ -367,8 +436,13 @@ async function readAcrossSpaces(deps: EntityShadowDeps, root: RelationsDistinctR
 	}
 }
 
-async function readRoot(deps: EntityShadowDeps, root: RelationsDistinctRoot, label: string): Promise<RootRead> {
-	if (root.anyRelationSpace) return readAcrossSpaces(deps, root, label)
+async function readRoot(
+	deps: EntityShadowDeps,
+	root: RelationsDistinctRoot,
+	reads: AcrossReads,
+	label: string,
+): Promise<RootRead> {
+	if (root.anyRelationSpace) return readAcrossSpaces(deps, root, reads, label)
 	const readTypeCount = deps.geoDb.readTypeCount?.bind(deps.geoDb)
 	if (!readTypeCount) return {ok: false, outcome: {result: "skip"}}
 	if (COUNT_WHERE_GUARD.declined) return {ok: false, outcome: {result: "unsupported", reason: "count_where_declined"}}
@@ -451,8 +525,9 @@ export async function checkRelationsDistinctCount(
 		spaceId: string
 	}[] = []
 	let unread: LightOutcome | null = null
+	const reads = newAcrossReads()
 	for (const [at, root] of plan.roots.entries()) {
-		const read = await readRoot(deps, root, label)
+		const read = await readRoot(deps, root, reads, label)
 		if (!read.ok) {
 			unread ??= read.outcome
 			continue
