@@ -3221,7 +3221,8 @@ below quiesces serve first, so it does not need that.
 
 ### 8a. Procedure
 
-Order against deploy-v2: the pin PR can merge any time (merging deploys nothing). Do steps 1 to 6 before the
+Order against deploy-v2: the pin PR can merge any time if its merge commit message has `[manual-roll]`
+(without it `deploy-v2-on-merge` rolls the new pin on merge). Do steps 1 to 6 before the
 `deploy-v2` dispatch in step 7. Deploying the new tag first is not harmful but is an outage: geodb-0 crash-loops on
 the refusal above, readiness stays false, and the store is unchanged; scale it to 0 and carry on from step 3.
 
@@ -3430,7 +3431,7 @@ NEW=862d06166d
 OLD=99fdac58cf
 # 0. preconditions
 doctl registry repository list-tags geodb --registry geo | grep "$NEW"   # the tag must exist (build run 45467714576)
-#    merge the pin PR (deploys nothing). Silence for 5 h: GeoDbFeederDown, GeoDbFeederStalled, GeoDbFeederLagHigh, the
+#    merge the pin PR with [manual-roll] in the commit message (without it the merge rolls the pin). Silence for 5 h: GeoDbFeederDown, GeoDbFeederStalled, GeoDbFeederLagHigh, the
 #    per-consumer *Stalled alerts, GeoDbOutboxMirror*, GeoDbSessionsAllGone, GeoDbVotesCountMirrorLag,
 #    ApiGeoDbCardShadowFailing, ApiGeoDbCardFallbackRateHigh.
 #    before-picture: §8c reads -> before.out; Prometheus geodb_sessions_by_wire_payload (rev22 = all), geodb_wire_refused_total (0).
@@ -4239,7 +4240,7 @@ the writers in §13.1 check 8 and on Patrick's go, like the rest.
 Step order, if and when Patrick calls D1 (this draft's proposal; each step is one switch, one rollout, 10 minutes, then §13.4's check):
 
 1. Pre-checks (§13.1), including a fresh read of every value in this table, and a manual snapshot pair (§9b).
-2. Client pin first. Before S4, confirm the `geodb-setup` image tag of `scoring-service` (and of any workload whose switch you flip) is at or after geo-db `c0f07d18f3`; today live `67b6974a5e` and main `8cba4da996` are. If it is not, land the pin PR (it deploys nothing) and let the next run pull it. For `GEODB_CLIENT_BIN` itself, the manifests set `/geodb/geodb-client`; the pin is the image the init container copies it from.
+2. Client pin first. Before S4, confirm the `geodb-setup` image tag of `scoring-service` (and of any workload whose switch you flip) is at or after geo-db `c0f07d18f3`; today live `67b6974a5e` and main `8cba4da996` are. If it is not, land the pin PR with `[manual-roll]` in the merge commit message (without it the merge rolls the pin) and let the next run pull it. For `GEODB_CLIENT_BIN` itself, the manifests set `/geodb/geodb-client`; the pin is the image the init container copies it from.
 3. S4, the scoring diff: no user read, falls back to Postgres.
 4. S6 with `applied_block` only, then S1 and S2 (each only after its shadow has comparisons and a gate Patrick names).
 5. R4 (one gateway field at a time via ConfigMap `geodb-read-source`, e.g. `entity`), then R5 (`entityCards`), as above.
