@@ -69,14 +69,14 @@ describe("analyzeCountOnly", () => {
 		expect(a.ok && a.plan.roots[0]?.edge?.targets).toEqual([T1])
 	})
 
-	it("lowers a 4-topic TopicConnectionCounts document (12 roots) and refuses a 5-topic one (15 roots)", () => {
+	it("lowers a 5-topic TopicConnectionCounts document (15 roots) and refuses a 6-topic one (18 roots)", () => {
 		const topicRoots = (n: number) =>
 			Array.from({length: n}, (_, i) =>
 				[0, 1, 2].map((k) => counter(`t${i}_${k}`, "", `"${T1}"`)).join(" "),
 			).join(" ")
-		const four = plan(topicRoots(4))
-		expect(four.ok && four.plan.roots).toHaveLength(12)
-		expect(plan(topicRoots(5))).toEqual({ok: false, reason: "count_only"})
+		const five = plan(topicRoots(5))
+		expect(five.ok && five.plan.roots).toHaveLength(15)
+		expect(plan(topicRoots(6))).toEqual({ok: false, reason: "count_only"})
 	})
 
 	it("splits unlowerable count-only roots by which constraint broke the form", () => {
