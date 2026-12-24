@@ -18,6 +18,7 @@ import {
 	shouldShedPoolTraffic,
 } from "../services/dbSaturation"
 import {guardPoolClients} from "../services/pgClientGuard"
+import {useProtocolDeallocate} from "../services/preparedRelease"
 import {graphqlQueryFingerprint} from "../services/queryFingerprint"
 import {parseStatementBudgetMs, useStatementBudget} from "../services/statementBudget"
 import {log} from "../services/telemetry"
@@ -241,6 +242,10 @@ useStatementBudget(pgPool, PG_STATEMENT_TIMEOUT_MS, (err) => {
 		...episodeFields(episode),
 	})
 })
+
+// PostGraphile releases old prepared statements with SQL DEALLOCATE, which PgBouncer cannot
+// honour. See services/preparedRelease.ts. Must come after useStatementBudget.
+useProtocolDeallocate(pgPool)
 
 // Without this handler, background connection errors (PgBouncer closing idle connections,
 // network blips) become unhandled events. The pool doesn't remove the dead connection,
