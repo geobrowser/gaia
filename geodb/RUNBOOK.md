@@ -2570,6 +2570,7 @@ StatefulSet, the Deployment `geodb-feeder`, the PVCs `data-geodb-0` and `geodb-f
 | `GeoDbDerivedImageNotUsed` | `geodb_derived_image_outcome{outcome!~"loaded\|off\|absent"} == 1` for 1m (info): serve found a derived image at start and refused it, so the derived table was replayed from the log instead. A slow start, not data loss; the row is published once at start, so it stays up for the process life and clears on the next restart | the `outcome` label on the alert says why; `$K logs geodb-0 --tail=200` around the start for the refusal line. Do not restart `geodb-0` just to clear it |
 | `GeoDbDerivedRefusedCap` | `geodb_derived_refused_cap_total` rose in 15m (warning): a derived write was refused past the table cap; `GeoDbDerivedRowsHigh` warns at 80% first, so this means that warning was missed | `max(geodb_derived_rows)` against `max(geodb_derived_rows_max)` (PromQL via the apiserver proxy); raise `derived_rows_max` in ConfigMap `geodb-serve-config` (one serve restart; section 2d). Do not restart `geodb-0` ahead of that change, since a restart does not make room |
 | `GeoDbDerivedViewFailures` | `geodb_derived_view_failures_total` rose in 15m (warning): a derived view failed to build or refresh | `$K logs geodb-0 --tail=200` for the failing view name, then `geodb_derived_collection_rows` by `collection` for a collection that stopped growing. Do not restart `geodb-0` before reading the log line; a restart rebuilds the view and hides the cause |
+| `GeoDbStoreFenced` | `geodb_store_fenced` is 1 for 1m (critical): serve hit a failed or unsafe write, or found bad data, and refuses every write until the store reopens. Reads still work, and the pod stays Ready, so nothing restarts it | Stop the feeder, then read the cause. Do not restart on a full or failing volume or on corruption. See "GeoDbStoreFenced" below |
 | `GeoDbStoreFoldRefused` | `geodb_store_fold_refused_total` rose in 15m (warning; must stay 0): Phase 1 staging rejected an atomic `commitSerial` Branch fold before any log write or shared mutation, so the store did not fence | `geodb_store_fenced` must still be 0; `$K logs geodb-0 --tail=200` and the owner-capacity metrics for why staging refused the fold (see ISS-837, ISS-838-417). Do not treat it as a fence or restore from backup: nothing was written |
 | `GeoDbRankedReadsServeFallbackHigh` | more than 10% of ranked reads listed in `GEODB_RANKED_READS_SERVE` (`typeCounts`, `bestOrder`, `entityColumns`, `trending`, `feeds`) fell back to Postgres over 15m (`>= 20` `source="geodb"` + fallback answers, `for: 5m`, warning; silent while `GEODB_RANKED_READS_SERVE` is unset) | `sum by (reason) (increase(gaia_api_ranked_read_serve_fallback_total{read="<read>"}[15m]))` to separate lag (`lag`, `lag_unknown` — check `geodb_feeder_applied_block_puts_total` and `geodb_feeder_consumer_lag`), geo-db errors/timeouts (`timeout`, `error`, `overloaded`, `client_failed`, `bad_request` — `$K logs deploy/api --tail=200` and `$K logs geodb-0 --tail=100`), and declines (`no_source` for `trending`/`feeds`, `not_served`, `too_many_spaces`, `unmapped_space`, `serve_revision`, `resource_exhausted`); revert via §13.4 S3 (`GEODB_RANKED_READS_SERVE=`) if sustained. Do not restart `geodb-0` or raise `GEODB_RANKED_READS_SERVE_MAX_LAG_BLOCKS` / `GEODB_RANKED_READS_SERVE_TIMEOUT_MS` to silence it |
 | `GeoDbHostPoolHeadroomLow` | `geodb_host_pool_priced_peak` over 80% of `geodb_host_pool_records_max` for 15m (warning): one Edit since the last open priced most of the host pool; the peak is a high-water mark, so it clears only at a serve restart | `max(geodb_host_pool_priced_peak) / max(geodb_host_pool_records_max)` (PromQL via the apiserver proxy). An Edit priced past the max is refused ResourceExhausted for good (owner=identity_table row=none) and no checkpoint makes room. Split the feeder's largest Edits or enlarge the pool's share in `serve.cfg` (one serve restart); do not restart `geodb-0` just to clear the peak |
@@ -2610,6 +2611,47 @@ StatefulSet, the Deployment `geodb-feeder`, the PVCs `data-geodb-0` and `geodb-f
 | `EntityAtVersionShadowFailedRatioHigh` | More than 5% of compared+failed entity-at-version shadow reads (`gaia_api_entity_at_version_shadow_total{result=~"match\|mismatch\|failed"}`, excluding `unsupported` and `absent_ok`) failed over 1h (`>= 20` comparisons, `for: 30m`, per `route`: `snapshot`, `enrich_names`, warning, `monitoring/k8s/v2/geodb-versioned-shadow-alerts.yaml`). Silent while `GEODB_ENTITY_AT_VERSION_SHADOW` is off | `sum by (reason) (increase(gaia_api_entity_at_version_shadow_failed_total{route="<route>"}[1h]))` and `sum by (result) (increase(gaia_api_entity_at_version_shadow_total{route="<route>"}[1h]))`; check `geodb-0` health, wire revision compatibility (`revision_skew`), and `api` logs. The shadow never changes a response; do not restart `geodb-0` to quiet it |
 | `EntityAtVersionShadowMismatchRatioHigh` | More than 2% of compared+failed entity-at-version shadow reads (`gaia_api_entity_at_version_shadow_total{result=~"match\|mismatch\|failed"}`, excluding `unsupported` and `absent_ok`) mismatched Postgres over 1h (`>= 20` comparisons, `for: 30m`, per `route`: `snapshot`, `enrich_names`, warning, `monitoring/k8s/v2/geodb-versioned-shadow-alerts.yaml`). Silent while `GEODB_ENTITY_AT_VERSION_SHADOW` is off | `sum by (field) (increase(gaia_api_entity_at_version_shadow_mismatch_total{route="<route>"}[1h]))` (`only_postgres`, `only_geo_db`, `name`) and `geodb:feeder_behind_seconds`; check `"entity-at-version shadow mismatch"` warn logs on `deploy/api` (first 20 carry request identity) |
 | `ApiProfileShadowFailedHigh` | `sum by (surface) (increase(gaia_api_profile_shadow_failed_total{namespace="gaia", job="api"}[30m])) / sum by (surface) (increase(gaia_api_profile_shadow_total{namespace="gaia", job="api", result=~"match\|mismatch\|failed"}[30m])) > 0.1` with at least 20 attempted comparisons (`match\|mismatch\|failed`, excluding `unsupported`) in 30m, for 15m (warning, `monitoring/k8s/v2/profile-shadow-alerts.yaml`): geo-db reads for the background profile shadow (`GEODB_PROFILE_SHADOW`) are failing on `surface` (`address`, `space`, or `batch`); Postgres answers are unaffected, but shadow comparison is blind | `sum by (surface, reason) (increase(gaia_api_profile_shadow_failed_total[30m]))` (`timeout`, `client_failed`, `cooling_down`, `revision_skew`, `other`), `$K logs deploy/api --tail=200 \| grep "profile shadow failed"`, and `$K get pod geodb-0` / `GeoDbWorkerPoolSaturated`; `revision_skew` indicates an api/geodb wire-version mismatch during a roll; do not restart `geodb-0` to quiet a shadow alert |
+
+### GeoDbStoreFenced (geodb-serve-alerts.yaml)
+
+The fence is held in serve's memory, so a new serve process clears it, and reopening the store settles the write that was
+in doubt.
+
+1. Stop the feeder. It treats `refused: DefiniteRefusal StoreFenced` as a verdict on the edit: each intent sent to a fenced
+   serve is written to `errors.jsonl` and skipped.
+
+   ```bash
+   $K scale deploy/geodb-feeder --replicas=0
+   ```
+
+2. Read the cause (a restarted pod keeps the older lines in `/data/run/serve.log.1` to `.5`), and look at the volume:
+
+   ```bash
+   $K logs geodb-0 | grep 'store fenced:'
+   $K exec geodb-0 -- df -h /data
+   $K describe pod geodb-0          # volume attach or mount errors in Events
+   ```
+
+3. Decide.
+   - A failed write or barrier, space free, no volume errors: restart (step 4).
+   - Volume full: grow the PVC first (see "geo-db data volume" below). A serve restarted on a full volume may not open,
+     which takes reads down too. Do not delete files under the live store.
+   - Volume errors: do not restart while they continue, since reads work now. Take a snapshot (§9b) and get the infra
+     owner.
+   - The cause names corruption (`Corruption`): do not restart. Take a snapshot
+     (§9b), keep the store as it is, and get the geo-db owner. Restoring is §9c.
+
+4. Restart. There is one replica, so reads are down until serve has reopened.
+
+   ```bash
+   $K rollout restart statefulset/geodb && $K rollout status statefulset/geodb
+   ```
+
+   Check that `geodb_store_fenced` is 0. If it fences again, stop restarting and treat the volume or the store as bad.
+
+5. Start the feeder (`$K scale deploy/geodb-feeder --replicas=1`), then read `errors.jsonl` for lines with `StoreFenced`.
+   Those intents were skipped and have to be replayed (§2b-quater, and read the chunk warning in §2b-quater-replay).
+   Writes that other services sent during the fence were refused too, so check the mirror alerts and counters.
 
 ### geo-db data volume (monitoring/k8s/v2/geodb-data-volume-alerts.yaml)
 
