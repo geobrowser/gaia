@@ -197,11 +197,12 @@ async fn async_main() -> Result<(), IndexerError> {
                         let topic = msg.topic().to_string();
                         let partition = msg.partition();
                         let offset = msg.offset();
+                        let sent_ms = msg.timestamp().to_millis();
 
                         let Some(payload) = msg.payload() else {
                             // Null payload (tombstone) — committed past with the next flush
                             debug!(partition = partition, offset = offset, "Skipping null payload");
-                            commit_info.push(PendingOffset { topic, partition, offset, diff: None });
+                            commit_info.push(PendingOffset { topic, partition, offset, sent_ms, diff: None });
                             continue;
                         };
 
@@ -218,6 +219,7 @@ async fn async_main() -> Result<(), IndexerError> {
                                     topic,
                                     partition,
                                     offset,
+                                    sent_ms,
                                     diff: Some(diff_buffer.len()),
                                 });
                                 diff_buffer.push(parsed);
@@ -242,7 +244,7 @@ async fn async_main() -> Result<(), IndexerError> {
                             }
                             Ok(None) => {
                                 // Empty diff or invalid root_id — committed past with the next flush
-                                commit_info.push(PendingOffset { topic, partition, offset, diff: None });
+                                commit_info.push(PendingOffset { topic, partition, offset, sent_ms, diff: None });
                             }
                             Err(e) => {
                                 warn!(
@@ -253,7 +255,7 @@ async fn async_main() -> Result<(), IndexerError> {
                                 );
                                 error_count += 1;
                                 metrics::message_unparseable();
-                                commit_info.push(PendingOffset { topic, partition, offset, diff: None });
+                                commit_info.push(PendingOffset { topic, partition, offset, sent_ms, diff: None });
                             }
                         }
                     }
@@ -283,8 +285,15 @@ struct PendingOffset {
     topic: String,
     partition: i32,
     offset: i64,
+    /// Kafka timestamp of the message, for the position compare.
+    sent_ms: Option<i64>,
     /// Index into the batch's diffs; `None` for a skipped message.
     diff: Option<usize>,
+}
+
+/// Timestamp of the oldest message among `finished`, so lag on any partition in a batch shows.
+fn oldest_sent(finished: &[PendingOffset]) -> Option<i64> {
+    finished.iter().filter_map(|p| p.sent_ms).min()
 }
 
 /// Apply a batch diff by diff, then commit its offsets.
@@ -350,6 +359,7 @@ async fn flush_batch(
                     &skipped,
                     last.partition,
                     last.offset,
+                    oldest_sent(commit_info),
                 )
                 .await;
             }
@@ -377,6 +387,7 @@ async fn flush_batch(
                     &skipped,
                     last.partition,
                     last.offset,
+                    oldest_sent(&commit_info[..finished]),
                 )
                 .await;
             }

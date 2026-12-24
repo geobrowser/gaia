@@ -193,6 +193,7 @@ async fn async_main() -> Result<(), IndexerError> {
                         let topic = msg.topic().to_string();
                         let partition = msg.partition();
                         let offset = msg.offset();
+                        let sent_ms = msg.timestamp().to_millis();
 
                         if let Some(payload) = msg.payload() {
                             match parse_vote(payload) {
@@ -203,6 +204,7 @@ async fn async_main() -> Result<(), IndexerError> {
                                                 topic,
                                                 partition,
                                                 offset,
+                                                sent_ms,
                                                 vote: Some(vote_buffer.len()),
                                             });
                                             vote_buffer.push(vote_item);
@@ -236,7 +238,7 @@ async fn async_main() -> Result<(), IndexerError> {
                                             error_count += 1;
                                             metrics::message_rejected(RejectReason::Invalid);
                                             // Committed past with the next flush, in order.
-                                            commit_info.push(PendingOffset { topic, partition, offset, vote: None });
+                                            commit_info.push(PendingOffset { topic, partition, offset, sent_ms, vote: None });
                                         }
                                     }
                                 }
@@ -250,7 +252,7 @@ async fn async_main() -> Result<(), IndexerError> {
                                     error_count += 1;
                                     metrics::message_rejected(RejectReason::Undecodable);
                                     // Committed past with the next flush, in order.
-                                    commit_info.push(PendingOffset { topic, partition, offset, vote: None });
+                                    commit_info.push(PendingOffset { topic, partition, offset, sent_ms, vote: None });
                                 }
                             }
                         }
@@ -281,8 +283,15 @@ struct PendingOffset {
     topic: String,
     partition: i32,
     offset: i64,
+    /// Kafka timestamp of the message, for the position compare.
+    sent_ms: Option<i64>,
     /// Index into the batch's votes; `None` for a message rejected as malformed.
     vote: Option<usize>,
+}
+
+/// Timestamp of the oldest message among `finished`, so lag on any partition in a batch shows.
+fn oldest_sent(finished: &[PendingOffset]) -> Option<i64> {
+    finished.iter().filter_map(|p| p.sent_ms).min()
 }
 
 /// Write a batch, then commit its offsets.
@@ -341,8 +350,15 @@ async fn flush_batch(
             metrics::votes_dropped(report.skipped.len() as u64);
             commit_offsets(consumer, commit_info);
             if let Some(last) = commit_info.last() {
-                position::after_apply(position, votes, votes.len(), last.partition, last.offset)
-                    .await;
+                position::after_apply(
+                    position,
+                    votes,
+                    votes.len(),
+                    last.partition,
+                    last.offset,
+                    oldest_sent(commit_info),
+                )
+                .await;
             }
         }
         BatchOutcome::Halt {
@@ -362,7 +378,15 @@ async fn flush_batch(
             commit_offsets(consumer, &commit_info[..finished]);
             // Only the votes before the one that failed were applied.
             if let Some(last) = commit_info[..finished].last() {
-                position::after_apply(position, votes, index, last.partition, last.offset).await;
+                position::after_apply(
+                    position,
+                    votes,
+                    index,
+                    last.partition,
+                    last.offset,
+                    oldest_sent(&commit_info[..finished]),
+                )
+                .await;
             }
             error!(
                 event = "vote_indexer.halting",

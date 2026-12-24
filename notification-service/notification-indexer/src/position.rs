@@ -8,11 +8,12 @@
 //! shadow reaches nobody. The `notification_poll:<name>` keys are a different row and are not touched.
 //!
 //! Two consumer tasks share one row, so the block is a running maximum: a handled event with a lower
-//! block than one already written changes nothing, and the row never moves backwards. It is never ahead
+//! block than one already written is not written (it is still compared, on its own block: a knowledge
+//! edit against the feed, a governance event by its age, since the feed does not cover that stream), and the row never moves backwards. It is never ahead
 //! of what was handled: only events that were applied (notifications written, or no recipients) count; a
 //! dropped, skipped or unparseable event says nothing about the chain. Off, [`from_env`] is `None`.
 
-use geodb_cursor::consumer_position::{Consumer, PositionTracker};
+use geodb_cursor::consumer_position::{Against, Consumer, PositionTracker};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The tracker plus the highest block written through it.
@@ -46,17 +47,18 @@ impl NotificationPosition {
         source: &str,
         partition: i32,
         offset: i64,
+        against: Against,
     ) {
         let Some(block) = block else {
             return;
         };
-        // `fetch_max` returns the old maximum: a block at or below it has nothing new to say.
-        if self.high.fetch_max(block, Ordering::SeqCst) >= block {
-            return;
+        // Judged on this event's own block, whichever stream the row's block came from.
+        if self.high.fetch_max(block, Ordering::SeqCst) < block {
+            let detail = format!("{source}:p{partition}@{offset}");
+            self.tracker.record(block, &detail, against).await;
+        } else {
+            self.tracker.check(block, against).await;
         }
-        self.tracker
-            .record(block, &format!("{source}:p{partition}@{offset}"))
-            .await;
     }
 }
 
@@ -67,9 +69,11 @@ pub async fn after_handled(
     source: &str,
     partition: i32,
     offset: i64,
+    against: Against,
 ) {
     if let Some(p) = position {
-        p.after_handled(block, source, partition, offset).await;
+        p.after_handled(block, source, partition, offset, against)
+            .await;
     }
 }
 
@@ -78,6 +82,10 @@ mod tests {
     use super::*;
     use geodb_cursor::Config;
     use std::time::Duration;
+
+    const FRESH: Against = Against::OwnStream {
+        age: Some(Duration::from_secs(1)),
+    };
 
     fn cfg(script: &str) -> Config {
         Config {
@@ -134,13 +142,13 @@ mod tests {
         for v in ["0", "", "no"] {
             assert!(PositionTracker::from_vars(Consumer::Notification, vars(v)).is_none());
         }
-        after_handled(None, Some(5), "gov", 0, 1).await;
+        after_handled(None, Some(5), "gov", 0, 1, FRESH).await;
     }
 
     #[tokio::test]
     async fn writes_the_handled_block_and_where_it_came_from() {
         let (p, log) = logging("on");
-        p.after_handled(Some(812), "gov", 3, 77).await;
+        p.after_handled(Some(812), "gov", 3, 77, FRESH).await;
         let s = sent(&log);
         assert!(s.contains(&format!("hex:{}", hex("812:gov:p3@77"))), "{s}");
         assert!(s.contains(&hex("consumer-position:notification")), "{s}");
@@ -153,17 +161,17 @@ mod tests {
     #[tokio::test]
     async fn an_event_with_no_block_writes_nothing() {
         let (p, log) = logging("none");
-        p.after_handled(None, "gov", 0, 1).await;
+        p.after_handled(None, "gov", 0, 1, FRESH).await;
         assert!(sent(&log).is_empty());
     }
 
     #[tokio::test]
     async fn the_row_never_moves_backwards_across_the_two_consumers() {
         let (p, log) = logging("mono");
-        p.after_handled(Some(900), "gov", 0, 1).await;
+        p.after_handled(Some(900), "gov", 0, 1, FRESH).await;
         // The knowledge-edits consumer is behind the governance one: its lower block must not
         // pull the row back below a block already written.
-        p.after_handled(Some(850), "ke", 1, 2).await;
+        p.after_handled(Some(850), "ke", 1, 2, FRESH).await;
         let s = sent(&log);
         assert!(s.contains(&hex("900:gov:p0@1")), "{s}");
         assert!(!s.contains(&hex("850:")), "row moved backwards: {s}");
@@ -176,8 +184,39 @@ mod tests {
                 .with_min_interval(Duration::ZERO),
         );
         let started = std::time::Instant::now();
-        p.after_handled(Some(5), "gov", 0, 1).await;
-        p.after_handled(Some(6), "gov", 0, 2).await;
+        p.after_handled(Some(5), "gov", 0, 1, FRESH).await;
+        p.after_handled(Some(6), "gov", 0, 2, FRESH).await;
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// The governance stream runs ahead of the edits and owns the row's block. A knowledge-edits
+    /// consumer far behind the feed must still count as behind.
+    #[tokio::test]
+    async fn a_lagging_edits_consumer_is_not_covered_by_the_governance_block() {
+        let dir =
+            std::env::temp_dir().join(format!("notification-position-lag-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Every read answers the feed at 900 to the first key and a row at 1000 to the second.
+        let row = |v: &str| {
+            let hex: String = v.bytes().map(|b| format!("{b:02x}")).collect();
+            let body = format!("{}\t0\t{hex}", "0".repeat(32));
+            format!("+{}\\n{}", body.len(), body.replace('\t', "\\t"))
+        };
+        let script = format!(
+            "echo ready; n=0; while IFS= read -r l; do case \"$l\" in put*) printf '+10\\napplied: 1';; \
+             *) n=$((n+1)); if [ $((n%2)) = 1 ]; then printf '{}'; else printf '{}'; fi;; esac; done",
+            row("900:{\"0\":900}"),
+            row("1000:gov:p0@1"),
+        );
+        let p = NotificationPosition::new(
+            PositionTracker::new(Consumer::Notification, cfg(&script), cfg(&script))
+                .with_min_interval(Duration::ZERO),
+        );
+        p.after_handled(Some(1000), "gov", 0, 1, FRESH).await;
+        assert_eq!(p.tracker().counts().caught_up, 1);
+        p.after_handled(Some(700), "ke", 0, 2, Against::Feed { partition: 0 })
+            .await;
+        let c = p.tracker().counts();
+        assert_eq!((c.behind, c.failed), (1, 0), "{c:?}");
     }
 }

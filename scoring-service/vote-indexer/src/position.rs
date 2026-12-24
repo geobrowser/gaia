@@ -11,7 +11,7 @@
 //! `None` and [`after_apply`] returns at once.
 
 use crate::models::voting::VoteItem;
-use geodb_cursor::consumer_position::{Consumer, PositionTracker};
+use geodb_cursor::consumer_position::{age_of_millis, Against, Consumer, PositionTracker};
 
 /// The tracker, only when `GEODB_CONSUMER_POSITION` is on and configured.
 pub fn from_env() -> Option<PositionTracker> {
@@ -35,13 +35,20 @@ pub async fn after_apply(
     applied: usize,
     partition: i32,
     offset: i64,
+    sent_ms: Option<i64>,
 ) {
     let Some(tracker) = tracker else {
         return;
     };
     if let Some(block) = applied_block(votes, applied) {
         tracker
-            .record(block, &format!("p{partition}@{offset}"))
+            .record(
+                block,
+                &format!("p{partition}@{offset}"),
+                Against::OwnStream {
+                    age: age_of_millis(sent_ms),
+                },
+            )
             .await;
     }
 }
@@ -128,7 +135,7 @@ mod tests {
             assert!(PositionTracker::from_vars(Consumer::Vote, vars(v)).is_none());
         }
         assert!(PositionTracker::from_vars(Consumer::Vote, |_| None).is_none());
-        after_apply(None, &[vote(5)], 1, 0, 1).await;
+        after_apply(None, &[vote(5)], 1, 0, 1, None).await;
     }
 
     #[tokio::test]
@@ -136,7 +143,7 @@ mod tests {
         let (t, log) = logging("on");
         let votes = [vote(810), vote(812), vote(900)];
         // Only two of the three were applied: the row must read 812, never 900.
-        after_apply(Some(&t), &votes, 2, 3, 77).await;
+        after_apply(Some(&t), &votes, 2, 3, 77, None).await;
         let s = sent(&log);
         assert!(s.contains(&format!("hex:{}", hex("812:p3@77"))), "{s}");
         assert!(!s.contains(&hex("900:")), "ahead of the applied votes: {s}");
@@ -146,8 +153,8 @@ mod tests {
     #[tokio::test]
     async fn nothing_applied_writes_nothing() {
         let (t, log) = logging("none");
-        after_apply(Some(&t), &[vote(812)], 0, 0, 1).await;
-        after_apply(Some(&t), &[], 0, 0, 1).await;
+        after_apply(Some(&t), &[vote(812)], 0, 0, 1, None).await;
+        after_apply(Some(&t), &[], 0, 0, 1, None).await;
         assert!(sent(&log).is_empty());
     }
 
@@ -156,8 +163,8 @@ mod tests {
         let t = PositionTracker::new(Consumer::Vote, cfg("exit 1"), cfg("exit 1"))
             .with_min_interval(Duration::ZERO);
         let started = std::time::Instant::now();
-        after_apply(Some(&t), &[vote(5)], 1, 0, 1).await;
-        after_apply(Some(&t), &[vote(6)], 1, 0, 2).await;
+        after_apply(Some(&t), &[vote(5)], 1, 0, 1, None).await;
+        after_apply(Some(&t), &[vote(6)], 1, 0, 2, None).await;
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 }
