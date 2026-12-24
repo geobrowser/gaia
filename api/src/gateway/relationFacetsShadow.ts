@@ -11,7 +11,8 @@
  * One read a root, so one a response, never one a target. Each target's count is compared with the facet's. A `toEntityId`
  * pin keeps whole groups (a group's count does not depend on the other targets), so geo-db's groups are cut to the pinned
  * targets before comparing; a pinned target neither side holds is absent from both. The page is still the full grouping, so
- * a full page stays `count_incomplete`. A nested `fromEntity` filter (name, relations) is not this form and stays unsupported:
+ * a full page stays `count_incomplete`. `fromEntity: {id: ..}` alone names the from entities as `fromEntityId` does; any other
+ * nested `fromEntity` filter (name, relations) is not this form and stays unsupported:
  * Postgres matches the entity in any Space and by text semantics, which geo-db's answer does not reproduce.
  *
  * With `GEODB_RELATION_GROUPED_FACETS_SHADOW=on` only (independent of `GEODB_RELATION_FACETS_SHADOW`; off by default). It never changes a
@@ -103,6 +104,23 @@ function planAggregates(
 	return aggregatesKey ?? refuse("count_only")
 }
 
+/**
+ * `fromEntity: {id: {is | equalTo | in}}` and nothing else in it, restated as the same clause on `fromEntityId` (the
+ * site's menu over a collection's rows): both name the from entities and drop no other row. Anything else is returned as
+ * it came, and `relationFilter` then marks it partial.
+ */
+function fromEntityByIds(filter: unknown): unknown {
+	if (typeof filter !== "object" || filter === null) return filter
+	const {fromEntity, ...rest} = filter as Record<string, unknown>
+	if (typeof fromEntity !== "object" || fromEntity === null || "fromEntityId" in rest) return filter
+	const keys = Object.keys(fromEntity)
+	const id = (fromEntity as {id?: unknown}).id
+	if (keys.length !== 1 || keys[0] !== "id" || typeof id !== "object" || id === null) return filter
+	const [op, ...others] = Object.keys(id)
+	if (others.length > 0 || (op !== "is" && op !== "equalTo" && op !== "in")) return filter
+	return {...rest, fromEntityId: id}
+}
+
 function planRoot(
 	root: FieldNode,
 	fragments: Map<string, SelectionSetNode>,
@@ -116,7 +134,7 @@ function planRoot(
 	const notes = {partial: false}
 	let filter: ReturnType<typeof relationFilter>
 	try {
-		filter = relationFilter(args.filter, true, notes)
+		filter = relationFilter(fromEntityByIds(args.filter), true, notes)
 	} catch {
 		return refuse("count_only")
 	}
