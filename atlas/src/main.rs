@@ -574,6 +574,7 @@ impl Sink for AtlasSink {
                 self.position.as_ref(),
                 persist_result.is_ok() && self.checkpoint_manager.has_store(),
                 block_number,
+                block_timestamp,
             )
             .await;
 

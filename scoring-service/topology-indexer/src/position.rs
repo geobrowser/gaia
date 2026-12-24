@@ -11,7 +11,7 @@
 //! `None` and [`after_apply`] returns at once.
 
 use crate::consumer::ParsedDiff;
-use geodb_cursor::consumer_position::{Consumer, PositionTracker};
+use geodb_cursor::consumer_position::{age_of_millis, Against, Consumer, PositionTracker};
 
 /// The tracker, only when `GEODB_CONSUMER_POSITION` is on and configured.
 pub fn from_env() -> Option<PositionTracker> {
@@ -39,13 +39,20 @@ pub async fn after_apply(
     skipped: &[usize],
     partition: i32,
     offset: i64,
+    sent_ms: Option<i64>,
 ) {
     let Some(tracker) = tracker else {
         return;
     };
     if let Some(block) = applied_block(diffs, upto, skipped) {
         tracker
-            .record(block, &format!("p{partition}@{offset}"))
+            .record(
+                block,
+                &format!("p{partition}@{offset}"),
+                Against::OwnStream {
+                    age: age_of_millis(sent_ms),
+                },
+            )
             .await;
     }
 }
@@ -130,7 +137,7 @@ mod tests {
             assert!(PositionTracker::from_vars(Consumer::Topology, vars(v)).is_none());
         }
         assert!(PositionTracker::from_vars(Consumer::Topology, |_| None).is_none());
-        after_apply(None, &[diff(5)], 1, &[], 0, 1).await;
+        after_apply(None, &[diff(5)], 1, &[], 0, 1, None).await;
     }
 
     #[tokio::test]
@@ -138,7 +145,7 @@ mod tests {
         let (t, log) = logging("on");
         let diffs = [diff(810), diff(812), diff(900)];
         // Only two of the three were applied: the row must read 812, never 900.
-        after_apply(Some(&t), &diffs, 2, &[], 3, 77).await;
+        after_apply(Some(&t), &diffs, 2, &[], 3, 77, None).await;
         let s = sent(&log);
         assert!(s.contains(&format!("hex:{}", hex("812:p3@77"))), "{s}");
         assert!(!s.contains(&hex("900")), "{s}");
@@ -148,8 +155,8 @@ mod tests {
     #[tokio::test]
     async fn a_batch_with_nothing_applied_writes_nothing() {
         let (t, log) = logging("none");
-        after_apply(Some(&t), &[diff(812)], 0, &[], 0, 1).await;
-        after_apply(Some(&t), &[diff(812)], 1, &[0], 0, 2).await;
+        after_apply(Some(&t), &[diff(812)], 0, &[], 0, 1, None).await;
+        after_apply(Some(&t), &[diff(812)], 1, &[0], 0, 2, None).await;
         assert!(sent(&log).is_empty());
     }
 
@@ -158,8 +165,8 @@ mod tests {
         let t = PositionTracker::new(Consumer::Topology, cfg("exit 1"), cfg("exit 1"))
             .with_min_interval(Duration::ZERO);
         let started = std::time::Instant::now();
-        after_apply(Some(&t), &[diff(5)], 1, &[], 0, 1).await;
-        after_apply(Some(&t), &[diff(6)], 1, &[], 0, 2).await;
+        after_apply(Some(&t), &[diff(5)], 1, &[], 0, 1, None).await;
+        after_apply(Some(&t), &[diff(6)], 1, &[], 0, 2, None).await;
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

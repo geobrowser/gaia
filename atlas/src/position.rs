@@ -9,7 +9,7 @@
 //! (`geodb_cursor::consumer_position`); the checkpoint stays the only resume source and the answer of the
 //! shadow reaches nobody. Off, [`from_env`] is `None` and [`after_checkpoint`] returns at once.
 
-use geodb_cursor::consumer_position::{Consumer, PositionTracker};
+use geodb_cursor::consumer_position::{age_of_millis, Against, Consumer, PositionTracker};
 
 /// The tracker, only when `GEODB_CONSUMER_POSITION` is on and configured.
 pub fn from_env() -> Option<PositionTracker> {
@@ -18,12 +18,21 @@ pub fn from_env() -> Option<PositionTracker> {
 
 /// Called after a block's checkpoint save returned. `saved` is true only when a checkpoint store exists
 /// and the save succeeded. Never fails.
-pub async fn after_checkpoint(tracker: Option<&PositionTracker>, saved: bool, block: u64) {
+pub async fn after_checkpoint(
+    tracker: Option<&PositionTracker>,
+    saved: bool,
+    block: u64,
+    block_timestamp: u64,
+) {
     let Some(tracker) = tracker else {
         return;
     };
     if saved && block > 0 {
-        tracker.record(block, "checkpoint").await;
+        let millis = i64::try_from(block_timestamp.saturating_mul(1000)).ok();
+        let against = Against::OwnStream {
+            age: age_of_millis(millis),
+        };
+        tracker.record(block, "checkpoint", against).await;
     }
 }
 
@@ -72,7 +81,7 @@ mod tests {
     #[tokio::test]
     async fn a_block_without_a_saved_checkpoint_writes_nothing() {
         let (t, log) = logging("unsaved");
-        after_checkpoint(Some(&t), false, 812).await;
+        after_checkpoint(Some(&t), false, 812, 0).await;
         assert!(sent(&log).is_empty());
         assert_eq!(t.counts().start + t.counts().inconclusive, 0);
     }
@@ -80,7 +89,7 @@ mod tests {
     #[tokio::test]
     async fn a_saved_checkpoint_writes_its_block() {
         let (t, log) = logging("saved");
-        after_checkpoint(Some(&t), true, 812).await;
+        after_checkpoint(Some(&t), true, 812, 0).await;
         let s = sent(&log);
         assert!(s.contains(&format!("hex:{}", hex("812:checkpoint"))), "{s}");
         assert_eq!(t.counts().start + t.counts().inconclusive, 1);
@@ -89,7 +98,7 @@ mod tests {
     #[tokio::test]
     async fn block_zero_writes_nothing() {
         let (t, log) = logging("zero");
-        after_checkpoint(Some(&t), true, 0).await;
+        after_checkpoint(Some(&t), true, 0, 0).await;
         assert!(sent(&log).is_empty());
     }
 
@@ -107,7 +116,7 @@ mod tests {
             assert!(PositionTracker::from_vars(Consumer::Atlas, vars(v)).is_none());
         }
         assert!(PositionTracker::from_vars(Consumer::Atlas, |_| None).is_none());
-        after_checkpoint(None, true, 5).await;
+        after_checkpoint(None, true, 5, 0).await;
     }
 
     #[tokio::test]
@@ -115,8 +124,8 @@ mod tests {
         let t = PositionTracker::new(Consumer::Atlas, cfg("exit 1"), cfg("exit 1"))
             .with_min_interval(Duration::ZERO);
         let started = std::time::Instant::now();
-        after_checkpoint(Some(&t), true, 5).await;
-        after_checkpoint(Some(&t), true, 6).await;
+        after_checkpoint(Some(&t), true, 5, 0).await;
+        after_checkpoint(Some(&t), true, 6, 0).await;
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

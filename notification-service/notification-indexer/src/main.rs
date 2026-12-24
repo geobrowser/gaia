@@ -18,6 +18,7 @@ use hermes_instrumentation::{debug, error, info, info_span, warn};
 use rdkafka::message::Message;
 use rdkafka::Timestamp;
 
+use geodb_cursor::consumer_position::{age_of_millis, Against};
 use notification_indexer::consumer::{
     get_event_type, parse_hermes_edit, parse_proposal_created, parse_proposal_executed,
     parse_proposal_settings_updated, parse_proposal_updated, parse_proposal_voted, KafkaConsumer,
@@ -1232,6 +1233,7 @@ async fn async_main() -> Result<(), IndexerError> {
                                         "ke",
                                         partition,
                                         offset,
+                                        Against::Feed { partition },
                                     )
                                     .await;
                                 }
@@ -1577,6 +1579,9 @@ async fn async_main() -> Result<(), IndexerError> {
                                     "gov",
                                     partition,
                                     offset,
+                                    Against::OwnStream {
+                                        age: age_of_millis(msg.timestamp().to_millis()),
+                                    },
                                 )
                                 .await;
                             }

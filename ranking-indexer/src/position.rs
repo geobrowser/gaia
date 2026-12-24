@@ -8,7 +8,7 @@
 //! Off, the loop does exactly what it did before: [`from_env`] is `None`, [`after_commit`] returns at
 //! once without decoding the payload or touching the network.
 
-use geodb_cursor::consumer_position::{Consumer, PositionTracker};
+use geodb_cursor::consumer_position::{Against, Consumer, PositionTracker};
 
 /// The tracker, only when `GEODB_CONSUMER_POSITION` is on and configured.
 pub fn from_env() -> Option<PositionTracker> {
@@ -36,7 +36,11 @@ pub async fn after_commit(
     };
     if let Some(block) = edit_block(payload) {
         tracker
-            .record(block, &format!("p{partition}@{offset}"))
+            .record(
+                block,
+                &format!("p{partition}@{offset}"),
+                Against::Feed { partition },
+            )
             .await;
     }
 }
