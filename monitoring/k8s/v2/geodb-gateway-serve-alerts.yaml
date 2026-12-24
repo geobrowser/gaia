@@ -20,7 +20,7 @@
 #   SearchTieKeysTimeoutShareHigh  more than 10% of ranked searches' tie_keys reads passed their deadline over 1h, at least 100 reads, sustained 30m
 #   GatewayReadSourceReloadFailing any increase in gaia_api_gateway_read_source_reload_failed_total over 10m for 10m, per reason (the api keeps the last known good read-source modes)
 #   GatewayOnWithoutResolver       any increase in gaia_api_gateway_on_without_resolver_total over 10m, per field (mode on with no serve resolver)
-#   GatewaySearchTop1RatioLow      6h average of gaia:search_top1_ratio:rate1h below 0.60 for 30m, per search field (info only, no page)
+#   GatewaySearchTop1RatioLow      organic search top1 under 0.60 over 6h (>= 500 judged) for 30m, per search field (info only, no page)
 #
 # GatewayShadowFailing reads gaia_api_gateway_shadow_total{field,result}, the shadow path, not the served one.
 # It is a ratio: failed + mismatch over match + mismatch + failed in the last hour, per field. refused_busy (the
@@ -420,22 +420,27 @@ spec:
               RUNBOOK section 13.
 
         - alert: GatewaySearchTop1RatioLow
-          # Tracks the 60% search top1 bar over 6h using the gaia:search_top1_ratio:rate1h recording rule
-          # (geodb-gateway-search-ratio-alerts.yaml). Info only: never pages. Empty when the recording rule
-          # has no samples (for example after a field flips to mode on and stops shadowing).
+          # The 60% search top1 bar over the last 6h, organic traffic only (origin="probe" is our own synthetic
+          # search and is judged apart), each comparison weighted once. At least 500 judged comparisons in the
+          # window, so a quiet stretch cannot fire it. Info only: never pages. Empty once a field stops shadowing.
           expr: |
-            avg_over_time(gaia:search_top1_ratio:rate1h{field=~"search|searchConnection"}[6h]) < 0.6
+            sum by (field) (increase(gaia_api_gateway_shadow_search_top1_total{namespace="gaia", job="api", field=~"search|searchConnection", origin="organic", result="same"}[6h]))
+              / sum by (field) (increase(gaia_api_gateway_shadow_search_top1_total{namespace="gaia", job="api", field=~"search|searchConnection", origin="organic", result=~"same|different"}[6h]))
+              < 0.6
+            and
+            sum by (field) (increase(gaia_api_gateway_shadow_search_top1_total{namespace="gaia", job="api", field=~"search|searchConnection", origin="organic", result=~"same|different"}[6h]))
+              >= 500
           for: 30m
           labels:
             severity: info
             service: api
             namespace: gaia
           annotations:
-            summary: Search top1 match ratio for {{ $labels.field }} fell below 60% over 6h
+            summary: Organic search top1 match ratio for {{ $labels.field }} fell below 60% over 6h
             description: >-
-              The 6h average of gaia:search_top1_ratio:rate1h for {{ $labels.field }} has been below the
-              60% bar (0.60) for 30m. Info only (no page). Break it down with
-              sum by (origin, scope, result) (increase(gaia_api_gateway_shadow_search_top1_total{field="{{ $labels.field }}"}[6h]))
+              Organic top1 agreement for {{ $labels.field }} over the last 6h has been below the
+              60% bar (0.60) for 30m, on at least 500 judged comparisons. Info only (no page). Break it down with
+              sum by (scope, result) (increase(gaia_api_gateway_shadow_search_top1_total{field="{{ $labels.field }}", origin="organic"}[6h]))
               and gaia:search_top1_ratio:rate1h{field="{{ $labels.field }}"}.
               RUNBOOK section 7.
 

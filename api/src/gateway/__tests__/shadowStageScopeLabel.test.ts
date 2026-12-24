@@ -13,12 +13,15 @@ const series = () =>
 	renderGatewayMetrics()
 		.split("\n")
 		.filter((l) => l.startsWith(`${NAME}_count{`))
-const countOf = (field: string, stage: string, scope: string) =>
-	Number(
-		new RegExp(`${NAME}_count\\{field="${field}",stage="${stage}",scope="${scope}"\\} (\\d+)`).exec(
+const countOf = (field: string, stage: string, scope: string) => {
+	// The search fields also say whose request it was; an observation outside a probe's is organic.
+	const origin = field.startsWith("search") ? ',origin="organic"' : ""
+	return Number(
+		new RegExp(`${NAME}_count\\{field="${field}"${origin},stage="${stage}",scope="${scope}"\\} (\\d+)`).exec(
 			renderGatewayMetrics(),
 		)?.[1],
 	)
+}
 
 describe("gaia_api_gateway_shadow_stage_seconds scope label", () => {
 	beforeEach(() => {
@@ -56,8 +59,9 @@ describe("gaia_api_gateway_shadow_stage_seconds scope label", () => {
 		for (const scope of ["every", "one"] as const) observeGatewayShadowStage("entity", "read", 0.1, scope)
 		const scopes = new Set(series().map((l) => /scope="([^"]*)"/.exec(l)?.[1]))
 		expect([...scopes].sort()).toEqual([...READ_SCOPES].sort())
-		// Every gateway field also renders the geodb_read stage (one series per scope), counted apart.
-		expect(series().filter((l) => l.includes('stage="geodb_read"'))).toHaveLength(2 * READ_SCOPES.length)
+		// Every gateway field also renders the geodb_read stage (one series per scope, and
+		// for search one per origin: entity, search organic, search probe), counted apart.
+		expect(series().filter((l) => l.includes('stage="geodb_read"'))).toHaveLength(3 * READ_SCOPES.length)
 		expect(series().filter((l) => !l.includes('stage="geodb_read"'))).toHaveLength(2 * READ_SCOPES.length)
 	})
 })

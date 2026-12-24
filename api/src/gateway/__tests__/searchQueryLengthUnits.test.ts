@@ -105,7 +105,11 @@ describe("search query length: UTF-16 units in the planners, code points in geo-
 			document: parse(DOC(EMOJI)),
 			response: Response.json({data: {search: []}}),
 		})
-		expect(metric("gaia_api_gateway_shadow_total")).toEqual({"field=search,result=unsupported_selection": 1})
-		expect(metric("gaia_api_gateway_shadow_unsupported_total")).toEqual({"field=search,reason=definite_refusal": 1})
+		expect(metric("gaia_api_gateway_shadow_total")).toEqual({
+			"field=search,origin=organic,result=unsupported_selection": 1,
+		})
+		expect(metric("gaia_api_gateway_shadow_unsupported_total")).toEqual({
+			"field=search,origin=organic,reason=definite_refusal": 1,
+		})
 	})
 })

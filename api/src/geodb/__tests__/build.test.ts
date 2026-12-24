@@ -20,6 +20,9 @@ const PIN = "3a602af7ac"
 const SEARCH_METRIC_FAMILIES = [
 	"gaia_api_gateway_shadow_search_total",
 	"gaia_api_gateway_shadow_search_overlap_total",
+	"gaia_api_gateway_shadow_search_jaccard10_bucket",
+	"gaia_api_gateway_shadow_search_jaccard10_sum",
+	"gaia_api_gateway_shadow_search_jaccard10_count",
 	"gaia_api_gateway_shadow_search_top1_total",
 	"gaia_api_gateway_shadow_search_top1_rank_total",
 	"gaia_api_gateway_shadow_search_top1_name_total",
@@ -77,7 +80,7 @@ describe("geodb_build label on the shadow counters", () => {
 
 		const gatewayLines = renderGatewayMetrics().split("\n")
 		expect(gatewayLines).toContain(
-			`gaia_api_gateway_shadow_total{field="search",result="match",geodb_build="${PIN}"} 1`,
+			`gaia_api_gateway_shadow_total{field="search",origin="organic",result="match",geodb_build="${PIN}"} 1`,
 		)
 
 		const searchSeries = gatewayLines.filter((l) => /^gaia_api_gateway_shadow_search_[a-z0-9_]+\{/.test(l))
