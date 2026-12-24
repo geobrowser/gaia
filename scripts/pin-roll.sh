@@ -14,7 +14,9 @@
 #   3 snapshot    VolumeSnapshots preroll-<sha10>-{geodb-feeder-state,data-geodb-0}, wait readyToUse
 #   4 retain      patch the geodb-feeder-state PV reclaimPolicy Delete -> Retain (data-geodb-0 PV already Retain)
 #   5 pin PR      branch ohohoreilly/pin-<sha10> off origin/main, pin sed in all files but RUNBOOK (pins row by hand-line sed), lint, PR;
-#                 then WAITS (bounded) for green checks and for the PR to be MERGED (merging deploys nothing)
+#                 then WAITS (bounded) until the ci-gate check has succeeded and every check listed on the PR has finished OK
+#                 (a failed check stops at once), then for the PR to be MERGED. Merge with [manual-roll] in the commit
+#                 message: without it deploy-v2-on-merge rolls serve, the touched services and api on its own
 #   6 serve       deploy-v2 geodb-serve (tag ignored), rollout, roll_day_reads after-serve
 #   7 clients     deploy-v2 for the 12 client services, each at the tag it already runs, api LAST; roll_day_reads after-client N after each
 #   8 proof       roll_day_reads after-client 27 (28 rows at <sha10>), refusals, flags untouched
@@ -536,6 +538,7 @@ fi
 # ---------------------------------------------------------------------------------------------------------------- 5 pin PR
 pr_pin() { # <from-tag> <to-tag> <branch> <title> ; edits a tree and opens a PR
   local FROMT=$1 TOT=$2 BR=$3 TITLE=$4 W files n
+  PR_TITLE=$TITLE
   git -C "$GAIA" fetch -q origin '+refs/heads/main:refs/remotes/origin/main' || { fail "git fetch gaia"; return 1; }
   files=$(git -C "$GAIA" grep -l -F "$FROMT" origin/main | sed 's#^origin/main:##' | grep -v '^geodb/RUNBOOK.md$')
   n=$(printf '%s\n' "$files" | grep -c .)
@@ -565,13 +568,13 @@ pr_pin() { # <from-tag> <to-tag> <branch> <title> ; edits a tree and opens a PR
     zm_line="fingerprint.zig and metrics_names.txt are identical between \`$FROMT\` and \`$TOT\` (persistent_revision unchanged, wire_payload $WIRE_PIN to $WIRE_NEW). No migrate Job; rollback is swapping the images back to \`$FROMT\`."
   fi
   cat > "$W/body.md" <<BODY
-Moves the geodb image pin from \`$FROMT\` to \`$TOT\` in the serve (\`geodb.yaml\`), the feeder and every client's \`geodb-setup\` init container, the backfill/repair Jobs, and the RUNBOOK pins row. Merging deploys nothing: the roll is deploy-v2 \`geodb-serve\`, then the clients one dispatch each, api last.
+Moves the geodb image pin from \`$FROMT\` to \`$TOT\` in the serve (\`geodb.yaml\`), the feeder and every client's \`geodb-setup\` init container, the backfill/repair Jobs, and the RUNBOOK pins row. The roll is by hand: deploy-v2 \`geodb-serve\`, then the clients one dispatch each, api last.
 
 ## Zero-migrate
 $zm_line
 
 ## Merge Danger
-- Door: a push that changes any geodb image pin line is excluded from deploy-v2-on-merge, so this merge changes nothing live until the manual dispatches.
+- Door: merge with \`[manual-roll]\` in the commit message, and nothing changes live until the manual dispatches. Without it deploy-v2-on-merge rolls the pin itself on merge (serve, touched services, api last), unless \`AUTO_GEODB_PIN_ROLL\` or \`AUTO_DEPLOY_V2\` is off.
 - Blast radius: once dispatched, the geodb serve restarts (read replica; reads fail over to Postgres while it opens the store) and 27 client init containers change tag.
 BODY
   if [ $EXEC = 1 ]; then
@@ -585,12 +588,48 @@ BODY
     say "WOULD: branch $BR, commit '$TITLE', push, open PR via gh api (body file prepared: $W/body.md), then wait <=${WAIT_PR_S}s for green checks and a MERGED state"
   fi
 }
-pr_green() { gh pr view "$1" --repo "$REPO" --json statusCheckRollup | jq -e '[.statusCheckRollup[]|select(.status=="COMPLETED" or .state!=null)]|length>0 and all(.conclusion=="SUCCESS" or .conclusion=="SKIPPED" or .conclusion=="NEUTRAL" or .state=="SUCCESS")'; }
+# ci-gate (.github/workflows/ci-gate.yml) has no path filter, so it reports on every PR. It works out from the workflow
+# files which workflows apply to the change and succeeds only once each of them has a successful run.
+PR_GATE=ci-gate
+# prints one line: "green <n>", "pending <what>" or "failed <what>". GitHub adds check runs gradually, so "everything listed
+# so far passed" proves nothing: green also needs the gate. SKIPPED and NEUTRAL are fine, except on the gate itself.
+pr_checks() { # <pr>
+  local out
+  out=$(gh pr view "$1" --repo "$REPO" --json statusCheckRollup 2>/dev/null | jq -r --arg gate "$PR_GATE" '
+    [.statusCheckRollup[] | {
+       gate: (.name == $gate and .workflowName == $gate),
+       name: (if .context then .context else "\(.workflowName) / \(.name)" end),
+       got: (if .state then .state elif .status == "COMPLETED" then .conclusion else .status end)
+     } | .res = (if .got == "SUCCESS" then "ok"
+                 elif (.got == "SKIPPED" or .got == "NEUTRAL") then (if .gate then "bad" else "ok" end)
+                 elif (.got | IN("QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED", "EXPECTED")) then "wait"
+                 else "bad" end)] as $c
+    | [$c[] | select(.res == "bad") | "\(.name)=\(.got)"] as $bad
+    | [$c[] | select(.res == "wait") | .name] as $wait
+    | if ($bad | length) > 0 then "failed " + ($bad | join(", "))
+      elif any($c[]; .gate) | not then "pending the \($gate) check has not appeared (\($c | length) checks listed)"
+      elif ($wait | length) > 0 then "pending \($wait | length) unfinished: " + ($wait | join(", "))
+      else "green \($c | length)" end' 2>/dev/null)
+  printf '%s\n' "${out:-pending cannot read the checks of PR $1}"
+}
+pr_checks_wait() { # <pr>   bounded poll every 15s; a failed check stops at once
+  local n=$1 waited=0 st
+  while :; do
+    st=$(pr_checks "$n")
+    case $st in
+      "green "*) say "ok: PR #$n checks green ($PR_GATE succeeded, all ${st#green } checks finished)"; return 0 ;;
+      "failed "*) fail "PR #$n has a failed check: ${st#failed }"; return 1 ;;
+    esac
+    [ $waited -ge "$WAIT_PR_S" ] && { fail "timed out after ${WAIT_PR_S}s waiting for PR #$n checks: ${st#pending }"; return 1; }
+    sleep 15; waited=$((waited+15))
+  done
+}
 pr_merged() { [ "$(gh pr view "$1" --repo "$REPO" --json state --jq .state)" = MERGED ]; }
 pr_wait() {
   local n=$1   # one arg only; the post-merge pin check lives in main_pins, used by step 5 below
-  wait_until "$WAIT_PR_S" "PR #$n checks green (conclusion read, not assumed)" pr_green "$n" || exit 1
-  say ">>> PR #$n is green. Merge it (nothing deploys on merge): gh pr merge $n --repo $REPO --squash --admin"
+  pr_checks_wait "$n" || exit 1
+  say ">>> PR #$n is green. Merge it with [manual-roll], so deploy-v2-on-merge does not roll the pin while steps 6 on do it by hand:"
+  say ">>>   gh pr merge $n --repo $REPO --squash --admin --subject \"${PR_TITLE:-geodb pin} (#$n) [manual-roll]\""
   wait_until "$WAIT_PR_S" "PR #$n MERGED" pr_merged "$n" || exit 1
 }
 # true once a freshly fetched origin/main pins geodb:<tag> in geodb.yaml. Fetches with an explicit refspec so the
