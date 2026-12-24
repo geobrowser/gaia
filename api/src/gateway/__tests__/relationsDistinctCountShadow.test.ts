@@ -761,3 +761,166 @@ describe("the distinct count with no relation spaceId, across Spaces as Postgres
 		})
 	})
 })
+
+// geogenesis `ClaimStanceCounts` (apps/web/core/claims/stance/claim-stance-query.ts), the document as the site sends it:
+// each side's claims, and the same filter narrowed to the ids the list already shows (skipped when there are none). The
+// Spaces are the page's and, for a signed-in viewer, their own.
+describe("the claim stance counters (ClaimStanceCounts)", () => {
+	beforeEach(() => {
+		__resetGatewayMetricsForTests()
+		COUNT_WHERE_GUARD.declined = true
+	})
+	const P = `geo${SPACE}`.slice(0, 32)
+	const V = `geo${OTHER_SPACE}`.slice(0, 32)
+	const SUPPORTS = TOPICS
+	const OPPOSES = SOURCES
+	const id = (n: number) => `eeeeeeeeeeee4eee8eee${n.toString(16).padStart(12, "e")}`
+	type Statement = {entity: string; space: string; prop: string; raw: string}
+	const st = (entity: string, space: string, prop: string, raw: string): Statement => ({entity, space, prop, raw})
+	const claim = (n: number, space: string, prop: string) => [
+		st(id(n), space, TYPES, CLAIM_TYPE),
+		st(id(n), space, prop, T1),
+	]
+	// Supports: 1 (page Space), 2 (viewer's), 3 (both, once). Opposes: 4 (page Space).
+	const STORE: Statement[] = [
+		...claim(1, P, SUPPORTS),
+		...claim(2, V, SUPPORTS),
+		...claim(3, P, SUPPORTS),
+		st(id(3), V, TYPES, CLAIM_TYPE),
+		...claim(4, P, OPPOSES),
+	]
+	const inScope = (scope: string[] | "every") => (s: Statement) => scope === "every" || scope.includes(s.space)
+	const store = () => ({
+		readTypeCount: vi.fn(),
+		readBacklinks: vi.fn(async (a: {geoSpaceIds: string[] | "every"; entityId: string}) =>
+			STORE.filter(inScope(a.geoSpaceIds))
+				.filter((s) => s.raw === a.entityId)
+				.map((s) => ({prop: s.prop, raw: s.raw, from: s.entity, space: s.space})),
+		),
+		readCards: vi.fn(async (a: {geoSpaceIds: string[] | "every"; entityIds: string[]; property?: string}) =>
+			STORE.filter(inScope(a.geoSpaceIds))
+				.filter((s) => a.entityIds.includes(s.entity))
+				.filter((s) => a.property === undefined || s.prop === a.property),
+		),
+	})
+
+	const fields = "{ aggregates { distinctCount { fromEntityId } } }"
+	const query = `query ClaimStanceCounts($supporting: RelationFilter!, $opposing: RelationFilter!, $supportingCurated: RelationFilter!, $opposingCurated: RelationFilter!, $skipSupportingCurated: Boolean!, $skipOpposingCurated: Boolean!) {
+		supporting: relationsConnection(filter: $supporting) ${fields}
+		opposing: relationsConnection(filter: $opposing) ${fields}
+		supportingCurated: relationsConnection(filter: $supportingCurated) @skip(if: $skipSupportingCurated) ${fields}
+		opposingCurated: relationsConnection(filter: $opposingCurated) @skip(if: $skipOpposingCurated) ${fields}
+	}`
+	const filterOf = (prop: string, spaces: string[], from?: string[]) => ({
+		typeId: {is: prop},
+		toEntityId: {is: T1},
+		fromEntity: {typeIds: {overlaps: [CLAIM_TYPE]}, spaceIds: {overlaps: spaces}},
+		...(from ? {fromEntityId: {in: from}} : {}),
+	})
+	const variablesOf = (spaces: string[], known: {supporting: string[]; opposing: string[]}) => ({
+		supporting: filterOf(SUPPORTS, spaces),
+		opposing: filterOf(OPPOSES, spaces),
+		supportingCurated: filterOf(SUPPORTS, spaces, known.supporting),
+		opposingCurated: filterOf(OPPOSES, spaces, known.opposing),
+		skipSupportingCurated: known.supporting.length === 0,
+		skipOpposingCurated: known.opposing.length === 0,
+	})
+	const answer = (counts: Record<string, number>) => ({
+		data: Object.fromEntries(
+			Object.entries(counts).map(([k, n]) => [k, {aggregates: {distinctCount: {fromEntityId: String(n)}}}]),
+		),
+	})
+	const run = async (
+		variables: Record<string, unknown>,
+		counts: Record<string, number>,
+		geoDb = store(),
+		extra: Partial<EntityShadowDeps> = {},
+	) => {
+		const d = deps(geoDb, {allGeoSpaces: async () => [P, V], multiSpace: true, ...extra})
+		const shadow = createPointReadShadows(d, ["relationsConnection"]).get("relationsConnection")
+		await shadow?.({
+			classification: {
+				operationName: "ClaimStanceCounts",
+				operationType: "query",
+				rootFields: ["relationsConnection"],
+			},
+			params: {query, operationName: "ClaimStanceCounts", variables},
+			document: parse(query),
+			response: Response.json(answer(counts)),
+		})
+		return geoDb
+	}
+	const NONE = {supporting: [], opposing: []}
+
+	it("compares a signed-out page with no curated rows (both @skip roots left out)", async () => {
+		await run(variablesOf([SPACE], NONE), {supporting: 2, opposing: 1})
+		expect(totals("relationsConnection")).toEqual({match: 1})
+	})
+
+	it("counts over the page's Space and the viewer's, a claim in both once", async () => {
+		await run(variablesOf([SPACE, OTHER_SPACE], NONE), {supporting: 3, opposing: 1})
+		expect(totals("relationsConnection")).toEqual({match: 1})
+	})
+
+	it("narrows a curated root to the ids asked for, those on the other side or unknown not counted", async () => {
+		const known = {supporting: [id(1), id(4), id(99)], opposing: [id(4)]}
+		await run(variablesOf([SPACE], known), {
+			supporting: 2,
+			opposing: 1,
+			supportingCurated: 1,
+			opposingCurated: 1,
+		})
+		expect(totals("relationsConnection")).toEqual({match: 1})
+	})
+
+	it("reports a curated count that differs", async () => {
+		await run(variablesOf([SPACE], {supporting: [id(1)], opposing: []}), {
+			supporting: 2,
+			opposing: 1,
+			supportingCurated: 0,
+		})
+		expect(totals("relationsConnection")).toEqual({mismatch: 1})
+	})
+
+	it("reads the claim's referrers, their Types and their cards once for all four roots", async () => {
+		const everySpace = vi.fn(() => true)
+		const scoped = vi.fn(() => true)
+		const geoDb = await run(
+			variablesOf([SPACE], {supporting: [id(1)], opposing: [id(4)]}),
+			{supporting: 2, opposing: 1, supportingCurated: 1, opposingCurated: 1},
+			store(),
+			{everySpaceBudget: {tryAcquire: everySpace}, budget: {tryAcquire: scoped}},
+		)
+		expect(totals("relationsConnection")).toEqual({match: 1})
+		expect(geoDb.readBacklinks).toHaveBeenCalledTimes(1)
+		// Types and cards: the supporting side's, then only the opposing claim the first root did not ask about.
+		expect(geoDb.readCards).toHaveBeenCalledTimes(4)
+		expect(everySpace).toHaveBeenCalledTimes(3)
+		expect(scoped).toHaveBeenCalledTimes(2)
+		expect(geoDb.readTypeCount).not.toHaveBeenCalled()
+	})
+
+	it("stays count_only for what it cannot state: two Spaces or a from list beside a relation spaceId", () => {
+		const one = (extra: Record<string, unknown>) =>
+			analyzeRelationsDistinctCount(
+				parse(`query($f: RelationFilter!) { n: relationsConnection(filter: $f) ${fields} }`),
+				null,
+				{f: {...filterOf(SUPPORTS, [SPACE]), ...extra}},
+			)
+		const refused = {ok: false, reason: "count_only"}
+		expect(one({spaceId: {is: SPACE}, fromEntityId: {in: [id(1)]}})).toEqual(refused)
+		expect(one({fromEntityId: {in: []}})).toEqual(refused)
+		expect(one({fromEntityId: {notIn: [id(1)]}})).toEqual(refused)
+		const two = filterOf(SUPPORTS, [SPACE, OTHER_SPACE])
+		expect(one({fromEntity: two.fromEntity, spaceId: {is: SPACE}})).toEqual(refused)
+		// Branches of an `or` must agree on the Spaces and on the from list.
+		for (const other of [filterOf(OPPOSES, [OTHER_SPACE]), filterOf(OPPOSES, [SPACE], [id(1)])])
+			expect(
+				analyzeRelationsDistinctCount(
+					parse(`query($f: RelationFilter!) { n: relationsConnection(filter: $f) ${fields} }`),
+					null,
+					{f: {or: [filterOf(SUPPORTS, [SPACE]), other]}},
+				),
+			).toEqual(refused)
+	})
+})
