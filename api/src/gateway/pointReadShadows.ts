@@ -359,7 +359,7 @@ const uuidOrRefuse = (v: unknown): string =>
 	typeof v === "string" && isValidUuid(v) ? normalizeUuid(v) : refuse("filter")
 
 /**
- * `{<column>: {is | equalTo: <uuid>} | {in: [<uuid> ..]}, ..}` over the relation's uuid columns. `{is: null}` is no
+ * `{<column>: {is | equalTo: <uuid>} | {in: [<uuid> ..]}, ..}` over the relation's uuid columns. `{is: null}`, or `is` an absent variable, is no
  * constraint (connection-filter ignores it). Anything else, or no constraint at all, is unsupported (`filter`).
  */
 export function relationFilter(
@@ -391,7 +391,8 @@ export function relationFilter(
 		}
 		let values: string[]
 		if (op === "is" || op === "equalTo") {
-			if (value === null) return
+			// An absent variable reads as `undefined`; PostGraphile drops the clause as it does a null one.
+			if (value === null || value === undefined) return
 			values = [uuidOrRefuse(value)]
 		} else if (op === "in" && Array.isArray(value) && value.length > 0)
 			values = [...new Set(value.map(uuidOrRefuse))]
