@@ -102,6 +102,37 @@ describe("analyzeRelationFacets", () => {
 		})
 	})
 
+	it("takes a lone fromEntity id filter as the from entities", () => {
+		for (const [clause, fromEntityIds] of [
+			[`{in: ["${F2}", "${F1}"]}`, [F2, F1]],
+			[`{is: "${F1}"}`, [F1]],
+		] as const) {
+			const a = analyze(
+				facetQuery(`{typeId: {is: "${EDGE}"}, toEntityId: {is: null}, fromEntity: {id: ${clause}}}`),
+			)
+			expect(a.ok && a.plan.roots[0]?.fromEntityIds).toEqual(fromEntityIds)
+		}
+		// Anything that narrows further, or names no entity, stays refused.
+		for (const fromEntity of [
+			`{id: {in: ["${F1}"]}, typeIds: {overlaps: ["${T1}"]}}`,
+			`{id: {isNot: "${F1}"}}`,
+			`{id: {in: ["${F1}"], notEqualTo: "${F2}"}}`,
+			`{id: {in: []}}`,
+			`{id: {is: null}}`,
+			`{and: [{id: {in: ["${F1}"]}}]}`,
+		])
+			expect(analyze(facetQuery(`{typeId: {is: "${EDGE}"}, fromEntity: ${fromEntity}}`))).toEqual({
+				ok: false,
+				reason: "count_only",
+			})
+		// Beside `fromEntityId` the two intersect, which the form does not state.
+		expect(
+			analyze(
+				facetQuery(`{typeId: {is: "${EDGE}"}, fromEntityId: {is: "${F1}"}, fromEntity: {id: {is: "${F2}"}}}`),
+			),
+		).toEqual({ok: false, reason: "count_only"})
+	})
+
 	it("refuses what the form cannot state", () => {
 		const refused = {ok: false, reason: "count_only"}
 		// grouped by another column, or by two
