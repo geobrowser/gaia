@@ -1,0 +1,157 @@
+# geo-db history archive: a one-shot Job that copies gaia's version history from before CUTOFF_VERSION_KEY out of
+# Postgres (read only) into its own system Space as immutable records. No live Space is written and no Kafka is read.
+# See geodb-feeder/src/history-backfill-main.ts and historyArchive.ts. Reads do not use the archive until the API has a
+# reader for it.
+#
+# NOT in deploy-v2: it runs by hand, beside the running feeder. It keeps its checkpoint under /data/history-archive on
+# the feeder's RWO state volume, so it is scheduled on the feeder's node. Set DRY_RUN to "1" (sample 16 id ranges and
+# estimate, nothing written) or "0":
+#   GEODB_TAG=$(awk '/^ *- name: serve$/{s=1} s && /image: registry.digitalocean.com\/geo\/geodb:/{sub(/.*geodb:/,""); print; exit}' geodb.yaml)
+#   sed -e "s|geodb-feeder:latest|geodb-feeder:$TAG|" -e "s|geodb:GEODB_TAG|geodb:$GEODB_TAG|" -e "s|__DRY_RUN__|1|" geodb-history-backfill-job.yaml | kubectl apply -f -
+#
+# Stop: delete the Job. Resume: apply it again with the same CUTOFF_VERSION_KEY; it continues from the checkpoint.
+# Undo: add `--delete-space <archive space id>` (the "history archive space" log line) to one serve start. A deleted
+# Space stays deleted, so writing the archive again needs a new HISTORY_SPACE_NONCE.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: geodb-history-backfill
+  namespace: gaia
+  labels:
+    app: geodb-history-backfill
+spec:
+  # A failure stops here and is read from the logs; a rerun is a deliberate, fresh apply.
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 604800
+  template:
+    metadata:
+      labels:
+        geodb-client: "true"
+        app: geodb-history-backfill
+    spec:
+      serviceAccountName: geodb
+      enableServiceLinks: false
+      restartPolicy: Never
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: geodb-feeder
+              topologyKey: kubernetes.io/hostname
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001
+      imagePullSecrets:
+        - name: geo
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: geodb-feeder-state
+        - name: geodb-bin
+          emptyDir: {}
+        - name: space-map
+          configMap:
+            name: geodb-space-map
+            optional: true
+        - name: writer-key
+          secret:
+            secretName: geodb-writer-key
+            defaultMode: 0440
+            items:
+              - key: key
+                path: writer.key
+      initContainers:
+        # Same as the feeder's: the pinned geodb-client and a binding to serve's node id.
+        - name: geodb-setup
+          image: registry.digitalocean.com/geo/geodb:GEODB_TAG
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              cp /usr/local/bin/geodb-client /geodb/geodb-client
+              node=$(cat /etc/geodb/space-map/node-id 2>/dev/null) || node=
+              ip=$(getent hosts geodb.gaia.svc.cluster.local | cut -d' ' -f1)
+              if [ -z "$node" ] || [ -z "$ip" ]; then
+                echo "geodb-setup: serve has not published node-id yet, or no geodb Service"
+                exit 1
+              fi
+              printf 'version = 1\nlisten = tcp:%s:7447\nnode = %s\n' "$ip" "$node" > /geodb/binding.txt
+          volumeMounts:
+            - name: geodb-bin
+              mountPath: /geodb
+            - name: space-map
+              mountPath: /etc/geodb/space-map
+              readOnly: true
+          resources:
+            requests:
+              memory: "16Mi"
+              cpu: "10m"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+      containers:
+        - name: history-backfill
+          image: registry.digitalocean.com/geo/geodb-feeder:latest
+          imagePullPolicy: Always
+          command: ["node", "dist/history-backfill-main.js"]
+          env:
+            - name: NODE_OPTIONS
+              value: "--max-old-space-size=1536"
+            - name: DRY_RUN
+              value: "__DRY_RUN__"
+            # The version key of the first edit geo-db has of its own: 417741404110851 is 2026-10-22 (block 97263).
+            - name: CUTOFF_VERSION_KEY
+              value: "417741404110851"
+            # History rows a second; about 72 million rows in all.
+            - name: BACKFILL_MAX_ROWS_PER_S
+              value: "5000"
+            - name: DATA_DIR
+              value: /data/history-archive
+            - name: GEODB_CLIENT_BIN
+              value: /geodb/geodb-client
+            - name: GEODB_KEY_PATH
+              value: /etc/geodb/writer-key/writer.key
+            - name: GEODB_BINDING_PATH
+              value: /geodb/binding.txt
+            - name: GEODB_SEALER_FILE
+              value: /etc/geodb/space-map/sealer-id
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: api-secrets
+                  key: DATABASE_URL
+            - name: DATABASE_SSL_CA
+              valueFrom:
+                secretKeyRef:
+                  name: api-secrets
+                  key: DATABASE_SSL_CA
+          volumeMounts:
+            - name: state
+              mountPath: /data
+            - name: geodb-bin
+              mountPath: /geodb
+              readOnly: true
+            - name: space-map
+              mountPath: /etc/geodb/space-map
+              readOnly: true
+            - name: writer-key
+              mountPath: /etc/geodb/writer-key
+              readOnly: true
+          resources:
+            requests:
+              memory: "512Mi"
+              cpu: "200m"
+            limits:
+              memory: "2Gi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
