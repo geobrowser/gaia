@@ -13,7 +13,7 @@
 //!
 //! Off unless `GEODB_CONSUMER_POSITION` is `1` or `true`.
 
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::meta_read::block_of;
 
@@ -116,6 +116,23 @@ pub fn plan(feed: Option<&[u8]>, stored: Option<&[u8]>) -> Resume {
             Some(_) => Resume::Inconclusive,
         },
     }
+}
+
+/// The two rows as text when `outcome` is one that needs explaining, `None` otherwise. An absent row
+/// reads `absent`; a long one is cut.
+fn unmatched_rows(
+    outcome: Resume,
+    feed: Option<&[u8]>,
+    stored: Option<&[u8]>,
+) -> Option<(String, String)> {
+    if !matches!(outcome, Resume::Behind { .. } | Resume::Inconclusive) {
+        return None;
+    }
+    let text = |row: Option<&[u8]>| match row {
+        Some(bytes) => String::from_utf8_lossy(bytes).chars().take(200).collect(),
+        None => "absent".to_string(),
+    };
+    Some((text(feed), text(stored)))
 }
 
 /// The feeder's row, the feed a position is compared with.
@@ -279,6 +296,13 @@ impl PositionTracker {
                         .map(|g| g.value.as_slice())
                 };
                 let outcome = plan(value(0), value(1));
+                if let Some((feed, stored)) = unmatched_rows(outcome, value(0), value(1)) {
+                    // Bounded by `min_interval`. Without the two rows a `behind` or `inconclusive`
+                    // count cannot be explained afterwards.
+                    info!(event = "geodb_consumer_position.unmatched", consumer = name,
+                        outcome = outcome.label(), %feed, %stored,
+                        "consumer position does not match the applied-block feed");
+                }
                 metrics::counter!(SHADOW_TOTAL, "consumer" => name, "outcome" => outcome.label())
                     .increment(1);
                 let mut c = self.counts.lock().unwrap_or_else(|p| p.into_inner());
@@ -316,6 +340,30 @@ mod tests {
         assert!(!enabled(get("yes")));
         assert!(enabled(get("1")));
         assert!(enabled(get("true")));
+    }
+
+    #[test]
+    fn only_behind_and_inconclusive_report_their_rows() {
+        let (feed, stored): (&[u8], &[u8]) = (b"900:{\"0\":900}", b"850:p0@7");
+        assert_eq!(
+            unmatched_rows(plan(Some(feed), Some(stored)), Some(feed), Some(stored)),
+            Some(("900:{\"0\":900}".into(), "850:p0@7".into()))
+        );
+        assert_eq!(
+            unmatched_rows(Resume::Inconclusive, None, Some(stored)),
+            Some(("absent".into(), "850:p0@7".into()))
+        );
+        assert_eq!(
+            unmatched_rows(Resume::CaughtUp, Some(feed), Some(stored)),
+            None
+        );
+        assert_eq!(
+            unmatched_rows(Resume::Start { feed: 900 }, Some(feed), None),
+            None
+        );
+        let long = vec![b'x'; 500];
+        let cut = unmatched_rows(Resume::Inconclusive, Some(&long), None).unwrap();
+        assert_eq!(cut.0.len(), 200);
     }
 
     #[test]
