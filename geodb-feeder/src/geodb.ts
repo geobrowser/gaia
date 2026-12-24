@@ -66,8 +66,12 @@ export function classify(message: string): Failure {
 		)
 	)
 		return "transient"
+	// StoreFenced says nothing about the edit: serve refuses every write until its store reopens (after a failed or
+	// unsafe write, or bad data), and also answers it while draining. Skipping would drop every edit until a restart.
+	// The write it refuses may be a resend of one that did land (a fence during its barrier), which the reopened
+	// store answers with the receipt for the same idempotency key.
 	if (
-		/StoreLocked|PredecessorVersionMismatch|WatermarkNotYetReached|OutcomeUnknown|refused: \w+ IoError/.test(
+		/StoreLocked|StoreFenced|PredecessorVersionMismatch|WatermarkNotYetReached|OutcomeUnknown|refused: \w+ IoError/.test(
 			message,
 		)
 	)
