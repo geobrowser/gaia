@@ -16,16 +16,16 @@ on:
   workflow_dispatch:
     inputs:
       geodb_ref:
-        description: "geo-db commit to build (full or abbreviated SHA on the `final` branch)"
+        description: "geo-db commit to build (full or abbreviated SHA on `dev` or `main`)"
         required: true
         type: string
         default: 6f47f0fe94
-  # geodb-image-on-green-final.yml calls this with the newest geo-db final commit whose CI
+  # geodb-image-on-green-main.yml calls this with the newest geo-db main commit whose CI
   # passed. Build-and-push only: it never changes a pin.
   workflow_call:
     inputs:
       geodb_ref:
-        description: "geo-db commit to build (full SHA on the `final` branch)"
+        description: "geo-db commit to build (full SHA on `dev` or `main`)"
         required: true
         type: string
 
@@ -59,10 +59,11 @@ jobs:
           git clone --filter=blob:none https://github.com/geobrowser/geo-db.git "$RUNNER_TEMP/geo-db"
           git -C "$RUNNER_TEMP/geo-db" checkout --detach "$REF"
           full="$(git -C "$RUNNER_TEMP/geo-db" rev-parse HEAD)"
-          # The commit must be on final: this image serves real edits.
-          git -C "$RUNNER_TEMP/geo-db" fetch -q origin final
-          git -C "$RUNNER_TEMP/geo-db" merge-base --is-ancestor "$full" FETCH_HEAD \
-            || { echo "::error::$full is not on geo-db final"; exit 1; }
+          # The commit must be on dev or main: this image serves real edits.
+          git -C "$RUNNER_TEMP/geo-db" fetch -q origin dev main
+          git -C "$RUNNER_TEMP/geo-db" merge-base --is-ancestor "$full" origin/main \
+            || git -C "$RUNNER_TEMP/geo-db" merge-base --is-ancestor "$full" origin/dev \
+            || { echo "::error::$full is not on geo-db dev or main"; exit 1; }
           echo "GEODB_SHA=$full" >> "$GITHUB_ENV"
           echo "GEODB_TAG=${full:0:10}" >> "$GITHUB_ENV"
 

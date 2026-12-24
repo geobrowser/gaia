@@ -1,22 +1,22 @@
-name: Build geodb image on green final
+name: Build geodb image on green main
 
-# Keeps registry.digitalocean.com/geo/geodb:<first 10 hex> built for the newest geo-db `final`
+# Keeps registry.digitalocean.com/geo/geodb:<first 10 hex> built for the newest geo-db `main`
 # commit whose CI passed, so a pin roll never has to wait on a 10-minute image build first.
 #
 # Every 20 minutes (and on demand) it asks geo-db for its newest successful `ci` run on a
-# push to `final`. If the registry already has that commit's tag, it stops. Otherwise it
-# calls build-geodb-image.yml with that SHA. `final` moves every few minutes, so this builds
+# push to `main`. If the registry already has that commit's tag, it stops. Otherwise it
+# calls build-geodb-image.yml with that SHA. `main` moves every few minutes, so this builds
 # at most one image per tick: the newest green one, never a backlog.
 #
 # Build-and-push only. It changes no manifest and no pin, and deploys nothing; rolling the
 # geodb serve to a new tag stays the manual pin roll (geodb/RUNBOOK.md).
 #
 # Credentials: GEO_DB_READ_TOKEN (already used by build-geodb-image.yml to clone geo-db).
-# scripts/geodb-newest-green-final.sh tries geo-db's Actions runs ("Actions: read"), then its
+# scripts/geodb-newest-green-main.sh tries geo-db's Actions runs ("Actions: read"), then its
 # check runs ("Checks: read"), and fails naming the permission to add if it can read neither.
 # DIGITALOCEAN_ACCESS_TOKEN lists the registry tags.
 #
-# Pause: set the repository variable GEODB_IMAGE_ON_GREEN_FINAL=off.
+# Pause: set the repository variable GEODB_IMAGE_ON_GREEN_MAIN=off.
 
 on:
   schedule:
@@ -26,15 +26,15 @@ on:
   # token can read and never fails. The lookup and the build run only on schedule and dispatch.
   pull_request:
     paths:
-      - '.github/workflows/geodb-image-on-green-final.yml'
+      - '.github/workflows/geodb-image-on-green-main.yml'
       - '.github/workflows/build-geodb-image.yml'
-      - 'scripts/geodb-newest-green-final.sh'
+      - 'scripts/geodb-newest-green-main.sh'
 
 permissions:
   contents: read
 
 concurrency:
-  group: geodb-image-on-green-final-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  group: geodb-image-on-green-main-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
   cancel-in-progress: false
 
 jobs:
@@ -51,7 +51,7 @@ jobs:
             echo "::warning::Secret GEO_DB_READ_TOKEN is not available to this run."
             exit 0
           fi
-          out="$(PROBE=1 scripts/geodb-newest-green-final.sh)"
+          out="$(PROBE=1 scripts/geodb-newest-green-main.sh)"
           echo "$out"
           { echo "## GEO_DB_READ_TOKEN scope on geo-db"; echo '```'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           if ! echo "$out" | grep -Eq '^(actions runs|check runs|commit status): yes'; then
@@ -59,7 +59,7 @@ jobs:
           fi
 
   find:
-    if: github.event_name != 'pull_request' && vars.GEODB_IMAGE_ON_GREEN_FINAL != 'off'
+    if: github.event_name != 'pull_request' && vars.GEODB_IMAGE_ON_GREEN_MAIN != 'off'
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.find.outputs.sha }}
@@ -72,7 +72,7 @@ jobs:
         with:
           token: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
 
-      - name: Newest green final commit, and is it built?
+      - name: Newest green main commit, and is it built?
         id: find
         env:
           GH_TOKEN: ${{ secrets.GEO_DB_READ_TOKEN }}
@@ -82,13 +82,13 @@ jobs:
             exit 1
           fi
           rc=0
-          sha="$(scripts/geodb-newest-green-final.sh)" || rc=$?
+          sha="$(scripts/geodb-newest-green-main.sh)" || rc=$?
           if [ "$rc" = 2 ]; then
-            echo "::warning::No green geo-db final commit found; nothing to build."
+            echo "::warning::No green geo-db main commit found; nothing to build."
             echo "build=false" >> "$GITHUB_OUTPUT"
             exit 0
           elif [ "$rc" != 0 ] || [ -z "$sha" ]; then
-            echo "::error::Could not find the newest green geo-db final commit (see the message above)."
+            echo "::error::Could not find the newest green geo-db main commit (see the message above)."
             exit 1
           fi
           tag="${sha:0:10}"
@@ -102,12 +102,12 @@ jobs:
             echo "geodb:$tag is already in the registry (geo-db $sha); nothing to do."
           else
             build=true
-            echo "::notice::geodb:$tag (green geo-db final $sha) is not in the registry; building it."
+            echo "::notice::geodb:$tag (green geo-db main $sha) is not in the registry; building it."
           fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
           {
-            echo "## geodb image on green final"
-            echo "Newest green final: \`$sha\` (tag \`$tag\`). Build needed: $build."
+            echo "## geodb image on green main"
+            echo "Newest green main: \`$sha\` (tag \`$tag\`). Build needed: $build."
           } >> "$GITHUB_STEP_SUMMARY"
 
   build:

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Print the newest geo-db `final` commit whose CI passed, using whichever API GH_TOKEN can read.
+# Print the newest geo-db `main` commit whose CI passed, using whichever API GH_TOKEN can read.
 #
-#   1. Actions runs (needs "Actions: read"): newest successful `ci` run on a push to final.
-#   2. Check runs (needs "Checks: read"): walk final's newest 30 commits and take the first
+#   1. Actions runs (needs "Actions: read"): newest successful `ci` run on a push to main.
+#   2. Check runs (needs "Checks: read"): walk main's newest 30 commits and take the first
 #      whose check runs are all complete with no failure.
 #
 # geo-db posts no commit statuses (its combined status is always "pending"), so that API is no
@@ -18,9 +18,9 @@ repo=geobrowser/geo-db
 can() { gh api "$1" --silent > /dev/null 2>&1; }
 
 if [ "${PROBE:-0}" = 1 ]; then
-  head="$(gh api "repos/$repo/commits/final" --jq .sha 2>/dev/null || true)"
-  echo "contents (commits on final): $([ -n "$head" ] && echo yes || echo no)"
-  can "repos/$repo/actions/workflows/ci.yml/runs?branch=final&per_page=1" && a=yes || a=no
+  head="$(gh api "repos/$repo/commits/main" --jq .sha 2>/dev/null || true)"
+  echo "contents (commits on main): $([ -n "$head" ] && echo yes || echo no)"
+  can "repos/$repo/actions/workflows/ci.yml/runs?branch=main&per_page=1" && a=yes || a=no
   echo "actions runs: $a"
   if [ -n "$head" ]; then
     can "repos/$repo/commits/$head/check-runs?per_page=1" && c=yes || c=no
@@ -31,7 +31,7 @@ if [ "${PROBE:-0}" = 1 ]; then
   exit 0
 fi
 
-if sha="$(gh api "repos/$repo/actions/workflows/ci.yml/runs?branch=final&event=push&status=success&per_page=1" \
+if sha="$(gh api "repos/$repo/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" \
       --jq '.workflow_runs[0].head_sha // empty' 2>/dev/null)"; then
   [ -n "$sha" ] || exit 2
   echo "via actions runs" >&2
@@ -39,8 +39,8 @@ if sha="$(gh api "repos/$repo/actions/workflows/ci.yml/runs?branch=final&event=p
   exit 0
 fi
 
-if ! commits="$(gh api "repos/$repo/commits?sha=final&per_page=30" --jq '.[].sha' 2>/dev/null)"; then
-  echo "cannot list geo-db final commits: the token needs \"Contents: read\" on $repo" >&2
+if ! commits="$(gh api "repos/$repo/commits?sha=main&per_page=30" --jq '.[].sha' 2>/dev/null)"; then
+  echo "cannot list geo-db main commits: the token needs \"Contents: read\" on $repo" >&2
   exit 1
 fi
 

@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# pin-roll.sh <sha> [--execute] [--rollback] [--accept-wire-bump] [--from <step>] [--only <step>]
+# pin-roll.sh <sha> [--execute] [--rollback] [--accept-wire-bump] [--accept-added-metrics] [--from <step>] [--only <step>]
 #
 # One-command geodb pin roll. DRY-RUN IS THE DEFAULT:
 # read-only checks run for real, every mutating command is printed as "WOULD: ..." and a failed gate prints
 # "WOULD STOP: ..." and continues so one dry run shows the whole plan. With --execute the first failure stops.
 #
 # Steps (zero-migrate image swap, same persistent_revision and wire_payload; a persistent change needs the RUNBOOK migrate path instead):
-#   0 preflight   ancestry on geo-db final, zero-migrate / wire-only bump gate, live pin, tools
+#   0 preflight   ancestry on geo-db dev or main, zero-migrate / wire-only bump gate, live pin, tools
 #                 (--accept-wire-bump is required to proceed on a wire-only bump; never auto-passes and never overrides persistent changes)
+#                 (--accept-added-metrics is the same for a roll whose only gated change is added metric names)
 #   1 image       registry tag geodb:<sha10>; if absent dispatch build-geodb-image.yml and wait (bounded)
 #   2 reads       roll_day_reads pre-roll + before
 #   3 snapshot    VolumeSnapshots preroll-<sha10>-{geodb-feeder-state,data-geodb-0}, wait readyToUse
@@ -39,11 +40,12 @@ ISS837=${ISS837:-734a950889}
 CLIENTS="geodb-feeder hermes-ipfs-cache hermes-pipeline topology-indexer vote-indexer search-indexer notification-indexer delivery-worker ranking-indexer scoring-service proposal-executor api"
 
 usage() { sed -n '2,3p' "$0" >&2; exit 2; }
-SHA=""; EXEC=0; ROLLBACK=0; ACCEPT_WIRE_BUMP=0; FROM=0; ONLY=""
+SHA=""; EXEC=0; ROLLBACK=0; ACCEPT_WIRE_BUMP=0; ACCEPT_ADDED_METRICS=0; FROM=0; ONLY=""
 while [ $# -gt 0 ]; do
   case $1 in
     --execute) EXEC=1 ;; --dry-run) EXEC=0 ;; --rollback) ROLLBACK=1 ;;
     --accept-wire-bump) ACCEPT_WIRE_BUMP=1 ;;
+    --accept-added-metrics) ACCEPT_ADDED_METRICS=1 ;;
     --from) FROM=${2:-}; shift ;; --only) ONLY=${2:-}; shift ;;
     -h|--help) usage ;;
     -*) echo "unknown flag $1" >&2; usage ;;
@@ -403,6 +405,17 @@ if wire_bumps:
     sys.exit(0)
 
 if metrics_changed:
+    # Every grammar, the persistent revision and the code around them are the same here, so
+    # the store bytes are. Added names are visible only to dashboards; a removed one can
+    # blind an alert, so that is still refused.
+    old_m = git_show(old_rev, "tests/server/metrics_names.txt")
+    new_m = git_show(new_rev, "tests/server/metrics_names.txt")
+    if old_m is not None and new_m is not None:
+        removed = set(old_m.splitlines()) - set(new_m.splitlines())
+        added = set(new_m.splitlines()) - set(old_m.splitlines())
+        if not removed and added:
+            print(f"metrics_added\t{len(added)} metric names added, none removed; persistent_revision={new_fp['persistent_rev']}")
+            sys.exit(0)
     print("other\tmetrics_names.txt changed with no wire grammar bump")
 else:
     print("other\tfingerprint.zig changed with no wire grammar bump")
@@ -411,10 +424,12 @@ PY
 
 if wanted 0; then
   step 0 "preflight: ancestry, zero-migrate, tools"
-  if git -C "$GEODB" fetch -q origin 2>/dev/null; then say "ok: geo-db fetched, origin/final=$(git -C "$GEODB" rev-parse --short=10 origin/final)"; else fail "git fetch in $GEODB"; fi
+  if git -C "$GEODB" fetch -q origin 2>/dev/null; then say "ok: geo-db fetched, origin/main=$(git -C "$GEODB" rev-parse --short=10 origin/main) origin/dev=$(git -C "$GEODB" rev-parse --short=10 origin/dev)"; else fail "git fetch in $GEODB"; fi
   FULL=$(git -C "$GEODB" rev-parse --verify -q "$SHA^{commit}") || { fail "$SHA is not a commit in $GEODB"; FULL=""; }
   if [ -n "$FULL" ]; then
-    git -C "$GEODB" merge-base --is-ancestor "$FULL" origin/final && say "ok: $S10 is on origin/final" || fail "$S10 is NOT on origin/final (build-geodb-image refuses it too)"
+    if git -C "$GEODB" merge-base --is-ancestor "$FULL" origin/main; then say "ok: $S10 is on origin/main"
+    elif git -C "$GEODB" merge-base --is-ancestor "$FULL" origin/dev; then say "ok: $S10 is on origin/dev"
+    else fail "$S10 is NOT on origin/main or origin/dev (build-geodb-image refuses it too)"; fi
     if [ $ROLLBACK = 0 ]; then
       git -C "$GEODB" merge-base --is-ancestor "$OLD_PIN" "$FULL" && say "ok: pin $OLD_PIN is an ancestor of $S10" || fail "pin $OLD_PIN not an ancestor of $S10"
       git -C "$GEODB" merge-base --is-ancestor "$ISS837" "$FULL" && say "ok: ISS-837 gate $ISS837 is an ancestor" || fail "ISS-837 gate $ISS837 not an ancestor of $S10"
@@ -433,6 +448,14 @@ if wanted 0; then
           else
             fail "wire-only bump: no store migrate ($gate0_detail); re-run with --accept-wire-bump to proceed"
           fi
+        elif [ "$gate0_kind" = "metrics_added" ]; then
+          GATE0_OUTCOME="metrics-added"
+          GATE0_DETAIL="$gate0_detail"
+          if [ $ACCEPT_ADDED_METRICS = 1 ]; then
+            say "ok: metrics added only: no store migrate ($gate0_detail); accepted via --accept-added-metrics"
+          else
+            fail "metrics added only: no store migrate ($gate0_detail); re-run with --accept-added-metrics to proceed"
+          fi
         else
           GATE0_OUTCOME="migrate"
           fail "fingerprint.zig or metrics_names.txt differs from pin $OLD_PIN ($gate0_detail): NOT a zero-migrate roll; use the RUNBOOK migrate path (section 8e), not this script"
@@ -448,9 +471,9 @@ if wanted 1; then
   step 1 "image geodb:$TARGET in the registry"
   if ! img_present "$PIN"; then fail "rollback/pin image geodb:$PIN is NOT in the registry"; else say "ok: geodb:$PIN present"; fi
   if img_present "$TARGET"; then
-    say "ok: geodb:$TARGET already built (green-final cron or the watcher did it)"
+    say "ok: geodb:$TARGET already built (green-main cron or the watcher did it)"
   else
-    say "geodb:$TARGET absent. Rule: build-geodb-image tags the first 10 hex of the geo-db commit it checks out and bakes -Dbuild-hash=<full sha>; a gated-tree image cannot be retagged (different sha, not on final)."
+    say "geodb:$TARGET absent. Rule: build-geodb-image tags the first 10 hex of the geo-db commit it checks out and bakes -Dbuild-hash=<full sha>; a gated-tree image cannot be retagged (different sha, not on dev or main)."
     if [ $ROLLBACK = 1 ]; then fail "rollback target geodb:$TARGET missing from registry"; else
       mut gh workflow run build-geodb-image.yml --repo "$REPO" --ref main -f geodb_ref="$SHA"
       if [ $EXEC = 1 ]; then wait_until "$WAIT_IMAGE_S" "geodb:$TARGET in registry" img_present "$TARGET" || exit 1
@@ -534,7 +557,9 @@ pr_pin() { # <from-tag> <to-tag> <branch> <title> ; edits a tree and opens a PR
   left=$(cd "$W/t" && grep -rl -F "$FROMT" . 2>/dev/null | grep -v '^./.git/' | tr '\n' ' ')
   say "files still naming $FROMT (history rows in RUNBOOK are expected): ${left:-none}"
   local zm_line
-  if [ "$GATE0_OUTCOME" = "wire-only" ]; then
+  if [ "$GATE0_OUTCOME" = "metrics-added" ]; then
+    zm_line="no store migrate (\`$GATE0_DETAIL\`, accepted via \`--accept-added-metrics\`). No migrate Job; rollback is swapping the images back to \`$FROMT\`."
+  elif [ "$GATE0_OUTCOME" = "wire-only" ]; then
     zm_line="wire-only bump: no store migrate (\`$GATE0_DETAIL\`, accepted via \`--accept-wire-bump\`). No migrate Job; rollback is swapping the images back to \`$FROMT\`."
   else
     zm_line="fingerprint.zig and metrics_names.txt are identical between \`$FROMT\` and \`$TOT\` (persistent_revision unchanged, wire_payload $WIRE_PIN to $WIRE_NEW). No migrate Job; rollback is swapping the images back to \`$FROMT\`."
