@@ -23,6 +23,7 @@ import {
 	recordGatewayRequest,
 	recordGatewayShadowSampledOut,
 	recordGatewayShadowSkipped,
+	withShadowOrigin,
 } from "./metrics"
 import {isGeoDbErrorReason, type ReadSourceSwitch} from "./readSourceSwitch"
 import {createServeBreakers, type ServeBreakers} from "./serveBreaker"
@@ -299,6 +300,10 @@ function extractRequestKey(requestHeaders: Headers, context: unknown): string | 
 	if (traceId) return traceId
 	return null
 }
+
+/** Whose request this is, for the shadow series that say: our own synthetic probe, or anyone else. */
+const originOf = (headers: Headers): "probe" | "organic" =>
+	headers.get("x-gateway-probe") !== null ? "probe" : "organic"
 
 function scheduleShadow<Ctx>(
 	deps: GatewayDeps<Ctx>,
@@ -636,14 +641,16 @@ export function createGateway<Ctx>(deps: GatewayDeps<Ctx>): Delegate<Ctx> {
 				observeServe(route.field, seconds, "served")
 				recordServeSource(route.field, "geodb")
 				deps.readSourceSwitch?.recordOutcome(route.field, {kind: "served", latencyMs: seconds * 1000})
-				scheduleReverseShadow(
-					deps,
-					route.field,
-					{classification, params, document},
-					request,
-					context,
-					shadowsInFlight,
-					extractRequestKey(request.headers, context),
+				withShadowOrigin(originOf(request.headers), () =>
+					scheduleReverseShadow(
+						deps,
+						route.field,
+						{classification, params, document},
+						request,
+						context,
+						shadowsInFlight,
+						extractRequestKey(request.headers, context),
+					),
 				)
 				return servedResponse(result.data)
 			}
@@ -665,14 +672,17 @@ export function createGateway<Ctx>(deps: GatewayDeps<Ctx>): Delegate<Ctx> {
 		}
 		const delegated = performance.now()
 		const response = await deps.delegate(request, context)
-		scheduleShadow(
-			deps,
-			classified,
-			response,
-			(performance.now() - delegated) / 1000,
-			shadowsInFlight,
-			request.headers,
-			extractRequestKey(request.headers, context),
+		const postgresSeconds = (performance.now() - delegated) / 1000
+		withShadowOrigin(originOf(request.headers), () =>
+			scheduleShadow(
+				deps,
+				classified,
+				response,
+				postgresSeconds,
+				shadowsInFlight,
+				request.headers,
+				extractRequestKey(request.headers, context),
+			),
 		)
 		scheduleObservers(deps, classified, response, shadowsInFlight)
 		return response

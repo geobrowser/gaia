@@ -1762,8 +1762,8 @@ function createSearchShadow(
 				recordGatewayShadow(field, "failed")
 				recordSearchFailure(field, error instanceof GeoDbError ? error.reason : "error", origin)
 				// Still failed, as always; this pod's own queue refusals are also counted under their own observe-only name.
-				if (searchQueueFull(error)) recordSearchBackpressure("queue_full")
-				else if (searchQueueTimeout(error)) recordSearchBackpressure("queue_timeout")
+				if (searchQueueFull(error)) recordSearchBackpressure("queue_full", origin)
+				else if (searchQueueTimeout(error)) recordSearchBackpressure("queue_timeout", origin)
 				deps.log.warn(`${label} read failed`, {
 					spaceId: plan.spaceId,
 					reason: error instanceof GeoDbError ? error.reason : "error",
@@ -2016,6 +2016,7 @@ function createSearchShadow(
 				top10Overlap: verdict.top10Overlap,
 				recallInGeoDb: verdict.recallInGeoDb,
 				top1Same: verdict.top1Same,
+				jaccard10: verdict.jaccard10,
 				top1NameSame,
 				postgres: postgres.length,
 				geodb: geodb.length,

@@ -3,6 +3,8 @@ import {GeoDbError} from "../../geodb/client"
 import {
 	__resetSearchMetricsForTests,
 	activateSearchMetrics,
+	compareRanked,
+	JACCARD_BUCKETS,
 	OVERLAP_BUCKETS,
 	observeTypeFilterRead,
 	RESULT_COUNT_BUCKETS,
@@ -35,7 +37,7 @@ import {
 function labelValues(text: string): Map<string, Map<string, Set<string>>> {
 	const out = new Map<string, Map<string, Set<string>>>()
 	for (const line of text.split("\n")) {
-		const m = /^(\w+)\{(.*)\} \d+$/.exec(line)
+		const m = /^(\w+)\{(.*)\} [\d.]+$/.exec(line)
 		if (!m) continue
 		const labels = out.get(m[1] as string) ?? new Map<string, Set<string>>()
 		for (const [, k, v] of (m[2] as string).matchAll(/(\w+)="([^"]*)"/g)) {
@@ -188,7 +190,16 @@ describe("search shadow metric labels are bounded", () => {
 					]),
 				),
 			),
-			gaia_api_search_shadow_backpressure_total: {reason: ["queue_full", "queue_timeout"]},
+			gaia_api_search_shadow_backpressure_total: {
+				origin: SEARCH_ORIGINS,
+				reason: ["queue_full", "queue_timeout"],
+			},
+			gaia_api_gateway_shadow_search_jaccard10_bucket: {
+				origin: SEARCH_ORIGINS,
+				le: JACCARD_BUCKETS.map(String).concat("+Inf"),
+			},
+			gaia_api_gateway_shadow_search_jaccard10_sum: {origin: SEARCH_ORIGINS},
+			gaia_api_gateway_shadow_search_jaccard10_count: {origin: SEARCH_ORIGINS},
 		}
 		expect([...all.keys()].sort()).toEqual(Object.keys(allowed).sort())
 		for (const [metric, labels] of all)
@@ -310,5 +321,36 @@ describe("search shadow metric labels are bounded", () => {
 		expect(line(`${hits}_sum`, 'origin="organic"', 'scope="space"', 'result="applied"')).toMatch(/ 5003$/)
 		// A series nobody observed exists at zero.
 		expect(line(`${hits}_count`, 'origin="probe"', 'scope="listed"', 'result="applied"')).toMatch(/ 0$/)
+	})
+})
+
+describe("Jaccard@10", () => {
+	beforeEach(() => __resetSearchMetricsForTests())
+	const letters = (from: number, to: number) => Array.from({length: to - from}, (_, i) => `id${from + i}`)
+
+	it("is the first tens' intersection over their union, whatever follows them", () => {
+		// ids 0-9 against ids 3-12 then 0-2: seven shared, thirteen in the union.
+		const geo = [...letters(3, 13), ...letters(0, 3)]
+		expect(compareRanked(letters(0, 12), geo).jaccard10).toBe(7 / 13)
+		expect(compareRanked(["a", "b"], ["b", "a"]).jaccard10).toBe(1)
+		expect(compareRanked(["a"], ["b"]).jaccard10).toBe(0)
+		expect(compareRanked(["a", "b"], ["a", "c", "d"]).jaccard10).toBe(1 / 4)
+		expect(compareRanked([], ["a"]).jaccard10).toBeUndefined()
+	})
+
+	it("is exported per field and origin, so the sum over the count is the exact mean", () => {
+		activateSearchMetrics("search")
+		recordSearchComparison("search", ["a", "b"], ["a", "c", "d"], undefined, "organic")
+		recordSearchComparison("search", ["a"], ["a"], undefined, "organic")
+		recordSearchComparison("search", ["a"], ["b"], undefined, "probe")
+		recordSearchComparison("search", ["a"], [], undefined, "organic")
+		const lines = renderSearchMetrics().split("\n")
+		const name = "gaia_api_gateway_shadow_search_jaccard10"
+		expect(lines).toContain(`${name}_sum{field="search",origin="organic"} 1.25`)
+		expect(lines).toContain(`${name}_count{field="search",origin="organic"} 2`)
+		expect(lines).toContain(`${name}_bucket{field="search",origin="organic",le="0.4"} 1`)
+		expect(lines).toContain(`${name}_bucket{field="search",origin="organic",le="1"} 2`)
+		expect(lines).toContain(`${name}_sum{field="search",origin="probe"} 0`)
+		expect(lines).toContain(`${name}_count{field="search",origin="probe"} 1`)
 	})
 })

@@ -5,6 +5,7 @@
  * active, every series for a registered field is created at zero so `increase()` sees the first event.
  */
 
+import {AsyncLocalStorage} from "node:async_hooks"
 import {geodbBuildLabel} from "../geodb/build"
 import {
 	ERROR_CODES,
@@ -25,7 +26,7 @@ import {
 	renderRelationFacetsRootsOverCapMetrics,
 } from "./relationFacetsRootsOverCap"
 import {__resetSearchCallMetricsForTests, renderSearchCallMetrics} from "./searchCallMetrics"
-import {__resetSearchMetricsForTests, renderSearchMetrics} from "./searchMetrics"
+import {__resetSearchMetricsForTests, renderSearchMetrics, SEARCH_ORIGINS, type SearchOrigin} from "./searchMetrics"
 
 /**
  * `refused_busy`: the serve refused the read at once because its share of the worker pool for that kind of read
@@ -378,19 +379,43 @@ function renderFieldRequests(): string {
 	return `${lines.join("\n")}\n`
 }
 
+/** Root fields whose shadow series also say where the request came from (our probe or anyone else). */
+const ORIGIN_FIELDS: ReadonlySet<string> = new Set(["search", "searchConnection"])
+const shadowOrigin = new AsyncLocalStorage<SearchOrigin>()
+
+/** Runs `run`, and everything it starts, with the shadow series recorded under `origin`. */
+export function withShadowOrigin<T>(origin: SearchOrigin, run: () => T): T {
+	return shadowOrigin.run(origin, run)
+}
+
+/** The key `field`'s shadow counts are kept under: the field, plus the running origin where the series labels it. */
+function seriesKey(field: string): string {
+	return ORIGIN_FIELDS.has(field) ? `${field}\u0001${shadowOrigin.getStore() ?? "organic"}` : field
+}
+
+/** Every key `field` renders, with its labels: one per origin for the fields that label it, else the field alone. */
+function seriesOf(field: string): {key: string; labels: string}[] {
+	if (!ORIGIN_FIELDS.has(field)) return [{key: field, labels: `field="${field}"`}]
+	return SEARCH_ORIGINS.map((origin) => ({
+		key: `${field}\u0001${origin}`,
+		labels: `field="${field}",origin="${origin}"`,
+	}))
+}
+
 export function recordGatewayShadow(field: string, result: ShadowResult): void {
+	const series = seriesKey(field)
 	// Why a read failed comes from the pool's failure scope (see geodb/failReason.ts); `other` when none was noted.
 	if (result === "failed") {
 		const why = notedFailReason()
 		if (why === "cooling_down") {
 			// The pool never tried the read (it was backing off), so geo-db gave no answer to judge: not a failure.
-			bump(results, `${field}\tunsupported_selection`)
-			bump(unsupported, `${field}\tcooling_down`)
+			bump(results, `${series}\tunsupported_selection`)
+			bump(unsupported, `${series}\tcooling_down`)
 			return
 		}
-		bump(failed, `${field}\t${why}\t${notedReadScope()}\t${notedErrorCode()}\t${notedShadowShape() ?? ""}`)
+		bump(failed, `${series}\t${why}\t${notedReadScope()}\t${notedErrorCode()}\t${notedShadowShape() ?? ""}`)
 	}
-	bump(results, `${field}\t${result}`)
+	bump(results, `${series}\t${result}`)
 }
 
 /** Registers field-scoped mismatch parts (rendered at zero only for `field`, leaving other fields untouched). */
@@ -411,7 +436,10 @@ export function recordGatewayShadowSkipped(
 	reason: SkippedReason = "in_flight",
 	shape: EmptyShape = "other",
 ): void {
-	bump(skipped, reason === "empty_answer" ? `${field}\t${reason}\t${shape}` : `${field}\t${reason}`)
+	bump(
+		skipped,
+		reason === "empty_answer" ? `${seriesKey(field)}\t${reason}\t${shape}` : `${seriesKey(field)}\t${reason}`,
+	)
 }
 
 /** Counts an operation for a field set to "on" that has no serve resolver, so is answered by Postgres and shadowed. */
@@ -421,12 +449,12 @@ export function recordGatewayOnWithoutResolver(field: string): void {
 
 /** Counts a shadow-eligible operation that was deterministically sampled out by GEODB_SHADOW_SAMPLE_<FIELD>. */
 export function recordGatewayShadowSampledOut(field: string): void {
-	bump(shadowSampledOut, field)
+	bump(shadowSampledOut, seriesKey(field))
 }
 
 /** Counts a shadowable operation for `field` as it arrives, before the sample decides whether to compare it. */
 export function recordGatewayRequest(field: string): void {
-	bump(requests, field)
+	bump(requests, seriesKey(field))
 }
 
 function observe(map: Map<string, Histogram>, field: string, seconds: number): void {
@@ -443,12 +471,12 @@ function observe(map: Map<string, Histogram>, field: string, seconds: number): v
 
 /** Time PostgreSQL (PostGraphile) took to answer one shadowable operation, sampled or not. */
 export function observeGatewayPostgres(field: string, seconds: number): void {
-	observe(postgresLatency, field, seconds)
+	observe(postgresLatency, seriesKey(field), seconds)
 }
 
 /** Time one sampled shadow run took: the geo-db read plus the comparison. Observed even when the shadow throws. */
 export function observeGatewayGeoDb(field: string, seconds: number, scope: ReadScope = "one"): void {
-	observe(geodbLatency, `${field}\t${scope}`, seconds)
+	observe(geodbLatency, `${seriesKey(field)}\t${scope}`, seconds)
 }
 
 /**
@@ -490,7 +518,7 @@ export function observeGatewayShadowStage(
 	scope: ReadScope = notedReadScope(),
 	shape?: string,
 ): void {
-	observe(stageLatency, `${field}\t${stage}\t${scope}\t${shape ?? ""}`, seconds)
+	observe(stageLatency, `${seriesKey(field)}\t${stage}\t${scope}\t${shape ?? ""}`, seconds)
 }
 
 /**
@@ -502,7 +530,7 @@ export function recordSpacesShadowFeederLagWouldUncompare(field: string): void {
 }
 
 export function recordGatewayUnsupported(field: string, reason: UnsupportedReason): void {
-	bump(unsupported, `${field}\t${reason}`)
+	bump(unsupported, `${seriesKey(field)}\t${reason}`)
 }
 
 export function recordGatewayUncompared(field: string, reason: UncomparedReason): void {
@@ -539,8 +567,11 @@ function renderShadowSampledOut(): string {
 		"# HELP gaia_api_gateway_shadow_sampled_out_total Operations whose root field shadow was deterministically sampled out by GEODB_SHADOW_SAMPLE_<FIELD>, by root field.",
 		"# TYPE gaia_api_gateway_shadow_sampled_out_total counter",
 	]
-	for (const [field, count] of shadowSampledOut)
-		lines.push(`gaia_api_gateway_shadow_sampled_out_total{field="${field}"} ${count}`)
+	for (const [key, count] of shadowSampledOut) {
+		const [field = "", origin] = key.split("\u0001")
+		const labels = origin ? `field="${field}",origin="${origin}"` : `field="${field}"`
+		lines.push(`gaia_api_gateway_shadow_sampled_out_total{${labels}} ${count}`)
+	}
 	return `${lines.join("\n")}\n`
 }
 
@@ -573,10 +604,11 @@ export function renderGatewayMetrics(): string {
 		"# TYPE gaia_api_gateway_shadow_total counter",
 	]
 	for (const field of fields)
-		for (const result of SHADOW_RESULTS)
-			lines.push(
-				`gaia_api_gateway_shadow_total{field="${field}",result="${result}"${build}} ${results.get(`${field}\t${result}`) ?? 0}`,
-			)
+		for (const {key, labels} of seriesOf(field))
+			for (const result of SHADOW_RESULTS)
+				lines.push(
+					`gaia_api_gateway_shadow_total{${labels},result="${result}"${build}} ${results.get(`${key}\t${result}`) ?? 0}`,
+				)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_mismatch_total Gateway shadow comparisons counted mismatch, by root field and the part that differed. An operation counts each differing part once, so the parts can sum to more than the mismatch result.",
 		"# TYPE gaia_api_gateway_shadow_mismatch_total counter",
@@ -598,25 +630,27 @@ export function renderGatewayMetrics(): string {
 		"# TYPE gaia_api_gateway_shadow_requests_total counter",
 	)
 	for (const field of fields)
-		lines.push(`gaia_api_gateway_shadow_requests_total{field="${field}"} ${requests.get(field) ?? 0}`)
+		for (const {key, labels} of seriesOf(field))
+			lines.push(`gaia_api_gateway_shadow_requests_total{${labels}} ${requests.get(key) ?? 0}`)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_skipped_total Sampled operations not compared by root field and reason: in_flight (the gateway already ran GRAPHQL_GATEWAY_SHADOW_MAX_IN_FLIGHT shadows at once), pool_busy (the geo-db pool's queue was at GRAPHQL_GATEWAY_SHADOW_SHED_QUEUE, so the read was not sent), every_space_typeahead_cap (the per-pod cap on concurrent every-Space typeahead shadow searches was reached), type_filter_failed (a search shadow's type-exclusion card read failed), or an answer with nothing to compare: response_unreadable, response_too_large, answer_errors, empty_answer, empty_probe_failed, unreadable_row.",
 		"# TYPE gaia_api_gateway_shadow_skipped_total counter",
 	)
 	for (const field of fields)
-		for (const reason of SKIPPED_REASONS) {
-			if (reason === "empty_answer") {
-				// empty_answer also says why it was not probed; the other reasons have no shape.
-				for (const shape of EMPTY_SHAPES)
-					lines.push(
-						`gaia_api_gateway_shadow_skipped_total{field="${field}",reason="${reason}",shape="${shape}"} ${skipped.get(`${field}\t${reason}\t${shape}`) ?? 0}`,
-					)
-				continue
+		for (const {key, labels} of seriesOf(field))
+			for (const reason of SKIPPED_REASONS) {
+				if (reason === "empty_answer") {
+					// empty_answer also says why it was not probed; the other reasons have no shape.
+					for (const shape of EMPTY_SHAPES)
+						lines.push(
+							`gaia_api_gateway_shadow_skipped_total{${labels},reason="${reason}",shape="${shape}"} ${skipped.get(`${key}\t${reason}\t${shape}`) ?? 0}`,
+						)
+					continue
+				}
+				lines.push(
+					`gaia_api_gateway_shadow_skipped_total{${labels},reason="${reason}"} ${skipped.get(`${key}\t${reason}`) ?? 0}`,
+				)
 			}
-			lines.push(
-				`gaia_api_gateway_shadow_skipped_total{field="${field}",reason="${reason}"} ${skipped.get(`${field}\t${reason}`) ?? 0}`,
-			)
-		}
 	for (const [name, help, map] of [
 		[
 			"gaia_api_gateway_shadow_postgres_seconds",
@@ -631,13 +665,13 @@ export function renderGatewayMetrics(): string {
 	] as const) {
 		lines.push(`# HELP ${name} ${help}`, `# TYPE ${name} histogram`)
 		// The geo-db series carries `scope`; the PostgreSQL one has none, so its keys are the bare field.
-		for (const field of fields)
+		for (const {key, labels: series} of [...fields].flatMap(seriesOf))
 			for (const scope of map === geodbLatency ? READ_SCOPES : [null]) {
-				const histogram = map.get(scope === null ? field : `${field}\t${scope}`) ?? {
+				const histogram = map.get(scope === null ? key : `${key}\t${scope}`) ?? {
 					counts: new Array<number>(SHADOW_LATENCY_BUCKETS_SECONDS.length + 1).fill(0),
 					sum: 0,
 				}
-				const labels = scope === null ? `field="${field}"` : `field="${field}",scope="${scope}"`
+				const labels = scope === null ? series : `${series},scope="${scope}"`
 				let cumulative = 0
 				SHADOW_LATENCY_BUCKETS_SECONDS.forEach((edge, i) => {
 					cumulative += histogram.counts[i] ?? 0
@@ -662,24 +696,25 @@ export function renderGatewayMetrics(): string {
 			if (!own.includes("geodb_read")) withRead.set(field, [...own, "geodb_read"])
 		}
 		for (const [field, stages] of [...withRead].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
-			for (const stage of stages)
-				for (const scope of READ_SCOPES)
-					for (const shape of stage === "geodb_read" ? [""] : stageShapesOf(field, stage, scope)) {
-						const histogram = stageLatency.get(`${field}\t${stage}\t${scope}\t${shape}`) ?? {
-							counts: new Array<number>(SHADOW_LATENCY_BUCKETS_SECONDS.length + 1).fill(0),
-							sum: 0,
+			for (const {key, labels: series} of seriesOf(field))
+				for (const stage of stages)
+					for (const scope of READ_SCOPES)
+						for (const shape of stage === "geodb_read" ? [""] : stageShapesOf(field, stage, scope)) {
+							const histogram = stageLatency.get(`${key}\t${stage}\t${scope}\t${shape}`) ?? {
+								counts: new Array<number>(SHADOW_LATENCY_BUCKETS_SECONDS.length + 1).fill(0),
+								sum: 0,
+							}
+							const labels = `${series},stage="${stage}",scope="${scope}"${shape ? `,shape="${shape}"` : ""}`
+							let cumulative = 0
+							SHADOW_LATENCY_BUCKETS_SECONDS.forEach((edge, i) => {
+								cumulative += histogram.counts[i] ?? 0
+								lines.push(`${name}_bucket{${labels},le="${edge}"} ${cumulative}`)
+							})
+							cumulative += histogram.counts[SHADOW_LATENCY_BUCKETS_SECONDS.length] ?? 0
+							lines.push(`${name}_bucket{${labels},le="+Inf"} ${cumulative}`)
+							lines.push(`${name}_sum{${labels}} ${histogram.sum}`)
+							lines.push(`${name}_count{${labels}} ${cumulative}`)
 						}
-						const labels = `field="${field}",stage="${stage}",scope="${scope}"${shape ? `,shape="${shape}"` : ""}`
-						let cumulative = 0
-						SHADOW_LATENCY_BUCKETS_SECONDS.forEach((edge, i) => {
-							cumulative += histogram.counts[i] ?? 0
-							lines.push(`${name}_bucket{${labels},le="${edge}"} ${cumulative}`)
-						})
-						cumulative += histogram.counts[SHADOW_LATENCY_BUCKETS_SECONDS.length] ?? 0
-						lines.push(`${name}_bucket{${labels},le="+Inf"} ${cumulative}`)
-						lines.push(`${name}_sum{${labels}} ${histogram.sum}`)
-						lines.push(`${name}_count{${labels}} ${cumulative}`)
-					}
 	}
 	const failedShapes = [...failed.keys()].filter((k) => !k.endsWith("\t"))
 	lines.push(
@@ -687,26 +722,27 @@ export function renderGatewayMetrics(): string {
 		"# TYPE gaia_api_gateway_shadow_failed_total counter",
 	)
 	for (const field of fields)
-		for (const reason of FAIL_REASONS)
-			for (const scope of READ_SCOPES)
-				for (const code of ERROR_CODES) {
-					const n = failed.get(`${field}\t${reason}\t${scope}\t${code}\t`) ?? 0
-					// `none` is always printed (the zero baseline); a code only once it has been seen, to keep the series count down.
-					if (n > 0 || code === "none")
-						lines.push(
-							`gaia_api_gateway_shadow_failed_total{field="${field}",reason="${reason}",scope="${scope}",error_code="${code}"} ${n}`,
-						)
-					// A shadow that labels its requests by shape (entitiesConnection) adds one series per seen shape, so
-					// `sum without (shape)` is the field's total and a shapeless alert expression still reads the rest.
-					for (const shape of failedShapes)
-						if (shape.startsWith(`${field}\t${reason}\t${scope}\t${code}\t`)) {
-							const label = shape.slice(`${field}\t${reason}\t${scope}\t${code}\t`.length)
-							if (label)
-								lines.push(
-									`gaia_api_gateway_shadow_failed_total{field="${field}",reason="${reason}",scope="${scope}",error_code="${code}",shape="${label}"} ${failed.get(shape)}`,
-								)
-						}
-				}
+		for (const {key, labels} of seriesOf(field))
+			for (const reason of FAIL_REASONS)
+				for (const scope of READ_SCOPES)
+					for (const code of ERROR_CODES) {
+						const n = failed.get(`${key}\t${reason}\t${scope}\t${code}\t`) ?? 0
+						// `none` is always printed (the zero baseline); a code only once it has been seen, to keep the series count down.
+						if (n > 0 || code === "none")
+							lines.push(
+								`gaia_api_gateway_shadow_failed_total{field="${field}",reason="${reason}",scope="${scope}",error_code="${code}"} ${n}`,
+							)
+						// A shadow that labels its requests by shape (entitiesConnection) adds one series per seen shape, so
+						// `sum without (shape)` is the field's total and a shapeless alert expression still reads the rest.
+						for (const shape of failedShapes)
+							if (shape.startsWith(`${field}\t${reason}\t${scope}\t${code}\t`)) {
+								const label = shape.slice(`${field}\t${reason}\t${scope}\t${code}\t`.length)
+								if (label)
+									lines.push(
+										`gaia_api_gateway_shadow_failed_total{field="${field}",reason="${reason}",scope="${scope}",error_code="${code}",shape="${label}"} ${failed.get(shape)}`,
+									)
+							}
+					}
 	lines.push(
 		"# HELP gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total Space and spaces comparisons whose mismatch (only members or editors Postgres holds, while the feeder lagged >= 60 s) the observe-only feeder-lag guard would have counted uncompared{feeder_lag}; the mismatch is still counted as before.",
 		"# TYPE gaia_api_gateway_spaces_shadow_feeder_lag_would_uncompare_total counter",
@@ -721,10 +757,11 @@ export function renderGatewayMetrics(): string {
 		"# TYPE gaia_api_gateway_shadow_unsupported_total counter",
 	)
 	for (const field of fields)
-		for (const reason of UNSUPPORTED_REASONS)
-			lines.push(
-				`gaia_api_gateway_shadow_unsupported_total{field="${field}",reason="${reason}"} ${unsupported.get(`${field}\t${reason}`) ?? 0}`,
-			)
+		for (const {key, labels} of seriesOf(field))
+			for (const reason of UNSUPPORTED_REASONS)
+				lines.push(
+					`gaia_api_gateway_shadow_unsupported_total{${labels},reason="${reason}"} ${unsupported.get(`${key}\t${reason}`) ?? 0}`,
+				)
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_uncompared_total Selected parts of a shadowed operation that were not checked against geo-db, by root field and reason. A match or mismatch covers only the checked parts.",
 		"# TYPE gaia_api_gateway_shadow_uncompared_total counter",

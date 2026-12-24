@@ -3,7 +3,8 @@
 # because deploy-monitoring-rules.yml applies that glob; it holds recording rules and no alerts.
 #
 #   gaia:search_top1_ratio:rate1h      same / (same + different) of gaia_api_gateway_shadow_search_top1_total, organic
-#                                      and probe origins, per field. Friday bar 0.60.
+#                                      origin only, per field. Friday bar 0.60. The probe (origin="probe") is our own
+#                                      synthetic traffic and is judged apart.
 #   gaia:search_compared_ratio:rate1h  gaia_api_gateway_shadow_search_total{outcome="compared"} over all of
 #                                      gaia_api_gateway_shadow_search_total plus gaia_api_gateway_shadow_total, per
 #                                      field. The same denominator as friday-read.sh and bin/scorecard.py. Friday bar 0.95.
@@ -35,8 +36,8 @@ spec:
       rules:
         - record: gaia:search_top1_ratio:rate1h
           expr: |
-            sum by (field) (rate(gaia_api_gateway_shadow_search_top1_total{namespace="gaia", job="api", field=~"search|searchConnection", origin=~"organic|probe", result="same"}[1h]))
-              / sum by (field) (rate(gaia_api_gateway_shadow_search_top1_total{namespace="gaia", job="api", field=~"search|searchConnection", origin=~"organic|probe", result=~"same|different"}[1h]))
+            sum by (field) (rate(gaia_api_gateway_shadow_search_top1_total{namespace="gaia", job="api", field=~"search|searchConnection", origin="organic", result="same"}[1h]))
+              / sum by (field) (rate(gaia_api_gateway_shadow_search_top1_total{namespace="gaia", job="api", field=~"search|searchConnection", origin="organic", result=~"same|different"}[1h]))
 
         - record: gaia:search_compared_ratio:rate1h
           expr: |

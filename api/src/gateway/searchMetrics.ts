@@ -137,8 +137,11 @@ export function recordSearchFailure(
  * A search shadow this pod's own bounded wait queue turned away (`queue_full`) or timed out in (`queue_timeout`). The
  * shadow is still counted failed; this is the same event under its own name. Observe-only.
  */
-export function recordSearchBackpressure(reason: "queue_full" | "queue_timeout"): void {
-	bump(`backpressure\t${reason}`)
+export function recordSearchBackpressure(
+	reason: "queue_full" | "queue_timeout",
+	origin: SearchOrigin = "organic",
+): void {
+	bump(`backpressure\t${origin}\t${reason}`)
 }
 
 export function recordTypeFilter(
@@ -302,6 +305,24 @@ export function sampleGeodbEmpty(now: number = Date.now()): boolean {
 	return true
 }
 
+function jaccard(a: readonly string[], b: readonly string[]): number {
+	const union = new Set([...a, ...b])
+	const inB = new Set(b)
+	return new Set(a.filter((id) => inB.has(id))).size / union.size
+}
+
+/** Upper bounds of the Jaccard@10 histogram; its `_sum` over `_count` is the exact mean. */
+export const JACCARD_BUCKETS = [0, 0.2, 0.4, 0.6, 0.8, 0.99, 1] as const
+const jaccardSeries = new Map<string, {counts: number[]; sum: number}>()
+
+function observeJaccard(key: string, value: number): void {
+	const series = jaccardSeries.get(key) ?? {counts: new Array<number>(JACCARD_BUCKETS.length).fill(0), sum: 0}
+	const slot = JACCARD_BUCKETS.findIndex((edge) => value <= edge)
+	series.counts[slot] = (series.counts[slot] ?? 0) + 1
+	series.sum += value
+	jaccardSeries.set(key, series)
+}
+
 export function compareRanked(
 	postgres: readonly string[],
 	geodb: readonly string[],
@@ -310,6 +331,8 @@ export function compareRanked(
 	top10Overlap?: number
 	recallInGeoDb?: number
 	top1Same?: boolean
+	/** Size of the two first tens' intersection over the size of their union. */
+	jaccard10?: number
 	verdict?: SearchVerdict
 } {
 	if (postgres.length === 0) return {outcome: geodb.length === 0 ? "both_empty" : "postgres_empty"}
@@ -324,6 +347,7 @@ export function compareRanked(
 		top10Overlap: top.filter((id) => geoTop.has(id)).length / top.length,
 		recallInGeoDb: top.filter((id) => geoAll.has(id)).length / top.length,
 		top1Same: postgres[0] === geodb[0],
+		jaccard10: jaccard(top, geodb.slice(0, OVERLAP_K)),
 	}
 }
 
@@ -356,6 +380,7 @@ export function recordSearchComparison(
 	bump(`results\t${field}\t${origin}\tpostgres\t${resultCountBucket(postgres.length)}`)
 	bump(`results\t${field}\t${origin}\tgeodb\t${resultCountBucket(geodb.length)}`)
 	if (verdict.outcome === "compared") {
+		observeJaccard(`${field}\t${origin}`, verdict.jaccard10 ?? 0)
 		bump(`overlap\t${field}\t${origin}\ttop10\t${overlapBucket(verdict.top10Overlap ?? 0)}`)
 		bump(`overlap\t${field}\t${origin}\trecall_top20\t${overlapBucket(verdict.recallInGeoDb ?? 0)}`)
 		bump(`top1\t${field}\t${origin}\t${scope}\t${verdict.top1Same ? "same" : "different"}`)
@@ -429,6 +454,25 @@ export function renderSearchMetrics(): string {
 					lines.push(
 						`gaia_api_gateway_shadow_search_overlap_total{field="${f}",origin="${g}",kind="${kind}",bucket="${b}"${build}} ${get(`overlap\t${f}\t${g}\t${kind}\t${b}`)}`,
 					)
+	lines.push(
+		"# HELP gaia_api_gateway_shadow_search_jaccard10 Jaccard@10 of each compared search (the two first tens' intersection over their union), by root field and origin. A first ten is shorter when a side has fewer results or the client asked for fewer. rate(_sum) / rate(_count) is the mean.",
+		"# TYPE gaia_api_gateway_shadow_search_jaccard10 histogram",
+	)
+	for (const f of fields)
+		for (const g of SEARCH_ORIGINS) {
+			const series = jaccardSeries.get(`${f}\t${g}`)
+			const labels = `field="${f}",origin="${g}"`
+			let cumulative = 0
+			JACCARD_BUCKETS.forEach((edge, i) => {
+				cumulative += series?.counts[i] ?? 0
+				lines.push(
+					`gaia_api_gateway_shadow_search_jaccard10_bucket{${labels},le="${edge}"${build}} ${cumulative}`,
+				)
+			})
+			lines.push(`gaia_api_gateway_shadow_search_jaccard10_bucket{${labels},le="+Inf"${build}} ${cumulative}`)
+			lines.push(`gaia_api_gateway_shadow_search_jaccard10_sum{${labels}${build}} ${series?.sum ?? 0}`)
+			lines.push(`gaia_api_gateway_shadow_search_jaccard10_count{${labels}${build}} ${cumulative}`)
+		}
 	lines.push(
 		"# HELP gaia_api_gateway_shadow_search_top1_total Compared searches whose first result is the same entity on both sides, by origin and scope (one Space or every Space).",
 		"# TYPE gaia_api_gateway_shadow_search_top1_total counter",
@@ -562,8 +606,11 @@ export function renderSearchMetrics(): string {
 		"# HELP gaia_api_search_shadow_backpressure_total Search shadows whose read this pod's own bounded wait queue refused (queue_full) or timed out in (queue_timeout). Still counted failed in the shadow series; observe-only.",
 		"# TYPE gaia_api_search_shadow_backpressure_total counter",
 	)
-	for (const r of ["queue_full", "queue_timeout"])
-		lines.push(`gaia_api_search_shadow_backpressure_total{reason="${r}"} ${get(`backpressure\t${r}`)}`)
+	for (const g of SEARCH_ORIGINS)
+		for (const r of ["queue_full", "queue_timeout"])
+			lines.push(
+				`gaia_api_search_shadow_backpressure_total{origin="${g}",reason="${r}"} ${get(`backpressure\t${g}\t${r}`)}`,
+			)
 	return `${lines.join("\n")}\n`
 }
 
@@ -572,6 +619,7 @@ export function __resetSearchMetricsForTests(): void {
 	fields.clear()
 	counts.clear()
 	typeFilterSeconds.clear()
+	jaccardSeries.clear()
 	typeFilterHits.clear()
 	degradedSeen = 0
 	top1MissWindowStart = undefined

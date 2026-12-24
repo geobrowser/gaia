@@ -2,9 +2,9 @@ rule_files:
   - __RULES__
 evaluation_interval: 1m
 tests:
-  # top1: search organic 6 same + 4 different a minute (0.6); probe 0 same + 2 different, so the pooled ratio is 6/12 = 0.5.
-  # "unresolved" and other results never enter the ratio.
-  - name: top1 ratio pools organic and probe and counts only same and different
+  # top1: search organic 6 same + 4 different a minute (0.6); probe 0 same + 2 different, which would pull a pooled
+  # ratio to 0.5. searchConnection has only probe traffic here, so it has no sample. "unresolved" never enters the ratio.
+  - name: top1 ratio judges organic only and counts only same and different
     interval: 1m
     input_series:
       - series: 'gaia_api_gateway_shadow_search_top1_total{namespace="gaia", job="api", field="search", origin="organic", scope="all", result="same"}'
@@ -24,9 +24,7 @@ tests:
         eval_time: 90m
         exp_samples:
           - labels: 'gaia:search_top1_ratio:rate1h{field="search"}'
-            value: 0.5
-          - labels: 'gaia:search_top1_ratio:rate1h{field="searchConnection"}'
-            value: 0.75
+            value: 0.6
 
   # compared: 10 compared a minute in shadow_search_total and 10 in shadow_total (the denominator counts both): 10/20 = 0.5.
   - name: compared ratio uses shadow_search_total plus shadow_total as the denominator
