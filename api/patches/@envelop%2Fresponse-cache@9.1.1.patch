@@ -1,0 +1,26 @@
+diff --git a/cjs/plugin.js b/cjs/plugin.js
+index 466192a913b3f3fcfc0ca3316b9cecd2453dad27..b864712bedd3c733bd200e17756289eaf30a636c 100644
+--- a/cjs/plugin.js
++++ b/cjs/plugin.js
+@@ -461,7 +461,7 @@ function removeMetadataFieldsFromResult(data, onEntity) {
+         if (Array.isArray(value)) {
+             data[key] = removeMetadataFieldsFromResult(value, onEntity);
+         }
+-        if (value !== null && typeof value === 'object') {
++        else if (value !== null && typeof value === 'object') {
+             data[key] = removeMetadataFieldsFromResult(value, onEntity);
+         }
+     }
+diff --git a/esm/plugin.js b/esm/plugin.js
+index 4c55e29c1cb8528500e152daeb4d5c3c4061367b..6ef84c48304266cab44e8abb66de344d4bfba094 100644
+--- a/esm/plugin.js
++++ b/esm/plugin.js
+@@ -452,7 +452,7 @@ function removeMetadataFieldsFromResult(data, onEntity) {
+         if (Array.isArray(value)) {
+             data[key] = removeMetadataFieldsFromResult(value, onEntity);
+         }
+-        if (value !== null && typeof value === 'object') {
++        else if (value !== null && typeof value === 'object') {
+             data[key] = removeMetadataFieldsFromResult(value, onEntity);
+         }
+     }

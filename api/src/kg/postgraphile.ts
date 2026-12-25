@@ -528,6 +528,10 @@ const responseCachePlugin = (() => {
 		// filtering by different addresses get different entries.
 		session: () => null,
 		ttl: DEFAULT_TTL_MS,
+		// Entity ids are only used to invalidate entries, which this cache never
+		// does. Listing no id fields stops the plugin adding an extra id column to
+		// every selection set, which it then has to strip from the result.
+		idFields: [],
 		// Replaces the plugin default (`!result.errors?.length`), so the error
 		// check has to be repeated here. See hasCacheableData for why empty
 		// results must not be cached.

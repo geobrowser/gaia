@@ -14,7 +14,7 @@
 import {describe, expect, it} from "bun:test"
 import {useResponseCache} from "@graphql-yoga/plugin-response-cache"
 import type {ExecutionResult} from "graphql"
-import {GraphQLInt, GraphQLObjectType, GraphQLSchema, GraphQLString} from "graphql"
+import {GraphQLInt, GraphQLObjectType, GraphQLScalarType, GraphQLSchema, GraphQLString} from "graphql"
 import {createYoga} from "graphql-yoga"
 
 type CacheEntry = {data: ExecutionResult; ttl: number; storedAt: number}
@@ -222,5 +222,56 @@ describe("Response cache integration", () => {
 		const ttls = entries.map(([_, v]) => v.ttl).sort((a, b) => a - b)
 		expect(ttls).toContain(10_000)
 		expect(ttls).toContain(60_000)
+	})
+})
+
+describe("Response cache result walk", () => {
+	it("walks each list once, however deeply lists nest", async () => {
+		// Every walk over `leaf` lists its keys, so the trap counts the walks.
+		let walks = 0
+		const leaf = new Proxy(
+			{name: "leaf"},
+			{
+				ownKeys(target) {
+					walks++
+					return Reflect.ownKeys(target)
+				},
+			},
+		)
+		const nested = new GraphQLSchema({
+			query: new GraphQLObjectType({
+				name: "Query",
+				fields: {
+					tree: {type: new GraphQLScalarType({name: "Tree"}), resolve: () => ({a: [{b: [{c: [leaf]}]}]})},
+				},
+			}),
+		})
+		let walksWhenCached = 0
+		let cached: unknown
+		const yoga = createYoga({
+			schema: nested,
+			plugins: [
+				useResponseCache({
+					session: () => null,
+					ttl: 10_000,
+					cache: {
+						async set(_id: string, result: ExecutionResult) {
+							walksWhenCached = walks
+							cached = result.data
+						},
+						async get() {
+							return undefined
+						},
+						async invalidate() {},
+					},
+				}),
+			],
+		})
+
+		const res = await fetchYoga(yoga, "{ tree }")
+
+		expect(await res.json()).toEqual({data: {tree: {a: [{b: [{c: [{name: "leaf"}]}]}]}}})
+		expect(cached).toEqual({tree: {a: [{b: [{c: [{name: "leaf"}]}]}]}})
+		expect(walksWhenCached).toBe(1)
 	})
 })
