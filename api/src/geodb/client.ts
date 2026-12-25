@@ -33,6 +33,7 @@
 import {type ChildProcess, spawn as nodeSpawn} from "node:child_process"
 import {readFile, stat} from "node:fs/promises"
 import type {Readable, Writable} from "node:stream"
+import {log} from "../services/telemetry"
 import {type BackoffOptions, createReconnectBackoff} from "./backoff"
 import {currentReadCaller, type ReadCaller, readClassOf} from "./caller"
 import {
@@ -698,7 +699,31 @@ export type SpaceMap = ((gaiaSpaceId: string) => Promise<string | null>) & {
 	reverse(): Promise<Map<string, string[]>>
 }
 
-export function createSpaceMap(path: string, options: {refreshMs?: number; now?: () => number} = {}): SpaceMap {
+/** Most distinct ids a process names as missing from the space map; ids come from requests, so the record is bounded. */
+const MAX_MISSING_SPACES_NAMED = 500
+
+/**
+ * A record of the ids looked up and not found in a space map, which reports each one once. The metrics count
+ * `unmapped_space` without an id and a logged query has its ids removed, so this is what says which Space it was.
+ * The id is reported alone, with nothing about who asked.
+ */
+export function createMissingSpaceRecord(report: (gaiaSpaceId: string) => void, cap = MAX_MISSING_SPACES_NAMED) {
+	const named = new Set<string>()
+	return (gaiaSpaceId: string) => {
+		if (named.size >= cap || named.has(gaiaSpaceId)) return
+		named.add(gaiaSpaceId)
+		report(gaiaSpaceId)
+	}
+}
+
+/** One record for every space map in the process. */
+const missingSpaces = createMissingSpaceRecord((spaceId) => log.warn("geodb space map has no Space", {spaceId}))
+
+export function createSpaceMap(
+	path: string,
+	options: {refreshMs?: number; now?: () => number; missing?: (gaiaSpaceId: string) => void} = {},
+): SpaceMap {
+	const missing = options.missing ?? missingSpaces
 	const refreshMs = options.refreshMs ?? SPACE_MAP_REFRESH_MS
 	const now = options.now ?? Date.now
 	let held: {map: Map<string, string>; stamp: string} | null = null
@@ -735,7 +760,13 @@ export function createSpaceMap(path: string, options: {refreshMs?: number; now?:
 		return held?.map ?? null
 	}
 
-	const lookup = async (gaiaSpaceId: string) => (await current())?.get(gaiaSpaceId) ?? null
+	const lookup = async (gaiaSpaceId: string) => {
+		const map = await current()
+		if (!map) return null
+		const geo = map.get(gaiaSpaceId)
+		if (geo === undefined) missing(gaiaSpaceId)
+		return geo ?? null
+	}
 	return Object.assign(lookup, {
 		all: async () => [...new Set((await current())?.values() ?? [])],
 		reverse: async () => {
