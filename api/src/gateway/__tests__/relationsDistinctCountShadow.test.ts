@@ -976,3 +976,47 @@ describe("the claim stance counters (ClaimStanceCounts)", () => {
 			).toEqual(refused)
 	})
 })
+
+// A Space id that is not a v4 UUID is stored in geo-db under a hash, but the space map is keyed by gaia's own id.
+describe("the distinct count in a Space with a legacy id", () => {
+	const LEGACY_SPACE = "a19c345ab9866679b001d7d2138d88a1"
+	const dashed = "a19c345a-b986-6679-b001-d7d2138d88a1"
+	const GEO = "99999999999949998999999999999999"
+	const onlyMapped = {geoSpaceOf: async (space: string) => (space === LEGACY_SPACE ? GEO : null)}
+	const planFor = (relationSpace: string) => {
+		const a = analyze(
+			`query { n: relationsConnection(filter: {fromEntity: {spaceIds: {overlaps: ["${dashed}"]}, typeIds: {overlaps: ["${CLAIM_TYPE}"]}}, ${relationSpace}toEntityId: {is: "${T1}"}, typeId: {is: "${TOPICS}"}}) { ${COUNT} } }`,
+		)
+		if (!a.ok) throw new Error(a.reason)
+		return a.plan
+	}
+
+	it("keeps gaia's Space id, with and without a relation spaceId", () => {
+		expect(planFor("").roots[0]?.spaceId).toBe(LEGACY_SPACE)
+		expect(planFor(`spaceId: {is: "${dashed}"}, `).roots[0]?.spaceId).toBe(LEGACY_SPACE)
+	})
+
+	it("compares the count instead of declining the Space as unmapped", async () => {
+		const readTypeCount = vi.fn(async () => ({members: 2, scanned: 2, complete: true}))
+		const outcome = await checkRelationsDistinctCount(
+			deps({readTypeCount}, onlyMapped),
+			planFor(`spaceId: {is: "${dashed}"}, `),
+			body("2"),
+			"t",
+		)
+		expect(outcome).toMatchObject({result: "match"})
+		expect(readTypeCount).toHaveBeenCalledWith(expect.objectContaining({geoSpaceIds: [GEO]}))
+	})
+
+	it("compares across Spaces too", async () => {
+		const readBacklinks = vi.fn(async () => [])
+		const outcome = await checkRelationsDistinctCount(
+			deps({readBacklinks, readCards: vi.fn(async () => [])}, {...onlyMapped, allGeoSpaces: async () => [GEO]}),
+			planFor(""),
+			body("0"),
+			"t",
+		)
+		expect(outcome).toMatchObject({result: "match"})
+		expect(readBacklinks).toHaveBeenCalled()
+	})
+})
