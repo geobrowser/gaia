@@ -1,0 +1,64 @@
+# Alerts for the derived mirror's backlog (geodb-cursor/src/backlog.rs and derived.rs), which vote-indexer,
+# ranking-indexer and topology-indexer run after each Postgres write. The series come from the indexers' own
+# /metrics (port 9464, scraped by the hermes-metrics ServiceMonitor), not from geo-db serve:
+#   geodb_derived_mirror_backlog               rows held for re-sending (absent until a row is first held)
+#   geodb_derived_mirror_dropped_total{table}  rows given up on (absent until the first drop, so its first
+#                                              sample is already above 0 and increase() reads it as no change)
+#
+# Not covered: the CronJobs that run the same mirror are not scraped; their drops are only in their logs.
+#
+#   GeodbDerivedMirrorBacklog      rows held for 15m without reaching 0; a geo-db restart takes minutes
+#   GeodbDerivedMirrorRowsDropped  any row dropped; fires 5m after the drop and clears 10m after it
+#
+# Tests: monitoring/k8s/v2/tests/run.sh.
+# Applied by .github/workflows/deploy-monitoring-rules.yml on merge to main.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: geodb-derived-mirror
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: geodb.derived-mirror
+      rules:
+        - alert: GeodbDerivedMirrorBacklog
+          expr: |
+            max by (job) (geodb_derived_mirror_backlog{namespace="gaia", job=~"vote-indexer|ranking-indexer|topology-indexer"}) > 0
+          for: 15m
+          labels:
+            severity: warning
+            service: "{{ $labels.job }}"
+            namespace: gaia
+          annotations:
+            summary: "{{ $labels.job }} has held rows geo-db has not taken for 15m"
+            description: >-
+              geodb_derived_mirror_backlog on {{ $labels.job }} has stayed above 0 for 15m. Postgres is
+              unaffected; geo-db is behind. The rows are held in memory only, so do not restart the pod.
+              Check that geo-db is up, then read the indexer log for geodb_derived.mirror_failed. RUNBOOK
+              section 2f-backlog.
+
+        - alert: GeodbDerivedMirrorRowsDropped
+          expr: |
+            sum by (job, table) (
+              geodb_derived_mirror_dropped_total{namespace="gaia", job=~"vote-indexer|ranking-indexer|topology-indexer"}
+                unless
+              last_over_time(geodb_derived_mirror_dropped_total{namespace="gaia", job=~"vote-indexer|ranking-indexer|topology-indexer"}[10m] offset 10m)
+            ) > 0
+              or
+            sum by (job, table) (
+              increase(geodb_derived_mirror_dropped_total{namespace="gaia", job=~"vote-indexer|ranking-indexer|topology-indexer"}[10m])
+            ) > 0
+          for: 5m
+          labels:
+            severity: warning
+            service: "{{ $labels.job }}"
+            namespace: gaia
+          annotations:
+            summary: "{{ $labels.job }} dropped geo-db mirror rows for table {{ $labels.table }}"
+            description: >-
+              {{ $labels.job }} gave up on rows of {{ $labels.table }}; geo-db is missing them until a later
+              write of the same key or a backfill. Postgres is unaffected. Read the indexer log for
+              geodb_derived.row_dropped, geodb_derived.backlog_overflow or geodb_derived.mirror_failed.
+              RUNBOOK section 2f-dropped.

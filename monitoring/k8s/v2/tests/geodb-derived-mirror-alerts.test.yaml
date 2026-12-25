@@ -1,0 +1,72 @@
+rule_files:
+  - __RULES__
+evaluation_interval: 1m
+tests:
+  - name: a backlog that never drains fires after 15m, not before
+    interval: 1m
+    input_series:
+      - series: 'geodb_derived_mirror_backlog{namespace="gaia", job="vote-indexer", pod="vote-indexer-a"}'
+        values: '3+0x40'
+    alert_rule_test:
+      - {eval_time: 14m, alertname: GeodbDerivedMirrorBacklog, exp_alerts: []}
+      - eval_time: 16m
+        alertname: GeodbDerivedMirrorBacklog
+        exp_alerts:
+          - exp_labels: {severity: warning, service: vote-indexer, namespace: gaia, job: vote-indexer}
+            exp_annotations:
+              summary: "vote-indexer has held rows geo-db has not taken for 15m"
+              description: "geodb_derived_mirror_backlog on vote-indexer has stayed above 0 for 15m. Postgres is unaffected; geo-db is behind. The rows are held in memory only, so do not restart the pod. Check that geo-db is up, then read the indexer log for geodb_derived.mirror_failed. RUNBOOK section 2f-backlog."
+  - name: a geo-db restart of ten minutes does not page
+    interval: 1m
+    input_series:
+      - series: 'geodb_derived_mirror_backlog{namespace="gaia", job="ranking-indexer", pod="ranking-indexer-a"}'
+        values: '500+0x10 0+0x30'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: GeodbDerivedMirrorBacklog, exp_alerts: []}
+      - {eval_time: 16m, alertname: GeodbDerivedMirrorBacklog, exp_alerts: []}
+      - {eval_time: 30m, alertname: GeodbDerivedMirrorBacklog, exp_alerts: []}
+  - name: no series at all is quiet
+    interval: 1m
+    input_series: []
+    alert_rule_test:
+      - {eval_time: 30m, alertname: GeodbDerivedMirrorBacklog, exp_alerts: []}
+      - {eval_time: 30m, alertname: GeodbDerivedMirrorRowsDropped, exp_alerts: []}
+  - name: a counter whose first sample is already above 0 fires, then clears
+    interval: 1m
+    input_series:
+      - series: 'geodb_derived_mirror_dropped_total{namespace="gaia", job="vote-indexer", pod="vote-indexer-a", table="votes_count"}'
+        values: '_x10 4+0x60'
+    alert_rule_test:
+      - {eval_time: 14m, alertname: GeodbDerivedMirrorRowsDropped, exp_alerts: []}
+      - eval_time: 17m
+        alertname: GeodbDerivedMirrorRowsDropped
+        exp_alerts:
+          - exp_labels: {severity: warning, service: vote-indexer, namespace: gaia, job: vote-indexer, table: votes_count}
+            exp_annotations:
+              summary: "vote-indexer dropped geo-db mirror rows for table votes_count"
+              description: "vote-indexer gave up on rows of votes_count; geo-db is missing them until a later write of the same key or a backfill. Postgres is unaffected. Read the indexer log for geodb_derived.row_dropped, geodb_derived.backlog_overflow or geodb_derived.mirror_failed. RUNBOOK section 2f-dropped."
+      - eval_time: 19m
+        alertname: GeodbDerivedMirrorRowsDropped
+        exp_alerts:
+          - exp_labels: {severity: warning, service: vote-indexer, namespace: gaia, job: vote-indexer, table: votes_count}
+            exp_annotations:
+              summary: "vote-indexer dropped geo-db mirror rows for table votes_count"
+              description: "vote-indexer gave up on rows of votes_count; geo-db is missing them until a later write of the same key or a backfill. Postgres is unaffected. Read the indexer log for geodb_derived.row_dropped, geodb_derived.backlog_overflow or geodb_derived.mirror_failed. RUNBOOK section 2f-dropped."
+      - {eval_time: 23m, alertname: GeodbDerivedMirrorRowsDropped, exp_alerts: []}
+      - {eval_time: 60m, alertname: GeodbDerivedMirrorRowsDropped, exp_alerts: []}
+  - name: a later drop on a series that already exists fires
+    interval: 1m
+    input_series:
+      - series: 'geodb_derived_mirror_dropped_total{namespace="gaia", job="topology-indexer", pod="topology-indexer-a", table="topology_distances"}'
+        values: '2+0x60 3+0x40'
+    alert_rule_test:
+      - {eval_time: 50m, alertname: GeodbDerivedMirrorRowsDropped, exp_alerts: []}
+      - {eval_time: 63m, alertname: GeodbDerivedMirrorRowsDropped, exp_alerts: []}
+      - eval_time: 68m
+        alertname: GeodbDerivedMirrorRowsDropped
+        exp_alerts:
+          - exp_labels: {severity: warning, service: topology-indexer, namespace: gaia, job: topology-indexer, table: topology_distances}
+            exp_annotations:
+              summary: "topology-indexer dropped geo-db mirror rows for table topology_distances"
+              description: "topology-indexer gave up on rows of topology_distances; geo-db is missing them until a later write of the same key or a backfill. Postgres is unaffected. Read the indexer log for geodb_derived.row_dropped, geodb_derived.backlog_overflow or geodb_derived.mirror_failed. RUNBOOK section 2f-dropped."
+      - {eval_time: 75m, alertname: GeodbDerivedMirrorRowsDropped, exp_alerts: []}

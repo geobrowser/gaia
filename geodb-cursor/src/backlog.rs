@@ -6,10 +6,17 @@
 //! newer write of the same key. The backlog is shared by every mirror in the process that talks
 //! to the same geo-db with the same key, for the same reason. It is memory only and bounded in
 //! rows; at the bound the oldest row is dropped, counted and logged.
+//!
+//! A request that breaks the connection every time must not hold up the rows behind it. A row that
+//! was in [`ISOLATE_AFTER`] broken requests is re-sent with its unit only, and a unit that breaks
+//! alone goes to the back. It collects a strike when geo-db acknowledged some other request since
+//! it last broke, so an outage, which acknowledges nothing, gives no strikes. At
+//! [`POISON_STRIKES`] strikes, and no sooner than the mirror's minimum age, the unit is dropped.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use tokio::task::JoinHandle;
 use tracing::error;
@@ -17,6 +24,10 @@ use tracing::error;
 /// Rows held at most. A held row is its request line (under 300 bytes) plus two copies of its
 /// key, so at the bound the backlog is an estimated 60 MB.
 pub const BACKLOG_MAX_DEFAULT: usize = 100_000;
+/// Broken re-send requests a row is in before it is sent with its unit only.
+const ISOLATE_AFTER: u32 = 3;
+/// Times a unit breaks alone, with an acknowledged request before each, until it is dropped.
+const POISON_STRIKES: u32 = 5;
 
 /// A request line that was not acknowledged.
 #[derive(Clone, Debug)]
@@ -26,6 +37,12 @@ pub(crate) struct Row {
     /// Rows of one unit are re-sent in one request.
     pub unit: u64,
     seq: u64,
+    /// Re-send requests with this row in them that broke the connection.
+    broken: u32,
+    pub strikes: u32,
+    /// [`Queue::acked`] and the time when the unit first broke alone.
+    mark: u64,
+    since: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -34,6 +51,8 @@ struct Queue {
     order: BTreeMap<u64, String>,
     next: u64,
     units: u64,
+    /// Requests geo-db has acknowledged.
+    acked: u64,
 }
 
 #[derive(Default)]
@@ -53,11 +72,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// `collection` and `key` of a put or delete line.
 fn slot(line: &str) -> String {
+    let (collection, key) = address(line);
+    format!("{collection}\t{key}")
+}
+
+/// The collection and key fields of a put or delete line.
+pub(crate) fn address(line: &str) -> (&str, &str) {
     let mut f = line.trim_end_matches('\n').split('\t');
     let verb = f.next().unwrap_or_default();
     let collection = f.next().unwrap_or_default();
     let key = f.nth(if verb == "put" { 2 } else { 0 }).unwrap_or_default();
-    format!("{collection}\t{key}")
+    (collection, key)
 }
 
 impl Backlog {
@@ -122,6 +147,10 @@ impl Backlog {
                 line: line.clone(),
                 unit: base + unit as u64,
                 seq: q.next,
+                broken: 0,
+                strikes: 0,
+                mark: 0,
+                since: None,
             };
             q.order.insert(row.seq, slot.clone());
             if let Some(old) = q.rows.insert(slot, row) {
@@ -152,7 +181,8 @@ impl Backlog {
         }
     }
 
-    /// The oldest held rows of one verb: at least one unit, more while they fit in `size`.
+    /// The oldest held rows of one verb: at least one unit, more while they fit in `size`. A unit
+    /// that has been in [`ISOLATE_AFTER`] broken requests comes alone.
     pub fn head(&self, size: usize) -> Vec<Row> {
         let q = lock(&self.queue);
         let mut out: Vec<Row> = Vec::new();
@@ -161,7 +191,8 @@ impl Backlog {
             if let Some(first) = out.first() {
                 let same_verb = first.line.starts_with("put\t") == row.line.starts_with("put\t");
                 let same_unit = out.last().is_some_and(|l| l.unit == row.unit);
-                if !same_verb || (out.len() >= size && !same_unit) {
+                let alone = row.broken >= ISOLATE_AFTER || first.broken >= ISOLATE_AFTER;
+                if !same_verb || (!same_unit && (alone || out.len() >= size)) {
                     break;
                 }
             }
@@ -181,6 +212,52 @@ impl Backlog {
         Self::gauge(&q);
     }
 
+    /// Counts a request geo-db acknowledged.
+    pub fn acked(&self) {
+        lock(&self.queue).acked += 1;
+    }
+
+    /// Records that the request with `rows`, as [`head`](Self::head) returned them, broke the
+    /// connection. Returns the rows given up on, which are no longer held.
+    pub fn broke(&self, rows: &[Row], min_age: Duration) -> Vec<Row> {
+        let mut q = lock(&self.queue);
+        let q = &mut *q;
+        let alone = rows.windows(2).all(|w| w[0].unit == w[1].unit);
+        let mut dropped = Vec::new();
+        for row in rows {
+            let slot = slot(&row.line);
+            let Some(held) = q.rows.get_mut(&slot).filter(|h| h.seq == row.seq) else {
+                continue;
+            };
+            held.broken = held.broken.saturating_add(1);
+            if !alone {
+                continue;
+            }
+            match held.since {
+                None => {
+                    held.since = Some(Instant::now());
+                    held.mark = q.acked;
+                }
+                Some(_) if q.acked > held.mark => {
+                    held.strikes += 1;
+                    held.mark = q.acked;
+                }
+                Some(_) => {}
+            }
+            q.order.remove(&held.seq);
+            if held.strikes >= POISON_STRIKES && held.since.is_some_and(|t| t.elapsed() >= min_age)
+            {
+                dropped.extend(q.rows.remove(&slot));
+            } else {
+                q.next += 1;
+                held.seq = q.next;
+                q.order.insert(held.seq, slot);
+            }
+        }
+        Self::gauge(q);
+        dropped
+    }
+
     /// Held rows by table.
     pub fn by_table(&self) -> BTreeMap<Arc<str>, u64> {
         let mut out = BTreeMap::new();
@@ -188,5 +265,66 @@ impl Backlog {
             *out.entry(row.table.clone()).or_default() += 1;
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held(keys: &[&str]) -> Backlog {
+        let b = Backlog::default();
+        let lines: Vec<String> = keys.iter().map(|k| format!("delete\t0\t{k}\n")).collect();
+        let ends: Vec<usize> = (1..=lines.len()).collect();
+        b.push("t", &lines, &ends, 0, 100);
+        b
+    }
+
+    /// Fails the head of the backlog `rounds` times, with `acks` acknowledged requests after each.
+    fn fail(b: &Backlog, rounds: usize, acks: usize, min_age: Duration) -> usize {
+        let mut dropped = 0;
+        for _ in 0..rounds {
+            dropped += b.broke(&b.head(64), min_age).len();
+            for _ in 0..acks {
+                b.acked();
+            }
+        }
+        dropped
+    }
+
+    #[test]
+    fn failures_with_nothing_acknowledged_never_drop_a_row() {
+        let b = held(&["a", "b", "c"]);
+        assert_eq!(fail(&b, 1000, 0, Duration::ZERO), 0);
+        assert_eq!(b.len(), 3);
+    }
+
+    #[test]
+    fn a_row_that_breaks_alone_between_acknowledged_requests_is_dropped() {
+        let b = held(&["a"]);
+        assert_eq!(fail(&b, POISON_STRIKES as usize, 1, Duration::ZERO), 0);
+        assert_eq!(fail(&b, 1, 1, Duration::ZERO), 1);
+        assert_eq!(b.len(), 0);
+    }
+
+    #[test]
+    fn not_before_the_minimum_age() {
+        let b = held(&["a"]);
+        assert_eq!(fail(&b, 100, 1, Duration::from_secs(3600)), 0);
+        assert_eq!(b.len(), 1);
+    }
+
+    #[test]
+    fn after_repeated_failures_the_rows_go_one_at_a_time_and_to_the_back() {
+        let b = held(&["a", "b", "c"]);
+        assert_eq!(fail(&b, ISOLATE_AFTER as usize, 0, Duration::ZERO), 0);
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let head = b.head(64);
+            assert_eq!(head.len(), 1);
+            seen.push(address(&head[0].line).1.to_string());
+            b.broke(&head, Duration::ZERO);
+        }
+        assert_eq!(seen, ["a", "b", "c"]);
     }
 }

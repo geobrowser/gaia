@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use geodb_cursor::derived::{DerivedMirror, DerivedRow};
 use geodb_cursor::{Config, CursorMirror};
 
-/// A `geodb-client` that is unreachable while `down` exists, and otherwise logs each request.
+/// A `geodb-client` that is unreachable while `down` exists, and otherwise logs each request. A
+/// request for key 9 ends the process without an answer, every time.
 struct Fake {
     dir: PathBuf,
 }
@@ -17,7 +18,7 @@ impl Fake {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let script = format!(
-            "[ -e {d}/down ] && exit 1\necho ready\nwhile IFS= read -r l; do [ -e {d}/down ] && exit 1; printf '%s\\n' \"$l\" >> {d}/log; printf '+10\\napplied: 1'; done\n",
+            "[ -e {d}/down ] && exit 1\necho ready\nwhile IFS= read -r l; do [ -e {d}/down ] && exit 1; case \"$l\" in *hex:0909*) exit 1;; esac; printf '%s\\n' \"$l\" >> {d}/log; printf '+10\\napplied: 1'; done\n",
             d = dir.display()
         );
         std::fs::write(dir.join("client.sh"), script).unwrap();
@@ -42,6 +43,10 @@ impl Fake {
 
     /// The derived mirror as a deployment configures it.
     fn mirror(&self) -> DerivedMirror {
+        self.mirror_with(&[])
+    }
+
+    fn mirror_with(&self, more: &[(&str, &str)]) -> DerivedMirror {
         let bin = self.dir.join("client");
         std::fs::write(
             &bin,
@@ -55,7 +60,10 @@ impl Fake {
             "GEODB_KEY_PATH" => Some("/k".into()),
             "GEODB_BINDING_PATH" => Some("/b".into()),
             "GEODB_CLIENT_BIN" => Some(bin.display().to_string()),
-            _ => None,
+            _ => more
+                .iter()
+                .find(|(name, _)| *name == k)
+                .map(|(_, v)| v.to_string()),
         })
         .unwrap()
     }
@@ -138,4 +146,45 @@ async fn a_cursor_written_before_a_long_outage_is_still_sent() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     fake.down(false);
     eventually("the cursor row lands", || fake.sent().len() == 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_behind_a_row_that_breaks_the_pipe_still_arrive() {
+    let fake = Fake::new("behind");
+    let m = fake.mirror();
+    m.put("behind", &[row(9, 1.0), row(2, 1.0), row(3, 1.0)])
+        .await;
+    let want = [("02", "1.0"), ("03", "1.0")]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
+    eventually("geo-db holds the rows behind", || fake.state() == want).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_that_breaks_the_pipe_is_dropped_and_counted_once_others_go_through() {
+    let metrics = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .install_recorder()
+        .unwrap();
+    let fake = Fake::new("poison");
+    let m = fake.mirror_with(&[("GEODB_DERIVED_POISON_MIN_AGE_MS", "0")]);
+    m.put("poison", &[row(9, 1.0), row(2, 1.0)]).await;
+    let dropped = "geodb_derived_mirror_dropped_total{table=\"poison\"} 1";
+    let start = Instant::now();
+    let mut key = 10;
+    // Other writes keep arriving, as on a live indexer.
+    while !metrics.render().contains(dropped) {
+        assert!(
+            start.elapsed() < Duration::from_secs(150),
+            "never dropped:\n{}",
+            metrics.render()
+        );
+        m.put("live", &[row(key, 1.0)]).await;
+        key += 1;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    eventually("every other row lands", || {
+        let got = fake.state();
+        got.len() == usize::from(key - 10) + 1 && !got.contains_key("09")
+    })
+    .await;
 }
