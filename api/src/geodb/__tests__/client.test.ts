@@ -9,6 +9,7 @@ import {READ_CALLERS, READ_CLASSES, readClassOf, withReadCaller} from "../caller
 import {
 	cardDocument,
 	cardsDocument,
+	createMissingSpaceRecord,
 	createPipeGeoDbClient,
 	createSpaceMap,
 	entitiesPageDocument,
@@ -1966,6 +1967,39 @@ describe("createSpaceMap", () => {
 		writeFileSync(path, "{not json at all, longer than before")
 		clock = 3000
 		expect(await lookup(SPACE)).toBe(ENTITY)
+	})
+
+	const mapFile = (entries: unknown) => {
+		const path = join(mkdtempSync(join(tmpdir(), "geodb-map-")), "spaces.json")
+		writeFileSync(path, JSON.stringify(entries))
+		return path
+	}
+
+	it("names a Space the map does not hold, once across every lookup sharing the record", async () => {
+		const path = mapFile({[SPACE]: {geo: ENTITY}})
+		const named: string[] = []
+		const missing = createMissingSpaceRecord((id) => named.push(id))
+		const lookup = createSpaceMap(path, {missing})
+		expect(await lookup(SPACE)).toBe(ENTITY)
+		expect(named).toEqual([])
+		expect(await lookup(PROP)).toBeNull()
+		expect(await lookup(PROP)).toBeNull()
+		expect(await createSpaceMap(path, {missing})(PROP)).toBeNull()
+		expect(named).toEqual([PROP])
+	})
+
+	it("stops naming missing Spaces at the cap", async () => {
+		const named: string[] = []
+		const lookup = createSpaceMap(mapFile({}), {missing: createMissingSpaceRecord((id) => named.push(id), 2)})
+		for (const id of [SPACE, PROP, ENTITY]) expect(await lookup(id)).toBeNull()
+		expect(named).toEqual([SPACE, PROP])
+	})
+
+	it("names nothing without a map", async () => {
+		const named: string[] = []
+		const missing = createMissingSpaceRecord((id) => named.push(id))
+		expect(await createSpaceMap("", {missing})(SPACE)).toBeNull()
+		expect(named).toEqual([])
 	})
 
 	it("treats a Space marked `loaded: false` as not loaded, and one without the field as loaded", async () => {
