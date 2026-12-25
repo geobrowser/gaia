@@ -68,5 +68,8 @@
 		"@vitest/ui": "^2.0.0",
 		"typescript": "^5.9.2",
 		"vitest": "^2.0.0"
+	},
+	"patchedDependencies": {
+		"@envelop/response-cache@9.1.1": "patches/@envelop%2Fresponse-cache@9.1.1.patch"
 	}
 }
