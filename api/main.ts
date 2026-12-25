@@ -55,6 +55,7 @@ import {
 	kubeConfigMapPatchRevert,
 	readAutoRevertConfig,
 } from "./src/gateway/readSourceSwitch"
+import {createPgOnlyRelationsReader} from "./src/gateway/relationPairCountsShadow"
 import {createRelationResolver} from "./src/gateway/relationServe"
 import {
 	createRelationsConnectionResolver,
@@ -1268,6 +1269,7 @@ const gatewayDeps: GatewayDeps<GraphQLServerContext> = {
 							relationGroupedFacets: geoDbCardConfig.relationGroupedFacets === true,
 							relationFacetsRootCap: geoDbCardConfig.relationFacetsRootCap === true,
 							relationsCount: geoDbCardConfig.relationsCount === true,
+							pgOnlyRelations: createPgOnlyRelationsReader(db),
 							...(geoDbCardConfig.shadowPointReadTimeoutMs
 								? {shadowPointReadTimeoutMs: geoDbCardConfig.shadowPointReadTimeoutMs}
 								: {}),
