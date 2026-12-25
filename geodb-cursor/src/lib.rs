@@ -530,9 +530,9 @@ impl CursorMirror {
         let stdin = child.stdin.take().ok_or(MirrorError::Closed)?;
         let mut stdout = BufReader::new(child.stdout.take().ok_or(MirrorError::Closed)?);
         let mut first = String::new();
-        if stdout.read_line(&mut first).await? == 0 {
-            return Err(MirrorError::Closed);
-        }
+        // An empty line is a child that exited before it was ready: `NotReady`, not `Closed`,
+        // which is a request's connection ending.
+        stdout.read_line(&mut first).await?;
         if first.trim_end() != "ready" {
             return Err(MirrorError::NotReady(first));
         }

@@ -4,10 +4,11 @@
 //! Postgres stays the source of truth: a writer finishes its Postgres write, then hands the rows
 //! it wrote (and the keys that left) to [`DerivedMirror`]. Nothing here can fail the writer: every
 //! error is logged, counted (`geodb_derived_mirror_errors_total{table}`) and swallowed, each
-//! request is bounded by the child's timeout, a call is bounded by [`Config`]'s `budget` (the rows
-//! past it are counted in `geodb_derived_mirror_dropped_total{table}`, not queued), and after a
-//! failure the child is not respawned until the cool-down passes. Rows are last-write-wins, so a
-//! dropped row is repaired by the next write of the same key.
+//! request is bounded by the child's timeout, a call is bounded by [`Config`]'s `budget`, and
+//! after a failure the child is not respawned until the cool-down passes. Rows that were not sent
+//! are held and re-sent ([`crate::backlog`]); the ones given up on are counted in
+//! `geodb_derived_mirror_dropped_total{table}`. Rows are last-write-wins, so a dropped row is
+//! repaired by the next write of the same key.
 //!
 //! One row is one `put` request line (the pipe carries one row a line; each is one fsynced frame
 //! in geo-db), so this suits incremental writers (a vote batch, a block's recompute). A table that
@@ -32,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use tracing::{error, info, warn};
 
-use crate::backlog::{BACKLOG_MAX_DEFAULT, Backlog};
+use crate::backlog::{BACKLOG_MAX_DEFAULT, Backlog, address};
 use crate::{Config, CursorMirror, MirrorError};
 
 /// Most bytes of a derived key (`row.key_max`).
@@ -107,7 +108,14 @@ pub struct DerivedMirror {
     /// Rows held for re-sending at most (`GEODB_DERIVED_BACKLOG_MAX`); 0 drops them instead.
     backlog_max: usize,
     backlog: Arc<Backlog>,
+    /// A row that keeps breaking the connection is held at least this long before it is dropped
+    /// (`GEODB_DERIVED_POISON_MIN_AGE_MS`).
+    poison_min_age: Duration,
 }
+
+/// The least time a row that keeps breaking the connection is retried before it is dropped, so
+/// that a geo-db that comes and goes for a few minutes drops nothing.
+pub const POISON_MIN_AGE_DEFAULT_MS: u64 = 600_000;
 
 /// How long a one-shot run waits at exit for held rows (`GEODB_DERIVED_DRAIN_MS`).
 pub const DRAIN_DEFAULT_MS: u64 = 300_000;
@@ -131,6 +139,23 @@ fn retryable(e: &MirrorError) -> bool {
     match e {
         MirrorError::Refused(body) => STATES.iter().any(|s| body.contains(s)),
         MirrorError::TooLong(_) => false,
+        _ => true,
+    }
+}
+
+/// Whether a retryable `e` can be the doing of the request itself: the connection or the child
+/// ended, or no answer came. A refusal about geo-db's state, and a child that never got ready,
+/// say nothing about the rows.
+fn broke_connection(e: &MirrorError) -> bool {
+    const LOST: [&str; 4] = [
+        "OutcomeUnknown",
+        "TransportClosed",
+        "TransportFailed",
+        "DeadlineExceeded",
+    ];
+    match e {
+        MirrorError::Refused(body) => LOST.iter().any(|s| body.contains(s)),
+        MirrorError::Spawn(_) | MirrorError::NotReady(_) | MirrorError::CoolingDown => false,
         _ => true,
     }
 }
@@ -200,7 +225,14 @@ impl DerivedMirror {
             tables: None,
             max_rows_per_s: 0.0,
             batch_rows: BATCH_MAX,
+            poison_min_age: Duration::from_millis(POISON_MIN_AGE_DEFAULT_MS),
         }
+    }
+
+    /// Retries a row that keeps breaking the connection for at least `age` before dropping it.
+    pub fn with_poison_min_age(mut self, age: Duration) -> Self {
+        self.poison_min_age = age;
+        self
     }
 
     /// Keeps up to `max` rows that could not be sent and re-sends them until geo-db takes them.
@@ -294,8 +326,12 @@ impl DerivedMirror {
         let backlog = get("GEODB_DERIVED_BACKLOG_MAX")
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(BACKLOG_MAX_DEFAULT);
+        let poison_min_age = get("GEODB_DERIVED_POISON_MIN_AGE_MS")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(POISON_MIN_AGE_DEFAULT_MS);
         Some(
             Self::new(cfg, Duration::from_millis(ms))
+                .with_poison_min_age(Duration::from_millis(poison_min_age))
                 .with_backlog(backlog)
                 .with_batch(batch)
                 .with_max_rows_per_s(rate)
@@ -455,6 +491,7 @@ impl DerivedMirror {
                 }
                 break;
             }
+            self.backlog.acked();
             drop(order);
             sent += chunk.len();
             if self.max_rows_per_s > 0.0 {
@@ -517,10 +554,32 @@ impl DerivedMirror {
             };
             let started = Instant::now();
             let result = self.pipe.send_lines(reqs).await;
-            if result.as_ref().err().is_none_or(|e| !retryable(e)) {
-                self.backlog.remove(&rows);
+            let mut poisoned = Vec::new();
+            match &result {
+                Ok(()) => {
+                    self.backlog.acked();
+                    self.backlog.remove(&rows);
+                }
+                Err(e) if !retryable(e) => self.backlog.remove(&rows),
+                Err(e) if broke_connection(e) => {
+                    poisoned = self.backlog.broke(&rows, self.poison_min_age);
+                }
+                Err(_) => {}
             }
             drop(order);
+            for r in &poisoned {
+                let (collection, key) = address(&r.line);
+                metrics::counter!("geodb_derived_mirror_dropped_total", "table" => r.table.to_string())
+                    .increment(1);
+                error!(
+                    event = "geodb_derived.row_dropped",
+                    table = &*r.table,
+                    collection,
+                    key,
+                    strikes = r.strikes,
+                    "row broke the connection every time while other rows went through; dropped, geo-db is missing it until a backfill"
+                );
+            }
             match result {
                 Ok(()) => {
                     for r in &rows {
@@ -1064,6 +1123,94 @@ mod tests {
         m.delete("kept", 0, &[vec![3; 32]]).await;
         let sent = std::fs::read_to_string(&log).unwrap();
         assert_eq!(sent.lines().count(), 2);
+        let _ = std::fs::remove_file(&log);
+    }
+
+    #[test]
+    fn what_counts_as_a_broken_connection() {
+        let refused = |s: &str| MirrorError::Refused(s.into());
+        assert!(broke_connection(&MirrorError::Closed));
+        assert!(broke_connection(&MirrorError::Timeout(Duration::ZERO)));
+        assert!(broke_connection(&refused("refused: TransportClosed")));
+        assert!(broke_connection(&refused("OutcomeUnknown")));
+        assert!(broke_connection(&MirrorError::PoisonRequest(Box::new(
+            MirrorError::Closed
+        ))));
+        assert!(!broke_connection(&refused("StoreFenced")));
+        assert!(!broke_connection(&MirrorError::NotReady(String::new())));
+        assert!(!broke_connection(&MirrorError::CoolingDown));
+    }
+
+    fn quick(script: String) -> DerivedMirror {
+        DerivedMirror::new(
+            Config {
+                program: "sh".into(),
+                args: vec!["-c".into(), script.into()],
+                collection: 0,
+                timeout: Duration::from_millis(1500),
+                cooldown: Duration::ZERO,
+            },
+            Duration::from_secs(5),
+        )
+        .with_backlog(1000)
+    }
+
+    async fn held_reaches(m: &DerivedMirror, rows: usize) {
+        for _ in 0..600 {
+            if m.backlog.len() == rows {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{} rows held, wanted {rows}", m.backlog.len());
+    }
+
+    /// Geo-db comes back after hundreds of failed rounds, with no minimum age to help.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_long_outage_drops_nothing() {
+        let log = tmp("long-outage");
+        let down = tmp("long-outage-down");
+        std::fs::write(&down, "").unwrap();
+        let script = format!(
+            "[ -e {d} ] && exit 1; echo ready; while IFS= read -r l; do printf '%s\\n' \"$l\" >> {log}; printf '+10\\napplied: 1'; done",
+            d = down.display(),
+            log = log.display()
+        );
+        let m = quick(script).with_poison_min_age(Duration::ZERO);
+        let rows: Vec<_> = (0..200).map(|i| row(i, 1.0)).collect();
+        m.put("t", &rows).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(m.backlog.len(), 200);
+        std::fs::remove_file(&down).unwrap();
+        held_reaches(&m, 0).await;
+        let sent = std::fs::read_to_string(&log).unwrap();
+        let keys: std::collections::BTreeSet<_> =
+            sent.lines().filter_map(|l| l.split('\t').nth(4)).collect();
+        assert_eq!(keys.len(), 200);
+        let _ = std::fs::remove_file(&log);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_row_that_breaks_a_batch_does_not_hold_the_rest_of_it() {
+        let log = tmp("poison-batch");
+        // Takes a batch or a single row; ends without an answer if key 9 is in it.
+        let script = format!(
+            "echo ready; while IFS= read -r h; do rows=$h; case $h in putn*) n=${{h#*\t}}; i=0; while [ $i -lt $n ]; do IFS= read -r r; rows=\"$rows $r\"; i=$((i+1)); done;; esac; case \"$rows\" in *hex:{bad}*) exit 1;; esac; printf '%s\\n' \"$rows\" >> {log}; printf '+10\\napplied: 1'; done",
+            bad = "09".repeat(32),
+            log = log.display()
+        );
+        let m = quick(script).with_batch(true);
+        let rows: Vec<_> = (0..20).map(|i| row(i, 1.0)).collect();
+        m.put("t", &rows).await;
+        held_reaches(&m, 1).await;
+        // Only the breaking row is left, and with nothing acknowledged since, it is not dropped.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(m.backlog.len(), 1);
+        let sent = std::fs::read_to_string(&log).unwrap();
+        for i in (0..20u8).filter(|i| *i != 9) {
+            let key = format!("hex:{}", format!("{i:02x}").repeat(32));
+            assert!(sent.contains(&key), "row {i} never arrived");
+        }
         let _ = std::fs::remove_file(&log);
     }
 }
