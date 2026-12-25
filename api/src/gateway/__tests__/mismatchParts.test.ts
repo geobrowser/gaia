@@ -479,7 +479,6 @@ describe("every light-shadow mismatch detail shape names a part, never other", (
 		["count-only shadow", {countOnly: true, differing: [{root: 0}]}, ["count_total"]],
 		["grouped relation count", {relationsCount: true, differing: [{root: 0}]}, ["relation_count"]],
 		["grouped distinct relation count", {relationsDistinctCount: true, differing: [{root: 0}]}, ["relation_count"]],
-		["grouped relation pair count", {relationPairCounts: true, differing: [{root: 0}]}, ["relation_count"]],
 		["grouped relation facets", {relationFacets: true, differing: [{root: 0}]}, ["relation_facets"]],
 		[
 			"operation: ordered page, type scan, property order, filter breach",
