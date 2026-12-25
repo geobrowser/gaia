@@ -166,7 +166,19 @@ function createLightListShadow(
 						recordGatewayShadowSkipped(field, "response_unreadable")
 						return
 					}
-					countLight(deps, field, await checkCountOnly(deps, counted.plan, countBody, label), {
+					const countOutcome = await checkCountOnly(deps, counted.plan, countBody, label)
+					if (countOutcome.result === "unsupported")
+						noteUnsupported(
+							deps,
+							field,
+							countOutcome.reason,
+							document,
+							classification.operationName,
+							params.variables,
+							undefined,
+							caller,
+						)
+					countLight(deps, field, countOutcome, {
 						operationName: classification.operationName,
 						...shape(),
 					})

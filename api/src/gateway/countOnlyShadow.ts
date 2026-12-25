@@ -47,6 +47,32 @@ const refusedCounts = new Map<string, number>()
 
 export function __resetCountRefusalsForTests(): void {
 	refusedCounts.clear()
+	loggedRefusals.clear()
+}
+
+/** Most refused (type, property, scope) combinations logged per process. */
+const MAX_LOGGED_REFUSALS = 50
+const loggedRefusals = new Set<string>()
+
+/** One line per refused (type, property, scope), ids only: the reason counter alone cannot say which property was refused. */
+function logCountRefusal(
+	deps: EntityShadowDeps,
+	label: string,
+	request: {geoSpaceIds: string[] | "every"; typeId: string; anyOf?: {property: string; targets: string[]}[]},
+): void {
+	const term = request.anyOf?.[0]
+	if (!term) return
+	const scope = request.geoSpaceIds === "every" ? "every" : "spaces"
+	const key = `${scope} ${request.typeId} ${term.property}`
+	if (loggedRefusals.has(key) || loggedRefusals.size >= MAX_LOGGED_REFUSALS) return
+	loggedRefusals.add(key)
+	deps.log.warn(`${label} count refused`, {
+		typeId: request.typeId,
+		propertyId: term.property,
+		scope,
+		spaceCount: request.geoSpaceIds === "every" ? 0 : request.geoSpaceIds.length,
+		targetCount: term.targets.length,
+	})
 }
 
 export const countRefusalKey = (geoSpaceIds: string[] | "every", typeId: string, properties: string[]): string =>
@@ -206,6 +232,7 @@ async function readRoot(
 		observeGeoDbRead((performance.now() - started) / 1000, "error")
 		if (isCountRefusal(error)) {
 			if (refusalKey) noteCountRefusal(refusalKey)
+			logCountRefusal(deps, label, request)
 			return {ok: false, outcome: {result: "unsupported", reason: "count_refused"}}
 		}
 		deps.log.warn(`${label} count read failed`, {

@@ -413,6 +413,20 @@ describe("checkCountOnly", () => {
 		expect(read).not.toHaveBeenCalled()
 	})
 
+	it("logs a refused (type, property) once, by ids, so the refusal can be attributed", async () => {
+		__resetCountRefusalsForTests()
+		const refused = vi.fn(async () => {
+			throw new GeoDbError("client_failed", "geodb-client: MalformedRequest")
+		})
+		const shadowDeps = deps(refused)
+		await checkCountOnly(shadowDeps, ONE, body(1), "t")
+		// The second is answered from the 10 minute memory and adds no line.
+		await checkCountOnly(shadowDeps, ONE, body(1), "t")
+		expect((shadowDeps.log.warn as ReturnType<typeof vi.fn>).mock.calls).toEqual([
+			["t count refused", {typeId: TYPE, propertyId: EDGE, scope: "spaces", spaceCount: 1, targetCount: 1}],
+		])
+	})
+
 	it("fails on another read error and skips a response with no count", async () => {
 		const broken = vi.fn(async () => {
 			throw new Error("down")
@@ -450,6 +464,16 @@ describe("the entitiesConnection shadow with the count-only shape", () => {
 		} as never)
 
 	beforeEach(() => __resetGatewayMetricsForTests())
+
+	it("counts the argument shape of a refused count", async () => {
+		__resetCountRefusalsForTests()
+		const refused = vi.fn(async () => {
+			throw new GeoDbError("client_failed", "geodb-client: MalformedRequest")
+		})
+		await run(deps(refused), body(3))
+		expect(series("gaia_api_gateway_shadow_unsupported_total")).toEqual({count_refused: 1})
+		expect(series("gaia_api_gateway_shadow_unsupported_shape_total")).toEqual({count_refused: 1})
+	})
 
 	it("with the flag on compares the counts and records no count_only", async () => {
 		const read = vi.fn(async () => ({members: 3, scanned: 3, complete: true}))
