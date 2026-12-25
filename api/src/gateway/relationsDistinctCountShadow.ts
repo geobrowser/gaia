@@ -120,22 +120,27 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "obj
 const isUuid = (v: unknown): v is string =>
 	typeof v === "string" && /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i.test(v)
 
+/** An entity or type id as geo-db holds it. */
+const entityId = (v: string) => conformingId("entity", v)
+
+/** A Space id stays gaia's own (compact): the space map is keyed by it, and it is not hashed when not a v4 UUID. */
+const gaiaSpaceId = (v: string) => v.replaceAll("-", "").toLowerCase()
+
 /** `{is | equalTo: <uuid>}` (or, when `many`, `{in: [<uuid> ..]}`, which may be empty) as ids; anything else is not countable. */
-function ids(clause: unknown, many: boolean): string[] {
+function ids(clause: unknown, many: boolean, held = entityId): string[] {
 	if (!isRecord(clause) || Object.keys(clause).length !== 1) return refuse("count_only")
 	const [op, value] = Object.entries(clause)[0] as [string, unknown]
-	if ((op === "is" || op === "equalTo") && isUuid(value)) return [conformingId("entity", value)]
-	if (many && op === "in" && Array.isArray(value) && value.every(isUuid))
-		return [...new Set(value.map((v) => conformingId("entity", v)))]
+	if ((op === "is" || op === "equalTo") && isUuid(value)) return [held(value)]
+	if (many && op === "in" && Array.isArray(value) && value.every(isUuid)) return [...new Set(value.map(held))]
 	return refuse("count_only")
 }
 
 /** `{overlaps: [<uuid> ..]}` as ids. */
-function overlaps(clause: unknown): string[] {
+function overlaps(clause: unknown, held = entityId): string[] {
 	if (!isRecord(clause) || Object.keys(clause).length !== 1) return refuse("count_only")
 	const list = clause.overlaps
 	if (!Array.isArray(list) || list.length === 0 || !list.every(isUuid)) return refuse("count_only")
-	return [...new Set(list.map((v) => conformingId("entity", v)))]
+	return [...new Set(list.map(held))]
 }
 
 /** `aggregates { distinctCount { fromEntityId } }` and nothing else: the aggregate's response key. */
@@ -192,7 +197,7 @@ function planBranch(branch: unknown): {
 		if (fromIds.length === 0) return refuse("count_only")
 	}
 	const [relationTypeId] = ids(branch.typeId, false)
-	const relationSpaceId = hasSpace ? ids(branch.spaceId, false)[0] : undefined
+	const relationSpaceId = hasSpace ? ids(branch.spaceId, false, gaiaSpaceId)[0] : undefined
 	if (!relationTypeId || (hasSpace && !relationSpaceId) || DERIVED_PROPERTIES.has(relationTypeId))
 		return refuse("count_only")
 	let targets: string[]
@@ -207,7 +212,7 @@ function planBranch(branch: unknown): {
 	if (Object.keys(from).some((k) => !["typeIds", "spaceIds", "id"].includes(k)) || !from.typeIds || !from.spaceIds)
 		return refuse("count_only")
 	const typeIds = overlaps(from.typeIds)
-	const spaces = overlaps(from.spaceIds)
+	const spaces = overlaps(from.spaceIds, gaiaSpaceId)
 	const [typeId] = typeIds
 	const [spaceId, ...moreSpaceIds] = spaces
 	if (typeIds.length !== 1 || !typeId || !spaceId) return refuse("count_only")
