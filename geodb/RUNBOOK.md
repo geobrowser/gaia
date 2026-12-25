@@ -1844,9 +1844,8 @@ Design: geo-db plan 22 note GEODB-SPACE-READ-SLICE-2. The gate does not cover th
 Shadow only, nothing reads these rows. With `GEODB_DERIVED_MIRROR=1` (default off) the score writers copy the rows they
 write into geo-db's derived class (last-write-wins, no history) after their Postgres write commits. Postgres stays the
 source of truth: a geo-db error is counted (`geodb_derived_mirror_errors_total{table}`) and logged, never returned, a
-call is bounded by `GEODB_DERIVED_BUDGET_MS` (default 5000; rows past it are counted in
-`geodb_derived_mirror_dropped_total` and left for the next write of the key), and after a failure the pipe is not
-respawned for 2 s.
+call is bounded by `GEODB_DERIVED_BUDGET_MS` (default 5000), and after a failure the pipe is not respawned for 2 s.
+Rows not sent are held in memory and re-sent; see 2f-backlog and 2f-dropped.
 
 | writer | tables mirrored (collection) |
 | -- | -- |
@@ -2475,6 +2474,35 @@ ahead of kg-indexer, which also skips soft-deleted entities and can write out of
 geo-db's updatedAt can lag Postgres's (it stamps only entities an edit changes, Postgres also stamps ones it merely
 mentions), which the shadow counts as uncompared, not a mismatch; an updatedAt later than Postgres's, or a createdAt
 earlier, is a real mismatch.
+
+### 2f-backlog. `GeodbDerivedMirrorBacklog`: rows geo-db has not taken
+
+The named indexer has held rows in memory for 15 minutes (`geodb_derived_mirror_backlog`). A geo-db restart drains in
+minutes, so this is an outage, a mirror that cannot keep up, or one row that breaks the connection. Postgres is not
+affected.
+
+- Check geo-db serve first (`geodb-0` ready, its logs). When it answers again the held rows are sent by themselves.
+- Do not restart or roll the indexer while rows are held: they are lost with the pod and need the table's backfill.
+- `geodb_derived.mirror_failed` in the indexer log has the error. A small count that stays put while
+  `geodb_derived_mirror_puts_total` rises is one row breaking the connection (next section). With no other writes
+  to acknowledge, that row is kept and this alert stays on.
+
+### 2f-dropped. `GeodbDerivedMirrorRowsDropped`: rows given up on
+
+geo-db is missing the rows until a later write of the same key, or the table's backfill (sections 2f and 2f-*). The
+log event says why:
+
+- `geodb_derived.row_dropped` (with `table`, `collection`, `key`): the row broke the connection every time while other
+  requests were acknowledged. A row is sent alone after 3 broken requests and dropped after 5 strikes, one for each
+  time it broke alone again with something acknowledged since the last, and not before 10 minutes
+  (`GEODB_DERIVED_POISON_MIN_AGE_MS`). An outage acknowledges nothing, so it gives no strikes. Find what geo-db logs
+  for that key before backfilling, or the same row breaks again.
+- `geodb_derived.backlog_overflow`: the backlog reached `GEODB_DERIVED_BACKLOG_MAX` (default 100000).
+- `geodb_derived.mirror_failed` without a retry: geo-db refused the rows themselves.
+- `geodb_derived.backlog_unsent_at_exit`: the process exited with rows still held.
+- With `GEODB_DERIVED_BACKLOG_MAX=0` nothing is held, and every unsent row counts as dropped.
+
+The CronJobs that run the same mirror are not scraped, so this alert does not see their drops: read their logs.
 
 ## 3. The exit check: a week of traffic
 
