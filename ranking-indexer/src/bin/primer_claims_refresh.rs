@@ -251,6 +251,13 @@ async fn stats_shadow(pool: &sqlx::PgPool) -> Result<(usize, usize, usize), Inde
 
 #[tokio::main]
 async fn main() -> Result<(), IndexerError> {
+    let result = work().await;
+    // Rows geo-db did not take during the run are re-sent before the process goes.
+    geodb_cursor::derived::drain_before_exit().await;
+    result
+}
+
+async fn work() -> Result<(), IndexerError> {
     let job_metrics =
         ranking_indexer::job_metrics::JobMetrics::install("ranking-indexer-primer-claims");
     let result = job_main().await;

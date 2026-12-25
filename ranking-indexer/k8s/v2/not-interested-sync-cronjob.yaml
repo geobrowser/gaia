@@ -164,6 +164,13 @@ spec:
                 # restricted on the serve (derived_restricted, geo-db 9b871ed4e4).
                 - name: GEODB_DERIVED_MIRROR
                   value: "1"
+                # This job runs every 2 minutes and does not overlap itself: wait less than that at
+                # exit for rows geo-db has not taken, so an outage does not skip runs.
+                - name: GEODB_DERIVED_DRAIN_MS
+                  value: "90000"
+                # Small memory limit: hold fewer rows than the default 100000.
+                - name: GEODB_DERIVED_BACKLOG_MAX
+                  value: "20000"
                 - name: GEODB_DERIVED_MIRROR_PRIVATE
                   value: "1"
                 - name: GEODB_DERIVED_BATCH

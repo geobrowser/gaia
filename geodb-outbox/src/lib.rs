@@ -34,7 +34,8 @@
 //! type, payload too long) is skipped, never kept.
 //!
 //! Head expiry: the unit at the head blocks the ones behind it, so a unit geo-db keeps refusing
-//! (a per-unit `Refused` answer, not a down pipe) must not sit there until overflow evicts it.
+//! (a per-unit `Refused` answer, not a down pipe or a refusal about the node's state such as
+//! `StoreFenced`) must not sit there until overflow evicts it.
 //! The head is dropped, counted in `geodb_outbox_mirror_backlog_expired_total`, after
 //! [`EXPIRE_ATTEMPTS_DEFAULT`] refused attempts or [`EXPIRE_SECS_DEFAULT`] seconds since its first
 //! refusal (`GEODB_OUTBOX_MIRROR_BACKLOG_EXPIRE_ATTEMPTS`, `GEODB_OUTBOX_MIRROR_BACKLOG_EXPIRE_SECS`).
@@ -66,10 +67,13 @@ pub const HOOKS_MAX: usize = 32;
 /// Units waiting for the pipe. A burst past this drops units, counted.
 pub const QUEUE_MAX: usize = 4096;
 
-/// Failed units kept when the backlog flag is on: about 70 s at the highest per-minute insert
+/// Failed units kept when the backlog flag is on: about 8 minutes at the highest per-minute insert
 /// rate seen across 7 days of production (42 units/s, 2026-11-11), with a unit's usual size a
-/// few hundred bytes (worst case 16 KiB payload, 3000 of them is 48 MiB).
-pub const BACKLOG_MAX_DEFAULT: usize = 3000;
+/// few hundred bytes. [`BACKLOG_BYTES_MAX`] bounds the memory whatever the units' sizes.
+pub const BACKLOG_MAX_DEFAULT: usize = 20_000;
+
+/// Payload bytes the backlog holds at most.
+pub const BACKLOG_BYTES_MAX: usize = 48 * 1024 * 1024;
 
 /// How often a non-empty backlog is retried when no new unit arrives.
 pub const RETRY_INTERVAL: Duration = Duration::from_secs(1);
@@ -195,6 +199,26 @@ impl MirrorError {
                 if body.starts_with("code=")
                     && (body.contains("CapabilityTokenExpired") || body.contains("TransportClosed"))
         )
+    }
+
+    /// Whether geo-db answered that it will not take this unit. A refusal that is about the
+    /// node's state (fenced, draining, opening, full) says nothing about the unit: it must not
+    /// count towards the head's expiry, or an outage drops good units.
+    fn is_unit_refusal(&self) -> bool {
+        const STATES: [&str; 11] = [
+            "StoreFenced",
+            "StoreLocked",
+            "OutcomeUnknown",
+            "ResourceExhausted",
+            "IoError",
+            "WatermarkNotYetReached",
+            "TransportClosed",
+            "TransportFailed",
+            "DeadlineExceeded",
+            "CapabilityTokenExpired",
+            "GrammarRevisionMismatch",
+        ];
+        matches!(self, MirrorError::Refused(body) if !STATES.iter().any(|s| body.contains(s)))
     }
 
     /// Whether a refused `has` means the probe does not exist on this client or node, as opposed
@@ -745,11 +769,18 @@ impl OutboxMirror {
     pub fn submit(&self, unit: Unit) {
         if let Err(e) = self.tx.try_send(unit) {
             metrics::counter!("geodb_outbox_mirror_dropped_total").increment(1);
-            if matches!(e, mpsc::error::TrySendError::Closed(_)) {
-                warn!(
+            match e {
+                mpsc::error::TrySendError::Closed(unit) => warn!(
                     event = "geodb_outbox.worker_gone",
+                    ledger_key = %unit.ledger_key_hex,
                     "mirror task is gone; unit dropped"
-                );
+                ),
+                mpsc::error::TrySendError::Full(unit) => warn!(
+                    event = "geodb_outbox.queue_full",
+                    ledger_key = %unit.ledger_key_hex,
+                    bound = QUEUE_MAX,
+                    "mirror queue full; unit dropped"
+                ),
             }
         }
     }
@@ -808,6 +839,8 @@ fn count_failure(unit: &Unit, e: &MirrorError) {
 struct Backlog {
     max: usize,
     units: VecDeque<(Unit, bool)>,
+    /// Payload bytes of `units`.
+    bytes: usize,
     expiry: Expiry,
     /// Refused attempts of the current head, and when the first one was. Only the head is ever
     /// attempted, so this is the whole per-unit state; it resets whenever the head changes.
@@ -820,6 +853,7 @@ impl Backlog {
         Backlog {
             max,
             units: VecDeque::new(),
+            bytes: 0,
             expiry,
             head_refused: 0,
             head_since: None,
@@ -829,7 +863,11 @@ impl Backlog {
     fn pop_head(&mut self) -> Option<(Unit, bool)> {
         self.head_refused = 0;
         self.head_since = None;
-        self.units.pop_front()
+        let head = self.units.pop_front();
+        if let Some((unit, _)) = &head {
+            self.bytes -= unit.payload.len();
+        }
+        head
     }
 
     fn gauge(&self) {
@@ -838,7 +876,7 @@ impl Backlog {
 
     /// Keeps `unit` behind the older ones; at the bound the oldest is dropped, counted.
     fn push(&mut self, unit: Unit, failed: bool) {
-        if self.units.len() >= self.max
+        while (self.units.len() >= self.max || self.bytes + unit.payload.len() > BACKLOG_BYTES_MAX)
             && let Some((old, _)) = self.pop_head()
         {
             metrics::counter!("geodb_outbox_mirror_backlog_dropped_total").increment(1);
@@ -849,6 +887,7 @@ impl Backlog {
                 "backlog full; oldest unit dropped"
             );
         }
+        self.bytes += unit.payload.len();
         self.units.push_back((unit, failed));
     }
 
@@ -870,7 +909,7 @@ impl Backlog {
                         *failed = true;
                         count_failure(unit, &e);
                     }
-                    if matches!(e, MirrorError::Refused(_)) {
+                    if e.is_unit_refusal() {
                         self.head_refused += 1;
                         let since = *self.head_since.get_or_insert_with(Instant::now);
                         if self.head_refused >= self.expiry.attempts
@@ -1481,6 +1520,40 @@ mod tests {
         b.push(unit_n(2), false);
         b.drain(&mut Real).await;
         assert!(b.units.is_empty());
+    }
+
+    /// What a draining or fenced serve answers every enter with.
+    struct Fenced {
+        refusals: u32,
+        entered: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    }
+    impl Enter for Fenced {
+        async fn enter(&mut self, _: &Unit) -> Result<Entered, MirrorError> {
+            if self.refusals > 0 {
+                self.refusals -= 1;
+                return Err(MirrorError::Refused(
+                    "code=StoreFenced refused: DefiniteRefusal StoreFenced".into(),
+                ));
+            }
+            self.entered
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Entered::New)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fenced_store_does_not_expire_the_head() {
+        let entered = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let w = Fenced {
+            refusals: 3 * EXPIRE_ATTEMPTS_DEFAULT,
+            entered: entered.clone(),
+        };
+        let (tx, rx) = mpsc::channel(8);
+        let task = tokio::spawn(run(w, rx, 8, Expiry::default(), Duration::from_millis(1)));
+        tx.send(unit()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(entered.load(std::sync::atomic::Ordering::SeqCst), 1);
+        task.abort();
     }
 
     #[tokio::test]

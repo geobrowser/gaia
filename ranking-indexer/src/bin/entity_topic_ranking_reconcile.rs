@@ -260,6 +260,13 @@ fn report(label: &str, c: &Counts) {
 
 #[tokio::main]
 async fn main() -> Result<(), IndexerError> {
+    let result = work().await;
+    // Rows geo-db did not take during the run are re-sent before the process goes.
+    geodb_cursor::derived::drain_before_exit().await;
+    result
+}
+
+async fn work() -> Result<(), IndexerError> {
     dotenv::dotenv().ok();
     tracing_subscriber::fmt().with_env_filter("info").init();
     let o = parse_args(env::args().skip(1))?;
