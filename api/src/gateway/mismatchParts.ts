@@ -58,7 +58,10 @@ export function mismatchPartsOf(detail: Record<string, unknown> | undefined): Mi
 			if (d.countOnly === true && some(d.differing)) out.add("count_total")
 			// The grouped-count shadows (relationsCountShadow, relationsDistinctCountShadow, relationFacetsShadow) name their
 			// kind with a `true` marker and carry the roots that differ in `differing`.
-			if ((d.relationsCount === true || d.relationsDistinctCount === true) && some(d.differing))
+			if (
+				(d.relationsCount === true || d.relationsDistinctCount === true || d.relationPairCounts === true) &&
+				some(d.differing)
+			)
 				out.add("relation_count")
 			if (d.relationFacets === true && some(d.differing)) out.add("relation_facets")
 			if (d.notInSpace === true) out.add("not_in_space")

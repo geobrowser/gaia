@@ -95,6 +95,7 @@ import {logFirstMismatchIds} from "./mismatchFirstId"
 import {mismatchPartsOf} from "./mismatchParts"
 import {RECORD_REFERENCE_COLUMN_SET} from "./recordColumns"
 import {analyzeRelationFacets, checkRelationFacets} from "./relationFacetsShadow"
+import {analyzeRelationPairCounts, checkRelationPairCounts} from "./relationPairCountsShadow"
 import {analyzeRelationsCount, checkRelationsCount} from "./relationsCountShadow"
 import {analyzeRelationsDistinctCount, checkRelationsDistinctCount} from "./relationsDistinctCountShadow"
 
@@ -1926,12 +1927,32 @@ function createPointReadShadow(deps: EntityShadowDeps, field: (typeof POINT_READ
 					)
 					return
 				}
+				// A grouped distinct count over a list of from entities and a list of targets (relationPairCountsShadow.ts).
+				const pairs =
+					deps.relationsCount === true
+						? analyzeRelationPairCounts(document, classification.operationName, params.variables)
+						: null
+				if (pairs?.ok) {
+					let pairsBody: unknown
+					try {
+						pairsBody = await response.json()
+					} catch {
+						recordGatewayShadowSkipped(field, "response_unreadable")
+						return
+					}
+					countLight(deps, field, await checkRelationPairCounts(deps, pairs.plan, pairsBody, label), {
+						operationName: classification.operationName,
+					})
+					return
+				}
 				const reason =
 					distinct && distinct.reason !== "count_only"
 						? distinct.reason
-						: counted
-							? counted.reason
-							: analysis.reason
+						: pairs && pairs.reason !== "count_only"
+							? pairs.reason
+							: counted
+								? counted.reason
+								: analysis.reason
 				recordGatewayShadow(field, "unsupported_selection")
 				recordGatewayUnsupported(field, reason)
 				noteUnsupported(

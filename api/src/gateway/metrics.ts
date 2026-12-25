@@ -57,7 +57,8 @@ export const UNSUPPORTED_REASONS = [
 	"filter",
 	"batch_size",
 	"many_spaces",
-	/** The ordering property is derived (written to Postgres by an indexer, never held by geo-db). */
+	/** The ordering property is derived (written to Postgres by an indexer, never held by geo-db), or a `relationsConnection`
+	 * pair count that differs has such a relation (or an `is_system` one) among its pairs. */
 	"derived_property",
 	"unmapped_space",
 	"throttled",
