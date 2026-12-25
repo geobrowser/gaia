@@ -57,6 +57,13 @@ async fn rust_rows(pool: &sqlx::PgPool) -> Result<Vec<AccountWeight>, IndexerErr
 
 #[tokio::main]
 async fn main() -> Result<(), IndexerError> {
+    let result = work().await;
+    // Rows geo-db did not take during the run are re-sent before the process goes.
+    geodb_cursor::derived::drain_before_exit().await;
+    result
+}
+
+async fn work() -> Result<(), IndexerError> {
     let job_metrics =
         ranking_indexer::job_metrics::JobMetrics::install("ranking-indexer-account-weights");
     let result = job_main().await;

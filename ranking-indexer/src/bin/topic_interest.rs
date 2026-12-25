@@ -30,6 +30,13 @@ use ranking_indexer::user_topic_signals_mirror as signals_mirror;
 
 #[tokio::main]
 async fn main() -> Result<(), IndexerError> {
+    let result = work().await;
+    // Rows geo-db did not take during the run are re-sent before the process goes.
+    geodb_cursor::derived::drain_before_exit().await;
+    result
+}
+
+async fn work() -> Result<(), IndexerError> {
     let job_metrics =
         ranking_indexer::job_metrics::JobMetrics::install("ranking-indexer-topic-interest");
     let result = job_main().await;

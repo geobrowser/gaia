@@ -67,6 +67,13 @@ use ranking_indexer::storage::Storage;
 
 #[tokio::main]
 async fn main() -> Result<(), IndexerError> {
+    let result = work().await;
+    // Rows geo-db did not take during the run are re-sent before the process goes.
+    geodb_cursor::derived::drain_before_exit().await;
+    result
+}
+
+async fn work() -> Result<(), IndexerError> {
     dotenv::dotenv().ok();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -122,6 +129,7 @@ async fn main() -> Result<(), IndexerError> {
         .await;
         info!(recomputed, failed, "rescored the reconciled blocks");
         if failed > 0 {
+            geodb_cursor::derived::drain_before_exit().await;
             std::process::exit(1);
         }
         return Ok(());
@@ -214,6 +222,7 @@ async fn main() -> Result<(), IndexerError> {
     {
         let key_failed = key_passes(&storage, Utc::now(), &mut HashSet::new()).await;
         if fill_failed || key_failed > 0 {
+            geodb_cursor::derived::drain_before_exit().await;
             std::process::exit(1);
         }
         return Ok(());
@@ -451,6 +460,7 @@ async fn main() -> Result<(), IndexerError> {
         "backfill complete"
     );
     if failed > 0 {
+        geodb_cursor::derived::drain_before_exit().await;
         std::process::exit(1);
     }
     Ok(())
@@ -516,6 +526,7 @@ async fn verify_blocks(storage: &Storage, ids: Vec<String>) -> Result<(), Indexe
     }
     info!(checked, mismatched, "verify-blocks complete");
     if mismatched > 0 {
+        geodb_cursor::derived::drain_before_exit().await;
         std::process::exit(1);
     }
     Ok(())

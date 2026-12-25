@@ -37,6 +37,13 @@ use vote_indexer::storage::Storage;
 
 #[tokio::main]
 async fn main() -> Result<(), IndexerError> {
+    let result = work().await;
+    // Rows geo-db did not take during the run are re-sent before the process goes.
+    geodb_cursor::derived::drain_before_exit().await;
+    result
+}
+
+async fn work() -> Result<(), IndexerError> {
     dotenv::dotenv().ok();
 
     // Without this the `info!`/`error!` below are no-ops and the CronJob runs completely
@@ -70,6 +77,7 @@ async fn main() -> Result<(), IndexerError> {
             // Exit non-zero so the CronJob is marked failed rather than reporting a
             // successful run that scored nothing.
             error!(error = %e, "comment sweep: refresh failed");
+            geodb_cursor::derived::drain_before_exit().await;
             std::process::exit(1);
         }
     }

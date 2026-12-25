@@ -45,6 +45,13 @@ const PROGRESS_EVERY_PAGES: u64 = 100;
 
 #[tokio::main]
 async fn main() -> Result<(), IndexerError> {
+    let result = work().await;
+    // Rows geo-db did not take during the run are re-sent before the process goes.
+    geodb_cursor::derived::drain_before_exit().await;
+    result
+}
+
+async fn work() -> Result<(), IndexerError> {
     dotenv::dotenv().ok();
 
     // Console, as in `comment_sweep`: a one-shot job wants its output in `kubectl logs`,
@@ -82,6 +89,7 @@ async fn main() -> Result<(), IndexerError> {
                 // Non-zero exit so the Job is marked failed. Everything scored so far is
                 // committed, and the next run starts from whatever is still unscored.
                 error!(error = %e, scored, "new entity sweep: refresh failed");
+                geodb_cursor::derived::drain_before_exit().await;
                 std::process::exit(1);
             }
         }

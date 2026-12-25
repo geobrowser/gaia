@@ -27,10 +27,12 @@
 //! ranking-indexer's `ranking_scores`). Unset, empty or only commas keeps every table; a list that
 //! names no table the service writes mirrors nothing. It never turns the mirror on by itself.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tracing::{error, info, warn};
 
+use crate::backlog::{BACKLOG_MAX_DEFAULT, Backlog};
 use crate::{Config, CursorMirror, MirrorError};
 
 /// Most bytes of a derived key (`row.key_max`).
@@ -102,6 +104,71 @@ pub struct DerivedMirror {
     max_rows_per_s: f64,
     /// Rows in a batch request, 1 to [`BATCH_MAX`] (`GEODB_DERIVED_BATCH_ROWS`).
     batch_rows: usize,
+    /// Rows held for re-sending at most (`GEODB_DERIVED_BACKLOG_MAX`); 0 drops them instead.
+    backlog_max: usize,
+    backlog: Arc<Backlog>,
+}
+
+/// How long a one-shot run waits at exit for held rows (`GEODB_DERIVED_DRAIN_MS`).
+pub const DRAIN_DEFAULT_MS: u64 = 300_000;
+
+/// Whether sending the same rows again later can succeed: a transport failure, or an answer of
+/// geo-db's that is about its state (fenced, draining, opening, full) and not about the rows.
+fn retryable(e: &MirrorError) -> bool {
+    const STATES: [&str; 11] = [
+        "StoreFenced",
+        "StoreLocked",
+        "OutcomeUnknown",
+        "ResourceExhausted",
+        "IoError",
+        "WatermarkNotYetReached",
+        "TransportClosed",
+        "TransportFailed",
+        "DeadlineExceeded",
+        "CapabilityTokenExpired",
+        "GrammarRevisionMismatch",
+    ];
+    match e {
+        MirrorError::Refused(body) => STATES.iter().any(|s| body.contains(s)),
+        MirrorError::TooLong(_) => false,
+        _ => true,
+    }
+}
+
+/// Waits, up to `GEODB_DERIVED_DRAIN_MS`, for the rows the process's mirrors still hold, and logs
+/// what is left. A one-shot run calls it before it exits, after its Postgres work is done.
+pub async fn drain_before_exit() {
+    let ms = std::env::var("GEODB_DERIVED_DRAIN_MS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(DRAIN_DEFAULT_MS);
+    drain_all(Duration::from_millis(ms)).await;
+}
+
+/// As [`drain_before_exit`] with the wait given. Returns the rows still held.
+pub async fn drain_all(max_wait: Duration) -> usize {
+    let start = Instant::now();
+    loop {
+        let backlogs = Backlog::all();
+        let held: usize = backlogs.iter().map(|b| b.len()).sum();
+        if held == 0 {
+            return 0;
+        }
+        if start.elapsed() >= max_wait {
+            for (table, rows) in backlogs.iter().flat_map(|b| b.by_table()) {
+                metrics::counter!("geodb_derived_mirror_dropped_total", "table" => table.to_string())
+                    .increment(rows);
+                error!(
+                    event = "geodb_derived.backlog_unsent_at_exit",
+                    table = &*table,
+                    dropped = rows,
+                    "exiting with rows geo-db never acknowledged; run the table's backfill"
+                );
+            }
+            return held;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// One batch request from `lines` of a single kind: `putn<tab><n>` (or `deleten`), then the rows.
@@ -122,8 +189,11 @@ pub fn batch_request(lines: &[String]) -> String {
 }
 
 impl DerivedMirror {
+    /// A mirror that drops what it cannot send; [`with_backlog`](Self::with_backlog) keeps it.
     pub fn new(cfg: Config, budget: Duration) -> Self {
         Self {
+            backlog_max: 0,
+            backlog: Backlog::shared(&cfg.program, &cfg.args),
             pipe: CursorMirror::new(cfg),
             budget,
             batch: false,
@@ -131,6 +201,12 @@ impl DerivedMirror {
             max_rows_per_s: 0.0,
             batch_rows: BATCH_MAX,
         }
+    }
+
+    /// Keeps up to `max` rows that could not be sent and re-sends them until geo-db takes them.
+    pub fn with_backlog(mut self, max: usize) -> Self {
+        self.backlog_max = max;
+        self
     }
 
     /// Paces a call: each request takes at least `rows / max_rows_per_s` seconds, with no catching
@@ -215,8 +291,12 @@ impl DerivedMirror {
         let batch_rows = get("GEODB_DERIVED_BATCH_ROWS")
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(BATCH_MAX);
+        let backlog = get("GEODB_DERIVED_BACKLOG_MAX")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(BACKLOG_MAX_DEFAULT);
         Some(
             Self::new(cfg, Duration::from_millis(ms))
+                .with_backlog(backlog)
                 .with_batch(batch)
                 .with_max_rows_per_s(rate)
                 .with_batch_rows(batch_rows)
@@ -335,13 +415,15 @@ impl DerivedMirror {
             }
             let chunk = &lines[sent..end];
             if sent > 0 && start.elapsed().saturating_sub(paused) > self.budget {
-                let dropped = lines.len() - sent;
-                metrics::counter!("geodb_derived_mirror_dropped_total", "table" => table.to_string())
-                    .increment(dropped as u64);
                 warn!(
                     event = "geodb_derived.budget_spent",
-                    table, dropped, "mirror budget spent; the rest is left for the next write"
+                    table,
+                    rows = lines.len() - sent,
+                    held = self.backlog_max > 0,
+                    "mirror budget spent"
                 );
+                let _order = self.backlog.send.lock().await;
+                self.keep_or_drop(table, lines, ends, sent);
                 break;
             }
             let chunk_start = Instant::now();
@@ -352,7 +434,12 @@ impl DerivedMirror {
             } else {
                 chunk
             };
-            if let Err(e) = self.pipe.send_lines(reqs).await {
+            let order = self.backlog.send.lock().await;
+            self.backlog.supersede(chunk);
+            let result = self.pipe.send_lines(reqs).await;
+            // `order` stays held until a failed chunk is in the backlog: a newer write of the
+            // same key sent in between would otherwise be overwritten by this one.
+            if let Err(e) = result {
                 if !matches!(e, MirrorError::CoolingDown) {
                     // error level, and a message that names the cause: a refusal used to be a warn on
                     // a target the CronJobs' RUST_LOG hid, so a run that wrote nothing looked clean.
@@ -360,10 +447,15 @@ impl DerivedMirror {
                 }
                 metrics::counter!("geodb_derived_mirror_errors_total", "table" => table.to_string())
                     .increment(1);
-                metrics::counter!("geodb_derived_mirror_dropped_total", "table" => table.to_string())
-                    .increment((lines.len() - sent) as u64);
+                if retryable(&e) {
+                    self.keep_or_drop(table, lines, ends, sent);
+                } else {
+                    metrics::counter!("geodb_derived_mirror_dropped_total", "table" => table.to_string())
+                        .increment((lines.len() - sent) as u64);
+                }
                 break;
             }
+            drop(order);
             sent += chunk.len();
             if self.max_rows_per_s > 0.0 {
                 let want = Duration::from_secs_f64(chunk.len() as f64 / self.max_rows_per_s);
@@ -374,6 +466,103 @@ impl DerivedMirror {
             }
         }
         sent
+    }
+
+    /// Holds `lines[from..]` for re-sending, or counts them dropped with the backlog off. The
+    /// caller holds [`Backlog::send`].
+    fn keep_or_drop(&self, table: &str, lines: &[String], ends: &[usize], from: usize) {
+        let rest = &lines[from..];
+        if self.backlog_max == 0 {
+            metrics::counter!("geodb_derived_mirror_dropped_total", "table" => table.to_string())
+                .increment(rest.len() as u64);
+            return;
+        }
+        self.backlog.push(table, rest, ends, from, self.backlog_max);
+        metrics::counter!("geodb_derived_mirror_deferred_total", "table" => table.to_string())
+            .increment(rest.len() as u64);
+        let mut task = self.backlog.task();
+        if task.as_ref().is_none_or(|t| t.is_finished()) {
+            *task = Some(tokio::spawn(self.clone_for_resend().resend()));
+        }
+    }
+
+    fn clone_for_resend(&self) -> Self {
+        Self {
+            pipe: self.pipe.clone(),
+            tables: None,
+            backlog: self.backlog.clone(),
+            ..*self
+        }
+    }
+
+    /// Re-sends held rows, oldest first, until none is left.
+    async fn resend(self) {
+        let size = if self.batch { self.batch_rows } else { CHUNK };
+        loop {
+            tokio::time::sleep(self.pipe.cooling_for().await).await;
+            let order = self.backlog.send.lock().await;
+            let rows = self.backlog.head(size);
+            if rows.is_empty() {
+                // `push` runs under `send`, so no row can arrive between this check and the end.
+                *self.backlog.task() = None;
+                return;
+            }
+            let lines: Vec<String> = rows.iter().map(|r| r.line.clone()).collect();
+            let one;
+            let reqs: &[String] = if self.batch && lines.len() > 1 {
+                one = [batch_request(&lines)];
+                &one
+            } else {
+                &lines
+            };
+            let started = Instant::now();
+            let result = self.pipe.send_lines(reqs).await;
+            if result.as_ref().err().is_none_or(|e| !retryable(e)) {
+                self.backlog.remove(&rows);
+            }
+            drop(order);
+            match result {
+                Ok(()) => {
+                    for r in &rows {
+                        let table = r.table.to_string();
+                        metrics::counter!("geodb_derived_mirror_replayed_total", "table" => table.clone())
+                            .increment(1);
+                        let name = if r.line.starts_with("put\t") {
+                            "geodb_derived_mirror_puts_total"
+                        } else {
+                            "geodb_derived_mirror_deletes_total"
+                        };
+                        metrics::counter!(name, "table" => table).increment(1);
+                    }
+                    if self.backlog.len() == 0 {
+                        info!(
+                            event = "geodb_derived.backlog_sent",
+                            "geo-db acknowledged the held rows"
+                        );
+                    }
+                    if self.max_rows_per_s > 0.0 {
+                        let want = Duration::from_secs_f64(rows.len() as f64 / self.max_rows_per_s);
+                        if let Some(wait) = want.checked_sub(started.elapsed()) {
+                            tokio::time::sleep(wait).await;
+                        }
+                    }
+                }
+                Err(e) if !retryable(&e) => {
+                    for r in &rows {
+                        metrics::counter!("geodb_derived_mirror_dropped_total", "table" => r.table.to_string())
+                            .increment(1);
+                    }
+                    error!(
+                        event = "geodb_derived.mirror_failed",
+                        table = &*rows[0].table,
+                        rows = rows.len(),
+                        error = %e,
+                        "geo-db refused held rows; dropped"
+                    );
+                }
+                Err(_) => {}
+            }
+        }
     }
 }
 

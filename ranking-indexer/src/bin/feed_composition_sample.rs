@@ -377,6 +377,13 @@ fn env_or<T: std::str::FromStr>(key: &str, default: T) -> Result<T, IndexerError
 
 #[tokio::main]
 async fn main() -> Result<(), IndexerError> {
+    let result = work().await;
+    // Rows geo-db did not take during the run are re-sent before the process goes.
+    geodb_cursor::derived::drain_before_exit().await;
+    result
+}
+
+async fn work() -> Result<(), IndexerError> {
     let job_metrics =
         ranking_indexer::job_metrics::JobMetrics::install("ranking-indexer-feed-composition");
     let result = job_main().await;

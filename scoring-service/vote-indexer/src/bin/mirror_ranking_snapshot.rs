@@ -54,6 +54,13 @@ async fn send_page(
 
 #[tokio::main]
 async fn main() -> Result<(), IndexerError> {
+    let result = work().await;
+    // Rows geo-db did not take during the run are re-sent before the process goes.
+    geodb_cursor::derived::drain_before_exit().await;
+    result
+}
+
+async fn work() -> Result<(), IndexerError> {
     dotenv::dotenv().ok();
     // Console: a one-shot Job wants its output in `kubectl logs`.
     let _telemetry = hermes_instrumentation::init(Config::new("vote-indexer", Backend::Console))?;

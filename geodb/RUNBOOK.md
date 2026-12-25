@@ -3879,13 +3879,23 @@ the ones matched at insert; a webhook deleted inside the 30 s cache window is sh
 delivery row.
 
 Backlog (flag `GEODB_OUTBOX_MIRROR_BACKLOG`, off by default): a unit whose enter fails is kept in a bounded
-in-memory queue (`GEODB_OUTBOX_MIRROR_BACKLOG_MAX`, default 3000) and retried oldest first, instead of dropped.
+in-memory queue (`GEODB_OUTBOX_MIRROR_BACKLOG_MAX`, default 20000, and at most 48 MiB of payload) and retried oldest first,
+instead of dropped.
 `GeoDbOutboxMirrorBacklog` fires when `geodb_outbox_mirror_backlog` stays above 0 for 10 m: serve is down or
 refusing the key, so fix that and watch the gauge fall to 0. A serve roll (20-40 s) drains by itself. At the bound
 the oldest unit is dropped and counted in `geodb_outbox_mirror_backlog_dropped_total`; a head unit geo-db keeps
-refusing is dropped after 30 refused attempts or 120 s (`GEODB_OUTBOX_MIRROR_BACKLOG_EXPIRE_ATTEMPTS` /
+refusing for a reason about the unit (not a fenced, draining or full store) is dropped after 30 refused attempts or 120 s (`GEODB_OUTBOX_MIRROR_BACKLOG_EXPIRE_ATTEMPTS` /
 `_EXPIRE_SECS`) and counted in `geodb_outbox_mirror_backlog_expired_total` (both: `GeoDbOutboxMirrorBacklogDropped`); replay the window with `outbox-replay` below. The backlog is in memory, so a
 notification-indexer restart loses whatever it holds; replay covers that too.
+
+Derived mirror backlog: rows the derived mirror (`GEODB_DERIVED_MIRROR`) cannot send because geo-db is down,
+fenced or slow are held in memory, one per key and the newest write only, and re-sent until geo-db takes them
+(`GEODB_DERIVED_BACKLOG_MAX`, default 100000 rows; 0 turns it off). Metrics:
+`geodb_derived_mirror_backlog` (gauge), `geodb_derived_mirror_deferred_total`, `..._replayed_total`, and
+`..._dropped_total` for rows lost (bound hit: `geodb_derived.backlog_overflow`; one-shot run gave up:
+`geodb_derived.backlog_unsent_at_exit`). A one-shot run waits up to `GEODB_DERIVED_DRAIN_MS` (default 300000)
+at exit while it holds rows. The backlog is lost if the process restarts while geo-db is down: run the table's
+snapshot or reconcile job then.
 
 It uses its own key, `geodb-outbox-key`: the binding gives it `work=*` and nothing else
 (`read=- write=- publish=- work=*`), so a leak can neither touch the graph nor read the outbox back. Needs a

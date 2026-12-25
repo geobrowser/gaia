@@ -29,6 +29,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
+mod backlog;
 pub mod consumer_position;
 pub mod derived;
 pub mod derived_read;
@@ -228,9 +229,10 @@ struct Resend {
     task_running: bool,
 }
 
-/// Rounds the re-send task tries before giving up, leaving the next writer put to heal the row.
-/// Backoff reaches [`COOLDOWN_CAP`] quickly, so this is a few minutes of trying.
-const RESEND_MAX_ROUNDS: u32 = 20;
+/// How long the re-send task tries before giving up, leaving the next writer put to heal the row.
+/// A count of rounds would not do: with the cool-down's jitter twenty rounds last anything from
+/// seconds to ten minutes.
+const RESEND_GIVE_UP: Duration = Duration::from_secs(1800);
 
 /// Floor on the pause between re-send rounds, so a zero cool-down cannot spin.
 const RESEND_MIN_PAUSE: Duration = Duration::from_millis(10);
@@ -338,10 +340,11 @@ impl CursorMirror {
     }
 
     /// Sends the pending writes again, one round per cool-down, until none is left or
-    /// [`RESEND_MAX_ROUNDS`] rounds have passed. Each put runs under the `resend` lock after a
+    /// [`RESEND_GIVE_UP`] has passed. Each put runs under the `resend` lock after a
     /// check that it is still the latest block for its id.
     async fn resend_loop(self) {
-        for _ in 0..RESEND_MAX_ROUNDS {
+        let started = Instant::now();
+        while started.elapsed() < RESEND_GIVE_UP {
             let pause = {
                 let st = self.state.lock().await;
                 st.backoff_until
@@ -383,6 +386,16 @@ impl CursorMirror {
         );
         rs.pending.clear();
         rs.task_running = false;
+    }
+
+    /// How long until a new child may be spawned after a failure; a short floor otherwise, so a
+    /// caller waiting on it cannot spin.
+    pub(crate) async fn cooling_for(&self) -> Duration {
+        let st = self.state.lock().await;
+        st.backoff_until
+            .map(|u| u.saturating_duration_since(Instant::now()))
+            .unwrap_or_default()
+            .max(RESEND_MIN_PAUSE)
     }
 
     /// The fallible form, for tests.
