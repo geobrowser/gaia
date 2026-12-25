@@ -123,7 +123,6 @@ import {
 	planPropertyInfo,
 } from "./propertyInfo"
 import type {ReadBudget} from "./readBudget"
-import type {PgOnlyRelationsLookup} from "./relationPairCountsShadow"
 
 export const ENTITY_FIELD = "entity"
 /** Root fields tolerated beside `entity` (EntityPage asks for the relations that name the entity). */
@@ -1604,8 +1603,6 @@ export type EntityShadowDeps = Pick<CardDeps, "geoDb" | "geoSpaceOf"> & {
 	 * `updatedAt` would be a mismatch; a failure leaves the mismatch standing.
 	 */
 	softDeleted?: (entityId: string) => Promise<boolean>
-	/** Whether Postgres holds a relation geo-db never does between these ids, asked when a pair count differs (relationPairCountsShadow.ts). */
-	pgOnlyRelations?: PgOnlyRelationsLookup
 	/** Caps the geo-db reads of the wide (several-space) comparisons; absent means no cap. */
 	budget?: ReadBudget
 	/**
