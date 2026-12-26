@@ -2498,7 +2498,14 @@ log event says why:
   (`GEODB_DERIVED_POISON_MIN_AGE_MS`). An outage acknowledges nothing, so it gives no strikes. Find what geo-db logs
   for that key before backfilling, or the same row breaks again.
 - `geodb_derived.backlog_overflow`: the backlog reached `GEODB_DERIVED_BACKLOG_MAX` (default 100000).
-- `geodb_derived.mirror_failed` without a retry: geo-db refused the rows themselves.
+- `geodb_derived.row_refused` (with `table`, `collection`, `key`, `error`): geo-db refused this row itself. A request
+  is applied whole or not at all, so a refused one is re-sent in halves until the refused row, or the rows that go with
+  it, is alone. Only those are dropped, and they are also counted in `geodb_derived_mirror_refused_total{table}`. Fix
+  what `error` names before backfilling.
+- `geodb_derived.mirror_failed` without a retry, when no `row_refused` follows: geo-db refused too much to search. At
+  most 64 refused requests a minute are cut down this way (about 4 bad rows in batches of 256). Past that, every row of
+  a refused request is dropped, along with the unsent rest of its call. A table refused whole, for example by a binding
+  without its collection, ends up here.
 - `geodb_derived.backlog_unsent_at_exit`: the process exited with rows still held.
 - With `GEODB_DERIVED_BACKLOG_MAX=0` nothing is held, and every unsent row counts as dropped.
 

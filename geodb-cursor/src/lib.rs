@@ -398,6 +398,12 @@ impl CursorMirror {
             .max(RESEND_MIN_PAUSE)
     }
 
+    /// Forgets the cool-down the last failure started. For a refusal about the request's own
+    /// rows: geo-db answered, so the next request has no outage to wait out.
+    pub(crate) async fn retry_now(&self) {
+        self.state.lock().await.backoff_until = None;
+    }
+
     /// The fallible form, for tests.
     pub async fn try_mirror(&self, id: &str, cursor: &str, block: u64) -> Result<(), MirrorError> {
         // The pipe's fields are tab-separated, so an id with a tab or newline cannot be sent.
