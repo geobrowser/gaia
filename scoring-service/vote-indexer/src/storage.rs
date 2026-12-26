@@ -9,6 +9,8 @@ use uuid::Uuid;
 use crate::error::StorageError;
 
 /// One `updated_at` page for the edited-entity pass. `$1`, `$2` are the keyset cursor, `$3` the page size.
+// The config is joined as a `LIMIT 1` subquery: joined directly, the planner expects 30 rows, prices
+// the page high enough to JIT-compile it, and compiling took 130 of 144 ms per page on the live DB.
 const EDITED_ENTITIES_PAGE_SQL: &str = r#"
 WITH page AS MATERIALIZED (
     SELECT e.id, e.updated_at
@@ -31,9 +33,8 @@ SELECT p.updated_at, p.id,
                AND r.type_id = '8f151ba4-de20-4e3c-9cb4-99ddf96f48f1'), 1.0)
     )
 FROM page p
-CROSS JOIN entity_ranking_config c
+CROSS JOIN (SELECT * FROM entity_ranking_config WHERE id LIMIT 1) c
 LEFT JOIN entity_ranking_scores s ON s.entity_id = p.id
-WHERE c.id
 ORDER BY p.updated_at, p.id
 "#;
 

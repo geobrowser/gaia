@@ -29,17 +29,21 @@
 //!
 //! A second pass re-scores entities edited in the last `EDITED_ENTITY_SWEEP_LOOKBACK_HOURS` (default
 //! 48) whose stored intrinsic or type weight no longer matches their properties, relations and types.
+//! For old rows, `EDITED_ENTITY_SWEEP_SINCE`, `_UNTIL` (epoch seconds) and `_PAUSE_MS` bound and
+//! throttle it; a run that stops resumes with `SINCE` set to the last `through` it logged.
 //!
 //! Usage: `DATABASE_URL=... cargo run -p vote-indexer --bin new_entity_sweep`
 
 use std::env;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hermes_instrumentation::{error, info, Backend, Config};
 use uuid::Uuid;
 
 use vote_indexer::error::IndexerError;
-use vote_indexer::new_entity_sweep::{cutoff, drifted, edited_lookback_hours, lookback_hours};
+use vote_indexer::new_entity_sweep::{
+    cutoff, drifted, edited_lookback_hours, lookback_hours, EditedRun,
+};
 use vote_indexer::storage::{Storage, RANKING_REFRESH_BATCH_SIZE};
 
 /// Log progress every this many pages, so a backlog run shows it is moving without a
@@ -74,6 +78,13 @@ async fn work() -> Result<(), IndexerError> {
         env::var("EDITED_ENTITY_SWEEP_LOOKBACK_HOURS")
             .ok()
             .as_deref(),
+    )
+    .map_err(IndexerError::Config)?;
+    let var = |name: &str| env::var(name).ok();
+    let run = EditedRun::parse(
+        var("EDITED_ENTITY_SWEEP_SINCE").as_deref(),
+        var("EDITED_ENTITY_SWEEP_UNTIL").as_deref(),
+        var("EDITED_ENTITY_SWEEP_PAUSE_MS").as_deref(),
     )
     .map_err(IndexerError::Config)?;
 
@@ -115,14 +126,18 @@ async fn work() -> Result<(), IndexerError> {
     info!(pages, scored, "new entity sweep complete");
 
     // Second pass: scored entities whose card changed since (see `edited_lookback_hours`).
-    let since = cutoff(now, edited_hours);
-    info!(lookback_hours = edited_hours, since = %since, "edited entity sweep: starting");
+    let since = run
+        .since
+        .clone()
+        .unwrap_or_else(|| cutoff(now, edited_hours));
+    info!(since = %since, until = ?run.until, pause_ms = run.pause_ms, "edited entity sweep: starting");
     let mut cursor = (since, Uuid::nil());
     let (mut pages, mut checked, mut rescored) = (0u64, 0u64, 0u64);
     loop {
-        let page = storage
+        let mut page = storage
             .edited_entities_page(&cursor, RANKING_REFRESH_BATCH_SIZE as i64)
             .await?;
+        let reached_until = run.clip(&mut page);
         let Some(last) = page.last() else { break };
         cursor = (last.0.clone(), last.1);
         checked += page.len() as u64;
@@ -143,9 +158,10 @@ async fn work() -> Result<(), IndexerError> {
         if pages.is_multiple_of(PROGRESS_EVERY_PAGES) {
             info!(pages, checked, rescored, through = %cursor.0, "edited entity sweep: progress");
         }
-        if page.len() < RANKING_REFRESH_BATCH_SIZE {
+        if reached_until || page.len() < RANKING_REFRESH_BATCH_SIZE {
             break;
         }
+        tokio::time::sleep(Duration::from_millis(run.pause_ms)).await;
     }
     info!(checked, rescored, "edited entity sweep complete");
     Ok(())
