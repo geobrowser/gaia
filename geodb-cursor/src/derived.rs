@@ -1155,6 +1155,45 @@ mod tests {
         .with_backlog(1000)
     }
 
+    // A refusal about the rows is final: they are never held or sent again.
+    #[tokio::test]
+    async fn a_refusal_about_the_rows_is_not_held_or_sent_again() {
+        let log = tmp("final-refusal");
+        let _ = std::fs::remove_file(&log);
+        let script = format!(
+            "echo ready; read -r l; printf '%s\\n' \"$l\" >> {}; printf -- '-26\\nrefused: DefiniteRefusal X'; exit 1",
+            log.display()
+        );
+        let m = quick(script);
+        m.put("t", &[row(1, 1.0), row(2, 2.0)]).await;
+        assert_eq!(m.backlog.len(), 0);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+        let _ = std::fs::remove_file(&log);
+    }
+
+    // A refusal about geo-db's state holds the row. If the re-send is then refused for the row
+    // itself, the row leaves the backlog.
+    #[tokio::test]
+    async fn a_held_row_refused_for_itself_leaves_the_backlog() {
+        let log = tmp("held-refusal");
+        let flag = tmp("held-refusal-flag");
+        let _ = std::fs::remove_file(&log);
+        let _ = std::fs::remove_file(&flag);
+        let script = format!(
+            "echo ready; read -r l; printf '%s\\n' \"$l\" >> {log}; if [ ! -e {flag} ]; then : > {flag}; printf -- '-20\\nrefused: StoreFenced'; exit 1; fi; printf -- '-26\\nrefused: DefiniteRefusal X'; exit 1",
+            log = log.display(),
+            flag = flag.display()
+        );
+        let m = quick(script);
+        m.put("t", &[row(1, 1.0)]).await;
+        held_reaches(&m, 0).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2);
+        let _ = std::fs::remove_file(&log);
+        let _ = std::fs::remove_file(&flag);
+    }
+
     async fn held_reaches(m: &DerivedMirror, rows: usize) {
         for _ in 0..600 {
             if m.backlog.len() == rows {
