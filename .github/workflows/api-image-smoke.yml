@@ -1,0 +1,122 @@
+name: API Image Smoke Test
+
+# The other api workflows install and run with one Bun version. api/Dockerfile installs with one
+# and runs on another, so only the built image shows whether the two work together. A bad pair can
+# start, answer liveness and still return 500 for every GraphQL query.
+
+on:
+  merge_group:
+  push:
+    branches: [main]
+    paths:
+      - 'api/**'
+      - '.github/workflows/api-image-smoke.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'api/**'
+      - '.github/workflows/api-image-smoke.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      IMAGE: api-image-smoke:ci
+      DATABASE_URL: "postgresql://test:test@localhost:5432/test"
+      IPFS_KEY: "test-key"
+      IPFS_GATEWAY_WRITE: "https://ipfs.io"
+      RPC_ENDPOINT: "https://rpc.testnet.example.com"
+      CHAIN_ID: "80451"
+      DEPLOYER_PK: "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: test
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      # Both Bun versions come from the FROM lines. Don't name one in this file.
+      - name: Build the image
+        id: build
+        run: |
+          docker build -t "$IMAGE" api
+          docker run --rm "$IMAGE" bun --version
+
+      - name: Check there is one copy of graphile-build
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          found=$(docker run --rm "$IMAGE" find node_modules -type d -name graphile-build)
+          echo "$found"
+          if [ "$(echo "$found" | grep -c .)" != 1 ]; then
+            echo "::error::expected exactly one graphile-build directory in node_modules"
+            exit 1
+          fi
+
+      # The app and the schema setup share the postgres container's network, so localhost is the
+      # database for both. scripts/ is not in the image, so it is mounted.
+      - name: Start the image and query GraphQL
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          pass="-e DATABASE_URL -e IPFS_KEY -e IPFS_GATEWAY_WRITE -e RPC_ENDPOINT -e CHAIN_ID -e DEPLOYER_PK"
+          docker run --rm --network "container:$PG_CONTAINER" $pass \
+            -v "$PWD/api/scripts:/app/scripts:ro" "$IMAGE" bun run scripts/setup-test-db.ts
+
+          docker run -d --name api-image-smoke --network "container:$PG_CONTAINER" $pass "$IMAGE"
+          trap 'docker logs --tail 100 api-image-smoke 2>&1 | cut -c1-500; docker rm -f api-image-smoke >/dev/null' EXIT
+          ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$PG_CONTAINER")
+
+          up=
+          for _ in $(seq 1 60); do
+            curl -s -o /dev/null --max-time 2 "http://$ip:3000/health" && up=1 && break
+            sleep 1
+          done
+          [ -n "$up" ] || { echo "::error::the api did not start listening"; exit 1; }
+
+          failed=0
+          body=$(mktemp)
+          check() {
+            status=$(jq -n --arg q "$2" '{query: $q}' |
+              curl -s -o "$body" -w '%{http_code}' --max-time 60 \
+                -H 'content-type: application/json' --data-binary @- "http://$ip:3000/graphql") || true
+            if [ "$status" = 200 ] && jq -e '(has("errors") | not) and (.data | type == "object")' "$body" >/dev/null; then
+              echo "ok: $1"
+            else
+              echo "::error::$1 failed with HTTP $status"
+              head -c 1000 "$body"
+              echo
+              failed=1
+            fi
+          }
+          check typename '{__typename}'
+          check introspection '{__schema{types{name kind fields{name args{name type{name kind}} type{name kind}} inputFields{name} enumValues{name}}}}'
+          check entities '{entities(first:5){id}}'
+          exit $failed
+
+      # The same files as api-cache-integration-tests.yml, on the runtime Bun and the shipped
+      # node_modules.
+      - name: Run the bun tests inside the image
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          failed=0
+          for test in valkeyCache cache-integration usePgClient-cancellation-leak; do
+            docker run --rm "$IMAGE" bun test "src/kg/__tests__/$test.test.ts" || failed=1
+          done
+          exit $failed
