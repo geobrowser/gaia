@@ -32,6 +32,7 @@ import {renderScoresShadowMetrics} from "./geodb/scoresShadow"
 import {renderServeGateMetrics} from "./geodb/serveGate"
 import {renderTypeCountsShadowMetrics} from "./geodb/typeCountsShadow"
 import {renderQueryCostHistogram} from "./kg/costLoggerPlugin"
+import {renderHeavyResponseGateMetrics} from "./kg/heavyResponseGate"
 import {renderResponseSizeHistogram} from "./kg/instrumentationPlugin"
 import {renderPaginationDefaultMetrics} from "./kg/paginationCapPlugin"
 import {getGraphqlPoolPressure, getGraphqlPoolStats} from "./kg/postgraphile"
@@ -165,6 +166,8 @@ function renderPrometheusMetrics(): string {
 		// Unbiased response-byte histogram (every response) plus the byte-budget
 		// counters — see responseBudgetPlugin.ts.
 		renderResponseByteMetrics(),
+		// Large operations made to wait for a slot, see heavyResponseGate.ts.
+		renderHeavyResponseGateMetrics(),
 		// How often a collection was given a default `first`, by nesting depth —
 		// see DEFAULT_PAGINATION_LIMITS_BY_DEPTH in paginationCapPlugin.ts.
 		renderPaginationDefaultMetrics(),
