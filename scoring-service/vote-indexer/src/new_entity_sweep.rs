@@ -23,6 +23,25 @@ pub fn lookback_hours(raw: Option<&str>) -> Result<u64, String> {
     }
 }
 
+/// How far back the second pass looks for edited entities (`EDITED_ENTITY_SWEEP_LOOKBACK_HOURS`).
+///
+/// A score row is a snapshot: its intrinsic and type-weight terms come from the entity's properties,
+/// relations and types, and no vote or comment follows an edit to those. The same two days as above,
+/// for the same reason. Repairing older rows is one run with a wider window.
+pub fn edited_lookback_hours(raw: Option<&str>) -> Result<u64, String> {
+    lookback_hours(raw).map_err(|e| {
+        e.replace(
+            "NEW_ENTITY_SWEEP_LOOKBACK_HOURS",
+            "EDITED_ENTITY_SWEEP_LOOKBACK_HOURS",
+        )
+    })
+}
+
+/// The ids of a page of edited entities whose stored score no longer matches their card.
+pub fn drifted(page: &[(String, uuid::Uuid, bool)]) -> Vec<uuid::Uuid> {
+    page.iter().filter(|r| r.2).map(|r| r.1).collect()
+}
+
 /// The earliest `created_at` a run considers, as the text the column holds.
 ///
 /// `entities.created_at` is epoch seconds stored as text, and the query compares it as text
@@ -59,6 +78,24 @@ mod tests {
                 "{bad:?} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn the_edited_window_names_its_own_variable() {
+        assert_eq!(edited_lookback_hours(None), Ok(DEFAULT_LOOKBACK_HOURS));
+        assert_eq!(edited_lookback_hours(Some("72")), Ok(72));
+        let err = edited_lookback_hours(Some("x")).unwrap_err();
+        assert!(
+            err.starts_with("EDITED_ENTITY_SWEEP_LOOKBACK_HOURS"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn only_drifted_rows_are_rescored() {
+        let (a, b) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        let page = [("1".to_string(), a, false), ("2".to_string(), b, true)];
+        assert_eq!(drifted(&page), vec![b]);
     }
 
     #[test]

@@ -8,6 +8,35 @@ use uuid::Uuid;
 
 use crate::error::StorageError;
 
+/// One `updated_at` page for the edited-entity pass. `$1`, `$2` are the keyset cursor, `$3` the page size.
+const EDITED_ENTITIES_PAGE_SQL: &str = r#"
+WITH page AS MATERIALIZED (
+    SELECT e.id, e.updated_at
+    FROM entities e
+    WHERE (e.updated_at, e.id) > ($1::text, $2::uuid)
+    ORDER BY e.updated_at, e.id
+    LIMIT $3
+)
+SELECT p.updated_at, p.id,
+    s.entity_id IS NOT NULL AND (
+        s.intrinsic_score IS DISTINCT FROM public.entity_intrinsic_score(
+            (SELECT count(DISTINCT v.property_id)::integer FROM values v WHERE v.entity_id = p.id),
+            (SELECT count(*)::integer FROM relations r
+             WHERE r.from_entity_id = p.id AND r.is_system = false),
+            c.intrinsic_cap, c.intrinsic_property_target, c.intrinsic_relation_target)
+        OR s.type_weight IS DISTINCT FROM COALESCE(
+            (SELECT MAX(w.weight) FROM relations r
+             JOIN entity_type_weights w ON w.type_id = r.to_entity_id
+             WHERE r.from_entity_id = p.id
+               AND r.type_id = '8f151ba4-de20-4e3c-9cb4-99ddf96f48f1'), 1.0)
+    )
+FROM page p
+CROSS JOIN entity_ranking_config c
+LEFT JOIN entity_ranking_scores s ON s.entity_id = p.id
+WHERE c.id
+ORDER BY p.updated_at, p.id
+"#;
+
 /// Entities per `refresh_entity_ranking_scores` call in a sweep.
 ///
 /// The function takes a `uuid[]`, so this only bounds the parameter array — it is not a
@@ -606,6 +635,23 @@ impl Storage {
         }
 
         Ok(rows)
+    }
+
+    /// A page of entities in `updated_at` order, each flagged when its score row's intrinsic or type
+    /// weight differs from what `refresh_entity_ranking_scores` would compute from the card now. Both
+    /// expressions are the function's own. An entity with no score row is not flagged: that is
+    /// [`Storage::unscored_entities_page`]'s.
+    pub async fn edited_entities_page(
+        &self,
+        after: &(String, Uuid),
+        limit: i64,
+    ) -> Result<Vec<(String, Uuid, bool)>, StorageError> {
+        Ok(sqlx::query_as(EDITED_ENTITIES_PAGE_SQL)
+            .bind(&after.0)
+            .bind(after.1)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?)
     }
 
     /// Recompute a known set of entities.

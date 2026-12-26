@@ -27,6 +27,9 @@
 //! Wilson prior. That is what the backfill gave every entity; this keeps new ones level with
 //! it. The score is written once here and then moved by votes and comments as before.
 //!
+//! A second pass re-scores entities edited in the last `EDITED_ENTITY_SWEEP_LOOKBACK_HOURS` (default
+//! 48) whose stored intrinsic or type weight no longer matches their properties, relations and types.
+//!
 //! Usage: `DATABASE_URL=... cargo run -p vote-indexer --bin new_entity_sweep`
 
 use std::env;
@@ -36,7 +39,7 @@ use hermes_instrumentation::{error, info, Backend, Config};
 use uuid::Uuid;
 
 use vote_indexer::error::IndexerError;
-use vote_indexer::new_entity_sweep::{cutoff, lookback_hours};
+use vote_indexer::new_entity_sweep::{cutoff, drifted, edited_lookback_hours, lookback_hours};
 use vote_indexer::storage::{Storage, RANKING_REFRESH_BATCH_SIZE};
 
 /// Log progress every this many pages, so a backlog run shows it is moving without a
@@ -67,6 +70,12 @@ async fn work() -> Result<(), IndexerError> {
         .map_err(|e| IndexerError::Config(format!("system clock before 1970: {e}")))?
         .as_secs();
     let since = cutoff(now, hours);
+    let edited_hours = edited_lookback_hours(
+        env::var("EDITED_ENTITY_SWEEP_LOOKBACK_HOURS")
+            .ok()
+            .as_deref(),
+    )
+    .map_err(IndexerError::Config)?;
 
     let storage = Storage::connect(&database_url).await?;
     info!(lookback_hours = hours, since = %since, "new entity sweep: starting");
@@ -104,5 +113,40 @@ async fn work() -> Result<(), IndexerError> {
     }
 
     info!(pages, scored, "new entity sweep complete");
+
+    // Second pass: scored entities whose card changed since (see `edited_lookback_hours`).
+    let since = cutoff(now, edited_hours);
+    info!(lookback_hours = edited_hours, since = %since, "edited entity sweep: starting");
+    let mut cursor = (since, Uuid::nil());
+    let (mut pages, mut checked, mut rescored) = (0u64, 0u64, 0u64);
+    loop {
+        let page = storage
+            .edited_entities_page(&cursor, RANKING_REFRESH_BATCH_SIZE as i64)
+            .await?;
+        let Some(last) = page.last() else { break };
+        cursor = (last.0.clone(), last.1);
+        checked += page.len() as u64;
+
+        let ids = drifted(&page);
+        if !ids.is_empty() {
+            match storage.refresh_ranking_scores_for(&ids).await {
+                Ok(n) => rescored += n,
+                Err(e) => {
+                    error!(error = %e, rescored, "edited entity sweep: refresh failed");
+                    geodb_cursor::derived::drain_before_exit().await;
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        pages += 1;
+        if pages.is_multiple_of(PROGRESS_EVERY_PAGES) {
+            info!(pages, checked, rescored, through = %cursor.0, "edited entity sweep: progress");
+        }
+        if page.len() < RANKING_REFRESH_BATCH_SIZE {
+            break;
+        }
+    }
+    info!(checked, rescored, "edited entity sweep complete");
     Ok(())
 }
