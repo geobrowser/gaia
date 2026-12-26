@@ -1,12 +1,10 @@
 import {relationEntityId} from "@geoprotocol/grc-20"
-import {describe, expect, it} from "vitest"
+import {describe, expect, it, vi} from "vitest"
 import {feederGroupIds, loadConfig} from "../config.js"
 import {cid} from "../ids.js"
 import {keyedBackfillGate} from "../membershipKeyed.js"
 import {ProposalOffsets} from "../proposals.js"
-import {idPart, recordEntityId, recordStatementId} from "../recordKey.js"
-import {RECORD_COLUMNS, RECORD_KINDS} from "../recordKinds.js"
-import type {GrcOp, GrcPropertyValue} from "../translate.js"
+import {runRankingBlockSweep, startRankingBlockSweep} from "../ranksBlockSweep.js"
 import {
 	backfillRanks,
 	detectRanks,
@@ -14,15 +12,17 @@ import {
 	type RankingBlockRow,
 	type RankingItemRow,
 	type RankingRow,
+	rankingBlockRecordId,
+	rankingItemRecordId,
+	rankingRecordId,
 	ranksIntentGroups,
 	ranksKeyedEnabled,
 	ranksOffsetsDir,
 	sweepRankingBlocks,
-	rankingBlockRecordId,
-	rankingItemRecordId,
-	rankingRecordId,
 } from "../ranksKeyed.js"
-import {runRankingBlockSweep} from "../ranksBlockSweep.js"
+import {idPart, recordEntityId, recordStatementId} from "../recordKey.js"
+import {RECORD_COLUMNS, RECORD_KINDS} from "../recordKinds.js"
+import type {GrcOp, GrcPropertyValue} from "../translate.js"
 import {deadLetters, fixture, ModelStore} from "./keyedHarness.js"
 
 const hexBytes = (h: string) => Uint8Array.from(Buffer.from(h, "hex"))
@@ -461,5 +461,29 @@ describe("recovered blocks (the TYPES relation arrives in a later edit than the 
 			await runRankingBlockSweep({deps, db: bad, windowSeconds: 1, logger: (_l, m) => void warns.push(m)}),
 		).toBeNull()
 		expect(warns).toEqual(["ranking block sweep failed"])
+	})
+	it("reads every row on the first successful pass, then only the window", async () => {
+		vi.useFakeTimers()
+		try {
+			const {deps, model} = rfixture(createOnly)
+			const reads: string[] = []
+			let fail = true
+			const db = {
+				read: async (sql: string) => {
+					reads.push(sql.includes("make_interval") ? "window" : "all")
+					if (fail) throw new Error("boom")
+					return [recovered] as never
+				},
+			}
+			const stop = startRankingBlockSweep({deps, db, intervalMs: 1000, windowSeconds: 10_800})
+			await vi.advanceTimersByTimeAsync(1000)
+			fail = false
+			await vi.advanceTimersByTimeAsync(2000)
+			stop()
+			expect(reads).toEqual(["all", "all", "window"])
+			expect(model.cell(rankingBlockRecordId(BLOCK, SPACE), CB.name)).toEqual([`.{ .text = "Community topics" }`])
+		} finally {
+			vi.useRealTimers()
+		}
 	})
 })
