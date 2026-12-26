@@ -7,8 +7,10 @@
 //! request is bounded by the child's timeout, a call is bounded by [`Config`]'s `budget`, and
 //! after a failure the child is not respawned until the cool-down passes. Rows that were not sent
 //! are held and re-sent ([`crate::backlog`]); the ones given up on are counted in
-//! `geodb_derived_mirror_dropped_total{table}`. Rows are last-write-wins, so a dropped row is
-//! repaired by the next write of the same key.
+//! `geodb_derived_mirror_dropped_total{table}`. A request geo-db refuses for its rows is cut in
+//! halves until the refused unit is alone: it is dropped, logged by key and also counted in
+//! `geodb_derived_mirror_refused_total{table}`, and the other rows are sent. Rows are
+//! last-write-wins, so a dropped row is repaired by the next write of the same key.
 //!
 //! One row is one `put` request line (the pipe carries one row a line; each is one fsynced frame
 //! in geo-db), so this suits incremental writers (a vote batch, a block's recompute). A table that
@@ -33,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use tracing::{error, info, warn};
 
-use crate::backlog::{BACKLOG_MAX_DEFAULT, Backlog, address};
+use crate::backlog::{BACKLOG_MAX_DEFAULT, Backlog, Row, address};
 use crate::{Config, CursorMirror, MirrorError};
 
 /// Most bytes of a derived key (`row.key_max`).
@@ -439,7 +441,8 @@ impl DerivedMirror {
     /// `lines.len()`): a chunk takes whole units, as many as fit the size, and at least one.
     async fn send(&self, table: &str, lines: &[String], ends: &[usize]) -> usize {
         let start = Instant::now();
-        let mut sent = 0;
+        let mut sent = 0; // rows geo-db has answered for or that are held
+        let mut acked = 0;
         let size = if self.batch { self.batch_rows } else { CHUNK };
         let mut paused = Duration::ZERO; // waiting for the pace is not spending the budget
         let mut unit = 0;
@@ -459,7 +462,7 @@ impl DerivedMirror {
                     "mirror budget spent"
                 );
                 let _order = self.backlog.send.lock().await;
-                self.keep_or_drop(table, lines, ends, sent);
+                self.keep_or_drop(table, lines, ends, sent, lines.len());
                 break;
             }
             let chunk_start = Instant::now();
@@ -484,7 +487,15 @@ impl DerivedMirror {
                 metrics::counter!("geodb_derived_mirror_errors_total", "table" => table.to_string())
                     .increment(1);
                 if retryable(&e) {
-                    self.keep_or_drop(table, lines, ends, sent);
+                    self.keep_or_drop(table, lines, ends, sent, lines.len());
+                } else if self.backlog_max > 0 && self.backlog.take_refusal() {
+                    // Held for the re-send task, which finds the refused row; the rest of the
+                    // call goes on.
+                    self.keep_or_drop(table, lines, ends, sent, end);
+                    self.backlog.suspect(chunk);
+                    self.pipe.retry_now().await;
+                    sent = end;
+                    continue;
                 } else {
                     metrics::counter!("geodb_derived_mirror_dropped_total", "table" => table.to_string())
                         .increment((lines.len() - sent) as u64);
@@ -494,6 +505,7 @@ impl DerivedMirror {
             self.backlog.acked();
             drop(order);
             sent += chunk.len();
+            acked += chunk.len();
             if self.max_rows_per_s > 0.0 {
                 let want = Duration::from_secs_f64(chunk.len() as f64 / self.max_rows_per_s);
                 if let Some(wait) = want.checked_sub(chunk_start.elapsed()) {
@@ -502,13 +514,13 @@ impl DerivedMirror {
                 }
             }
         }
-        sent
+        acked
     }
 
-    /// Holds `lines[from..]` for re-sending, or counts them dropped with the backlog off. The
+    /// Holds `lines[from..to]` for re-sending, or counts them dropped with the backlog off. The
     /// caller holds [`Backlog::send`].
-    fn keep_or_drop(&self, table: &str, lines: &[String], ends: &[usize], from: usize) {
-        let rest = &lines[from..];
+    fn keep_or_drop(&self, table: &str, lines: &[String], ends: &[usize], from: usize, to: usize) {
+        let rest = &lines[from..to];
         if self.backlog_max == 0 {
             metrics::counter!("geodb_derived_mirror_dropped_total", "table" => table.to_string())
                 .increment(rest.len() as u64);
@@ -560,7 +572,7 @@ impl DerivedMirror {
                     self.backlog.acked();
                     self.backlog.remove(&rows);
                 }
-                Err(e) if !retryable(e) => self.backlog.remove(&rows),
+                Err(e) if !retryable(e) => self.refused(&rows, e).await,
                 Err(e) if broke_connection(e) => {
                     poisoned = self.backlog.broke(&rows, self.poison_min_age);
                 }
@@ -580,47 +592,80 @@ impl DerivedMirror {
                     "row broke the connection every time while other rows went through; dropped, geo-db is missing it until a backfill"
                 );
             }
-            match result {
-                Ok(()) => {
-                    for r in &rows {
-                        let table = r.table.to_string();
-                        metrics::counter!("geodb_derived_mirror_replayed_total", "table" => table.clone())
-                            .increment(1);
-                        let name = if r.line.starts_with("put\t") {
-                            "geodb_derived_mirror_puts_total"
-                        } else {
-                            "geodb_derived_mirror_deletes_total"
-                        };
-                        metrics::counter!(name, "table" => table).increment(1);
-                    }
-                    if self.backlog.len() == 0 {
-                        info!(
-                            event = "geodb_derived.backlog_sent",
-                            "geo-db acknowledged the held rows"
-                        );
-                    }
-                    if self.max_rows_per_s > 0.0 {
-                        let want = Duration::from_secs_f64(rows.len() as f64 / self.max_rows_per_s);
-                        if let Some(wait) = want.checked_sub(started.elapsed()) {
-                            tokio::time::sleep(wait).await;
-                        }
-                    }
+            if result.is_ok() {
+                for r in &rows {
+                    let table = r.table.to_string();
+                    metrics::counter!("geodb_derived_mirror_replayed_total", "table" => table.clone())
+                        .increment(1);
+                    let name = if r.line.starts_with("put\t") {
+                        "geodb_derived_mirror_puts_total"
+                    } else {
+                        "geodb_derived_mirror_deletes_total"
+                    };
+                    metrics::counter!(name, "table" => table).increment(1);
                 }
-                Err(e) if !retryable(&e) => {
-                    for r in &rows {
-                        metrics::counter!("geodb_derived_mirror_dropped_total", "table" => r.table.to_string())
-                            .increment(1);
-                    }
-                    error!(
-                        event = "geodb_derived.mirror_failed",
-                        table = &*rows[0].table,
-                        rows = rows.len(),
-                        error = %e,
-                        "geo-db refused held rows; dropped"
+                if self.backlog.len() == 0 {
+                    info!(
+                        event = "geodb_derived.backlog_sent",
+                        "geo-db acknowledged the held rows"
                     );
                 }
-                Err(_) => {}
+                if self.max_rows_per_s > 0.0 {
+                    let want = Duration::from_secs_f64(rows.len() as f64 / self.max_rows_per_s);
+                    if let Some(wait) = want.checked_sub(started.elapsed()) {
+                        tokio::time::sleep(wait).await;
+                    }
+                }
             }
+        }
+    }
+
+    /// Deals with held `rows` geo-db refused for what they are: cuts the request in two, or drops
+    /// the refused unit when that is all there is. When this minute's refusals are spent, drops
+    /// these rows and every other one from a refused request. The caller holds [`Backlog::send`].
+    async fn refused(&self, rows: &[Row], e: &MirrorError) {
+        let isolating = self.backlog.take_refusal();
+        let one_unit = rows.iter().all(|r| r.unit == rows[0].unit);
+        if isolating {
+            let lines: Vec<String> = rows.iter().map(|r| r.line.clone()).collect();
+            self.backlog.suspect(&lines);
+            self.pipe.retry_now().await;
+            if !one_unit && self.backlog.halve(rows) {
+                return;
+            }
+        }
+        self.backlog.remove(rows);
+        let others = if isolating {
+            Vec::new()
+        } else {
+            self.backlog.take_suspects()
+        };
+        for r in rows.iter().chain(&others) {
+            metrics::counter!("geodb_derived_mirror_dropped_total", "table" => r.table.to_string())
+                .increment(1);
+        }
+        if !one_unit || !others.is_empty() {
+            error!(
+                event = "geodb_derived.mirror_failed",
+                table = &*rows[0].table,
+                rows = rows.len() + others.len(),
+                error = %e,
+                "geo-db refused held rows, too many refusals to find which; dropped"
+            );
+            return;
+        }
+        for r in rows {
+            let (collection, key) = address(&r.line);
+            metrics::counter!("geodb_derived_mirror_refused_total", "table" => r.table.to_string())
+                .increment(1);
+            error!(
+                event = "geodb_derived.row_refused",
+                table = &*r.table,
+                collection,
+                key,
+                error = %e,
+                "geo-db refused this row; dropped, geo-db is missing the write"
+            );
         }
     }
 }
@@ -1153,6 +1198,52 @@ mod tests {
             Duration::from_secs(5),
         )
         .with_backlog(1000)
+    }
+
+    // A refusal about a row is final: it is tried once more on its own and never again.
+    #[tokio::test]
+    async fn a_refused_row_is_tried_alone_once_and_not_held() {
+        let log = tmp("final-refusal");
+        let _ = std::fs::remove_file(&log);
+        let script = format!(
+            "echo ready; read -r l; printf '%s\\n' \"$l\" >> {}; printf -- '-26\\nrefused: DefiniteRefusal X'; exit 1",
+            log.display()
+        );
+        let m = quick(script);
+        m.put("t", &[row(1, 1.0), row(2, 2.0)]).await;
+        held_reaches(&m, 0).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Both rows together (the call, then the re-send), then each alone. The script logs the
+        // first line of a request.
+        let sent = std::fs::read_to_string(&log).unwrap();
+        let keys: Vec<_> = sent
+            .lines()
+            .map(|l| &l.split('\t').nth(4).unwrap()[4..6])
+            .collect();
+        assert_eq!(keys, ["01", "01", "01", "02"]);
+        let _ = std::fs::remove_file(&log);
+    }
+
+    // A refusal about geo-db's state holds the row. If the re-send is then refused for the row
+    // itself, the row leaves the backlog.
+    #[tokio::test]
+    async fn a_held_row_refused_for_itself_leaves_the_backlog() {
+        let log = tmp("held-refusal");
+        let flag = tmp("held-refusal-flag");
+        let _ = std::fs::remove_file(&log);
+        let _ = std::fs::remove_file(&flag);
+        let script = format!(
+            "echo ready; read -r l; printf '%s\\n' \"$l\" >> {log}; if [ ! -e {flag} ]; then : > {flag}; printf -- '-20\\nrefused: StoreFenced'; exit 1; fi; printf -- '-26\\nrefused: DefiniteRefusal X'; exit 1",
+            log = log.display(),
+            flag = flag.display()
+        );
+        let m = quick(script);
+        m.put("t", &[row(1, 1.0)]).await;
+        held_reaches(&m, 0).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2);
+        let _ = std::fs::remove_file(&log);
+        let _ = std::fs::remove_file(&flag);
     }
 
     async fn held_reaches(m: &DerivedMirror, rows: usize) {
