@@ -341,7 +341,8 @@ async fn sync(pool: &PgPool, options: &Options, cutoff: &Cutoff) -> Result<(), I
             pool,
             before,
             ranking_indexer::entity_scores_mirror::DEBATE_WATCH_IDS_SQL,
-            false,
+            // Resend unchanged rows too: one geo-db holds from an earlier value is never a change in PostgreSQL.
+            true,
         )
         .await;
         info!(
