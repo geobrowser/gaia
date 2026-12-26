@@ -1,8 +1,12 @@
-FROM oven/bun:1.3.9 AS base
+# 1.5.0 at runtime: 1.3.9 keeps memory for every Postgres TLS connection opened
+# with a custom CA.
+FROM oven/bun:1.5.0 AS base
 WORKDIR /app
 
-# Install dependencies
-FROM base AS deps
+# Install dependencies with 1.3.9. From the same lockfile 1.5.0 installs a second
+# and third copy of graphile-build, and then every GraphQL query returns 500.
+FROM oven/bun:1.3.9 AS deps
+WORKDIR /app
 COPY package.json bun.lock ./
 COPY patches ./patches
 RUN bun install --frozen-lockfile --production
