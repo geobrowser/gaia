@@ -31,7 +31,11 @@
  * Unsupported reasons: type_less (no type: the group is the type), multi_type, order_shape (not led by RANKING_SCORE_DESC),
  * no_ids (the nodes select no id), empty_page, deep_page (past what one scan page holds), not_mirrored (the type's group is
  * empty), row_missing (a row PostgreSQL has is not in the collection: the mirror lags or the type row is stale), bad_layout,
- * ties (a tie group runs past the scanned rows) and throttled. It never changes, delays or fails a response.
+ * ties (a tie group runs past the scanned rows) and throttled.
+ *
+ * `gaia_api_rank_typed_shadow_mismatch_total{mode,reason}` says what differed: score, order (the page's order or a rising
+ * score), membership (a position holds an entity geo-db does not have there), unscored_held (PostgreSQL has no score, geo-db
+ * has one), short_page and repeated (the page lists an entity twice). The first difference found names the page. It never changes, delays or fails a response.
  */
 
 import {type DocumentNode, type FieldNode, Kind, type SelectionSetNode, valueFromASTUntyped} from "graphql"
@@ -106,6 +110,7 @@ export const UNSUPPORTED_REASONS = [
 	"in_flight",
 	"pool_busy",
 ] as const
+export const MISMATCH_REASONS = ["score", "order", "membership", "unscored_held", "short_page", "repeated"] as const
 export const UNCOMPARED_REASONS = [
 	"filter",
 	"cursor",
@@ -117,6 +122,7 @@ export const UNCOMPARED_REASONS = [
 
 export type UnsupportedReason = (typeof UNSUPPORTED_REASONS)[number]
 export type UncomparedReason = (typeof UNCOMPARED_REASONS)[number]
+export type MismatchReason = (typeof MISMATCH_REASONS)[number]
 type Result = (typeof RESULTS)[number]
 type Mode = (typeof MODES)[number]
 
@@ -124,6 +130,7 @@ let counting = false
 let shadowing = false
 const orders = new Map<string, number>()
 const results = new Map<string, number>()
+const mismatches = new Map<string, number>()
 const unsupported = new Map<string, number>()
 const uncompared = new Map<string, number>()
 const bump = (map: Map<string, number>, key: string) => map.set(key, (map.get(key) ?? 0) + 1)
@@ -152,6 +159,15 @@ export function renderRankTypedMetrics(): string {
 		for (const r of RESULTS)
 			lines.push(`gaia_api_rank_typed_shadow_total{mode="${m}",result="${r}"} ${results.get(`${m}\t${r}`) ?? 0}`)
 	lines.push(
+		"# HELP gaia_api_rank_typed_shadow_mismatch_total Mismatching pages, by mode and what differed first.",
+		"# TYPE gaia_api_rank_typed_shadow_mismatch_total counter",
+	)
+	for (const m of MODES)
+		for (const r of MISMATCH_REASONS)
+			lines.push(
+				`gaia_api_rank_typed_shadow_mismatch_total{mode="${m}",reason="${r}"} ${mismatches.get(`${m}\t${r}`) ?? 0}`,
+			)
+	lines.push(
 		"# HELP gaia_api_rank_typed_shadow_unsupported_total Typed ranking-order pages geo-db's collection 0 cannot answer, by reason.",
 		"# TYPE gaia_api_rank_typed_shadow_unsupported_total counter",
 	)
@@ -171,6 +187,7 @@ export function __resetRankTypedMetricsForTests(): void {
 	shadowing = false
 	orders.clear()
 	results.clear()
+	mismatches.clear()
 	unsupported.clear()
 	uncompared.clear()
 }
@@ -361,7 +378,8 @@ export const MAX_ROWS = 10
 export type PageNode = {id: string; score: number | null | undefined}
 
 export type Outcome =
-	| {result: "match" | "mismatch"; uncompared: UncomparedReason[]; detail: Record<string, unknown>}
+	| {result: "match"; uncompared: UncomparedReason[]; detail: Record<string, unknown>}
+	| {result: "mismatch"; reason: MismatchReason; uncompared: UncomparedReason[]; detail: Record<string, unknown>}
 	| {result: "unsupported"; reason: UnsupportedReason}
 
 const keyOf = (typeHex: string, entityHex: string) => typeHex + entityHex
@@ -385,7 +403,7 @@ export function comparePage(
 	if (rows.length === 0) return {result: "unsupported", reason: "not_mirrored"}
 	const extra = new Set<UncomparedReason>()
 	const held = new Map(rows.map((r) => [r.id, r.score]))
-	if (new Set(page.map((n) => n.id)).size !== page.length) return mismatch("repeated entity")
+	if (new Set(page.map((n) => n.id)).size !== page.length) return mismatch("repeated", "repeated entity")
 	let at = 0
 	let from = 0
 	while (from < rows.length && at < page.length) {
@@ -398,7 +416,11 @@ export function comparePage(
 			if (!members.has((page[i] as PageNode).id)) {
 				// A tie group cut by the end of the scan may continue in rows not read.
 				if (to === rows.length && scan.more) return {result: "unsupported", reason: "ties"}
-				return mismatch(`position ${i}: not the geo-db row`)
+				{
+					// Held at another score is the order; not among the rows read at all is membership.
+					const id = (page[i] as PageNode).id
+					return mismatch(held.has(id) ? "order" : "membership", `position ${i}: not the geo-db row`)
+				}
 			}
 		}
 		at += take
@@ -410,12 +432,13 @@ export function comparePage(
 		extra.add("unscored_tail")
 		for (let i = at; i < page.length; i++) {
 			const node = page[i] as PageNode
-			if (held.has(node.id)) return mismatch(`position ${i}: scored in geo-db, after the scored rows`)
+			if (held.has(node.id))
+				return mismatch("unscored_held", `position ${i}: scored in geo-db, after the scored rows`)
 			if (typeof node.score === "number") return {result: "unsupported", reason: "row_missing"}
 		}
 	} else if (!scan.more && first !== null && page.length < first && rows.length > page.length) {
 		// A page short of `first` is the end of the type, so geo-db holds no scored row PostgreSQL's page lacks.
-		return mismatch(`short page of ${page.length}, geo-db holds ${rows.length}`)
+		return mismatch("short_page", `short page of ${page.length}, geo-db holds ${rows.length}`)
 	}
 	let selected = 0
 	for (const node of page) {
@@ -439,6 +462,7 @@ function scoreMismatch(
 ): Outcome {
 	return {
 		result: "mismatch",
+		reason: "score",
 		uncompared,
 		detail: {
 			index,
@@ -455,8 +479,8 @@ function scoreMismatch(
 const uuidOf = (hex: string) =>
 	`${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 
-function mismatch(why: string): Outcome {
-	return {result: "mismatch", uncompared: [], detail: {why}}
+function mismatch(reason: MismatchReason, why: string): Outcome {
+	return {result: "mismatch", reason, uncompared: [], detail: {why}}
 }
 
 /**
@@ -479,11 +503,22 @@ export function compareRows(
 			if (node.score === null) continue
 			return {result: "unsupported", reason: "row_missing"}
 		}
-		if (node.score === null) return {result: "mismatch", uncompared: [...uncomparedNow], detail: {unscored: "held"}}
+		if (node.score === null)
+			return {
+				result: "mismatch",
+				reason: "unscored_held",
+				uncompared: [...uncomparedNow],
+				detail: {unscored: "held"},
+			}
 		if (node.score !== undefined && !sameScore(node.score, row.score))
 			return scoreMismatch(i, node.id, node.score, row.score, [...uncomparedNow])
 		if (row.score > last && !sameScore(row.score, last))
-			return {result: "mismatch", uncompared: [...uncomparedNow], detail: {index: i, order: "rises"}}
+			return {
+				result: "mismatch",
+				reason: "order",
+				uncompared: [...uncomparedNow],
+				detail: {index: i, order: "rises"},
+			}
 		last = row.score
 		checked++
 	}
@@ -583,9 +618,11 @@ export async function checkOp(deps: RankTypedDeps, op: RankOp, data: unknown): P
 	for (const reason of outcome.uncompared) bump(uncompared, reason)
 	// Which request (field, order, type, page shape) and, in the detail, which entity: ids are public graph ids. Every
 	// value is a scalar of fixed size, so a line stays bounded.
-	if (outcome.result === "mismatch")
+	if (outcome.result === "mismatch") {
+		bump(mismatches, `${mode}\t${outcome.reason}`)
 		deps.log.warn("rank typed shadow mismatch", {
 			mode,
+			reason: outcome.reason,
 			field: op.field,
 			order: op.order,
 			typeId: typeHex === null ? null : uuidOf(typeHex),
@@ -596,6 +633,7 @@ export async function checkOp(deps: RankTypedDeps, op: RankOp, data: unknown): P
 			pageSize: read.nodes.length,
 			...outcome.detail,
 		})
+	}
 }
 
 /**

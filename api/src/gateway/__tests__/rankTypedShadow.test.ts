@@ -261,6 +261,36 @@ describe("checkOp and the observer", () => {
 		)
 	})
 
+	it("counts each mismatch by mode and what differed", async () => {
+		const cases: [string, ReturnType<typeof row>[], string, {id: string; rankingScore: number | null}[], string][] =
+			[
+				[
+					"page",
+					[row(1, 3), row(2, 2)],
+					"first: 2",
+					[
+						{id: id(2), rankingScore: 2},
+						{id: id(1), rankingScore: 3},
+					],
+					"order",
+				],
+				["page", [row(1, 3)], "first: 2", [{id: id(9), rankingScore: 3}], "membership"],
+				["page", [row(1, 3)], "first: 1", [{id: id(1), rankingScore: 4}], "score"],
+				["page", [row(1, 3), row(2, 2)], "first: 5", [{id: id(1), rankingScore: 3}], "short_page"],
+				["rows", [row(1, 3)], `first: 1, after: "c"`, [{id: id(1), rankingScore: null}], "unscored_held"],
+			]
+		for (const [mode, rows, args, nodes, reason] of cases) {
+			__resetRankTypedMetricsForTests()
+			createRankTypedObserver({config, reader: reader(rows), budget, log})
+			const [op] = ops(query(args))
+			await checkOp({config, reader: reader(rows), budget, log}, op!, data(nodes))
+			expect(
+				metric("gaia_api_rank_typed_shadow_mismatch_total").filter((l) => !l.endsWith(" 0")),
+				reason,
+			).toEqual([`gaia_api_rank_typed_shadow_mismatch_total{mode="${mode}",reason="${reason}"} 1`])
+		}
+	})
+
 	it("charges one token per geo-db read: one for a scan, one per sampled row", async () => {
 		const pageRows = Array.from({length: 12}, (_, i) => ({id: id(i + 1), rankingScore: 100 - i}))
 		const r = reader(pageRows.map((_, i) => row(i + 1, 100 - i)))
