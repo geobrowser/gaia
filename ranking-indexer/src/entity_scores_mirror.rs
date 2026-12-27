@@ -251,21 +251,28 @@ pub fn id_chunks(before: &HashSet<Uuid>, now: &[Uuid], chunk: usize) -> Vec<Vec<
     all.chunks(chunk.max(1)).map(<[Uuid]>::to_vec).collect()
 }
 
-/// After the watch refresh committed: read the rows of the ids it re-scored (before or now selected) by primary key and
-/// send them, chunk by chunk through the mirror's own pacing. A chunk that cannot be read is skipped, never deleted.
-/// Returns (puts, deletes) offered. Never fails the job.
+/// [`mirror_selected`] for the ids of the watch refresh.
 pub async fn mirror_debate_watch(
     mirror: &DerivedMirror,
     pool: &PgPool,
     before: &HashSet<Uuid>,
 ) -> (usize, usize) {
-    let now: Vec<Uuid> = match sqlx::query_scalar(DEBATE_WATCH_IDS_SQL)
-        .fetch_all(pool)
-        .await
-    {
+    mirror_selected(mirror, pool, before, DEBATE_WATCH_IDS_SQL).await
+}
+
+/// After a refresh committed: read the rows of the ids it re-scored (those in `before` and those `ids_sql` selects now)
+/// by primary key and send them, chunk by chunk through the mirror's own pacing. A chunk that cannot be read is skipped,
+/// never deleted. Returns (puts, deletes) offered. Never fails the job.
+pub async fn mirror_selected(
+    mirror: &DerivedMirror,
+    pool: &PgPool,
+    before: &HashSet<Uuid>,
+    ids_sql: &'static str,
+) -> (usize, usize) {
+    let now: Vec<Uuid> = match sqlx::query_scalar(ids_sql).fetch_all(pool).await {
         Ok(ids) => ids,
         Err(e) => {
-            tracing::warn!(error = %e, "debate watch mirror: after-state read failed; mirroring the before set");
+            tracing::warn!(error = %e, "entity scores mirror: id read failed; mirroring the ids read before");
             Vec::new()
         }
     };
@@ -278,7 +285,7 @@ pub async fn mirror_debate_watch(
         {
             Ok(r) => r,
             Err(e) => {
-                tracing::warn!(error = %e, "debate watch mirror: a chunk could not be read; its keys are not touched");
+                tracing::warn!(error = %e, "entity scores mirror: a chunk could not be read; its keys are not touched");
                 continue;
             }
         };

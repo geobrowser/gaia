@@ -2377,7 +2377,8 @@ geo-db error is logged, never fails the Job.
 ### 2f-ranking. entity_ranking_scores (derived collection 21, GEODB_DERIVED_MIRROR)
 
 Shadow only, nothing reads the rows. The writer is the SQL `refresh_entity_ranking_scores(uuid[])`, an upsert that never
-deletes. Its callers are the vote-indexer's vote path and its `new_entity_sweep` / `comment_sweep` binaries, plus the
+deletes. Its callers are the vote-indexer's vote path and its `new_entity_sweep` / `comment_sweep` binaries, the
+ranking-indexer's `topic_ranking_reconcile` (topic debates, mirrored after its commit), plus the
 `api/scripts` backfills. With `GEODB_DERIVED_MIRROR=1` the vote-indexer reads the touched entities' rows right after the
 call and puts them (`scoring-service/vote-indexer/src/entity_scores_mirror.rs`, called from `refresh_and_mirror`): group 0,
 key the entity id (16 bytes), score `ranking_score` as the float8 the feed orders by, value 48 little-endian bytes
