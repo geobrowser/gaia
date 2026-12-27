@@ -23,6 +23,68 @@ pub fn lookback_hours(raw: Option<&str>) -> Result<u64, String> {
     }
 }
 
+/// How far back the second pass looks for edited entities (`EDITED_ENTITY_SWEEP_LOOKBACK_HOURS`).
+///
+/// A score row is a snapshot: its intrinsic and type-weight terms come from the entity's properties,
+/// relations and types, and no vote or comment follows an edit to those. The same two days as above,
+/// for the same reason. Repairing older rows is one run with a wider window.
+pub fn edited_lookback_hours(raw: Option<&str>) -> Result<u64, String> {
+    lookback_hours(raw).map_err(|e| {
+        e.replace(
+            "NEW_ENTITY_SWEEP_LOOKBACK_HOURS",
+            "EDITED_ENTITY_SWEEP_LOOKBACK_HOURS",
+        )
+    })
+}
+
+/// Optional bounds and throttle for running the second pass by hand over old rows.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct EditedRun {
+    /// `EDITED_ENTITY_SWEEP_SINCE`: start at this `updated_at` instead of the lookback.
+    pub since: Option<String>,
+    /// `EDITED_ENTITY_SWEEP_UNTIL`: stop after this `updated_at`.
+    pub until: Option<String>,
+    /// `EDITED_ENTITY_SWEEP_PAUSE_MS`: sleep between pages.
+    pub pause_ms: u64,
+}
+
+impl EditedRun {
+    pub fn parse(
+        since: Option<&str>,
+        until: Option<&str>,
+        pause_ms: Option<&str>,
+    ) -> Result<Self, String> {
+        let number = |name: &str, raw: Option<&str>| match raw.map(str::trim) {
+            None | Some("") => Ok(None),
+            Some(value) => value
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|_| format!("{name} must be a whole number, got {value:?}")),
+        };
+        let stamp = |secs: u64| format!("{secs:010}");
+        Ok(Self {
+            since: number("EDITED_ENTITY_SWEEP_SINCE", since)?.map(stamp),
+            until: number("EDITED_ENTITY_SWEEP_UNTIL", until)?.map(stamp),
+            pause_ms: number("EDITED_ENTITY_SWEEP_PAUSE_MS", pause_ms)?.unwrap_or(0),
+        })
+    }
+
+    /// Cut a page at `until`. Returns true when the page reached past it.
+    pub fn clip(&self, page: &mut Vec<(String, uuid::Uuid, bool)>) -> bool {
+        let Some(until) = &self.until else {
+            return false;
+        };
+        let before = page.len();
+        page.retain(|r| r.0 <= *until);
+        page.len() < before
+    }
+}
+
+/// The ids of a page of edited entities whose stored score no longer matches their card.
+pub fn drifted(page: &[(String, uuid::Uuid, bool)]) -> Vec<uuid::Uuid> {
+    page.iter().filter(|r| r.2).map(|r| r.1).collect()
+}
+
 /// The earliest `created_at` a run considers, as the text the column holds.
 ///
 /// `entities.created_at` is epoch seconds stored as text, and the query compares it as text
@@ -59,6 +121,60 @@ mod tests {
                 "{bad:?} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn the_edited_window_names_its_own_variable() {
+        assert_eq!(edited_lookback_hours(None), Ok(DEFAULT_LOOKBACK_HOURS));
+        assert_eq!(edited_lookback_hours(Some("72")), Ok(72));
+        let err = edited_lookback_hours(Some("x")).unwrap_err();
+        assert!(
+            err.starts_with("EDITED_ENTITY_SWEEP_LOOKBACK_HOURS"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_hand_run_parses_its_bounds_and_rejects_nonsense() {
+        assert_eq!(
+            EditedRun::parse(None, Some(""), None),
+            Ok(EditedRun::default())
+        );
+        let run = EditedRun::parse(Some("5000"), Some("1790710049"), Some("50")).unwrap();
+        assert_eq!(run.since.as_deref(), Some("0000005000"));
+        assert_eq!(run.until.as_deref(), Some("1790710049"));
+        assert_eq!(run.pause_ms, 50);
+        for (s, u, p) in [
+            (Some("-1"), None, None),
+            (None, Some("x"), None),
+            (None, None, Some("1s")),
+        ] {
+            assert!(EditedRun::parse(s, u, p).is_err());
+        }
+    }
+
+    #[test]
+    fn a_page_is_cut_after_until_and_keeps_that_second() {
+        let id = uuid::Uuid::nil();
+        let page = vec![
+            ("0000000001".to_string(), id, true),
+            ("0000000002".to_string(), id, true),
+            ("0000000003".to_string(), id, true),
+        ];
+        let run = EditedRun::parse(None, Some("2"), None).unwrap();
+        let mut clipped = page.clone();
+        assert!(run.clip(&mut clipped));
+        assert_eq!(clipped, page[..2]);
+        let mut whole = page.clone();
+        assert!(!EditedRun::default().clip(&mut whole));
+        assert_eq!(whole, page);
+    }
+
+    #[test]
+    fn only_drifted_rows_are_rescored() {
+        let (a, b) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        let page = [("1".to_string(), a, false), ("2".to_string(), b, true)];
+        assert_eq!(drifted(&page), vec![b]);
     }
 
     #[test]
