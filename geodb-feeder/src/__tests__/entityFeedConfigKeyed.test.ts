@@ -1,3 +1,4 @@
+import {holding} from "./heldPin.js"
 import {mkdtempSync, writeFileSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
@@ -23,7 +24,7 @@ import {
 import {makePacer} from "../keyedBackfillJob.js"
 import {countEntityFeedConfigRows, type ReadOnlyPg} from "../pgSource.js"
 import {RECORD_COLUMNS, RECORD_KINDS} from "../recordKinds.js"
-import {fixture, ModelStore} from "./keyedHarness.js"
+import {deadLetters, fixture, ModelStore} from "./keyedHarness.js"
 
 const T1 = "550e8400-e29b-41d4-a716-446655440000"
 const T2 = "550e8400-e29b-41d4-a716-446655440001"
@@ -316,5 +317,25 @@ describe("gate verdict", () => {
 		expect(entityFeedConfigVerdict(base)).toEqual({stale: 0, ok: true})
 		expect(entityFeedConfigVerdict({...base, geoOnly: ["a", "b"]})).toEqual({stale: 2, ok: false})
 		expect(entityFeedConfigVerdict({...base, pgOnly: ["a"]}).ok).toBe(false)
+	})
+})
+
+describe("clearing a deleted row while geo-db holds a read pin", () => {
+	it("stops the Job instead of dead-lettering the clear", async () => {
+		const held = memoryHeldKeys()
+		const f = fixture({offsetsDir: (x) => `${x}/x`})
+		Object.assign(f.deps, {held})
+		const deps = f.deps as KeyedEntityFeedConfigDeps
+		const blocks = [{entity_id: T1, reason: "spam"}]
+		await backfillEntityFeedConfig(deps, {weights: [], exclusions: [], blocks})
+		const db = holding(deps.db.apply)
+		await expect(
+			backfillEntityFeedConfig(
+				{...deps, db: {...deps.db, apply: db.apply}},
+				{weights: [], exclusions: [], blocks: []},
+			),
+		).rejects.toThrow(/PinHeldWhileWaiting/)
+		expect(db.sent).toHaveLength(6)
+		expect(deadLetters(f.store)).toEqual([])
 	})
 })

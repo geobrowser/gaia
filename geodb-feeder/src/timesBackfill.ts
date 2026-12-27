@@ -103,6 +103,7 @@ export async function runTimesBackfill(deps: TimesDeps, opts: TimesOptions): Pro
 		stoppedAtLimit: false,
 	}
 	const applyDeps: ApplyDeps = {
+		stopOnPinHeld: true,
 		db: {
 			waitReady: (t?: number) => deps.db.waitReady(t),
 			apply: async (zon: string) => {

@@ -347,7 +347,7 @@ export async function runReplayEdit(
 	if (!args.apply) return {outcome: "dry-run", intents: intents.length, touched: checked, absent, chunks}
 
 	const meta = {partition: -1, offset: `replay-${args.block}-${args.sequence}`, space: args.space, idempotent: true}
-	const r = await applyIntents({...deps, allowPut: deps.allowPut}, space, meta, intents, deps.chunk, 0, () => {})
+	const r = await applyIntents({...deps, stopOnPinHeld: true}, space, meta, intents, deps.chunk, 0, () => {})
 	// Same rule as the live path (handle.ts): a journaled statement is skipped on every later pass, so journaling an
 	// intent geo-db refused would hide it for good. The marks are not tied to intents, so any dead letter commits none.
 	if (r.deadLettered === 0) overlay.commit()

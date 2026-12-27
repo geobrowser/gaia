@@ -23,7 +23,7 @@
  * default; `--apply` also writes. After each chunk every closure is read back; a line still open stops the run.
  */
 import {createHash} from "node:crypto"
-import {classify, type RunResult} from "./geodb.js"
+import {classify, isPinHeld, PIN_HELD_GAVE_UP, pinHeldRetry, type RunResult} from "./geodb.js"
 import {conformingId} from "./ids.js"
 import {zigString, zonDoc} from "./translate.js"
 
@@ -246,16 +246,21 @@ export async function runRetractStatements(
 	for (let lo = 0; lo < intents.length; lo += args.chunk) {
 		const slice = intents.slice(lo, lo + args.chunk)
 		const zon = zonDoc(geo, retractKey(geo, slice), slice)
+		const held = pinHeldRetry()
 		let delay = 1000
-		for (let attempt = 1; ; attempt++) {
+		for (let attempt = 1; ; ) {
 			const r = await apply(zon)
 			if (r.rc === 0) break
 			const message = (r.err + r.out).slice(-600)
 			const kind = classify(r.rc === null ? `${message} killed` : message)
-			if (kind === "permanent" || attempt >= 5)
-				return {outcome: "failed", reason: `geo-db ${kind} on chunk at ${lo}: ${message.slice(0, 300)}`}
+			const pinHeld = held(message)
+			if (!pinHeld && (kind === "permanent" || attempt >= 5)) {
+				const why = isPinHeld(message) ? PIN_HELD_GAVE_UP : `geo-db ${kind}: ${message.slice(0, 300)}`
+				return {outcome: "failed", reason: `chunk at ${lo}: ${why}`}
+			}
 			await sleep(delay)
 			delay = Math.min(delay * 2, 30_000)
+			if (!pinHeld) attempt++
 		}
 		sent += slice.length
 	}

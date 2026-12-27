@@ -153,7 +153,7 @@ export async function backfillMembershipKeyed(
 			member: r.member_space_id.replaceAll("-", "").toLowerCase(),
 			role: r.role,
 		}
-		const o = await applyKeyedRoleEvent(deps, ev, {partition: -1, offset: "backfill"})
+		const o = await applyKeyedRoleEvent({...deps, stopOnPinHeld: true}, ev, {partition: -1, offset: "backfill"})
 		if (o === "dead_letter") out.deadLetter++
 		else out.applied++
 		progress(out.rows)

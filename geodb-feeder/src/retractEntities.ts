@@ -181,6 +181,6 @@ export async function runRetractEntities(
 
 	// A fixed offset keeps the key stable across reruns: a resend of the same chunk is deduplicated, never doubled.
 	const meta = {partition: -1, offset: `retract-${args.space}`, space: args.space, idempotent: true}
-	const r = await applyIntents({...deps}, space, meta, intents, deps.chunk, 0, () => {})
+	const r = await applyIntents({...deps, stopOnPinHeld: true}, space, meta, intents, deps.chunk, 0, () => {})
 	return {outcome: "applied", ...counts, applied: r.applied, deadLettered: r.deadLettered}
 }

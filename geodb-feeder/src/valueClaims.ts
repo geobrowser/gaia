@@ -181,6 +181,7 @@ export async function runValueClaims(deps: ValueClaimsDeps, opts: ValueClaimsOpt
 		},
 	}
 	const applyDeps: ApplyDeps = {
+		stopOnPinHeld: true,
 		db: pacedDb,
 		store: deps.store,
 		metrics: deps.metrics,

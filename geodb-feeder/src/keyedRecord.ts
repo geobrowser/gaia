@@ -67,6 +67,8 @@ export async function backfillKeyedRows<R, E>(
 	progress: (done: number) => void = () => {},
 ): Promise<KeyedBackfillResult> {
 	const out: KeyedBackfillResult = {rows: 0, applied: 0, deadLetter: 0}
+	// A backfill is a one-shot run unless its caller says otherwise (the ranks block sweep does).
+	const applyDeps = {...deps, stopOnPinHeld: deps.stopOnPinHeld ?? true}
 	for await (const r of rows) {
 		out.rows++
 		let e: E
@@ -77,7 +79,7 @@ export async function backfillKeyedRows<R, E>(
 			out.deadLetter++
 			continue
 		}
-		const o = await opts.apply(deps, e)
+		const o = await opts.apply(applyDeps, e)
 		if (o === "dead_letter") out.deadLetter++
 		else out.applied++
 		progress(out.rows)

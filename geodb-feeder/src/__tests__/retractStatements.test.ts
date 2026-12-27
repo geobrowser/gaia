@@ -10,6 +10,7 @@ import {
 	retractKey,
 	runRetractStatements,
 } from "../retractStatements.js"
+import {holding, PIN_DELAYS, recordingSleep} from "./heldPin.js"
 
 const SPACE = "c9f267dcb0d270718c2a3c45a64afd32"
 const GEO = "79a6a210860241088993bcbc1e4733fa"
@@ -213,5 +214,29 @@ describe("set lines: the value sets edit 742e60d9 left out", () => {
 		expect(r).toMatchObject({outcome: "applied", sent: 2})
 		expect(w.applied).toHaveLength(1)
 		expect(w.applied[0]).toContain(".unset")
+	})
+})
+
+describe("retract statements and a held read pin", () => {
+	const make = (times: number) => {
+		const w = world([V4(1)])
+		const db = holding(w.deps.apply as NonNullable<RetractStatementsDeps["apply"]>, times)
+		const clock = recordingSleep()
+		return {...w, sent: db.sent, clock, deps: {...w.deps, apply: db.apply, sleep: clock.sleep}}
+	}
+	const a = {...args, apply: true, expect: 1}
+	it("sends the same Edit again until geo-db takes it", async () => {
+		const w = make(5)
+		expect(await runRetractStatements(w.deps, a, [relation(1)])).toMatchObject({outcome: "applied"})
+		expect(w.sent).toHaveLength(6)
+		expect(new Set(w.sent).size).toBe(1)
+		expect(w.clock.delays).toEqual(PIN_DELAYS)
+	})
+	it("stops with a clear reason when it is still held after six sends", async () => {
+		const w = make(Number.POSITIVE_INFINITY)
+		const r = await runRetractStatements(w.deps, a, [relation(1)])
+		expect(r).toMatchObject({outcome: "failed"})
+		expect((r as {reason: string}).reason).toMatch(/PinHeldWhileWaiting.*6 sends/)
+		expect(w.sent).toHaveLength(6)
 	})
 })

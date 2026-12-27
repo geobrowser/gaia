@@ -39,7 +39,7 @@
  * another target is closed again (`reverted`).
  */
 import {createHash} from "node:crypto"
-import {classify, type RunResult} from "./geodb.js"
+import {classify, isPinHeld, PIN_HELD_GAVE_UP, pinHeldRetry, type RunResult} from "./geodb.js"
 import {cid, conformingId} from "./ids.js"
 import {zonDoc} from "./translate.js"
 
@@ -751,14 +751,18 @@ export async function runFailoverRepair(
 	/** One Edit with retries on transient failures; `refused` is geo-db's verdict on the Edit. */
 	const send = async (geo: string, intents: string[]): Promise<{ok: true} | {refused: string}> => {
 		const zon = zonDoc(geo, repairKey(geo, intents), intents)
+		const held = pinHeldRetry()
 		let delay = 1000
-		for (let attempt = 1; ; attempt++) {
+		for (let attempt = 1; ; ) {
 			const r = await apply(zon)
 			if (r.rc === 0) return {ok: true}
 			const message = (r.err + r.out).slice(-600)
 			const kind = classify(r.rc === null ? `${message} killed` : message)
-			if (kind === "permanent") return {refused: message}
-			if (attempt >= args.attempts)
+			const pinHeld = held(message)
+			// Not a verdict on the Edit: splitting it or writing the fallback body would be wrong.
+			if (!pinHeld && isPinHeld(message)) throw new Error(PIN_HELD_GAVE_UP)
+			if (!pinHeld && kind === "permanent") return {refused: message}
+			if (!pinHeld && attempt >= args.attempts)
 				throw new Error(`geo-db ${kind} after ${attempt} attempts: ${message.slice(0, 200)}`)
 			log("warn", "failover-repair apply failed, retrying", {
 				kind,
@@ -768,6 +772,7 @@ export async function runFailoverRepair(
 			})
 			await sleep(delay)
 			delay = Math.min(delay * 2, 30_000)
+			if (!pinHeld) attempt++
 		}
 	}
 
