@@ -48,32 +48,34 @@ pub fn lag_seconds(newest_us: i64, applied_us: i64) -> f64 {
     (newest_us.saturating_sub(applied_us.max(0)).max(0)) as f64 / 1_000_000.0
 }
 
-/// How many rows of each collection the first `acked` rows of `units` hold, and the newest update
-/// time of the units entirely inside `acked`. `units` is each count's collections and its time, in
-/// send order (a unit is acknowledged as far as the node got, in order).
-pub fn account(units: &[(Vec<u32>, i64)], acked: usize) -> (u64, u64, Option<i64>) {
+/// How many acknowledged rows of each collection `units` hold, and the newest update time of the
+/// units with every row acknowledged. `units` is each count's collections and its time, in send
+/// order; `acked` has one flag per row in the same order. The acknowledged rows need not be a
+/// prefix: a refused request is held and the ones after it are still sent.
+pub fn account(units: &[(Vec<u32>, i64)], acked: &[bool]) -> (u64, u64, Option<i64>) {
     let (mut n26, mut n33, mut applied) = (0u64, 0u64, None::<i64>);
-    let mut left = acked;
+    let mut flags = acked.iter().copied();
     for (cols, us) in units {
-        let take = left.min(cols.len());
-        for c in &cols[..take] {
+        let mut whole = true;
+        for c in cols {
+            if !flags.next().unwrap_or(false) {
+                whole = false;
+                continue;
+            }
             match *c {
                 COLLECTION => n26 += 1,
                 UPDATES_COLLECTION => n33 += 1,
                 _ => {}
             }
         }
-        left -= take;
-        if take == cols.len() {
+        if whole {
             applied = Some(applied.map_or(*us, |a| a.max(*us)));
-        } else {
-            break;
         }
     }
     (n26, n33, applied)
 }
 
-fn record(units: &[(Vec<u32>, i64)], acked: usize) {
+fn record(units: &[(Vec<u32>, i64)], acked: &[bool]) {
     let (n26, n33, applied) = account(units, acked);
     metrics::counter!(ROWS_PUT, "collection" => "26").increment(n26);
     metrics::counter!(ROWS_PUT, "collection" => "33").increment(n33);
@@ -226,19 +228,22 @@ pub async fn mirror(mirror: &DerivedMirror, counts: &[Count]) {
         .collect();
     let refs: Vec<&[DerivedRow]> = units.iter().map(|u| u.as_slice()).collect();
     if !refs.is_empty() {
-        let acked = mirror.put_units(TABLE, &refs).await;
+        let acked = mirror.put_units_acked(TABLE, &refs).await;
         let shape: Vec<(Vec<u32>, i64)> = units
             .iter()
             .zip(counts)
             .map(|(u, c)| (u.iter().map(|r| r.collection).collect(), c.updated_us))
             .collect();
-        record(&shape, acked);
+        record(&shape, &acked);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Held by every test that reads or writes the process-wide lag statics.
+    static STATICS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn u(n: u8) -> Uuid {
         Uuid::from_bytes([n; 16])
@@ -331,6 +336,7 @@ mod tests {
     async fn one_put_call_carries_both_rows_of_each_count() {
         use geodb_cursor::Config;
         use std::time::Duration;
+        let _statics = STATICS.lock().await;
         let log = std::env::temp_dir().join(format!("votes-count-mirror-{}", std::process::id()));
         let _ = std::fs::remove_file(&log);
         // The derived pipe answers each request with a `+` frame and logs the request.
@@ -383,19 +389,24 @@ mod tests {
         let pair = |us| (vec![26, 33], us);
         let units = vec![pair(100), pair(300), (vec![26], 200), pair(400)];
         // Everything acknowledged.
-        assert_eq!(account(&units, 7), (4, 3, Some(400)));
+        let first = |n| (0..7).map(|i| i < n).collect::<Vec<bool>>();
+        assert_eq!(account(&units, &first(7)), (4, 3, Some(400)));
         // Stops after the first pair and half the second: only the first unit counts as applied.
-        assert_eq!(account(&units, 3), (2, 1, Some(100)));
+        assert_eq!(account(&units, &first(3)), (2, 1, Some(100)));
         // Nothing acknowledged.
-        assert_eq!(account(&units, 0), (0, 0, None));
+        assert_eq!(account(&units, &first(0)), (0, 0, None));
         // A count with no collection 33 row is a unit of one.
-        assert_eq!(account(&units, 5), (3, 2, Some(300)));
-        assert_eq!(account(&units, 6), (4, 2, Some(300)));
+        assert_eq!(account(&units, &first(5)), (3, 2, Some(300)));
+        assert_eq!(account(&units, &first(6)), (4, 2, Some(300)));
+        // The second pair was refused and the rest sent after it: not a prefix.
+        let gap = [true, true, false, false, true, true, true];
+        assert_eq!(account(&units, &gap), (3, 2, Some(400)));
     }
 
     #[test]
     fn metrics_render_rows_and_lag() {
         use metrics_exporter_prometheus::PrometheusBuilder;
+        let _statics = STATICS.blocking_lock();
         let recorder = PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         metrics::with_local_recorder(&recorder, || {
@@ -403,7 +414,10 @@ mod tests {
             SOURCE_NEWEST.store(0, Ordering::Relaxed);
             LAST_APPLIED.store(0, Ordering::Relaxed);
             // Unit 2 is cut: applied stays at the first pair's time, newest is the second's.
-            record(&[(vec![26, 33], 2_000_000), (vec![26, 33], 9_000_000)], 3);
+            record(
+                &[(vec![26, 33], 2_000_000), (vec![26, 33], 9_000_000)],
+                &[true, true, true, false],
+            );
         });
         let out = handle.render();
         for line in [
@@ -411,6 +425,57 @@ mod tests {
             "vote_indexer_votes_count_mirror_rows_total{collection=\"33\"} 1",
             "vote_indexer_votes_count_mirror_last_applied_updated_us 2000000",
             "vote_indexer_votes_count_mirror_lag_seconds 7",
+        ] {
+            assert!(out.contains(line), "missing `{line}` in:\n{out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_count_is_not_recorded_as_applied() {
+        use geodb_cursor::Config;
+        use metrics_exporter_prometheus::PrometheusBuilder;
+        use std::time::Duration;
+        let _statics = STATICS.lock().await;
+        SOURCE_NEWEST.store(0, Ordering::Relaxed);
+        LAST_APPLIED.store(0, Ordering::Relaxed);
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        // A node that applies a request whole or not at all, and refuses any with object 4.
+        let script = format!(
+            "echo ready; while IFS= read -r h; do rows=$h; case $h in putn*) n=${{h##*\t}}; i=0; \
+             while [ $i -lt $n ]; do IFS= read -r r; rows=\"$rows $r\"; i=$((i+1)); done;; esac; \
+             case $rows in *hex:{bad}*) printf -- '-20\\ncode=DefiniteRefusal';; \
+             *) printf '+10\\napplied: 1';; esac; done",
+            bad = "04".repeat(16),
+        );
+        let m = DerivedMirror::new(
+            Config {
+                program: "sh".into(),
+                args: vec!["-c".into(), script.into()],
+                collection: 0,
+                timeout: Duration::from_millis(1500),
+                cooldown: Duration::from_secs(60),
+            },
+            Duration::from_secs(5),
+        )
+        .with_backlog(100)
+        .with_batch(true)
+        .with_batch_rows(2);
+        let at = |n: u8, updated_us| Count {
+            object_id: u(n),
+            updated_us,
+            ..count()
+        };
+        // One request per count; the second, the newest, is refused and the third goes through.
+        mirror(&m, &[at(3, 1_000_000), at(4, 9_000_000), at(5, 5_000_000)]).await;
+        let out = handle.render();
+        for line in [
+            "vote_indexer_votes_count_mirror_rows_total{collection=\"26\"} 2",
+            "vote_indexer_votes_count_mirror_rows_total{collection=\"33\"} 2",
+            "vote_indexer_votes_count_mirror_source_newest_updated_us 9000000",
+            "vote_indexer_votes_count_mirror_last_applied_updated_us 5000000",
+            "vote_indexer_votes_count_mirror_lag_seconds 4",
         ] {
             assert!(out.contains(line), "missing `{line}` in:\n{out}");
         }
