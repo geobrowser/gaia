@@ -1,5 +1,5 @@
 import {createHash} from "node:crypto"
-import {classify, deadLetterClass, type GeoDb, poolRefusal} from "./geodb.js"
+import {classify, deadLetterClass, type GeoDb, isPinHeld, poolRefusal} from "./geodb.js"
 import {log} from "./log.js"
 import type {Metrics} from "./metrics.js"
 import type {SpaceRecord, Store} from "./state.js"
@@ -143,6 +143,9 @@ function chunkEnds(intents: readonly string[], chunk: number): (lo: number) => n
 	}
 }
 
+/** Sends of one slice that may be refused with PinHeldWhileWaiting before the refusal is treated as final. */
+const PIN_HELD_TRIES = 6
+
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
 /**
@@ -152,6 +155,7 @@ const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
  * - Transient failures (geo-db down, out of a resource) retry forever with backoff; the feeder
  *   never skips an edit because geo-db was unavailable. The exception is a host-pool refusal (`requested N limit M`
  *   with N > M, seen twice with the same figures): no restart frees it, so it is split like a refused range.
+ * - PinHeldWhileWaiting is sent again with the same backoff, and counts as refused after `PIN_HELD_TRIES` sends.
  * - A refused range is bisected until the refused intent is alone, which is written to errors.jsonl and skipped;
  *   `onDeadLetter` runs before that range's `progress`, so whatever it records survives a crash with the progress.
  */
@@ -313,6 +317,7 @@ async function tryApply(
 	const sleep = deps.sleep ?? defaultSleep
 	let delay = 1000
 	let lastPool: {requested: number; limit: number} | null = null
+	let pinHeld = 0
 	for (;;) {
 		if (deps.signal?.aborted) throw new Error("shutting down")
 		const t0 = Date.now()
@@ -334,7 +339,7 @@ async function tryApply(
 		}
 		const message = (r.err + r.out).slice(-600)
 		const kind = classify(r.rc === null ? `${message} killed` : message)
-		if (kind === "permanent") return {error: message}
+		if (kind === "permanent" && !(isPinHeld(message) && ++pinHeld < PIN_HELD_TRIES)) return {error: message}
 		// A refusal priced past the bound itself (`requested N limit M`, N > M) is not freed by a restart. The same
 		// figures twice on this slice make it terminal: report it as a refusal of the slice so `applyIntents` halves it
 		// (the documented workaround is splitting the edit), down to one intent, which is dead-lettered.
