@@ -151,7 +151,20 @@ async fn a_cursor_written_before_a_long_outage_is_still_sent() {
 #[tokio::test(flavor = "multi_thread")]
 async fn rows_behind_a_row_that_breaks_the_pipe_still_arrive() {
     let fake = Fake::new("behind");
-    let m = fake.mirror();
+    // The rows behind go through after five broken requests, and each one doubles the wait with
+    // full jitter. From the deployed 2 s cool-down those waits add up to as much as 60 s, more
+    // than `eventually` allows, so this starts from 10 ms.
+    let m = DerivedMirror::new(
+        Config {
+            program: "sh".into(),
+            args: vec![fake.dir.join("client.sh").into()],
+            collection: 10,
+            timeout: Duration::from_secs(2),
+            cooldown: Duration::from_millis(10),
+        },
+        Duration::from_secs(5),
+    )
+    .with_backlog(100);
     m.put("behind", &[row(9, 1.0), row(2, 1.0), row(3, 1.0)])
         .await;
     let want = [("02", "1.0"), ("03", "1.0")]
