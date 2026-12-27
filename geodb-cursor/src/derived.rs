@@ -30,6 +30,7 @@
 //! ranking-indexer's `ranking_scores`). Unset, empty or only commas keeps every table; a list that
 //! names no table the service writes mirrors nothing. It never turns the mirror on by itself.
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -361,26 +362,44 @@ impl DerivedMirror {
     /// batch off every row is its own frame and a unit is only kept together by the chunking.
     /// A unit larger than the batch size is still sent whole. Returns the rows acknowledged.
     pub async fn put_units(&self, table: &str, units: &[&[DerivedRow]]) -> usize {
-        if self.filtered(table) {
-            return 0;
-        }
+        let acked = self.put_units_acked(table, units).await;
+        acked.into_iter().filter(|a| *a).count()
+    }
+
+    /// As [`put_units`](Self::put_units), and says which rows were acknowledged: one flag for each
+    /// row of `units`, in order. They need not be a prefix, because a refused request is held and
+    /// the rest of the call is still sent. A skipped or held row is `false`.
+    pub async fn put_units_acked(&self, table: &str, units: &[&[DerivedRow]]) -> Vec<bool> {
         let total: usize = units.iter().map(|u| u.len()).sum();
+        let mut acked = vec![false; total];
+        if self.filtered(table) {
+            return acked;
+        }
         let mut lines = Vec::with_capacity(total);
         let mut ends = Vec::with_capacity(units.len());
+        let mut rows = Vec::with_capacity(total); // the row each line encodes
+        let mut row = 0;
         for unit in units {
             for r in *unit {
                 match r.put_line() {
-                    Ok(l) => lines.push(l),
+                    Ok(l) => {
+                        lines.push(l);
+                        rows.push(row);
+                    }
                     Err(e) => self.skipped(table, &e),
                 }
+                row += 1;
             }
             ends.push(lines.len());
         }
-        let sent = self.send(table, &lines, &ends).await;
+        for line in self.send(table, &lines, &ends).await.into_iter().flatten() {
+            acked[rows[line]] = true;
+        }
+        let sent = acked.iter().filter(|a| **a).count();
         metrics::counter!("geodb_derived_mirror_puts_total", "table" => table.to_string())
             .increment(sent as u64);
         self.report("put", table, total, sent);
-        sent
+        acked
     }
 
     /// Logs how many rows of a call geo-db acknowledged, and an error (never a failed exit) with a
@@ -424,7 +443,8 @@ impl DerivedMirror {
             }
         }
         let ends: Vec<usize> = (1..=lines.len()).collect();
-        let sent = self.send(table, &lines, &ends).await;
+        let acked = self.send(table, &lines, &ends).await;
+        let sent: usize = acked.into_iter().map(|r| r.len()).sum();
         metrics::counter!("geodb_derived_mirror_deletes_total", "table" => table.to_string())
             .increment(sent as u64);
         self.report("delete", table, keys.len(), sent);
@@ -436,13 +456,13 @@ impl DerivedMirror {
         warn!(event = "geodb_derived.row_skipped", table, error = %e, "row cannot be mirrored; skipped");
     }
 
-    /// Sends `lines` in chunks while the budget holds; returns how many were answered `+`.
+    /// Sends `lines` in chunks while the budget holds; returns the ranges answered `+`.
     /// `ends` are the cumulative ends of the units `lines` falls into (non-decreasing, the last
     /// `lines.len()`): a chunk takes whole units, as many as fit the size, and at least one.
-    async fn send(&self, table: &str, lines: &[String], ends: &[usize]) -> usize {
+    async fn send(&self, table: &str, lines: &[String], ends: &[usize]) -> Vec<Range<usize>> {
         let start = Instant::now();
         let mut sent = 0; // rows geo-db has answered for or that are held
-        let mut acked = 0;
+        let mut acked = Vec::new();
         let size = if self.batch { self.batch_rows } else { CHUNK };
         let mut paused = Duration::ZERO; // waiting for the pace is not spending the budget
         let mut unit = 0;
@@ -504,8 +524,8 @@ impl DerivedMirror {
             }
             self.backlog.acked();
             drop(order);
-            sent += chunk.len();
-            acked += chunk.len();
+            acked.push(sent..end);
+            sent = end;
             if self.max_rows_per_s > 0.0 {
                 let want = Duration::from_secs_f64(chunk.len() as f64 / self.max_rows_per_s);
                 if let Some(wait) = want.checked_sub(chunk_start.elapsed()) {

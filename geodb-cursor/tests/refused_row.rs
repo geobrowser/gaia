@@ -152,3 +152,17 @@ async fn a_call_geodb_refuses_in_every_row_costs_a_bounded_number_of_requests() 
     assert!(requests <= 66, "{requests} requests");
     assert_eq!(counter("geodb_derived_mirror_dropped_total", "every"), 4096);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_acked_flags_name_the_rows_that_went_not_the_first_so_many() {
+    metrics_handle();
+    let fake = Fake::new("flags");
+    // Requests of 2 rows. Row 1 cannot be encoded, and row 9 is refused with its request.
+    let m = fake.mirror(2);
+    let mut rows: Vec<_> = [0, 1, 2, 3, 9, 4, 5, 6].map(row).into();
+    rows[1].score = f64::NAN;
+    let units: Vec<&[DerivedRow]> = rows.chunks(1).collect();
+    let acked = m.put_units_acked("flags", &units).await;
+    assert_eq!(acked, [true, false, true, false, false, true, true, true]);
+    assert_eq!(drain_all(Duration::from_secs(60)).await, 0);
+}
