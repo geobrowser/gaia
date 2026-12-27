@@ -655,6 +655,33 @@ impl Storage {
             .await?)
     }
 
+    /// The oldest rows of `ranking.rescore_queue`, filled by triggers when a relation or value is
+    /// removed (migration 0134). `updated_at` does not move then, so the edited pass cannot see it.
+    pub async fn rescore_queue_page(&self, limit: i64) -> Result<Vec<(i64, Uuid)>, StorageError> {
+        // With the ranking writes off nothing would be scored, so nothing may be taken off the queue.
+        if !self.pg_writes {
+            return Ok(Vec::new());
+        }
+        Ok(
+            sqlx::query_as(
+                "SELECT seq, entity_id FROM ranking.rescore_queue ORDER BY seq LIMIT $1",
+            )
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?,
+        )
+    }
+
+    /// Delete queue rows by the `seq`s that were read, after their entities are scored. A removal
+    /// that arrived since has a row of its own and stays for the next run.
+    pub async fn clear_rescore_queue(&self, seqs: &[i64]) -> Result<(), StorageError> {
+        sqlx::query("DELETE FROM ranking.rescore_queue WHERE seq = ANY($1)")
+            .bind(seqs)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Recompute a known set of entities.
     ///
     /// Split from [`Self::refresh_ranking_scores`] because that one derives its ids from a

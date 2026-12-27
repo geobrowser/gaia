@@ -32,6 +32,9 @@
 //! For old rows, `EDITED_ENTITY_SWEEP_SINCE`, `_UNTIL` (epoch seconds) and `_PAUSE_MS` bound and
 //! throttle it; a run that stops resumes with `SINCE` set to the last `through` it logged.
 //!
+//! A third pass re-scores the entities in `ranking.rescore_queue`: those that lost a relation or value,
+//! which the second pass cannot see because a removal does not move `updated_at`.
+//!
 //! Usage: `DATABASE_URL=... cargo run -p vote-indexer --bin new_entity_sweep`
 
 use std::env;
@@ -42,7 +45,7 @@ use uuid::Uuid;
 
 use vote_indexer::error::IndexerError;
 use vote_indexer::new_entity_sweep::{
-    cutoff, drifted, edited_lookback_hours, lookback_hours, EditedRun,
+    cutoff, drifted, edited_lookback_hours, lookback_hours, queued, EditedRun,
 };
 use vote_indexer::storage::{Storage, RANKING_REFRESH_BATCH_SIZE};
 
@@ -164,5 +167,32 @@ async fn work() -> Result<(), IndexerError> {
         tokio::time::sleep(Duration::from_millis(run.pause_ms)).await;
     }
     info!(checked, rescored, "edited entity sweep complete");
+
+    // Third pass: entities that lost a row. No drift check: a removed type or topic can leave a
+    // row in the typed rankings without moving the score.
+    let (mut taken, mut rescored) = (0u64, 0u64);
+    loop {
+        let page = storage
+            .rescore_queue_page(RANKING_REFRESH_BATCH_SIZE as i64)
+            .await?;
+        if page.is_empty() {
+            break;
+        }
+        let (seqs, ids) = queued(&page);
+        match storage.refresh_ranking_scores_for(&ids).await {
+            Ok(n) => rescored += n,
+            Err(e) => {
+                error!(error = %e, rescored, "rescore queue: refresh failed");
+                geodb_cursor::derived::drain_before_exit().await;
+                std::process::exit(1);
+            }
+        }
+        storage.clear_rescore_queue(&seqs).await?;
+        taken += seqs.len() as u64;
+        if page.len() < RANKING_REFRESH_BATCH_SIZE {
+            break;
+        }
+    }
+    info!(taken, rescored, "rescore queue complete");
     Ok(())
 }

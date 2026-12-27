@@ -85,6 +85,15 @@ pub fn drifted(page: &[(String, uuid::Uuid, bool)]) -> Vec<uuid::Uuid> {
     page.iter().filter(|r| r.2).map(|r| r.1).collect()
 }
 
+/// A page of the re-score queue as the rows to delete once scored, and the distinct ids to score.
+pub fn queued(page: &[(i64, uuid::Uuid)]) -> (Vec<i64>, Vec<uuid::Uuid>) {
+    let seqs = page.iter().map(|r| r.0).collect();
+    let mut ids: Vec<uuid::Uuid> = page.iter().map(|r| r.1).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    (seqs, ids)
+}
+
 /// The earliest `created_at` a run considers, as the text the column holds.
 ///
 /// `entities.created_at` is epoch seconds stored as text, and the query compares it as text
@@ -175,6 +184,15 @@ mod tests {
         let (a, b) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
         let page = [("1".to_string(), a, false), ("2".to_string(), b, true)];
         assert_eq!(drifted(&page), vec![b]);
+    }
+
+    #[test]
+    fn a_queue_page_scores_each_entity_once_and_clears_every_row() {
+        let (a, b) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        assert_eq!(
+            queued(&[(7, b), (8, a), (9, b)]),
+            (vec![7, 8, 9], vec![a, b])
+        );
     }
 
     #[test]
