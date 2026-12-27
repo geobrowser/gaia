@@ -87,6 +87,15 @@ export function classify(message: string): Failure {
 }
 
 /**
+ * geo-db refuses a write before queuing it when the thread id of its session owns a pinned read slot, which can happen
+ * while a version is being sent to a replica. Nothing is written, and the next `apply` opens a new session with another
+ * thread id. `classify` still says `permanent`: `applyIntents` retries it a few times before believing that.
+ */
+export function isPinHeld(message: string): boolean {
+	return /refused: DefiniteRefusal PinHeldWhileWaiting\b/.test(message)
+}
+
+/**
  * The figures of a refusal that can never be freed by waiting: geodb-client prints an exhaustion as
  * `refused: ResourceExhausted <Code> requested N limit M [fits K]`, and `requested > limit` means the Edit is
  * priced past the bound itself (the host pool, `owner=identity_table`), so even an empty, freshly restarted serve
