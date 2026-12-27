@@ -353,6 +353,28 @@ tests:
       - {eval_time: 190m, alertname: GeoDbSpacesNearCap, exp_alerts: []}
       - {eval_time: 190m, alertname: GeoDbSpacesCapCritical, exp_alerts: []}
 
+  - name: activity nodes stay silent below 80% of the node capacity and while it reads 0, warn after 15m above it
+    interval: 1m
+    input_series:
+      - series: 'geodb_spaces_in_use{namespace="gaia", job="geodb"}'
+        values: '2101x30 3300x60'
+      - series: 'geodb_store_activity_nodes_max{namespace="gaia", job="geodb"}'
+        values: '4014x60 0x30'
+    alert_rule_test:
+      - {eval_time: 29m, alertname: GeoDbActivityNodesLow, exp_alerts: []}
+      - {eval_time: 40m, alertname: GeoDbActivityNodesLow, exp_alerts: []}
+      - eval_time: 55m
+        alertname: GeoDbActivityNodesLow
+        exp_alerts:
+          - exp_labels: {severity: warning, service: geodb, namespace: gaia}
+            exp_annotations:
+              summary: geo-db's Spaces are close to the activity-table node capacity
+              description: >-
+                geodb_spaces_in_use has passed 80% of geodb_store_activity_nodes_max. Each Space in active use needs
+                at least one node, so writes wait on evictions more often as the two get closer. Compare
+                geodb_spaces_openable_max and RUNBOOK 6 before raising spaces; the node count only changes on a reopen.
+      - {eval_time: 80m, alertname: GeoDbActivityNodesLow, exp_alerts: []}
+
   - name: rooms near cap warn after 10m, at cap go critical after 5m, below stay silent
     interval: 1m
     input_series:

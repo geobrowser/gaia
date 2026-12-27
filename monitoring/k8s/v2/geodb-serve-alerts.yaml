@@ -22,6 +22,7 @@
 #   The names serve gains over the live pin (geo-db final; every rule is silent while the series is absent):
 #   GeoDbSpacesNearCap        geodb_spaces_in_use above 85% of geodb_spaces_max for 1h
 #   GeoDbSpacesCapCritical    geodb_spaces_in_use above 95% of geodb_spaces_max for 15m (critical)
+#   GeoDbActivityNodesLow     geodb_spaces_in_use above 80% of geodb_store_activity_nodes_max for 15m
 #   GeoDbRoomsNearCap         geodb_rooms_taken at 90% of geodb_rooms_max for 10m
 #   GeoDbRoomsAtCap           geodb_rooms_taken at geodb_rooms_max for 5m (critical)
 #   GeoDbParkWaitSustained    mean geodb_requests_park_wait_us above 100ms for 10m, per class
@@ -325,6 +326,25 @@ spec:
               New Spaces are about to be refused ResourceExhausted and dead-lettered as space_cap by the feeder.
               The medium profile (7Gi pod) cannot open with more than about 2,903 Spaces (heads_pool_carving), so
               raise spaces in serve.cfg only within that cap, or move to a bigger profile first (RUNBOOK 2d).
+
+        - alert: GeoDbActivityNodesLow
+          # Every Space in active use holds at least one activity-table node, and the node count is fixed until
+          # a reopen. The gauge reads 0 from a reopen until the first install, so 0 is filtered out.
+          # nodes_used is no use here: eviction holds it near seven eighths on a full store.
+          expr: |
+            max(geodb_spaces_in_use{namespace="gaia", job="geodb"})
+              > 0.8 * (max(geodb_store_activity_nodes_max{namespace="gaia", job="geodb"}) > 0)
+          for: 15m
+          labels:
+            severity: warning
+            service: geodb
+            namespace: gaia
+          annotations:
+            summary: geo-db's Spaces are close to the activity-table node capacity
+            description: >-
+              geodb_spaces_in_use has passed 80% of geodb_store_activity_nodes_max. Each Space in active use needs
+              at least one node, so writes wait on evictions more often as the two get closer. Compare
+              geodb_spaces_openable_max and RUNBOOK 6 before raising spaces; the node count only changes on a reopen.
 
         - alert: GeoDbRoomsNearCap
           expr: |
