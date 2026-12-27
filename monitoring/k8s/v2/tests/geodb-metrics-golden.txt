@@ -16,6 +16,7 @@
 # geodb_query_pool_retries_total added by hand from geo-db service_published (point-read small-pool retries; stays silent on older pins).
 # geodb_requests_reply_cut_total{class} and geodb_node_lock_hold_seconds_total added by hand from a read-only Prometheus read of the live geodb-0 (image geodb:31494e0070, 2026-12-08). geodb_worker_lane_queue_wait_seconds_total is NOT here: the live image does not export it.
 # Used only by lint-series.sh (label values for each series: geodb-label-values.txt). To refresh: copy the file again and update the commit above.
+# geodb_store_activity_nodes_max and geodb_store_activity_nodes_used (geo-db 1f7dc82581; live on the db4bfd3aaa pin) added by hand from geo-db src/counters.zig.
 geodb_aura_sync_wait_ns_total
 geodb_claim_bytes_held{class,session}
 geodb_claim_bytes_held{class}
@@ -95,6 +96,8 @@ geodb_sessions_open
 geodb_spaces_in_use
 geodb_spaces_max
 geodb_start_phase_seconds{phase}
+geodb_store_activity_nodes_max
+geodb_store_activity_nodes_used
 geodb_store_atom_admission_probes_total
 geodb_store_atom_apply_probes_total
 geodb_store_atom_race_retries_total
