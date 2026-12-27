@@ -233,7 +233,7 @@ export async function backfillMembership(
 			member: r.member_space_id.replaceAll("-", "").toLowerCase(),
 			role: r.role,
 		}
-		const o = await applyRoleEvent(deps, ev, {partition: -1, offset: "backfill"})
+		const o = await applyRoleEvent({...deps, stopOnPinHeld: true}, ev, {partition: -1, offset: "backfill"})
 		if (o === "noop") out.noop++
 		else if (o === "dead_letter") out.deadLetter++
 		else out.applied++

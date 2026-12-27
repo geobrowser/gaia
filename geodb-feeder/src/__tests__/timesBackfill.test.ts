@@ -9,6 +9,8 @@ import {createMetrics} from "../metrics.js"
 import type {TimesSource} from "../pgSource.js"
 import {Store} from "../state.js"
 import {runTimesBackfill, secondsFromText, type TimesDeps, type TimesOptions} from "../timesBackfill.js"
+import {holding, PIN_DELAYS, recordingSleep} from "./heldPin.js"
+import {deadLetters} from "./keyedHarness.js"
 
 const SPACE = "a19c345ab9866679b001d7d2138d88a1"
 const SPACE2 = "b29c345ab9866679b001d7d2138d88a2"
@@ -371,5 +373,29 @@ describe("runTimesBackfill", () => {
 		const rows2 = held[`${GEO}|${e2}`] ?? []
 		expect(rows2.filter((r) => r.prop === CREATED_AT_PROPERTY).map((r) => r.value)).toEqual([pgCreatedAt])
 		expect(rows2.filter((r) => r.prop === UPDATED_AT_PROPERTY).map((r) => r.value)).toEqual([pgUpdatedAt])
+	})
+})
+
+describe("runTimesBackfill and a held read pin", () => {
+	const make = (times: number) => {
+		const w = setup({[ent(1)]: {created_at: "1700000000", updated_at: "1793337008"}}, heldName(1), {
+			[SPACE]: [ent(1)],
+		})
+		const db = holding(w.deps.db.apply, times)
+		const clock = recordingSleep()
+		return {...w, sent: db.sent, clock, deps: {...w.deps, db: {...w.deps.db, apply: db.apply}, sleep: clock.sleep}}
+	}
+	it("sends the same Edit again until geo-db takes it", async () => {
+		const w = make(5)
+		expect((await runTimesBackfill(w.deps, OPTS)).deadLettered).toBe(0)
+		expect(w.sent).toHaveLength(6)
+		expect(new Set(w.sent).size).toBe(1)
+		expect(w.clock.delays).toEqual(PIN_DELAYS)
+	})
+	it("stops the tool when it is still held after six sends", async () => {
+		const w = make(Number.POSITIVE_INFINITY)
+		await expect(runTimesBackfill(w.deps, OPTS)).rejects.toThrow(/PinHeldWhileWaiting/)
+		expect(w.sent).toHaveLength(6)
+		expect(deadLetters(w.store)).toEqual([])
 	})
 })

@@ -49,7 +49,7 @@ export async function replayKeyedMessages<D extends KeyedRecordDeps>(
 	const out: ReplayLine[] = []
 	for (const m of [...messages].sort((a, b) => Number(a.offset) - Number(b.offset))) {
 		for (const h of handlers) {
-			const outcome = await h.handle(h.deps, partition, m)
+			const outcome = await h.handle({...h.deps, stopOnPinHeld: true}, partition, m)
 			out.push({offset: m.offset, handler: h.name, outcome})
 		}
 	}

@@ -1,5 +1,5 @@
 import {createHash} from "node:crypto"
-import {classify, deadLetterClass, type GeoDb, isPinHeld, poolRefusal} from "./geodb.js"
+import {classify, deadLetterClass, type GeoDb, isPinHeld, PIN_HELD_GAVE_UP, pinHeldRetry, poolRefusal} from "./geodb.js"
 import {log} from "./log.js"
 import type {Metrics} from "./metrics.js"
 import type {SpaceRecord, Store} from "./state.js"
@@ -31,6 +31,11 @@ export type ApplyDeps = {
 	 * `GEODB_RECORD_KEYS` path, which is turned on after serve is rolled, sets it.
 	 */
 	allowPut?: boolean
+	/**
+	 * Set by the one-shot tools: an Edit still refused with PinHeldWhileWaiting after its retries throws instead of
+	 * being bisected and dead-lettered. The refusal is temporary, so a tool must not finish with that Edit missing.
+	 */
+	stopOnPinHeld?: boolean
 	/**
 	 * GEODB_RECORD_CHUNK_KEYS: when true, record and log each applied idempotent edit's ordered list of chunk keys
 	 * (`[lo, hi)` + idempotency key) for intent shadow comparison. Default off.
@@ -143,9 +148,6 @@ function chunkEnds(intents: readonly string[], chunk: number): (lo: number) => n
 	}
 }
 
-/** Sends of one slice that may be refused with PinHeldWhileWaiting before the refusal is treated as final. */
-const PIN_HELD_TRIES = 6
-
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
 /**
@@ -184,6 +186,11 @@ export async function applyIntents(
 			progress(hi)
 			return
 		}
+		if (deps.stopOnPinHeld && isPinHeld(outcome.error))
+			throw new Error(
+				`${PIN_HELD_GAVE_UP}: Space ${meta.space}, offset ${meta.offset}, intents [${lo},${hi}). ` +
+					"Stopped before sending anything more; rerun the tool.",
+			)
 		if (slice.length > 1) {
 			const mid = lo + (slice.length >> 1)
 			await range(lo, mid)
@@ -317,7 +324,7 @@ async function tryApply(
 	const sleep = deps.sleep ?? defaultSleep
 	let delay = 1000
 	let lastPool: {requested: number; limit: number} | null = null
-	let pinHeld = 0
+	const held = pinHeldRetry()
 	for (;;) {
 		if (deps.signal?.aborted) throw new Error("shutting down")
 		const t0 = Date.now()
@@ -339,7 +346,7 @@ async function tryApply(
 		}
 		const message = (r.err + r.out).slice(-600)
 		const kind = classify(r.rc === null ? `${message} killed` : message)
-		if (kind === "permanent" && !(isPinHeld(message) && ++pinHeld < PIN_HELD_TRIES)) return {error: message}
+		if (kind === "permanent" && !held(message)) return {error: message}
 		// A refusal priced past the bound itself (`requested N limit M`, N > M) is not freed by a restart. The same
 		// figures twice on this slice make it terminal: report it as a refusal of the slice so `applyIntents` halves it
 		// (the documented workaround is splitting the edit), down to one intent, which is dead-lettered.
