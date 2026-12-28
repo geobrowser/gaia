@@ -32,6 +32,7 @@ import EntityVotedByFilterPlugin from "./entityVotedByFilterPlugin"
 import {createErrorEpisodeTracker} from "./errorEpisodeTracker"
 import {shouldUnmaskError} from "./errorMasking"
 import {useGraphqlSearchOpenSearch} from "./graphqlSearchOpenSearchPlugin"
+import {useHeavyResponseGate} from "./heavyResponseGate"
 import HidePrivateTablesPlugin from "./hidePrivateTablesPlugin"
 import HideProceduresPlugin from "./hideProceduresPlugin"
 import {useGraphQLInstrumentation} from "./instrumentationPlugin"
@@ -579,6 +580,9 @@ const sharedPlugins = [
 	// securitySignalsPlugin.ts.
 	useSecuritySignals(),
 	useCostLogger(),
+	// Before admission control, so an operation that is waiting here does not hold
+	// one of its slots, and before usePgClient, so it holds no connection.
+	useHeavyResponseGate(),
 	// Must follow useCostLogger — it reads the score that plugin stashes on the
 	// request context. Must precede usePgClient so a refused operation never
 	// checks out a connection or touches the database.
