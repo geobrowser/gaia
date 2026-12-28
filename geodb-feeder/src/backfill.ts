@@ -228,6 +228,7 @@ export async function runBackfill(deps: BackfillDeps, opts: BackfillOptions): Pr
 		},
 	}
 	const applyDeps: ApplyDeps = {
+		stopOnPinHeld: true,
 		db: pacedDb,
 		store: deps.store,
 		metrics: deps.metrics,

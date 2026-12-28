@@ -15,6 +15,7 @@ import {
 	runRetractEntities,
 } from "../retractEntities.js"
 import {Store} from "../state.js"
+import {holding, PIN_DELAYS, recordingSleep} from "./heldPin.js"
 
 const GAIA = "f3dab79cb5a3d9d1759656dd5361d1c6"
 const GEO = "6fbbe146d4b14db2a6a8de0f050d9052"
@@ -276,5 +277,29 @@ describe("retract apply", () => {
 		})
 		expect(reads).toEqual([e(1), e(2)])
 		expect(w.applied.join("\n").match(/\.delete_entity/g)).toHaveLength(2)
+	})
+})
+
+describe("retract and a held read pin", () => {
+	const make = (times: number) => {
+		const w = world({1: resurrected(1)})
+		const db = holding(w.deps.db.apply, times)
+		const clock = recordingSleep()
+		return {...w, sent: db.sent, clock, deps: {...w.deps, db: {...w.deps.db, apply: db.apply}, sleep: clock.sleep}}
+	}
+	it("sends the same Edit again until geo-db takes it", async () => {
+		const w = make(5)
+		const r = await runRetractEntities(w.deps, {space: GAIA, apply: true}, [e(1)])
+		expect(r).toMatchObject({outcome: "applied"})
+		expect(w.sent).toHaveLength(6)
+		expect(new Set(w.sent).size).toBe(1)
+		expect(w.clock.delays).toEqual(PIN_DELAYS)
+	})
+	it("stops the tool when it is still held after six sends", async () => {
+		const w = make(Number.POSITIVE_INFINITY)
+		await expect(runRetractEntities(w.deps, {space: GAIA, apply: true}, [e(1)])).rejects.toThrow(
+			/PinHeldWhileWaiting/,
+		)
+		expect(w.sent).toHaveLength(6)
 	})
 })

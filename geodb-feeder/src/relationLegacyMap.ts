@@ -130,6 +130,7 @@ export async function runRelationLegacyMap(
 		},
 	}
 	const applyDeps: ApplyDeps = {
+		stopOnPinHeld: true,
 		db: pacedDb,
 		store: deps.store,
 		metrics: deps.metrics,

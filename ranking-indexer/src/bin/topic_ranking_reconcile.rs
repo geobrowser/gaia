@@ -13,7 +13,12 @@
 //! It first re-scores every topic debate (GEO-3150, migration 0107): a topic debate's Best score
 //! counts the Interested votes and the debates already held on its topic, and neither changes the
 //! debate itself, so nothing else would re-score it when they move. There are few topic debates,
-//! so this is cheap, and running it first means the reconcile below sees the new scores.
+//! so this is cheap, and running it first means the reconcile below sees the new scores. That
+//! re-score also rewrites the debates' `entity_ranking_scores` and `entity_type_ranking` rows,
+//! which go to geo-db from here ([`ranking_indexer::entity_scores_mirror`],
+//! [`ranking_indexer::type_ranking_mirror`]). Both are read after the commit, so they include a
+//! vote counted while the job's transaction was open. A write between that read and the send can
+//! still be overwritten until the next run.
 //!
 //! `TOPIC_RANKING_RUST_COMPUTE` (default off, `1` or `true` to enable): inside the same transaction, work
 //! out in code what the two SQL calls should have done ([`ranking_indexer::topic_ranking_compute`]) and log
@@ -21,7 +26,7 @@
 //!
 //! Usage: `DATABASE_URL=... cargo run --bin topic_ranking_reconcile`
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::time::Instant;
 
@@ -32,6 +37,7 @@ use sqlx::{Acquire, PgConnection};
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use ranking_indexer::entity_scores_mirror;
 use ranking_indexer::error::IndexerError;
 use ranking_indexer::metrics::PgWriteSite;
 use ranking_indexer::metrics::{rust_compute_shadow, ComputeFlag, ShadowOutcome};
@@ -40,6 +46,7 @@ use ranking_indexer::topic_ranking_compute::{
     created_epoch, FeedKey, FeedRow, Graph, Rel, TopicConfig, Value, Vote,
 };
 use ranking_indexer::topic_ranking_mirror::{self, Diff};
+use ranking_indexer::type_ranking_mirror;
 
 const TYPES: &str = "8f151ba4-de20-4e3c-9cb4-99ddf96f48f1";
 const TOPICS: &str = "806d52bc-27e9-4c91-93c0-57978b093351";
@@ -48,6 +55,16 @@ const NAME: &str = "a126ca53-0c8e-48d5-b888-82c734c38935";
 const CLAIMS: &str = "e614cce1-c4ce-4586-8304-fd1237119eb2";
 const DEBATE_TYPE: &str = "fd51f935-2063-4617-be39-7b672b23364c";
 const TAG_RELATION: &str = "25709034-1ba5-406f-94e4-d4af90042fba";
+
+/// The ids `refresh_topic_debate_scores()` re-scores (migration 0107): a debate with a topic and no
+/// claims. The literals are [`TYPES`], [`DEBATE_TYPE`], [`TOPICS`] and [`CLAIMS`].
+const TOPIC_DEBATE_IDS_SQL: &str = "SELECT DISTINCT ty.from_entity_id FROM public.relations ty \
+     WHERE ty.type_id = '8f151ba4-de20-4e3c-9cb4-99ddf96f48f1'::uuid \
+       AND ty.to_entity_id = 'fd51f935-2063-4617-be39-7b672b23364c'::uuid \
+       AND EXISTS (SELECT 1 FROM public.relations tp WHERE tp.from_entity_id = ty.from_entity_id \
+                   AND tp.type_id = '806d52bc-27e9-4c91-93c0-57978b093351'::uuid) \
+       AND NOT EXISTS (SELECT 1 FROM public.relations c WHERE c.from_entity_id = ty.from_entity_id \
+                       AND c.type_id = 'e614cce1-c4ce-4586-8304-fd1237119eb2'::uuid)";
 
 fn rust_compute_enabled() -> bool {
     matches!(
@@ -358,11 +375,31 @@ async fn job_main() -> Result<(), IndexerError> {
             .execute(&mut *tx)
             .await?;
         let shadow = rust_compute_enabled();
-        // The two SQL calls below write `entity_topic_ranking` without telling geo-db. When the derived
-        // mirror is on (GEODB_DERIVED_MIRROR, default off), note the table first and diff it after.
-        let mirror = DerivedMirror::from_env().filter(|m| m.allows(topic_ranking_mirror::TABLE));
+        // The two SQL calls below write `entity_topic_ranking`, and the first also the debates' rows
+        // of `entity_type_ranking` and `entity_ranking_scores`, without telling geo-db. When the
+        // derived mirror is on (GEODB_DERIVED_MIRROR, default off), note the rows first and read
+        // them again after.
+        let mirror = DerivedMirror::from_env();
+        let mut type_before = None;
+        if mirror
+            .as_ref()
+            .is_some_and(|m| m.allows(type_ranking_mirror::TABLE))
+        {
+            // A savepoint, so a failed read cannot abort the transaction the job commits.
+            let mut sp = tx.begin().await?;
+            match type_ranking_mirror::read_selected(&mut sp, TOPIC_DEBATE_IDS_SQL, None).await {
+                Ok(t) => type_before = Some(t),
+                Err(e) => {
+                    warn!(error = %e, "type ranking geo-db mirror skipped: before-state read failed")
+                }
+            }
+            let _ = sp.rollback().await;
+        }
         let mut diff = None;
-        if mirror.is_some() {
+        if mirror
+            .as_ref()
+            .is_some_and(|m| m.allows(topic_ranking_mirror::TABLE))
+        {
             let mut d = Diff::default();
             match stream_table(&mut tx, |t, k, e, s| d.before(t, k, e, s)).await {
                 Ok(()) => diff = Some(d),
@@ -453,6 +490,19 @@ async fn job_main() -> Result<(), IndexerError> {
             None => None,
         };
         tx.commit().await?;
+        // Every row of the debates is sent, not only the moved ones: there are few, and it repairs a
+        // copy geo-db holds out of date.
+        if let (Some(m), Some(before)) = (&mirror, &type_before) {
+            let (puts, deletes) = type_ranking_mirror::mirror_touched(
+                m,
+                &pool,
+                before,
+                TOPIC_DEBATE_IDS_SQL,
+                true,
+            )
+            .await;
+            info!(puts, deletes, "topic debate type ranking geo-db mirror");
+        }
         if let (Some(m), Some((puts, deletes))) = (&mirror, planned) {
             info!(
                 puts = puts.len(),
@@ -460,6 +510,20 @@ async fn job_main() -> Result<(), IndexerError> {
                 "topic ranking geo-db mirror"
             );
             topic_ranking_mirror::mirror(m, &puts, &deletes).await;
+        }
+        if let Some(m) = mirror
+            .as_ref()
+            .filter(|m| m.allows(entity_scores_mirror::TABLE))
+        {
+            // The refresh only upserts, so the debates selected now are all the rows it wrote.
+            let (puts, deletes) = entity_scores_mirror::mirror_selected(
+                m,
+                &pool,
+                &HashSet::new(),
+                TOPIC_DEBATE_IDS_SQL,
+            )
+            .await;
+            info!(puts, deletes, "topic debate scores geo-db mirror");
         }
         info!(
             topic_debates,

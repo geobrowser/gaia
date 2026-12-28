@@ -87,6 +87,28 @@ export function classify(message: string): Failure {
 }
 
 /**
+ * geo-db refuses a write before queuing it when the thread id of its session owns a pinned read slot, which can happen
+ * while a version is being sent to a replica. Nothing is written, and the next `apply` opens a new session with another
+ * thread id. `classify` still says `permanent`: every writer retries it a few times (`pinHeldRetry`) before believing
+ * that.
+ */
+export function isPinHeld(message: string): boolean {
+	return /refused: DefiniteRefusal PinHeldWhileWaiting\b/.test(message)
+}
+
+/** How many times one Edit is sent while geo-db answers PinHeldWhileWaiting. */
+export const PIN_HELD_TRIES = 6
+
+/** One per Edit: true while the refusal just received is PinHeldWhileWaiting and the Edit should be sent again. */
+export function pinHeldRetry(): (message: string) => boolean {
+	let refused = 0
+	return (message) => isPinHeld(message) && ++refused < PIN_HELD_TRIES
+}
+
+/** What a tool reports when the retries are used up. */
+export const PIN_HELD_GAVE_UP = `geo-db still refused it with PinHeldWhileWaiting after ${PIN_HELD_TRIES} sends`
+
+/**
  * The figures of a refusal that can never be freed by waiting: geodb-client prints an exhaustion as
  * `refused: ResourceExhausted <Code> requested N limit M [fits K]`, and `requested > limit` means the Edit is
  * priced past the bound itself (the host pool, `owner=identity_table`), so even an empty, freshly restarted serve

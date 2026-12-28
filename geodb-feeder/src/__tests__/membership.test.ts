@@ -1,3 +1,6 @@
+import {holding} from "./heldPin.js"
+import {backfillMembershipKeyed} from "../membershipKeyed.js"
+import {deadLetters, fixture as keyedFixture} from "./keyedHarness.js"
 import {mkdtempSync, readFileSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
@@ -388,5 +391,25 @@ describe("membership property ids", () => {
 			member: "dbe3bdf637a5458d9206d737fb104793",
 			editor: "79c3a498486641bc930f3b973de4b4d3",
 		})
+	})
+})
+
+describe("membership backfills and a held read pin", () => {
+	const rows = [{space_id: SPACE, member_space_id: ALICE, role: "member" as const}]
+	it("stops the unkeyed backfill after six sends", async () => {
+		const f = fixture()
+		const db = holding(f.deps.db.apply)
+		const deps = {...f.deps, db: {...f.deps.db, apply: db.apply}, sleep: async () => {}}
+		await expect(backfillMembership(deps, rows)).rejects.toThrow(/PinHeldWhileWaiting/)
+		expect(db.sent).toHaveLength(6)
+		expect(f.state.statementCount).toBe(0)
+	})
+	it("stops the keyed backfill after six sends", async () => {
+		const f = keyedFixture()
+		const db = holding(f.deps.db.apply)
+		const deps = {...f.deps, db: {...f.deps.db, apply: db.apply}}
+		await expect(backfillMembershipKeyed(deps, rows)).rejects.toThrow(/PinHeldWhileWaiting/)
+		expect(db.sent).toHaveLength(6)
+		expect(deadLetters(f.store)).toEqual([])
 	})
 })

@@ -264,7 +264,7 @@ async function* noting<R>(rows: Rows<R>, col: string, into: Set<string>): AsyncG
 async function clearRecord(deps: KeyedEntityFeedConfigDeps, c: Clearing, key: string): Promise<KeyedOutcome> {
 	const [record, props] = c.cells(key)
 	return applyKeyedRecord(
-		deps,
+		{...deps, stopOnPinHeld: true},
 		c.family,
 		props.map((p) => unset(record, p)),
 		{...meta, space: c.table},

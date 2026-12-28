@@ -1,3 +1,4 @@
+import {PIN_DELAYS, holding} from "./heldPin.js"
 import {describe, expect, it} from "vitest"
 import type {GeoDbRow} from "../geodbPipe.js"
 import {RECORD_COLUMNS} from "../recordKinds.js"
@@ -595,5 +596,27 @@ describe("parseArgs", () => {
 		expect(() => parseArgs(["--created-at", "5"])).toThrow(/--edit/)
 		expect(() => parseArgs(["--source", "both"])).toThrow(/--source/)
 		expect(() => parseArgs(["--edit"])).toThrow(/needs a value/)
+	})
+})
+
+describe("replay-deadletters and a held read pin", () => {
+	const args = {apply: true, edit: EDIT, createdAt: 1_762_988_400}
+	const make = (times: number) => {
+		const db = holding(async () => ({rc: 0, out: "", err: ""}), times)
+		return {...harness({db: {apply: db.apply}}), sent: db.sent}
+	}
+	it("sends the same chunk again until geo-db takes it, past the five tries of a transient failure", async () => {
+		const w = make(5)
+		expect((await runReplayDeadLetters(w.deps, args)).outcome).toBe("applied")
+		expect(new Set(w.sent.slice(0, 6)).size).toBe(1)
+		expect(w.sleeps.slice(0, 5)).toEqual(PIN_DELAYS)
+	})
+	it("stops with a clear reason, sending nothing further, when it is still held after six sends", async () => {
+		const w = make(Number.POSITIVE_INFINITY)
+		const r = await runReplayDeadLetters(w.deps, args)
+		expect(r.outcome).toBe("failed")
+		expect((r as {reason: string}).reason).toMatch(/PinHeldWhileWaiting.*6 sends/)
+		expect(w.sent).toHaveLength(6)
+		expect(new Set(w.sent).size).toBe(1)
 	})
 })

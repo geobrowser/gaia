@@ -19,6 +19,7 @@ import {
 } from "../failoverRepair.js"
 import type {RunResult} from "../geodb.js"
 import {cid, conformingId} from "../ids.js"
+import {holding, PIN_DELAYS, recordingSleep} from "./heldPin.js"
 
 const SPACE = "52c7ae14000040008000000000000001"
 const GEO = "98cfeecc000040008000000000000002"
@@ -780,5 +781,33 @@ describe("runFailoverRepair: ids", () => {
 		expect(r.raced).toBe(0)
 		expect(r.sent).toBe(1)
 		expect(w.active.has(stmt)).toBe(true)
+	})
+})
+
+describe("runFailoverRepair and a held read pin", () => {
+	const record = [line(1), line(2), line(3)].join("\n")
+	const make = (times: number) => {
+		const w = world([1, 2, 3])
+		const d = deps(w, record, {apply: true})
+		const db = holding(d.apply as NonNullable<FailoverRepairDeps["apply"]>, times)
+		const clock = recordingSleep()
+		return {sent: db.sent, clock, deps: {...d, apply: db.apply, sleep: clock.sleep}}
+	}
+	const a = {...ARGS, apply: true, chunk: 2}
+	it("sends the same Edit again until geo-db takes it", async () => {
+		const w = make(5)
+		const r = await runFailoverRepair(w.deps, a)
+		expect(r).toMatchObject({outcome: "applied", sent: 3})
+		expect(new Set(w.sent.slice(0, 6)).size).toBe(1)
+		// the shorter sleeps are the tool's read pacing
+		expect(w.clock.delays.filter((ms) => ms >= 1000).slice(0, 5)).toEqual(PIN_DELAYS)
+	})
+	it("stops without splitting the Edit when it is still held after six sends", async () => {
+		const w = make(Number.POSITIVE_INFINITY)
+		const r = await runFailoverRepair(w.deps, a)
+		expect(r).toMatchObject({outcome: "failed", sent: 0})
+		expect((r as {reason: string}).reason).toMatch(/PinHeldWhileWaiting.*6 sends/)
+		expect(w.sent).toHaveLength(6)
+		expect(new Set(w.sent).size).toBe(1)
 	})
 })

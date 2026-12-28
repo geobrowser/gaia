@@ -10,6 +10,8 @@ import {createMetrics} from "../metrics.js"
 import type {PgRelationRow, PgValueRow} from "../pgAdapter.js"
 import type {HeldRepairSource} from "../pgSource.js"
 import {Store} from "../state.js"
+import {holding, PIN_DELAYS, recordingSleep} from "./heldPin.js"
+import {deadLetters} from "./keyedHarness.js"
 
 const SPACE = "a19c345ab9866679b001d7d2138d88a1"
 const GEO = "daf0bc83ca744e1a9ee0377967846846"
@@ -303,5 +305,28 @@ describe("runHeldRepair", () => {
 		expect(existsSync(`${s.dir}/backfill`)).toBe(false)
 		const rest = await runHeldRepair(mk(new Store(s.dir), src, w), {...OPTS, batch: 1})
 		expect(rest).toMatchObject({entities: 2, spacesUnmapped: 1, entitiesUnmapped: 1})
+	})
+})
+
+describe("runHeldRepair and a held read pin", () => {
+	const make = (times: number) => {
+		const s = store()
+		const w = world()
+		const db = holding(w.db.apply, times)
+		const clock = recordingSleep()
+		const d = mk(s, source(), w)
+		return {s, sent: db.sent, clock, deps: {...d, db: {...w.db, apply: db.apply}, sleep: clock.sleep}}
+	}
+	it("sends the same Edit again until geo-db takes it", async () => {
+		const w = make(5)
+		expect((await runHeldRepair(w.deps, OPTS)).deadLettered).toBe(0)
+		expect(new Set(w.sent.slice(0, 6)).size).toBe(1)
+		expect(w.clock.delays.slice(0, 5)).toEqual(PIN_DELAYS)
+	})
+	it("stops the tool when it is still held after six sends", async () => {
+		const w = make(Number.POSITIVE_INFINITY)
+		await expect(runHeldRepair(w.deps, OPTS)).rejects.toThrow(/PinHeldWhileWaiting/)
+		expect(w.sent).toHaveLength(6)
+		expect(deadLetters(w.s)).toEqual([])
 	})
 })

@@ -28,7 +28,7 @@
  */
 import {createHash} from "node:crypto"
 import {blockInstant} from "./entityTimes.js"
-import {type GeoDb, classify} from "./geodb.js"
+import {type GeoDb, PIN_HELD_GAVE_UP, classify, isPinHeld, pinHeldRetry} from "./geodb.js"
 import type {EntityReader, GeoDbRow} from "./geodbPipe.js"
 import {readWithRetry} from "./geodbPipe.js"
 import {RECORD_COLUMNS, RECORD_KINDS, type SystemFamily} from "./recordKinds.js"
@@ -603,8 +603,10 @@ export async function runReplayDeadLetters(
 			)
 			const resend = startedKeys.has(key)
 			deps.appendDone(startedLine(doc, slice, key, now()))
+			const held = pinHeldRetry()
 			let delay = 1000
-			for (let attempt = 1; ; attempt++) {
+			// `attempt` counts transient failures only; a held read pin has its own count.
+			for (let attempt = 1; ; ) {
 				const r = await deps.db.apply(text)
 				if (r.rc === 0) break
 				const message = (r.err + r.out).slice(-600)
@@ -624,7 +626,8 @@ export async function runReplayDeadLetters(
 				const kind = NEVER_SENT_ERRORS.some((x) => message.includes(x))
 					? "transient"
 					: classify(r.rc === null ? `${message} killed` : message)
-				if (kind !== "transient" || attempt >= attempts) {
+				const pinHeld = held(message)
+				if (!pinHeld && (kind !== "transient" || attempt >= attempts)) {
 					log("error", "replay-deadletters apply refused", {
 						doc: doc.id,
 						lo,
@@ -636,12 +639,15 @@ export async function runReplayDeadLetters(
 					return result(
 						"failed",
 						sent,
-						`${doc.id} [${lo},${lo + slice.length}): geo-db answered ${kind}: ${message.slice(0, 200)}`,
+						`${doc.id} [${lo},${lo + slice.length}): ${
+							isPinHeld(message) ? PIN_HELD_GAVE_UP : `geo-db answered ${kind}: ${message.slice(0, 200)}`
+						}`,
 					)
 				}
 				log("warn", "replay-deadletters apply failed, retrying", {doc: doc.id, kind, attempt, delayMs: delay})
 				await sleep(delay)
 				delay = Math.min(delay * 2, 30_000)
+				if (!pinHeld) attempt++
 			}
 			deps.appendDone(doneLines(doc, slice, key, now()))
 			for (const e of slice) done.add(e.id)

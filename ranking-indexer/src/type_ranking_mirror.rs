@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet};
 
 use geodb_cursor::derived::{DerivedMirror, DerivedRow};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 /// `entity_type_ranking` in geo-db's collection registry.
@@ -60,6 +60,38 @@ async fn read_rows(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<TableRow>, sqlx::E
         out.extend(rows);
     }
     Ok(out)
+}
+
+/// The rows of the entities `ids_sql` selects, and of those in `also`, read on one connection so a
+/// job can take them inside its own transaction.
+pub async fn read_selected(
+    conn: &mut PgConnection,
+    ids_sql: &str,
+    also: Option<&Touched>,
+) -> Result<Touched, sqlx::Error> {
+    let mut ids: HashSet<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(ids_sql.to_owned()))
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
+    ids.extend(also.iter().flat_map(|t| t.ids.iter().copied()));
+    let list: Vec<Uuid> = ids.iter().copied().collect();
+    let mut rows = Vec::new();
+    for chunk in list.chunks(ID_CHUNK) {
+        let read: Vec<TableRow> = sqlx::query_as(ROWS_BY_ENTITY_SQL)
+            .bind(chunk)
+            .fetch_all(&mut *conn)
+            .await?;
+        rows.extend(read);
+    }
+    Ok(Touched { ids, rows })
+}
+
+impl Touched {
+    /// [`plan_touched_with`] from these rows to those of `after`.
+    pub fn plan(&self, after: &Touched, resend_unchanged: bool) -> (Vec<DerivedRow>, Vec<Vec<u8>>) {
+        plan_touched_with(&self.rows, &after.rows, resend_unchanged)
+    }
 }
 
 /// The plan for the rows of the entities a refresh touched: a put is a new or re-scored row and a

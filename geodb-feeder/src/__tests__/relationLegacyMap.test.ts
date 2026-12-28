@@ -10,6 +10,8 @@ import type {PgRelationRow} from "../pgAdapter.js"
 import type {RelationLegacyMapSource} from "../pgSource.js"
 import {type RelationLegacyMapDeps, type RelationLegacyMapOptions, runRelationLegacyMap} from "../relationLegacyMap.js"
 import {Store} from "../state.js"
+import {holding, PIN_DELAYS, recordingSleep} from "./heldPin.js"
+import {deadLetters} from "./keyedHarness.js"
 
 const SPACE = "a19c345ab9866679b001d7d2138d88a1"
 const GEO = "daf0bc83ca744e1a9ee0377967846846"
@@ -129,5 +131,29 @@ describe("runRelationLegacyMap", () => {
 		await runRelationLegacyMap(mk(s, w), OPTS)
 		const again = await runRelationLegacyMap(mk(new Store(s.dir), w), OPTS)
 		expect(again.entities).toBe(0)
+	})
+})
+
+describe("runRelationLegacyMap and a held read pin", () => {
+	const make = (times: number) => {
+		const s = store()
+		const w = world()
+		const db = holding(w.db.apply, times)
+		const clock = recordingSleep()
+		const d = mk(s, w)
+		return {s, sent: db.sent, clock, deps: {...d, db: {...w.db, apply: db.apply}, sleep: clock.sleep}}
+	}
+	it("sends the same Edit again until geo-db takes it", async () => {
+		const w = make(5)
+		expect((await runRelationLegacyMap(w.deps, OPTS)).deadLettered).toBe(0)
+		expect(w.sent).toHaveLength(6)
+		expect(new Set(w.sent).size).toBe(1)
+		expect(w.clock.delays).toEqual(PIN_DELAYS)
+	})
+	it("stops the tool when it is still held after six sends", async () => {
+		const w = make(Number.POSITIVE_INFINITY)
+		await expect(runRelationLegacyMap(w.deps, OPTS)).rejects.toThrow(/PinHeldWhileWaiting/)
+		expect(w.sent).toHaveLength(6)
+		expect(deadLetters(w.s)).toEqual([])
 	})
 })

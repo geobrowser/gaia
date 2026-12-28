@@ -19,6 +19,8 @@ import {
 } from "../pgAdapter.js"
 import type {BackfillSource} from "../pgSource.js"
 import {backfilledSpaces, eachLine, Store} from "../state.js"
+import {holding, PIN_DELAYS, recordingSleep} from "./heldPin.js"
+import {deadLetters} from "./keyedHarness.js"
 
 const tmp = () => mkdtempSync(join(tmpdir(), "backfill-"))
 const SPACE = "a19c345ab9866679b001d7d2138d88a1"
@@ -726,5 +728,28 @@ describe("journal compatibility", () => {
 		const fresh = new Store(store.dir)
 		expect(fresh.entityCount).toBe(3)
 		expect(fresh.statementCount).toBe(3)
+	})
+})
+
+describe("runBackfill and a held read pin", () => {
+	const setup = (times: number) => {
+		const store = mappedStore()
+		const geo = fakeGeo()
+		const db = holding(geo.db.apply, times)
+		const clock = recordingSleep()
+		const d = deps(store, fakeSource({[SPACE]: world(2)}), geo)
+		return {db, clock, store, deps: {...d, db: {...geo.db, apply: db.apply}, sleep: clock.sleep}}
+	}
+	it("sends the same Edit again until geo-db takes it", async () => {
+		const w = setup(5)
+		expect((await runBackfill(w.deps, OPTS)).deadLettered).toBe(0)
+		expect(new Set(w.db.sent.slice(0, 6)).size).toBe(1)
+		expect(w.clock.delays.slice(0, 5)).toEqual(PIN_DELAYS)
+	})
+	it("stops the tool when it is still held after six sends", async () => {
+		const w = setup(Number.POSITIVE_INFINITY)
+		await expect(runBackfill(w.deps, OPTS)).rejects.toThrow(/PinHeldWhileWaiting/)
+		expect(w.db.sent).toHaveLength(6)
+		expect(deadLetters(w.store)).toEqual([])
 	})
 })

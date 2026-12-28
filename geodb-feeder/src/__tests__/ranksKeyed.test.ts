@@ -23,6 +23,7 @@ import {
 import {idPart, recordEntityId, recordStatementId} from "../recordKey.js"
 import {RECORD_COLUMNS, RECORD_KINDS} from "../recordKinds.js"
 import type {GrcOp, GrcPropertyValue} from "../translate.js"
+import {holding} from "./heldPin.js"
 import {deadLetters, fixture, ModelStore} from "./keyedHarness.js"
 
 const hexBytes = (h: string) => Uint8Array.from(Buffer.from(h, "hex"))
@@ -372,6 +373,20 @@ describe("backfill", () => {
 			items: [],
 		})
 		expect(r.deadLetter).toBe(1)
+	})
+	it("a backfill row still held after six sends stops the Job instead of being dead-lettered", async () => {
+		const f = fixture({offsetsDir: ranksOffsetsDir})
+		const db = holding(f.deps.db.apply)
+		const deps = {...f.deps, db: {...f.deps.db, apply: db.apply}}
+		await expect(backfillRanks(deps, {blocks, rankings, items})).rejects.toThrow(/PinHeldWhileWaiting/)
+		expect(db.sent).toHaveLength(6)
+		expect(deadLetters(f.store)).toEqual([])
+	})
+	it("the live feeder's block sweep still dead-letters a row held that long", async () => {
+		const f = fixture({offsetsDir: ranksOffsetsDir})
+		const db = holding(f.deps.db.apply)
+		const r = await sweepRankingBlocks({...f.deps, db: {...f.deps.db, apply: db.apply}}, blocks)
+		expect(r).toMatchObject({rows: 1, deadLetter: 1})
 	})
 })
 

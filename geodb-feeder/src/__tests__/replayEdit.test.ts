@@ -1,3 +1,5 @@
+import {PIN_DELAYS, holding, recordingSleep} from "./heldPin.js"
+import {deadLetters} from "./keyedHarness.js"
 import {mkdtempSync, readFileSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
@@ -343,5 +345,28 @@ describe("replay-edit arguments and payload", () => {
 		expect(await loadPayload({uri: "ipfs://bafyx", file: "/x"}, io)).toEqual(new Uint8Array([9]))
 		expect(await loadPayload({uri: "ipfs://bafyx"}, io)).toEqual(new Uint8Array([7, 7]))
 		await expect(loadPayload({uri: "ipfs://bafyy"}, io)).rejects.toThrow(/404/)
+	})
+})
+
+describe("replay-edit and a held read pin", () => {
+	const make = (times: number) => {
+		const w = world(micros(EDIT_SECONDS - 60))
+		const db = holding(w.deps.db.apply, times)
+		const clock = recordingSleep()
+		return {...w, sent: db.sent, clock, deps: {...w.deps, db: {...w.deps.db, apply: db.apply}, sleep: clock.sleep}}
+	}
+	it("sends the same Edit again until geo-db takes it", async () => {
+		const w = make(5)
+		const r = await runReplayEdit(w.deps, args({apply: true}), w.store)
+		expect(r).toMatchObject({outcome: "applied", deadLettered: 0})
+		expect(w.sent).toHaveLength(6)
+		expect(new Set(w.sent).size).toBe(1)
+		expect(w.clock.delays).toEqual(PIN_DELAYS)
+	})
+	it("stops the tool when it is still held after six sends", async () => {
+		const w = make(Number.POSITIVE_INFINITY)
+		await expect(runReplayEdit(w.deps, args({apply: true}), w.store)).rejects.toThrow(/PinHeldWhileWaiting/)
+		expect(w.sent).toHaveLength(6)
+		expect(deadLetters(w.store)).toEqual([])
 	})
 })

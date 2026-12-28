@@ -132,6 +132,7 @@ export async function runHeldRepair(deps: HeldRepairDeps, opts: HeldRepairOption
 		},
 	}
 	const applyDeps: ApplyDeps = {
+		stopOnPinHeld: true,
 		db: pacedDb,
 		store: deps.store,
 		metrics: deps.metrics,

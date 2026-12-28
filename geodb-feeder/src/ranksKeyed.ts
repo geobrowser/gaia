@@ -42,8 +42,8 @@
  *   registered from two spaces is two ballots there and one set of item records here.
  */
 import {relationEntityId} from "@geoprotocol/grc-20"
-import {parseHermesEdit} from "./hermes.js"
 import type {Decode} from "./handle.js"
+import {parseHermesEdit} from "./hermes.js"
 import {cid, hexId} from "./ids.js"
 import {
 	applyKeyedRecord,
@@ -556,5 +556,7 @@ export async function backfillRanks(
  * one sweep of being registered. Same snapshot writer as the backfill; the values are Postgres' current ones.
  */
 export function sweepRankingBlocks(deps: KeyedRecordDeps, rows: Rows<RankingBlockRow>): Promise<KeyedBackfillResult> {
-	return backfillKeyedRows(deps, rows, {topic: "ranks", fromRow: rankingBlockFromRow, apply: applySnapshot})
+	// The live feeder runs this on a timer, so it keeps the feeder's handling of a refused row.
+	const live = {...deps, stopOnPinHeld: false}
+	return backfillKeyedRows(live, rows, {topic: "ranks", fromRow: rankingBlockFromRow, apply: applySnapshot})
 }

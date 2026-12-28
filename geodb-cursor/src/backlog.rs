@@ -12,6 +12,11 @@
 //! alone goes to the back. It collects a strike when geo-db acknowledged some other request since
 //! it last broke, so an outage, which acknowledges nothing, gives no strikes. At
 //! [`POISON_STRIKES`] strikes, and no sooner than the mirror's minimum age, the unit is dropped.
+//!
+//! A request geo-db refuses for its rows is applied not at all, so its rows are re-sent in halves,
+//! cut between units, until the refused unit is alone and can be dropped by itself. At most
+//! [`REFUSALS_PER_MINUTE`] refused requests are answered this way a minute; past that the rows of
+//! refused requests are all dropped, with no further request.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
@@ -28,6 +33,10 @@ pub const BACKLOG_MAX_DEFAULT: usize = 100_000;
 const ISOLATE_AFTER: u32 = 3;
 /// Times a unit breaks alone, with an acknowledged request before each, until it is dropped.
 const POISON_STRIKES: u32 = 5;
+/// Refused requests whose rows are kept and cut smaller, a minute. It bounds what a table geo-db
+/// refuses whole (a binding without its collection) costs: without it every row would get its
+/// own request, each on a new session.
+pub const REFUSALS_PER_MINUTE: u32 = 64;
 
 /// A request line that was not acknowledged.
 #[derive(Clone, Debug)]
@@ -43,6 +52,10 @@ pub(crate) struct Row {
     /// [`Queue::acked`] and the time when the unit first broke alone.
     mark: u64,
     since: Option<Instant>,
+    /// A re-send request ends after this row: a refused request was cut here.
+    cut: bool,
+    /// The row was in a request geo-db refused.
+    suspect: bool,
 }
 
 #[derive(Default)]
@@ -60,6 +73,8 @@ pub(crate) struct Backlog {
     queue: Mutex<Queue>,
     pub send: tokio::sync::Mutex<()>,
     task: Mutex<Option<JoinHandle<()>>>,
+    /// The minute being counted and the refusals taken in it.
+    refusals: Mutex<Option<(Instant, u32)>>,
 }
 
 type Target = (OsString, Vec<OsString>);
@@ -151,6 +166,8 @@ impl Backlog {
                 strikes: 0,
                 mark: 0,
                 since: None,
+                cut: false,
+                suspect: false,
             };
             q.order.insert(row.seq, slot.clone());
             if let Some(old) = q.rows.insert(slot, row) {
@@ -197,6 +214,9 @@ impl Backlog {
                 }
             }
             out.push(row.clone());
+            if row.cut {
+                break;
+            }
         }
         out
     }
@@ -210,6 +230,71 @@ impl Backlog {
             }
         }
         Self::gauge(&q);
+    }
+
+    /// Takes one of this minute's [`REFUSALS_PER_MINUTE`]; false when none is left.
+    pub fn take_refusal(&self) -> bool {
+        let mut window = lock(&self.refusals);
+        match window.as_mut() {
+            Some((start, used)) if start.elapsed() < Duration::from_secs(60) => {
+                if *used >= REFUSALS_PER_MINUTE {
+                    return false;
+                }
+                *used += 1;
+            }
+            _ => *window = Some((Instant::now(), 1)),
+        }
+        true
+    }
+
+    /// Cuts `rows`, a refused request as [`head`](Self::head) returned it, at the unit boundary
+    /// nearest its middle, so they are re-sent as two requests. False when they are one unit.
+    pub fn halve(&self, rows: &[Row]) -> bool {
+        let Some(mid) = (1..rows.len())
+            .filter(|&i| rows[i - 1].unit != rows[i].unit)
+            .min_by_key(|&i| (2 * i).abs_diff(rows.len()))
+        else {
+            return false;
+        };
+        let mut q = lock(&self.queue);
+        // The end too, so that the second half does not take in the rows that follow it.
+        for row in [&rows[mid - 1], &rows[rows.len() - 1]] {
+            if let Some(held) = q
+                .rows
+                .get_mut(&slot(&row.line))
+                .filter(|h| h.seq == row.seq)
+            {
+                held.cut = true;
+            }
+        }
+        true
+    }
+
+    /// Marks what is held of `lines` as having been in a refused request.
+    pub fn suspect(&self, lines: &[String]) {
+        let mut q = lock(&self.queue);
+        for line in lines {
+            if let Some(held) = q.rows.get_mut(&slot(line)) {
+                held.suspect = true;
+            }
+        }
+    }
+
+    /// Removes and returns every row marked by [`suspect`](Self::suspect).
+    pub fn take_suspects(&self) -> Vec<Row> {
+        let mut q = lock(&self.queue);
+        let slots: Vec<String> = q
+            .rows
+            .iter()
+            .filter(|(_, row)| row.suspect)
+            .map(|(slot, _)| slot.clone())
+            .collect();
+        let rows: Vec<Row> = slots.iter().filter_map(|s| q.rows.remove(s)).collect();
+        for row in &rows {
+            q.order.remove(&row.seq);
+        }
+        Self::gauge(&q);
+        rows
     }
 
     /// Counts a request geo-db acknowledged.

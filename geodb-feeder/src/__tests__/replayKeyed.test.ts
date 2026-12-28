@@ -1,6 +1,9 @@
 import {describe, expect, it} from "vitest"
 import type {KeyedRecordDeps} from "../keyedRecord.js"
+import {applyKeyedRecord, keyColumn} from "../keyedRecord.js"
 import {describeMessage, parseRange, replayKeyedMessages} from "../replayKeyed.js"
+import {holding} from "./heldPin.js"
+import {deadLetters, fixture} from "./keyedHarness.js"
 
 const deps = {} as KeyedRecordDeps
 const m = (offset: number, type: string) => ({
@@ -60,5 +63,30 @@ describe("describeMessage", () => {
 			eventType: "PROPOSAL_EXECUTED",
 			bytes: 1,
 		})
+	})
+})
+
+describe("replayKeyedMessages and a held read pin", () => {
+	it("stops the replay after six sends instead of dead-lettering the message", async () => {
+		const f = fixture()
+		const db = holding(f.deps.db.apply)
+		const handler = {
+			name: "votes",
+			deps: {...f.deps, db: {...f.deps.db, apply: db.apply}},
+			handle: (d: KeyedRecordDeps) =>
+				applyKeyedRecord(
+					d,
+					"votes",
+					keyColumn("1".repeat(32), "2".repeat(32), "3".repeat(32), ".{ .number = 1 }"),
+					{
+						partition: 0,
+						offset: "1",
+						space: "s",
+					},
+				),
+		}
+		await expect(replayKeyedMessages(0, [m(1, "A")], [handler])).rejects.toThrow(/PinHeldWhileWaiting/)
+		expect(db.sent).toHaveLength(6)
+		expect(deadLetters(f.store)).toEqual([])
 	})
 })
