@@ -7,6 +7,10 @@ use sqlx::{PgPool, Postgres, Row};
 use uuid::Uuid;
 
 use crate::error::StorageError;
+use crate::new_entity_sweep::queued;
+
+/// `(seq, entity_id)` rows of `ranking.rescore_queue`.
+type QueuePage = Vec<(i64, Uuid)>;
 
 /// One `updated_at` page for the edited-entity pass. `$1`, `$2` are the keyset cursor, `$3` the page size.
 // The config is joined as a `LIMIT 1` subquery: joined directly, the planner expects 30 rows, prices
@@ -657,29 +661,64 @@ impl Storage {
 
     /// The oldest rows of `ranking.rescore_queue`, filled by triggers when a relation or value is
     /// removed (migration 0134). `updated_at` does not move then, so the edited pass cannot see it.
-    pub async fn rescore_queue_page(&self, limit: i64) -> Result<Vec<(i64, Uuid)>, StorageError> {
+    ///
+    /// `None` when the table does not exist: the api's deploy applies the migration and this image
+    /// ships on its own, so it can run first. Every other database error is returned.
+    async fn rescore_queue_page(&self, limit: i64) -> Result<Option<QueuePage>, StorageError> {
         // With the ranking writes off nothing would be scored, so nothing may be taken off the queue.
         if !self.pg_writes {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
-        Ok(
-            sqlx::query_as(
-                "SELECT seq, entity_id FROM ranking.rescore_queue ORDER BY seq LIMIT $1",
-            )
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?,
+        let page = sqlx::query_as(
+            "SELECT seq, entity_id FROM ranking.rescore_queue ORDER BY seq LIMIT $1",
         )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await;
+        match page {
+            Ok(rows) => Ok(Some(rows)),
+            // 42P01 undefined_table, also what a missing schema raises.
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42P01") => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Delete queue rows by the `seq`s that were read, after their entities are scored. A removal
     /// that arrived since has a row of its own and stays for the next run.
-    pub async fn clear_rescore_queue(&self, seqs: &[i64]) -> Result<(), StorageError> {
+    async fn clear_rescore_queue(&self, seqs: &[i64]) -> Result<(), StorageError> {
         sqlx::query("DELETE FROM ranking.rescore_queue WHERE seq = ANY($1)")
             .bind(seqs)
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Re-score everything in `ranking.rescore_queue`, a page at a time. A page leaves the queue
+    /// only after its scores are written, so an error leaves it for the next run.
+    ///
+    /// No drift check: a removed type or topic can leave a row in the typed rankings without moving
+    /// the score. Returns the rows taken and the entities scored, or `None` without the table.
+    pub async fn rescore_removed(&self) -> Result<Option<(u64, u64)>, StorageError> {
+        let (mut taken, mut rescored) = (0u64, 0u64);
+        loop {
+            let Some(page) = self
+                .rescore_queue_page(RANKING_REFRESH_BATCH_SIZE as i64)
+                .await?
+            else {
+                return Ok(None);
+            };
+            if page.is_empty() {
+                break;
+            }
+            let (seqs, ids) = queued(&page);
+            rescored += self.refresh_ranking_scores_for(&ids).await?;
+            self.clear_rescore_queue(&seqs).await?;
+            taken += seqs.len() as u64;
+            if page.len() < RANKING_REFRESH_BATCH_SIZE {
+                break;
+            }
+        }
+        Ok(Some((taken, rescored)))
     }
 
     /// Recompute a known set of entities.

@@ -44,3 +44,19 @@ SELECT assert(
   (SELECT array_agg(right(entity_id::text, 2) ORDER BY seq) @> ARRAY['02'] AND count(*) = 4
    FROM ranking.rescore_queue),
   'removed values queue their entities, appended beside what is already queued');
+
+-- A role with nothing but SELECT and DELETE on the two tables: its deletes must still succeed and queue.
+DROP ROLE IF EXISTS rescore_suite_deleter;
+CREATE ROLE rescore_suite_deleter;
+GRANT SELECT, DELETE ON values, relations TO rescore_suite_deleter;
+INSERT INTO values (id, property_id, entity_id, space_id, text)
+VALUES ('a0134-v3', 'a0134000-0000-4000-8000-000000000021', 'a0134000-0000-4000-8000-000000000005',
+   'a0134000-0000-4000-8000-000000000009', 'x');
+SET ROLE rescore_suite_deleter;
+DELETE FROM values WHERE id = 'a0134-v3';
+RESET ROLE;
+SELECT assert(
+  (SELECT count(*) = 1 FROM ranking.rescore_queue WHERE entity_id = 'a0134000-0000-4000-8000-000000000005'),
+  'a role with no grant on the queue can still delete, and the delete is queued');
+DROP OWNED BY rescore_suite_deleter;
+DROP ROLE rescore_suite_deleter;

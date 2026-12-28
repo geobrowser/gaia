@@ -11,6 +11,14 @@
 -- keeps its own row.
 --
 -- A schema of its own, so the table is not published by the GraphQL API.
+--
+-- LOCKS. CREATE TRIGGER blocks writes to its table (reads carry on) until this transaction ends, and writes that
+-- arrive while it waits for the lock queue behind it, so it waits 2s at most. That is longer than deadlock_timeout
+-- (1s), so an autovacuum holding the table is cancelled instead of failing the migration every time. On a timeout
+-- the whole migration rolls back (drizzle applies pending migrations in one transaction) and the api's init
+-- container runs it again; the old pods keep serving.
+SET LOCAL lock_timeout = '2s';
+--> statement-breakpoint
 CREATE SCHEMA IF NOT EXISTS "ranking";
 --> statement-breakpoint
 
@@ -45,18 +53,15 @@ END;
 $$;
 --> statement-breakpoint
 
-DROP TRIGGER IF EXISTS relations_queue_rescore ON public.relations;
---> statement-breakpoint
-CREATE TRIGGER relations_queue_rescore AFTER DELETE ON public.relations
-  REFERENCING OLD TABLE AS removed
-  FOR EACH STATEMENT EXECUTE FUNCTION ranking.queue_removed_relations();
---> statement-breakpoint
-
-DROP TRIGGER IF EXISTS values_queue_rescore ON public.values;
---> statement-breakpoint
-CREATE TRIGGER values_queue_rescore AFTER DELETE ON public.values
+-- values before relations, the order an edit usually writes them, which makes a deadlock with a writer unlikely.
+CREATE OR REPLACE TRIGGER values_queue_rescore AFTER DELETE ON public.values
   REFERENCING OLD TABLE AS removed
   FOR EACH STATEMENT EXECUTE FUNCTION ranking.queue_removed_values();
+--> statement-breakpoint
+
+CREATE OR REPLACE TRIGGER relations_queue_rescore AFTER DELETE ON public.relations
+  REFERENCING OLD TABLE AS removed
+  FOR EACH STATEMENT EXECUTE FUNCTION ranking.queue_removed_relations();
 --> statement-breakpoint
 
 DO $$
@@ -67,3 +72,7 @@ BEGIN
   END IF;
 END
 $$;
+--> statement-breakpoint
+
+-- Later migrations in the same run share the transaction.
+SET LOCAL lock_timeout TO DEFAULT;

@@ -25,3 +25,5 @@ pub mod write_retry;
 
 #[cfg(test)]
 mod pg_writes_off_tests;
+#[cfg(test)]
+mod rescore_queue_tests;
