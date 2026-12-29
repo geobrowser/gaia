@@ -32,12 +32,16 @@
 //! For old rows, `EDITED_ENTITY_SWEEP_SINCE`, `_UNTIL` (epoch seconds) and `_PAUSE_MS` bound and
 //! throttle it; a run that stops resumes with `SINCE` set to the last `through` it logged.
 //!
+//! A third pass re-scores the entities in `ranking.rescore_queue`: those that lost a relation or value,
+//! which the second pass cannot see because a removal does not move `updated_at`. It is skipped, with a
+//! warning, until api migration 0134 has created the table.
+//!
 //! Usage: `DATABASE_URL=... cargo run -p vote-indexer --bin new_entity_sweep`
 
 use std::env;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hermes_instrumentation::{error, info, Backend, Config};
+use hermes_instrumentation::{error, info, warn, Backend, Config};
 use uuid::Uuid;
 
 use vote_indexer::error::IndexerError;
@@ -164,5 +168,18 @@ async fn work() -> Result<(), IndexerError> {
         tokio::time::sleep(Duration::from_millis(run.pause_ms)).await;
     }
     info!(checked, rescored, "edited entity sweep complete");
+
+    // Third pass: entities that lost a row.
+    match storage.rescore_removed().await {
+        Ok(Some((taken, rescored))) => info!(taken, rescored, "rescore queue complete"),
+        Ok(None) => warn!(
+            "rescore queue skipped: table ranking.rescore_queue does not exist (api migration 0134 not applied yet)"
+        ),
+        Err(e) => {
+            error!(error = %e, "rescore queue: failed");
+            geodb_cursor::derived::drain_before_exit().await;
+            std::process::exit(1);
+        }
+    }
     Ok(())
 }
