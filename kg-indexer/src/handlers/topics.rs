@@ -1,7 +1,32 @@
+use hermes_schema::pb::blockchain_metadata::BlockchainMetadata;
 use hermes_schema::pb::topics::{HermesTopicDeclared, HermesTopicRemoved};
 use uuid::Uuid;
 
 use crate::error::HandlerError;
+use crate::models::entities::EntityItem;
+
+/// `(created_at, created_at_block)` as the entity columns store them; `"0"` when absent.
+pub fn blockchain_metadata_to_strings(meta: Option<&BlockchainMetadata>) -> (String, String) {
+    meta.map_or_else(
+        || ("0".to_string(), "0".to_string()),
+        |m| (m.created_at.to_string(), m.block_number.to_string()),
+    )
+}
+
+/// The bare entity row a topic declaration needs before `spaces.topic_id` can
+/// point at it (`spaces_topic_id_entities_id_fk`). Shared by the live consumer
+/// and the `backfill_space_topics` operator binary.
+pub fn make_topic_entity(topic_id: Uuid, meta: Option<&BlockchainMetadata>) -> EntityItem {
+    let (created_at, created_at_block) = blockchain_metadata_to_strings(meta);
+
+    EntityItem {
+        id: topic_id,
+        created_at: created_at.clone(),
+        created_at_block: created_at_block.clone(),
+        updated_at: created_at,
+        updated_at_block: created_at_block,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpaceTopicAssignment {

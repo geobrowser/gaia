@@ -10,7 +10,8 @@ mod opensearch_client;
 use commands::{
     backfill_name_raw::BackfillNameRawCommand, create::CreateIndexCommand,
     delete::DeleteIndexCommand, full_migration::FullMigrationCommand, list::ListIndicesCommand,
-    reconcile_orphans::ReconcileOrphansCommand, reindex::ReindexCommand,
+    reconcile_orphans::ReconcileOrphansCommand,
+    reconcile_space_topics::ReconcileSpaceTopicsCommand, reindex::ReindexCommand,
     update_alias::UpdateAliasCommand,
 };
 
@@ -72,6 +73,9 @@ enum Commands {
 
     /// Report (and optionally prune) index documents the knowledge graph does not have
     ReconcileOrphans(ReconcileOrphansCommand),
+
+    /// Make the index's space topics match spaces.topic_id (after a direct Postgres write)
+    ReconcileSpaceTopics(ReconcileSpaceTopicsCommand),
 }
 
 #[tokio::main]
@@ -124,6 +128,7 @@ async fn main() -> Result<()> {
         Commands::FullMigration(cmd) => cmd.execute(&cli.opensearch_url, &index_alias).await,
         Commands::BackfillNameRaw(cmd) => cmd.execute(&cli.opensearch_url, &index_alias).await,
         Commands::ReconcileOrphans(cmd) => cmd.execute(&cli.opensearch_url, &index_alias).await,
+        Commands::ReconcileSpaceTopics(cmd) => cmd.execute(&cli.opensearch_url, &index_alias).await,
     };
 
     if let Err(ref e) = result {
