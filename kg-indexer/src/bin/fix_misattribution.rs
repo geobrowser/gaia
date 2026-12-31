@@ -31,6 +31,10 @@
 //!    protected by an earlier legitimate write and is left untouched.
 //! 5. Deletes the `edit_versions` row for this edit, so `replay_edit` can
 //!    cleanly re-insert it under the correct space afterward.
+//! 6. Queues every entity whose live rows step 4 writes in
+//!    `ranking.rescore_queue`, in the same transaction, for
+//!    `new_entity_sweep` to re-score. The queue's triggers (migration 0134)
+//!    cover only deletes, and `entities.updated_at` does not move here.
 //!
 //! Performance: all data fetching is batched into a handful of bulk queries
 //! (one pass to decode every edit and collect its targets, then one query
@@ -58,6 +62,9 @@ use kg_indexer::error::IndexerError;
 use kg_indexer::handlers;
 use kg_indexer::storage::Storage;
 use uuid::Uuid;
+
+/// The Reply to relation type, as in `refresh_entity_ranking_scores`.
+const REPLY_TO_TYPE_ID: Uuid = Uuid::from_u128(0x310d4a24_0e5b_451c_b215_1bfce40d0fe6);
 
 struct BatchLine {
     uri: String,
@@ -679,6 +686,20 @@ async fn main() -> Result<(), IndexerError> {
         edit_ids.len(),
     );
 
+    // Before the live rows are written, so the old ends of each relation are
+    // still there to read. A dry run does this too and rolls it back.
+    let value_source_ids: Vec<Uuid> = sync_live_value.iter().map(|&(_, s)| s).collect();
+    let (synced_relation_ids, relation_source_ids): (Vec<Uuid>, Vec<Uuid>) =
+        sync_live_relation.iter().copied().unzip();
+    let queued = queue_rescore(
+        &mut tx,
+        &value_source_ids,
+        &synced_relation_ids,
+        &relation_source_ids,
+    )
+    .await?;
+    println!("Queue {queued} entity(ies) in ranking.rescore_queue for re-scoring.");
+
     if !execute {
         tx.rollback().await?;
         println!("\nDry run — no changes made. Pass --execute to apply.");
@@ -746,6 +767,39 @@ async fn main() -> Result<(), IndexerError> {
     println!("\nExecuted successfully.");
 
     Ok(())
+}
+
+/// Queue the entities whose live rows are about to be written from version
+/// rows: the owner of each value, and both the current and the incoming source
+/// of each relation, plus the target when either is a reply (the comment term
+/// belongs to the entity replied to). Same owners as the delete triggers of
+/// migration 0134. Returns how many rows were queued.
+async fn queue_rescore(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    value_source_ids: &[Uuid],
+    relation_ids: &[Uuid],
+    relation_source_ids: &[Uuid],
+) -> Result<u64, IndexerError> {
+    let done = sqlx::query(
+        "INSERT INTO ranking.rescore_queue (entity_id) \
+         SELECT entity_id FROM value_versions WHERE id = ANY($1::uuid[]) \
+         UNION \
+         SELECT ends.entity_id \
+         FROM UNNEST($2::uuid[], $3::uuid[]) AS u(relation_id, source_id) \
+         JOIN relations r ON r.id = u.relation_id AND r.is_system = false \
+         JOIN relation_versions rv ON rv.id = u.source_id \
+         CROSS JOIN LATERAL (VALUES (r.from_entity_id), (rv.from_entity_id), \
+           (CASE WHEN r.type_id = $4 THEN r.to_entity_id END), \
+           (CASE WHEN rv.type_id = $4 THEN rv.to_entity_id END)) AS ends(entity_id) \
+         WHERE ends.entity_id IS NOT NULL",
+    )
+    .bind(value_source_ids)
+    .bind(relation_ids)
+    .bind(relation_source_ids)
+    .bind(REPLY_TO_TYPE_ID)
+    .execute(&mut **tx)
+    .await?;
+    Ok(done.rows_affected())
 }
 
 fn build_plan(

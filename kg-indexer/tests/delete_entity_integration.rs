@@ -1006,3 +1006,139 @@ async fn replay_edit_binary_behaves_like_the_live_path() {
         "flag off: nothing removed"
     );
 }
+
+/// `fix_misattribution` rewrites live rows with UPDATE and INSERT, which the delete triggers of
+/// migration 0134 do not see, so it has to queue the entities itself. Runs the real binary.
+#[tokio::test]
+#[ignore]
+async fn fix_misattribution_binary_queues_the_entities_it_rewrites() {
+    const TYPES: Uuid = Uuid::from_u128(0x8f151ba4_de20_4e3c_9cb4_99ddf96f48f1);
+    const REPLY_TO: Uuid = Uuid::from_u128(0x310d4a24_0e5b_451c_b215_1bfce40d0fe6);
+    let c = ctx(false).await;
+    // The Types relation moves from a to b, the reply from p1 to p2, and v gets a value back.
+    let (a, b, t1, t2) = (id(), id(), id(), id());
+    let (x, p1, p2, v) = (id(), id(), id(), id());
+    let (typed, reply) = (id(), id());
+    let all = [a, b, t1, t2, x, p1, p2, v].map(u).to_vec();
+    let relations = |from: [u8; 16], to: [u8; 16], replied: [u8; 16]| {
+        builder()
+            .create_relation(|r| {
+                r.id(typed)
+                    .relation_type(TYPES.into_bytes())
+                    .from(from)
+                    .to(to)
+            })
+            .create_relation(|r| {
+                r.id(reply)
+                    .relation_type(REPLY_TO.into_bytes())
+                    .from(x)
+                    .to(replied)
+            })
+    };
+
+    let mut seed = relations(a, t1, p1);
+    for e in [a, b, t1, t2, x, p1, p2] {
+        seed = seed.create_entity(e, |e| e);
+    }
+    let seed = seed
+        .create_entity(v, |e| e.text(c.prop, "kept", None))
+        .build();
+    apply(&c, c.space, seed).await;
+    // Creating an existing relation id again moves its version history but not its live ends, so
+    // the two now disagree, and the fix below writes the history's ends over the live ones.
+    apply(&c, c.space, relations(b, t2, p2).build()).await;
+
+    // The misattributed edit: touches both relations again and unsets v's value.
+    let bad = relations(a, t1, p1)
+        .update_entity(v, |e| e.unset_all(c.prop))
+        .build();
+    let payload = grc_20::encode_edit(&bad).unwrap();
+    let (_, block) = apply(&c, c.space, bad).await;
+    let uri = format!("ipfs://test-{}", Uuid::new_v4());
+    sqlx::query("INSERT INTO ipfs_cache (uri, data, is_errored, block, space) VALUES ($1, $2, false, $3, $4)")
+        .bind(&uri)
+        .bind(&payload)
+        .bind(block.to_string())
+        .bind(c.space)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+
+    // Stored rankings as they are after the bad edit, and nothing left to re-score.
+    refresh(&c, &all).await;
+    assert_eq!(typed_under(&c, &all).await, vec![(u(t1), u(a))]);
+    sqlx::query("DELETE FROM ranking.rescore_queue WHERE entity_id = ANY($1)")
+        .bind(&all)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+
+    let batch = std::env::temp_dir().join(format!("fix-misattribution-{}", Uuid::new_v4()));
+    std::fs::write(
+        &batch,
+        format!("{uri} {block} {} {}\n", c.space, Uuid::new_v4()),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_fix_misattribution"))
+            .env("DATABASE_URL", std::env::var("DATABASE_URL").unwrap())
+            .arg("--batch-file")
+            .arg(&batch)
+            .args(args)
+            .output()
+            .expect("run fix_misattribution");
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(
+            out.status.success(),
+            "fix_misattribution failed: {stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout
+    };
+
+    let stdout = run(&[]);
+    assert!(stdout.contains("Dry run"), "{stdout}");
+    assert_eq!(queued_among(&c, &all).await, Vec::<Uuid>::new());
+
+    run(&["--execute"]);
+    std::fs::remove_file(&batch).unwrap();
+
+    // The old and new source of the moved Types relation, the reply's source and both entities
+    // replied to, and the entity whose value came back. Not the type entities.
+    let mut want = [a, b, x, p1, p2, v].map(u).to_vec();
+    want.sort_unstable();
+    assert_eq!(queued_among(&c, &all).await, want);
+
+    // What new_entity_sweep then does with them moves the typed ranking row.
+    refresh(&c, &want).await;
+    assert_eq!(typed_under(&c, &all).await, vec![(u(t2), u(b))]);
+}
+
+async fn refresh(c: &Ctx, ids: &[Uuid]) {
+    sqlx::query("SELECT public.refresh_entity_ranking_scores($1)")
+        .bind(ids)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+}
+
+/// `(type_id, entity_id)` rows of `entity_type_ranking` for these entities.
+async fn typed_under(c: &Ctx, ids: &[Uuid]) -> Vec<(Uuid, Uuid)> {
+    sqlx::query_as(
+        "SELECT type_id, entity_id FROM entity_type_ranking WHERE entity_id = ANY($1) ORDER BY 1, 2",
+    )
+    .bind(ids)
+    .fetch_all(&c.pool)
+    .await
+    .unwrap()
+}
+
+async fn queued_among(c: &Ctx, ids: &[Uuid]) -> Vec<Uuid> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT entity_id FROM ranking.rescore_queue WHERE entity_id = ANY($1) ORDER BY 1",
+    )
+    .bind(ids)
+    .fetch_all(&c.pool)
+    .await
+    .unwrap()
+}
